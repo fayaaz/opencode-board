@@ -1874,7 +1874,14 @@ function landingDrawerText(card) {
     return "Landing failed — see comments below.";
   }
   if (status === "landed") {
-    return "Landed " + branch + " as " + landingShortCommit(card);
+    const short = landingShortCommit(card);
+    if (short) {
+      return "Landed " + branch + " as " + short;
+    }
+    if (card.landing_branch) {
+      return "Landed " + card.landing_branch;
+    }
+    return "Landed";
   }
   return "";
 }
@@ -2105,7 +2112,8 @@ function renderCard(card, options) {
       text = "Landing failed";
     } else if (card.landing_status === "landed") {
       variant = " landing-badge-ok ok";
-      text = "Landed " + landingShortCommit(card);
+      const short = landingShortCommit(card);
+      text = short ? "Landed " + short : "Landed";
     }
     badge.className = "badge landing-badge" + variant;
     badge.textContent = text;

@@ -3407,6 +3407,65 @@ async fn patch_card(
     let project_id: String = row.get("project_id");
     user.require_project_scope(&project_id)?;
     let card_id: String = row.get("id");
+    // Manual landing-pill updates (the orchestrator recording that a
+    // failed automatic landing actually landed in another commit, or
+    // correcting the pill): `landing_status` (landed|failed|null;
+    // "landing" is job-owned), `landing_commit`, `landing_branch`.
+    // Card-scoped dispatch tokens may not fabricate landing state —
+    // only cookie users and project-scoped coordinator tokens may set
+    // these fields.
+    let landing_present = payload.get("landing_status").is_some()
+        || payload.get("landing_commit").is_some()
+        || payload.get("landing_branch").is_some();
+    let current_landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    let mut landing_status: Option<String> = current_landing_status.clone();
+    let mut landing_commit: Option<String> = row
+        .try_get::<Option<String>, _>("landing_commit")
+        .ok()
+        .flatten();
+    let mut landing_branch: Option<String> = row
+        .try_get::<Option<String>, _>("landing_branch")
+        .ok()
+        .flatten();
+    let mut permission_pending: i64 = row
+        .try_get::<Option<i64>, _>("permission_pending")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let mut permission_request_id: Option<String> = row
+        .try_get::<Option<String>, _>("permission_request_id")
+        .ok()
+        .flatten();
+    if landing_present {
+        if let Some(scope) = &user.api_token {
+            if scope.card_id.is_some() {
+                return Err(forbidden());
+            }
+        }
+        if current_landing_status.as_deref() == Some("landing") {
+            return Err(conflict("landing already in progress"));
+        }
+        if let Some(value) = payload.get("landing_status") {
+            landing_status = parse_landing_status_field(value).map_err(|m| bad_request(&m))?;
+        }
+        if let Some(value) = payload.get("landing_commit") {
+            if let Some(parsed) =
+                parse_landing_text_field(value, "landing_commit").map_err(|m| bad_request(&m))?
+            {
+                landing_commit = parsed;
+            }
+        }
+        if let Some(value) = payload.get("landing_branch") {
+            if let Some(parsed) =
+                parse_landing_text_field(value, "landing_branch").map_err(|m| bad_request(&m))?
+            {
+                landing_branch = parsed;
+            }
+        }
+    }
     let mut title: String = row.get("title");
     let mut description: String = row.get("description");
     let mut priority: String = row.get("priority");
@@ -3422,8 +3481,8 @@ async fn patch_card(
     // without the other is a 400, clearing both removes the pick.
     let mut card_model = card_model_from_row(&row);
     if let Some(update) = payload_card_model_update(&payload).map_err(|m| bad_request(&m))? {
-        card_model = validate_card_model(update.apply_to(card_model))
-            .map_err(|m| bad_request(&m))?;
+        card_model =
+            validate_card_model(update.apply_to(card_model)).map_err(|m| bad_request(&m))?;
     }
 
     if let Some(value) = payload_source_session_id(&payload) {
@@ -3499,14 +3558,11 @@ async fn patch_card(
             if raw.trim().is_empty() {
                 return Err(bad_request("list not found"));
             }
-            let (resolved, _resolved_kind) = resolve_chat_list(
-                &state.pool,
-                &project_id,
-                &normalize_list_kind(raw),
-            )
-            .await
-            .map_err(internal_error)?
-            .ok_or_else(|| bad_request("list not found"))?;
+            let (resolved, _resolved_kind) =
+                resolve_chat_list(&state.pool, &project_id, &normalize_list_kind(raw))
+                    .await
+                    .map_err(internal_error)?
+                    .ok_or_else(|| bad_request("list not found"))?;
             if resolved != list_id {
                 position = chat_max_position(&state.pool, &resolved)
                     .await
@@ -3568,25 +3624,23 @@ async fn patch_card(
             if trimmed.is_empty() {
                 pinned_agent_id = None;
             } else {
-                let by_slug: Option<String> = sqlx::query_scalar(
-                    "SELECT id FROM agents WHERE project_id = ? AND slug = ?",
-                )
-                .bind(&project_id)
-                .bind(trimmed)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(internal_error)?;
+                let by_slug: Option<String> =
+                    sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND slug = ?")
+                        .bind(&project_id)
+                        .bind(trimmed)
+                        .fetch_optional(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
                 if let Some(id) = by_slug {
                     pinned_agent_id = Some(id);
                 } else {
-                    let by_id: Option<String> = sqlx::query_scalar(
-                        "SELECT id FROM agents WHERE project_id = ? AND id = ?",
-                    )
-                    .bind(&project_id)
-                    .bind(trimmed)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .map_err(internal_error)?;
+                    let by_id: Option<String> =
+                        sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND id = ?")
+                            .bind(&project_id)
+                            .bind(trimmed)
+                            .fetch_optional(&state.pool)
+                            .await
+                            .map_err(internal_error)?;
                     if let Some(id) = by_id {
                         pinned_agent_id = Some(id);
                     } else {
@@ -3604,12 +3658,49 @@ async fn patch_card(
         }
     }
 
+    // A manual "landed" marking mirrors a successful automatic
+    // landing: the card moves to Done (and its tokens die below). The
+    // outcome comment is posted before the UPDATE so observers never
+    // see "landed" (or a newly-failed pill) without its explanation.
+    if landing_present && landing_status.as_deref() == Some("landed") {
+        if current_landing_status.as_deref() != Some("landed") {
+            let reason = payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            post_outcome_comment(
+                &state.pool,
+                &card_id,
+                &landed_comment_body(&landing_commit, &landing_branch, reason),
+            )
+            .await;
+        }
+        list_id = list_id_for_kind(&state.pool, &project_id, "done")
+            .await?
+            .ok_or_else(|| internal_error("done list missing"))?;
+        permission_pending = 0;
+        permission_request_id = None;
+    } else if landing_present
+        && landing_status.as_deref() == Some("failed")
+        && current_landing_status.as_deref() != Some("failed")
+    {
+        let reason = payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        post_outcome_comment(&state.pool, &card_id, &landing_failed_comment_body(reason)).await;
+    }
+
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
          list_id = ?, position = ?, pinned_agent_id = ?, updated_at = ?, \
          source_session_id = ?, source_card_id = ?, \
-         model_provider_id = ?, model_id = ?, model_variant = ? WHERE id = ?",
+         model_provider_id = ?, model_id = ?, model_variant = ?, \
+         landing_status = ?, landing_commit = ?, landing_branch = ?, \
+         permission_pending = ?, permission_request_id = ? WHERE id = ?",
     )
     .bind(&title)
     .bind(&description)
@@ -3624,6 +3715,11 @@ async fn patch_card(
     .bind(&card_model.provider_id)
     .bind(&card_model.model_id)
     .bind(&card_model.variant)
+    .bind(&landing_status)
+    .bind(&landing_commit)
+    .bind(&landing_branch)
+    .bind(permission_pending)
+    .bind(&permission_request_id)
     .bind(&card_id)
     .execute(&state.pool)
     .await
@@ -6852,18 +6948,227 @@ async fn run_git(dir: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+/// Parse a manually-set `landing_status` value (PATCH payloads and
+/// coordinator-chat actions). Outer `None` = the caller only invokes
+/// this when the field is present; the inner `None` means "clear the
+/// status" (explicit null / empty / "clear"). `"landing"` is owned by
+/// the running landing job and can never be set manually.
+fn parse_landing_status_field(value: &Value) -> Result<Option<String>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err("landing_status must be one of landed, failed, or null".to_owned());
+    };
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "clear" | "none" | "null" => Ok(None),
+        "landed" => Ok(Some("landed".to_owned())),
+        "failed" => Ok(Some("failed".to_owned())),
+        "landing" => Err(
+            "landing_status \"landing\" is set by the landing job and cannot be set manually"
+                .to_owned(),
+        ),
+        _ => Err("landing_status must be one of landed, failed, or null".to_owned()),
+    }
+}
+
+/// Parse a `landing_commit`/`landing_branch` text field. Outer `None`
+/// = field absent (keep the stored value); `Some(None)` = clear it
+/// (explicit null/empty); `Some(Some(text))` = set it.
+fn parse_landing_text_field(value: &Value, field: &str) -> Result<Option<Option<String>>, String> {
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(text) = value.as_str() else {
+        return Err(format!("{field} must be a string or null"));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(Some(None))
+    } else {
+        Ok(Some(Some(trimmed.to_owned())))
+    }
+}
+
+/// The optional human explanation carried alongside a manual landing
+/// update (`reason`, also accepting `body`/`comment`/`note`).
+fn landing_reason_from(action: &Value) -> Option<String> {
+    action_str_first(action, &["reason", "body", "comment", "note"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Outcome-comment body for a manual "landed" marking, mirroring the
+/// automatic landing success comment for the commit-carrying cases.
+fn landed_comment_body(
+    commit: &Option<String>,
+    branch: &Option<String>,
+    reason: Option<&str>,
+) -> String {
+    let reason = reason.map(str::trim).filter(|s| !s.is_empty());
+    match (commit, branch, reason) {
+        (Some(commit), _, Some(reason)) => {
+            let short: String = commit.chars().take(7).collect();
+            format!("Marked landed as {short} ({commit}): {reason}")
+        }
+        (Some(commit), _, None) => {
+            let short: String = commit.chars().take(7).collect();
+            format!("Marked landed as {short} ({commit}): landed in another commit.")
+        }
+        (None, Some(branch), Some(reason)) => format!("Marked landed {branch}: {reason}"),
+        (None, Some(branch), None) => {
+            format!("Marked landed {branch}: landed in another commit.")
+        }
+        (None, None, Some(reason)) => format!("Marked landed: {reason}"),
+        (None, None, None) => "Marked landed: landed in another commit.".to_owned(),
+    }
+}
+
+/// Outcome-comment body for a manual "failed" marking.
+fn landing_failed_comment_body(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reason) => format!("Landing marked failed: {reason}"),
+        None => "Landing marked failed.".to_owned(),
+    }
+}
+
+/// Done-list id for the String-error (chat action) contexts.
+async fn done_list_id(pool: &SqlitePool, project_id: &str) -> Result<String, String> {
+    match list_id_for_kind(pool, project_id, "done").await {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err("done list missing".to_owned()),
+        Err((_, body)) => Err(body
+            .0
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("internal error")
+            .to_owned()),
+    }
+}
+
+/// Apply a manual landing-pill update to a card in `project_id` (the
+/// shared core of the coordinator-chat `mark_landed` /
+/// `update_landing_status` actions): records status/commit/branch,
+/// moves the card to Done when the resulting status is "landed"
+/// (mirroring the automatic landing success tail, including token
+/// revocation), and posts the outcome comment *before* flipping the
+/// status so observers never see the new pill without its explanation.
+/// `status_update`/`commit_update`/`branch_update` use the
+/// outer-`None`-means-keep convention of the `parse_landing_*` helpers.
+#[allow(clippy::too_many_arguments)]
+async fn apply_landing_update(
+    state: &AppState,
+    project_id: &str,
+    card_id_raw: &str,
+    status_update: Option<Option<String>>,
+    commit_update: Option<Option<String>>,
+    branch_update: Option<Option<String>>,
+    reason: Option<String>,
+    op: &str,
+) -> Result<Value, String> {
+    let row = fetch_card_in_project(&state.pool, project_id, card_id_raw)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = row.get("id");
+    let current_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    let current_commit: Option<String> = row
+        .try_get::<Option<String>, _>("landing_commit")
+        .ok()
+        .flatten();
+    let current_branch: Option<String> = row
+        .try_get::<Option<String>, _>("landing_branch")
+        .ok()
+        .flatten();
+    if current_status.as_deref() == Some("landing") {
+        return Err("landing in progress".to_owned());
+    }
+    let new_status = match &status_update {
+        Some(status) => status.clone(),
+        None => current_status.clone(),
+    };
+    let new_commit = match &commit_update {
+        Some(commit) => commit.clone(),
+        None => current_commit.clone(),
+    };
+    let new_branch = match &branch_update {
+        Some(branch) => branch.clone(),
+        None => current_branch.clone(),
+    };
+
+    let now = Utc::now().to_rfc3339();
+    if new_status.as_deref() == Some("landed") {
+        let done_id = done_list_id(&state.pool, project_id).await?;
+        if current_status.as_deref() != Some("landed") {
+            post_outcome_comment(
+                &state.pool,
+                &card_id,
+                &landed_comment_body(&new_commit, &new_branch, reason.as_deref()),
+            )
+            .await;
+        }
+        sqlx::query(
+            "UPDATE cards SET landing_status = 'landed', landing_commit = ?, \
+             landing_branch = ?, list_id = ?, permission_pending = 0, \
+             permission_request_id = NULL, updated_at = ? \
+             WHERE id = ? AND project_id = ?",
+        )
+        .bind(&new_commit)
+        .bind(&new_branch)
+        .bind(&done_id)
+        .bind(&now)
+        .bind(&card_id)
+        .bind(project_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    } else {
+        if new_status.as_deref() == Some("failed") && current_status.as_deref() != Some("failed") {
+            post_outcome_comment(
+                &state.pool,
+                &card_id,
+                &landing_failed_comment_body(reason.as_deref()),
+            )
+            .await;
+        }
+        sqlx::query(
+            "UPDATE cards SET landing_status = ?, landing_commit = ?, \
+             landing_branch = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+        )
+        .bind(&new_status)
+        .bind(&new_commit)
+        .bind(&new_branch)
+        .bind(&now)
+        .bind(&card_id)
+        .bind(project_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(json!({
+        "op": op,
+        "status": "ok",
+        "card_id": card_id,
+        "landing_status": new_status,
+        "landing_commit": new_commit,
+        "landing_branch": new_branch,
+    }))
+}
+
 async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &str) {
     // Post the comment before flipping the status so observers polling
     // `landing_status` never see "failed" before the explanation exists.
     post_outcome_comment(&state.pool, card_id, body).await;
     let now = Utc::now().to_rfc3339();
-    if let Err(err) = sqlx::query(
-        "UPDATE cards SET landing_status = 'failed', updated_at = ? WHERE id = ?",
-    )
-    .bind(&now)
-    .bind(card_id)
-    .execute(&state.pool)
-    .await
+    if let Err(err) =
+        sqlx::query("UPDATE cards SET landing_status = 'failed', updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(card_id)
+            .execute(&state.pool)
+            .await
     {
         tracing::error!("landing: failed to mark card {card_id} failed: {err}");
     }
@@ -9004,11 +9309,99 @@ async fn apply_update_card_action(
     }
     let _ = position_dirty;
     let card_model = resolve_card_model(action, card_model_from_row(&row))?;
+
+    // Landing-pill fields ride along on update_card too (the
+    // orchestrator naturally emits
+    // `update_card{landing_status:"landed", landing_commit:...}` after
+    // a failed automatic landing that landed in another commit).
+    let current_landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    let mut landing_status: Option<String> = current_landing_status.clone();
+    let mut landing_commit: Option<String> = row
+        .try_get::<Option<String>, _>("landing_commit")
+        .ok()
+        .flatten();
+    let mut landing_branch: Option<String> = row
+        .try_get::<Option<String>, _>("landing_branch")
+        .ok()
+        .flatten();
+    let mut permission_pending: i64 = row
+        .try_get::<Option<i64>, _>("permission_pending")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let mut permission_request_id: Option<String> = row
+        .try_get::<Option<String>, _>("permission_request_id")
+        .ok()
+        .flatten();
+    let landing_present = action.get("landing_status").is_some()
+        || ["landing_commit", "commit", "commit_hash"]
+            .iter()
+            .any(|k| action.get(*k).is_some())
+        || ["landing_branch", "branch"]
+            .iter()
+            .any(|k| action.get(*k).is_some());
+    if landing_present {
+        if current_landing_status.as_deref() == Some("landing") {
+            return Err("landing in progress".to_owned());
+        }
+        if let Some(value) = action.get("landing_status") {
+            landing_status = parse_landing_status_field(value)?;
+        }
+        if let Some(value) = landing_text_clear_from_action(
+            action,
+            &["landing_commit", "commit", "commit_hash"],
+            "landing_commit",
+        )? {
+            landing_commit = value;
+        }
+        if let Some(value) =
+            landing_text_clear_from_action(action, &["landing_branch", "branch"], "landing_branch")?
+        {
+            landing_branch = value;
+        }
+    }
+    let landed_transition = landing_present
+        && landing_status.as_deref() == Some("landed")
+        && current_landing_status.as_deref() != Some("landed");
+    if landed_transition {
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            &landed_comment_body(
+                &landing_commit,
+                &landing_branch,
+                landing_reason_from(action).as_deref(),
+            ),
+        )
+        .await;
+    } else if landing_present
+        && landing_status.as_deref() == Some("failed")
+        && current_landing_status.as_deref() != Some("failed")
+    {
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            &landing_failed_comment_body(landing_reason_from(action).as_deref()),
+        )
+        .await;
+    }
+    if landing_present && landing_status.as_deref() == Some("landed") {
+        // Landed wins over any list move in the same action.
+        list_id = done_list_id(&state.pool, project_id).await?;
+        permission_pending = 0;
+        permission_request_id = None;
+    }
+
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
          list_id = ?, position = ?, updated_at = ?, \
-         model_provider_id = ?, model_id = ?, model_variant = ? \
+         model_provider_id = ?, model_id = ?, model_variant = ?, \
+         landing_status = ?, landing_commit = ?, landing_branch = ?, \
+         permission_pending = ?, permission_request_id = ? \
          WHERE id = ? AND project_id = ?",
     )
     .bind(&title)
@@ -9021,17 +9414,42 @@ async fn apply_update_card_action(
     .bind(&card_model.provider_id)
     .bind(&card_model.model_id)
     .bind(&card_model.variant)
+    .bind(&landing_status)
+    .bind(&landing_commit)
+    .bind(&landing_branch)
+    .bind(permission_pending)
+    .bind(&permission_request_id)
     .bind(&card_id)
     .bind(project_id)
     .execute(&state.pool)
     .await
     .map_err(|err| err.to_string())?;
-    Ok(json!({
+    if landing_present && landing_status.as_deref() == Some("landed") {
+        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    }
+    let mut entry = json!({
         "op": "update_card",
         "status": "ok",
         "card_id": card_id,
         "title": title,
-    }))
+    });
+    if landing_present {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert(
+                "landing_status".to_owned(),
+                landing_status.map(Value::String).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "landing_commit".to_owned(),
+                landing_commit.map(Value::String).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "landing_branch".to_owned(),
+                landing_branch.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+    }
+    Ok(entry)
 }
 
 async fn apply_move_card_action(
@@ -9253,6 +9671,123 @@ async fn apply_delete_card_action(
     }))
 }
 
+/// Landing text field (`landing_commit`/`branch`) from a chat action
+/// for `mark_landed`: the first present alias wins, and absent/null/
+/// empty values keep the stored value (a bare mark-landed must not
+/// wipe a previously recorded commit). Non-string values are an error.
+fn landing_text_keep_from_action(
+    action: &Value,
+    keys: &[&str],
+    field: &str,
+) -> Result<Option<String>, String> {
+    for key in keys {
+        if let Some(value) = action.get(*key) {
+            if value.is_null() {
+                return Ok(None);
+            }
+            let Some(text) = value.as_str() else {
+                return Err(format!("{field} must be a string"));
+            };
+            let trimmed = text.trim();
+            return Ok(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            });
+        }
+    }
+    Ok(None)
+}
+
+/// Landing text field from a chat action where an explicit null/empty
+/// clears the stored value (the `update_landing_status` semantics).
+fn landing_text_clear_from_action(
+    action: &Value,
+    keys: &[&str],
+    field: &str,
+) -> Result<Option<Option<String>>, String> {
+    for key in keys {
+        if let Some(value) = action.get(*key) {
+            return parse_landing_text_field(value, field);
+        }
+    }
+    Ok(None)
+}
+
+/// `mark_landed{card_id, landing_commit?, landing_branch?, reason?}`:
+/// the orchestrator recording that automatic landing failed but the
+/// work actually landed in another commit (merged/cherry-picked by
+/// hand). Flips the pill to Landed, records the commit/branch and
+/// moves the card to Done (see `apply_landing_update`).
+async fn apply_mark_landed_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let commit = landing_text_keep_from_action(
+        action,
+        &["landing_commit", "commit", "commit_hash", "hash"],
+        "landing_commit",
+    )?;
+    let branch =
+        landing_text_keep_from_action(action, &["landing_branch", "branch"], "landing_branch")?;
+    apply_landing_update(
+        state,
+        project_id,
+        &card_id,
+        Some(Some("landed".to_owned())),
+        commit.map(Some),
+        branch.map(Some),
+        landing_reason_from(action),
+        "mark_landed",
+    )
+    .await
+}
+
+/// `update_landing_status{card_id, landing_status, landing_commit?,
+/// landing_branch?, reason?}`: generic landing-pill control for the
+/// orchestrator (`landed` behaves like `mark_landed`; `failed` records
+/// the failure pill in place; `null` clears the status).
+async fn apply_update_landing_status_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let status_raw = ["landing_status", "status", "to"]
+        .iter()
+        .find_map(|key| action.get(*key));
+    let status_update = match status_raw {
+        Some(raw) => Some(parse_landing_status_field(raw)?),
+        None => None,
+    };
+    let commit = landing_text_clear_from_action(
+        action,
+        &["landing_commit", "commit", "commit_hash", "hash"],
+        "landing_commit",
+    )?;
+    let branch =
+        landing_text_clear_from_action(action, &["landing_branch", "branch"], "landing_branch")?;
+    apply_landing_update(
+        state,
+        project_id,
+        &card_id,
+        status_update,
+        commit,
+        branch,
+        landing_reason_from(action),
+        "update_landing_status",
+    )
+    .await
+}
+
 async fn apply_chat_actions(
     state: &AppState,
     project_id: &str,
@@ -9287,6 +9822,14 @@ async fn apply_chat_actions(
             "delete_card" => apply_delete_card_action(state, project_id, action)
                 .await
                 .unwrap_or_else(|err| action_error("delete_card", err)),
+            "mark_landed" => apply_mark_landed_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error("mark_landed", err)),
+            "update_landing_status" | "set_landing_status" => {
+                apply_update_landing_status_action(state, project_id, action)
+                    .await
+                    .unwrap_or_else(|err| action_error("update_landing_status", err))
+            }
             _ => action_error(&op, "unknown op"),
         };
         applied.push(entry);
@@ -9302,11 +9845,7 @@ fn normalized_setting(payload: &Value, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn coordinator_chat_model_body(
-    provider_id: &str,
-    model_id: &str,
-    variant: Option<&str>,
-) -> Value {
+fn coordinator_chat_model_body(provider_id: &str, model_id: &str, variant: Option<&str>) -> Value {
     let mut model = serde_json::Map::new();
     model.insert("id".to_owned(), json!(model_id));
     model.insert("providerID".to_owned(), json!(provider_id));
@@ -9876,12 +10415,17 @@ async fn post_coordinator_chat(
          assign_agent{card_id,agent_slug}, \
          assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
          add_comment{card_id,body}, \
-         delete_card{card_id}. Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
+         delete_card{card_id}, \
+         mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done), \
+         update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
+         Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
     );
     prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
     prompt.push_str("Lists/cards:\n");
     let card_rows = sqlx::query(
-        "SELECT c.id AS id, c.title AS title, c.ticket_key AS ticket_key, l.kind AS kind FROM cards c \
+        "SELECT c.id AS id, c.title AS title, c.ticket_key AS ticket_key, \
+         c.landing_status AS landing_status, c.landing_commit AS landing_commit, \
+         l.kind AS kind FROM cards c \
          JOIN lists l ON l.id = c.list_id WHERE c.project_id = ? \
          ORDER BY l.position ASC, c.position ASC, c.created_at ASC, c.rowid ASC",
     )
@@ -9895,19 +10439,51 @@ async fn post_coordinator_chat(
             .ok()
             .flatten()
             .filter(|key| !key.trim().is_empty());
+        // Landing context (only when a landing was attempted): lets the
+        // coordinator see a failed pill and the commit a manual
+        // mark-landed should record.
+        let landing_suffix: String = {
+            let status: Option<String> = row
+                .try_get::<Option<String>, _>("landing_status")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            match status {
+                Some(status) => {
+                    let commit: Option<String> = row
+                        .try_get::<Option<String>, _>("landing_commit")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty());
+                    match commit {
+                        Some(commit) => {
+                            format!(
+                                " landing_status={} landing_commit={}",
+                                status.trim(),
+                                commit.trim()
+                            )
+                        }
+                        None => format!(" landing_status={}", status.trim()),
+                    }
+                }
+                None => String::new(),
+            }
+        };
         match ticket_key {
             Some(ticket_key) => prompt.push_str(&format!(
-                "- [{}] {} {} \"{}\"\n",
+                "- [{}] {} {} \"{}\"{}\n",
                 row.get::<String, _>("kind"),
                 ticket_key,
                 row.get::<String, _>("id"),
-                row.get::<String, _>("title")
+                row.get::<String, _>("title"),
+                landing_suffix
             )),
             None => prompt.push_str(&format!(
-                "- [{}] {} \"{}\"\n",
+                "- [{}] {} \"{}\"{}\n",
                 row.get::<String, _>("kind"),
                 row.get::<String, _>("id"),
-                row.get::<String, _>("title")
+                row.get::<String, _>("title"),
+                landing_suffix
             )),
         }
     }
@@ -9942,7 +10518,9 @@ async fn post_coordinator_chat(
         prompt.push_str(&format!(
             "You can also manage cards directly with the board CLI: \
              BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
-             (also board get/list/create/update/assign/comment/wait).\n"
+             (also board get/list/create/update/assign/comment/wait, and \
+             board mark-landed <card-id> --commit <hash> when a failed landing \
+             actually landed in another commit).\n"
         ));
     }
     prompt.push_str(&format!("\nUser message: {message}"));
