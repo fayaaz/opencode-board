@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
   <title>opencode-board</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <div id="app">
   <header id="app-header">
-    <h1>opencode-board</h1>
+    <h1><svg class="app-logo" viewBox="0 0 240 300" fill="none" aria-hidden="true" focusable="false"><path data-slot="inner" d="M180 240H60V120H180V240Z"/><path data-slot="code" d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z"/></svg>opencode<span class="app-name-suffix">-board</span></h1>
     <div id="opencode-health" title="opencode health">
       <span id="health-dot" class="health-dot unknown"></span>
       <span id="health-text">opencode: unknown</span>
@@ -103,7 +104,7 @@
         </div>
         <div id="coordinator-chat-messages" class="coordinator-chat-messages"></div>
         <form id="coordinator-chat-form">
-          <label>Message <textarea id="coordinator-chat-input" rows="3"></textarea></label>
+          <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
           <button id="coordinator-chat-send-btn" type="submit">Send</button>
         </form>
       </section>
@@ -213,7 +214,7 @@
       <h3>Comments</h3>
       <div id="drawer-comments-list"></div>
       <form id="drawer-comment-form">
-        <label>Comment <textarea id="drawer-comment-body" rows="3"></textarea></label>
+        <label>Comment <textarea id="drawer-comment-body" rows="3" placeholder="Add a comment…"></textarea></label>
         <button id="drawer-comment-add-btn" type="submit">Add comment</button>
       </form>
     </section>

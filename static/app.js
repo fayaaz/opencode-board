@@ -33,6 +33,33 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
+// Chat fade-in: only messages not seen before in a container get the
+// .chat-enter class (a quick 160ms fade, see style.css), so history
+// re-renders and session polling never re-animate existing messages.
+// The first render into a container just seeds the seen set.
+const seenChatMessages = new WeakMap();
+
+function chatMessageKey(el, index) {
+  const cls = String(el.className || "").split(/\s+/)[0] || "";
+  const text = String(el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  return index + "|" + cls + "|" + text;
+}
+
+function fadeInNewChatMessages(container, selector) {
+  if (!container) return;
+  const els = Array.from(container.querySelectorAll(selector));
+  const seen = seenChatMessages.get(container);
+  if (!seen) {
+    seenChatMessages.set(container, new Set(els.map((el, i) => chatMessageKey(el, i))));
+    return;
+  }
+  els.forEach((el, i) => {
+    const key = chatMessageKey(el, i);
+    if (!seen.has(key)) el.classList.add("chat-enter");
+    seen.add(key);
+  });
+}
+
 // Robust list extraction: bare arrays, {data:[...]}, {agents:[...]}, etc.
 function asArray(data, keys) {
   if (Array.isArray(data)) return data;
@@ -384,6 +411,7 @@ async function loadCoordinatorChat(projectId) {
         listEl.appendChild(renderCoordinatorChatMessage(message));
       }
     }
+    fadeInNewChatMessages(listEl, ".coordinator-chat-message");
   } catch (e) {
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
@@ -907,6 +935,7 @@ async function loadComments(card) {
   }
   if (comments.length === 0) {
     listEl.innerHTML = "<p>No comments yet.</p>";
+    fadeInNewChatMessages(listEl, ".comment-bubble");
     return;
   }
   for (const comment of comments) {
@@ -976,6 +1005,7 @@ async function loadComments(card) {
 
     listEl.appendChild(item);
   }
+  fadeInNewChatMessages(listEl, ".comment-bubble");
 }
 
 function closeDrawer() {
@@ -1386,6 +1416,7 @@ function renderSessionTranscript(messages, container, card) {
   const list = Array.isArray(messages) ? messages : asArray(messages, ["messages", "data"]);
   if (!list || list.length === 0) {
     el.innerHTML = '<p class="sv-empty">No messages yet.</p>';
+    fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
     return;
   }
   let html = "";
@@ -1451,6 +1482,7 @@ function renderSessionTranscript(messages, container, card) {
     }
   }
   el.innerHTML = html;
+  fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
 }
 
 async function loadSessionMessages(cardId) {
@@ -2008,6 +2040,8 @@ function wireEvents() {
             body: data.reply || "",
             actions: data.actions_applied || [],
           }));
+          fadeInNewChatMessages(listEl, ".coordinator-chat-message");
+          listEl.scrollTop = listEl.scrollHeight;
         }
         if (input) input.value = "";
         await loadBoard(currentProjectId);
