@@ -232,6 +232,30 @@ ignored):
   agent's environment, otherwise by reporting completed items in a
   session prompt follow-up so they can be ticked off on the board.
 
+### Board columns: rename, reorder, collapse
+
+Each column header in a project board has quick controls (hidden in the
+All-projects view, whose columns are synthetic):
+
+- **Rename** (✎, or `PATCH /api/lists/{id}` with `{name}`) changes the
+  column's display name only. The column's `kind` never changes — any
+  `kind` in the payload is ignored — so coordinator semantics keyed on
+  kind (dispatch from Ready, review gate, landing, ...) keep working
+  whatever a column is called.
+- **Reorder** (‹ › buttons, or `PATCH /api/lists/{id}` with `{position}`)
+  swaps the column's `position` with its neighbour; board display order
+  follows list position. Both fields may be sent together; empty names
+  and non-numeric positions are rejected with `400`.
+- **Collapse** (▾/▸) folds a column into a narrow vertical rail (name and
+  card count only). Collapsed state is a per-browser preference stored in
+  `localStorage`, not board data.
+
+A card whose agent session is running — card JSON `session_running: true`,
+i.e. a session is assigned and the card is in the In Progress list —
+shows an animated accent border (plus a `● running` badge) on the board.
+Under `prefers-reduced-motion` the animation is disabled and a static
+accent border remains instead.
+
 ### Attachments (image uploads)
 
 Cards can carry image attachments, in both directions:
