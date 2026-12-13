@@ -255,6 +255,7 @@ function handleBoardChanged(event) {
       const commentsEl = $("drawer-comments-list");
       if (drawer && !drawer.hidden && commentsEl) {
         await loadComments(currentCard);
+        await loadAttachments(currentCard);
       }
     }
   }, 250);
@@ -1702,6 +1703,17 @@ function renderCard(card, options) {
     badge.setAttribute("data-checklist-total", String(checklist.total));
     meta.appendChild(badge);
   }
+  const attachmentCount =
+    Number(card.attachment_count) ||
+    (Array.isArray(card.attachments) ? card.attachments.length : 0);
+  if (attachmentCount > 0) {
+    const badge = document.createElement("span");
+    badge.className = "badge attachment-badge attachment-count-badge";
+    badge.textContent = "🖼 " + attachmentCount;
+    badge.title = attachmentCount + (attachmentCount === 1 ? " attachment" : " attachments");
+    badge.setAttribute("data-attachment-count", String(attachmentCount));
+    meta.appendChild(badge);
+  }
   if (card.permission_pending) {
     const badge = document.createElement("span");
     badge.className = "badge permission-badge";
@@ -1868,6 +1880,8 @@ async function openDrawer(card) {
   if (deleteBtnEl) deleteBtnEl.hidden = false;
   const commentsSectionEl = $("drawer-comments");
   if (commentsSectionEl) commentsSectionEl.hidden = false;
+  const attachmentsSectionEl = $("drawer-attachments");
+  if (attachmentsSectionEl) attachmentsSectionEl.hidden = false;
   const viewSessionBtnEl = $("drawer-view-session-btn");
   if (viewSessionBtnEl) viewSessionBtnEl.hidden = false;
   const viewDiffBtnEl = $("drawer-view-diff-btn");
@@ -1978,6 +1992,203 @@ async function openDrawer(card) {
     pollLanding(card.id);
   }
   await loadComments(card);
+  await loadAttachments(card);
+}
+
+// ---------------------------------------------------------------------------
+// Card attachments (rich image uploads)
+//
+// Images are uploaded as base64 JSON (the server sniffs the magic bytes and
+// caps them at 10 MiB) and rendered from the download endpoint. Filenames
+// and uploader names are only ever set via textContent — never innerHTML —
+// so a hostile filename cannot inject markup into the drawer.
+const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+const ATTACHMENT_ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const ATTACHMENT_TYPE_BY_EXT = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
+function attachmentUrl(cardId, attachmentId) {
+  return (
+    "/api/cards/" +
+    encodeURIComponent(cardId) +
+    "/attachments/" +
+    encodeURIComponent(attachmentId)
+  );
+}
+
+function formatAttachmentBytes(n) {
+  const size = Number(n) || 0;
+  if (size < 1024) return size + " B";
+  if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+  return (size / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function attachmentContentType(file) {
+  if (file && file.type) return file.type;
+  const name = String((file && file.name) || "");
+  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+  return ATTACHMENT_TYPE_BY_EXT[ext] || "";
+}
+
+async function fileToBase64(file) {
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function uploadAttachmentFile(card, file) {
+  const contentType = attachmentContentType(file);
+  if (!ATTACHMENT_ACCEPTED_TYPES.includes(contentType)) {
+    throw new Error(
+      "unsupported image type for " + (file.name || "file") + " (PNG, JPEG, GIF or WebP only)"
+    );
+  }
+  if (file.size > ATTACHMENT_MAX_BYTES) {
+    throw new Error(
+      (file.name || "file") + " is " + formatAttachmentBytes(file.size) + " (max 10 MiB)"
+    );
+  }
+  const dataBase64 = await fileToBase64(file);
+  return fetchJson(
+    `/api/cards/${card.id}/attachments`,
+    jsonOptions("POST", {
+      filename: file.name || "image.png",
+      content_type: contentType,
+      data_base64: dataBase64,
+    })
+  );
+}
+
+async function uploadAttachmentFiles(card, files) {
+  const list = Array.from(files || []).filter(
+    (f) =>
+      f &&
+      ((f.type || "").startsWith("image/") ||
+        ATTACHMENT_ACCEPTED_TYPES.includes(attachmentContentType(f)))
+  );
+  if (!card || list.length === 0) return;
+  let lastError = null;
+  for (const file of list) {
+    try {
+      await uploadAttachmentFile(card, file);
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  await loadAttachments(card);
+  await loadBoard(currentProjectId);
+  if (lastError) {
+    setMessage("Failed to upload image: " + lastError.message);
+  } else {
+    setMessage("Image attached to card.");
+  }
+}
+
+function renderAttachments(card, attachments) {
+  const listEl = $("drawer-attachments-list");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (!attachments || attachments.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "attachment-empty muted";
+    empty.textContent = "No attachments yet.";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const attachment of attachments) {
+    const item = document.createElement("div");
+    item.className = "attachment-item";
+    const url = attachment.url || attachmentUrl(card.id, attachment.id);
+
+    const link = document.createElement("a");
+    link.className = "attachment-link";
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    if (String(attachment.content_type || "").startsWith("image/")) {
+      const img = document.createElement("img");
+      img.className = "attachment-thumb attachment-image";
+      img.src = url;
+      img.alt = attachment.filename || "attachment";
+      img.loading = "lazy";
+      link.appendChild(img);
+    } else {
+      const fallback = document.createElement("span");
+      fallback.className = "attachment-thumb-fallback";
+      fallback.textContent = "🖼";
+      link.appendChild(fallback);
+    }
+    item.appendChild(link);
+
+    const meta = document.createElement("div");
+    meta.className = "attachment-meta";
+    const name = document.createElement("div");
+    name.className = "attachment-filename";
+    name.textContent = attachment.filename || "(unnamed)";
+    meta.appendChild(name);
+    const detail = document.createElement("div");
+    detail.className = "attachment-detail muted";
+    detail.textContent =
+      (attachment.content_type || "") +
+      " · " +
+      formatAttachmentBytes(attachment.size_bytes) +
+      " · " +
+      (attachment.uploader_name || "unknown") +
+      (attachment.created_at ? " · " + attachment.created_at : "") +
+      (attachment.sent_to_agent ? " · sent to agent" : " · not yet sent to agent");
+    meta.appendChild(detail);
+    item.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "attachment-actions";
+    const download = document.createElement("a");
+    download.className = "attachment-download";
+    download.href = url;
+    download.download = attachment.filename || "";
+    download.textContent = "Download";
+    actions.appendChild(download);
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "attachment-delete-btn";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      try {
+        await fetchJson(attachmentUrl(card.id, attachment.id), { method: "DELETE" });
+        await loadAttachments(card);
+        await loadBoard(currentProjectId);
+      } catch (e) {
+        setMessage("Failed to delete attachment: " + e.message);
+      }
+    });
+    actions.appendChild(delBtn);
+    item.appendChild(actions);
+
+    listEl.appendChild(item);
+  }
+}
+
+async function loadAttachments(card) {
+  const listEl = $("drawer-attachments-list");
+  if (!listEl || !card) return;
+  let attachments = [];
+  try {
+    const data = await fetchJson(`/api/cards/${card.id}/attachments`);
+    attachments = asArray(data, ["attachments"]);
+  } catch (e) {
+    setMessage("Failed to load attachments: " + e.message);
+    return;
+  }
+  renderAttachments(card, attachments);
 }
 
 async function loadComments(card) {
@@ -2089,6 +2300,10 @@ function closeDrawer() {
     sourceBanner.hidden = true;
     sourceBanner.textContent = "";
   }
+  const attachmentsListEl = $("drawer-attachments-list");
+  if (attachmentsListEl) attachmentsListEl.innerHTML = "";
+  const attachmentFileEl = $("drawer-attachment-file");
+  if (attachmentFileEl) attachmentFileEl.value = "";
 }
 
 function renderIntoPre(preId, data) {
@@ -2789,6 +3004,12 @@ function openNewCardForm(prefill) {
   if (commentsSectionEl) commentsSectionEl.hidden = true;
   const commentsListEl = $("drawer-comments-list");
   if (commentsListEl) commentsListEl.innerHTML = "";
+  const attachmentsSectionEl = $("drawer-attachments");
+  if (attachmentsSectionEl) attachmentsSectionEl.hidden = true;
+  const attachmentsListEl = $("drawer-attachments-list");
+  if (attachmentsListEl) attachmentsListEl.innerHTML = "";
+  const attachmentFileEl = $("drawer-attachment-file");
+  if (attachmentFileEl) attachmentFileEl.value = "";
 
   $("drawer-title").value = opts.title || "";
   $("drawer-description").value = opts.description || "";
@@ -4117,6 +4338,53 @@ function wireEvents() {
       } catch (e) {
         setMessage("Failed to add comment: " + e.message);
       }
+    });
+  }
+
+  // Attachment uploads: form picker, drag & drop onto the section, and
+  // pasting an image into the comment box all attach images to the card.
+  const attachmentForm = $("drawer-attachment-form");
+  if (attachmentForm) {
+    attachmentForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!currentCard) return;
+      const fileEl = $("drawer-attachment-file");
+      const files = fileEl && fileEl.files ? Array.from(fileEl.files) : [];
+      if (fileEl) fileEl.value = "";
+      await uploadAttachmentFiles(currentCard, files);
+    });
+  }
+  const attachmentsSection = $("drawer-attachments");
+  if (attachmentsSection) {
+    attachmentsSection.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      attachmentsSection.classList.add("drag-over");
+    });
+    attachmentsSection.addEventListener("dragleave", () => {
+      attachmentsSection.classList.remove("drag-over");
+    });
+    attachmentsSection.addEventListener("drop", async (event) => {
+      event.preventDefault();
+      attachmentsSection.classList.remove("drag-over");
+      if (!currentCard) return;
+      const files = event.dataTransfer && event.dataTransfer.files
+        ? Array.from(event.dataTransfer.files)
+        : [];
+      await uploadAttachmentFiles(currentCard, files);
+    });
+  }
+  const commentBodyForPaste = $("drawer-comment-body");
+  if (commentBodyForPaste) {
+    commentBodyForPaste.addEventListener("paste", async (event) => {
+      if (!currentCard) return;
+      const items = (event.clipboardData && event.clipboardData.items) || [];
+      const imageFiles = Array.from(items)
+        .filter((item) => item.type && item.type.startsWith("image/"))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (imageFiles.length === 0) return;
+      event.preventDefault();
+      await uploadAttachmentFiles(currentCard, imageFiles);
     });
   }
 

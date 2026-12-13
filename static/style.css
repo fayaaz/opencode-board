@@ -204,6 +204,23 @@ input[type="checkbox"] { width: auto; }
 #drawer-comment-form textarea:focus { outline: none; box-shadow: none; }
 #drawer-comment-form:focus-within { border-color: var(--border-strong); }
 #drawer-comment-add-btn { align-self: flex-end; }
+/* Card attachments (image uploads in the drawer). */
+.badge.attachment-badge, .attachment-badge { color: var(--accent); border-color: var(--accent); }
+.drawer-attachments { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px; }
+.drawer-attachments.drag-over { outline: 1px dashed var(--accent); background: var(--panel-2); }
+.drawer-attachments-list, .attachments-list { display: flex; flex-direction: column; gap: 8px; }
+.attachment-item { display: flex; flex-direction: column; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+.attachment-link { align-self: flex-start; max-width: 100%; }
+.attachment-thumb, .attachment-image { display: block; max-width: 100%; max-height: 220px; width: auto; height: auto; object-fit: contain; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); }
+.attachment-thumb-fallback { font-size: 28px; }
+.attachment-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.attachment-filename { font-weight: 500; color: var(--text); font-size: 13px; word-break: break-all; }
+.attachment-detail { font-size: 12px; }
+.attachment-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.attachment-actions a { font-size: 12.5px; }
+.attachment-empty { color: var(--faint); font-size: 13px; margin: 0; }
+.drawer-attachment-form { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+.attachment-hint { font-size: 12px; margin: 0; }
 .permission-request, .user-item { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 8px; }
 .permission-request .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 #coordinator-status, #default-model { color: var(--muted); font-family: var(--font-mono); font-size: 12px; line-height: 1.6; margin: 0 0 8px; }
