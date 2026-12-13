@@ -87,6 +87,11 @@ pub struct Config {
     pub coordinator_interval_secs: u64,
     pub acceptance_timeout_secs: u64,
     pub chat_reply_timeout_secs: u64,
+    /// Fallback landing test gate (env `LANDING_TEST_COMMAND`), used
+    /// only when a project's AGENTS.md `## Landing` section lists no
+    /// `test-command:` at all. AGENTS.md instructions are the source
+    /// of truth for landing; there is no per-project board-side
+    /// landing configuration.
     pub landing_test_command: String,
 }
 
@@ -1091,9 +1096,14 @@ fn landing_prompt_section(card_id: &str) -> String {
     format!(
         "\nLanding: Work only in your assigned worktree. Commit your work \
          on branch {branch} (if you are in detached HEAD, create it with \
-         `git checkout -b {branch}`). Never commit to or merge into the \
-         main checkout. Landing is automatic after approval: the board \
-         will merge {branch} into the main checkout and run tests.\n"
+         `git checkout -b {branch}`), and leave the ticket worktree clean \
+         before finishing — commit all work on {branch} first, because \
+         staged or uncommitted worktree changes cannot be landed. Never \
+         commit to or merge into the main checkout. Landing is automatic \
+         after approval and follows the `## Landing` section of the \
+         project's AGENTS.md in the main checkout (strategy, \
+         test-command(s), conflict policy); do not edit that section in \
+         your worktree to change how your own ticket lands.\n"
     )
 }
 
@@ -7200,6 +7210,360 @@ async fn apply_landing_update(
     }))
 }
 
+/// How approval lands a ticket, per the target project's AGENTS.md
+/// `## Landing` section. The board carries no per-project landing
+/// configuration: this enum is parsed from the project document on
+/// every landing (see `parse_landing_instructions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LandingStrategy {
+    Merge,
+    Squash,
+    MarkDoneOnly,
+}
+
+impl LandingStrategy {
+    fn as_str(self) -> &'static str {
+        match self {
+            LandingStrategy::Merge => "merge",
+            LandingStrategy::Squash => "squash",
+            LandingStrategy::MarkDoneOnly => "mark-done-only",
+        }
+    }
+}
+
+/// The board-parsed landing instructions from a project's AGENTS.md.
+#[derive(Clone, Debug)]
+struct LandingInstructions {
+    /// Path of the AGENTS.md copy actually used (main checkout wins;
+    /// ticket worktree is only a fallback when main has none).
+    source_path: String,
+    strategy: LandingStrategy,
+    test_commands: Vec<String>,
+    conflict_policy: Option<String>,
+}
+
+impl LandingInstructions {
+    fn describe(&self) -> String {
+        let tests = if self.test_commands.is_empty() {
+            "none listed".to_owned()
+        } else {
+            self.test_commands
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "strategy={} test-command(s)=[{tests}] conflict-policy={}",
+            self.strategy.as_str(),
+            self.conflict_policy.as_deref().unwrap_or("none listed")
+        )
+    }
+}
+
+fn short_commit_hash(full: &str) -> String {
+    full.chars().take(7).collect()
+}
+
+fn strip_wrapping_backticks(value: &str) -> String {
+    let trimmed = value.trim();
+    match trimmed.strip_prefix('`').and_then(|v| v.strip_suffix('`')) {
+        Some(inner) => inner.trim().to_owned(),
+        None => trimmed.to_owned(),
+    }
+}
+
+/// `(level, text)` for a Markdown ATX heading line, else `None`.
+fn markdown_heading(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let level = trimmed.chars().take_while(|c| *c == '#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let rest = &trimmed[level..];
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    Some((level, rest.trim().to_owned()))
+}
+
+/// Parse the `## Landing` convention from AGENTS.md `content`.
+///
+/// Convention (canonical example: this repo's AGENTS.md §11): a
+/// heading containing "landing" (case-insensitive) opens the section
+/// (until a heading of the same or higher level); inside it the
+/// board recognises, case-insensitively and with an optional bullet
+/// or backticks around the key:
+/// - `strategy: merge | squash | mark-done-only` (aliases accepted:
+///   `mode:` for the key, `merge-commit`/`squash-merge`/`mark-done`)
+/// - `test-command: <shell command>` — repeatable, run in order
+/// - `conflict-policy: <text>` — quoted on the card when a merge
+///   conflict aborts landing
+///
+/// A section with a test-command but no strategy defaults to `merge`.
+/// Errors are human-readable and always name the source file: a
+/// missing section, a section with no recognised keys, multiple
+/// distinct strategies, an unknown strategy, or an empty
+/// test-command are all *ambiguous* and must fail landing rather
+/// than be guessed at. (Prose around the keys stays prose for
+/// agents/humans; the board executes only these structured keys —
+/// mechanism (b), chosen over (a) an instructed landing agent
+/// because it is auditable, testable, and hermetic.)
+fn parse_landing_instructions(
+    content: &str,
+    source_path: &str,
+) -> Result<LandingInstructions, String> {
+    let mut in_landing = false;
+    let mut landing_level = 0usize;
+    let mut saw_landing = false;
+    let mut saw_recognised = false;
+    let mut in_fence = false;
+    let mut strategies_raw: Vec<String> = Vec::new();
+    let mut test_commands: Vec<String> = Vec::new();
+    let mut conflict_policy: Option<String> = None;
+
+    for line in content.lines() {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, text)) = markdown_heading(line) {
+            if text.to_ascii_lowercase().contains("landing") {
+                in_landing = true;
+                landing_level = level;
+                saw_landing = true;
+            } else if in_landing && level <= landing_level {
+                in_landing = false;
+            }
+            continue;
+        }
+        if !in_landing {
+            continue;
+        }
+        let mut body = line.trim();
+        for prefix in ["- ", "* ", "+ "] {
+            if let Some(rest) = body.strip_prefix(prefix) {
+                body = rest.trim();
+                break;
+            }
+        }
+        let Some((key, value)) = body.split_once(':') else {
+            continue;
+        };
+        let key_norm = key
+            .trim()
+            .trim_matches('`')
+            .trim()
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        let value = value.trim();
+        match key_norm.as_str() {
+            "strategy" | "mode" => {
+                strategies_raw.push(value.to_owned());
+                saw_recognised = true;
+            }
+            "test-command" | "test-commands" | "test" | "tests" => {
+                let command = strip_wrapping_backticks(value);
+                if command.is_empty() {
+                    return Err(format!(
+                        "ambiguous AGENTS.md landing instructions in {source_path}: \
+                         a `test-command:` line in the Landing section has an empty value"
+                    ));
+                }
+                test_commands.push(command);
+                saw_recognised = true;
+            }
+            "conflict-policy" => {
+                let policy = strip_wrapping_backticks(value);
+                if !policy.is_empty() {
+                    match &conflict_policy {
+                        None => conflict_policy = Some(policy),
+                        Some(existing) if *existing == policy => {}
+                        Some(existing) => {
+                            return Err(format!(
+                                "ambiguous AGENTS.md landing instructions in {source_path}: \
+                                 conflicting conflict-policy lines ({existing:?} vs {policy:?}) \
+                                 in the Landing section"
+                            ));
+                        }
+                    }
+                    saw_recognised = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_landing {
+        return Err(format!(
+            "no landing section found in {source_path}: no heading containing \"Landing\" \
+             was found, so the board has no AGENTS.md landing instructions to follow"
+        ));
+    }
+    if !saw_recognised {
+        return Err(format!(
+            "ambiguous AGENTS.md landing instructions in {source_path}: the Landing section \
+             contains no recognised `strategy:` / `test-command:` / `conflict-policy:` \
+             lines, so landing would have to guess"
+        ));
+    }
+
+    let mut distinct: Vec<LandingStrategy> = Vec::new();
+    for raw in &strategies_raw {
+        let norm = raw
+            .trim()
+            .trim_matches('`')
+            .trim()
+            .trim_end_matches(['.', ','])
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['_', ' '], "-");
+        let strategy = match norm.as_str() {
+            "merge" | "merge-commit" => LandingStrategy::Merge,
+            "squash" | "squash-merge" => LandingStrategy::Squash,
+            "mark-done-only" | "mark-done" | "markdoneonly" | "done-only" => {
+                LandingStrategy::MarkDoneOnly
+            }
+            "" => {
+                return Err(format!(
+                    "ambiguous AGENTS.md landing instructions in {source_path}: \
+                     a `strategy:` line in the Landing section has an empty value \
+                     (allowed: merge, squash, mark-done-only)"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "ambiguous AGENTS.md landing instructions in {source_path}: unknown \
+                     landing strategy `{other}` (allowed: merge, squash, mark-done-only)"
+                ));
+            }
+        };
+        if !distinct.contains(&strategy) {
+            distinct.push(strategy);
+        }
+    }
+    if distinct.len() > 1 {
+        let names: Vec<&str> = distinct.iter().map(|s| s.as_str()).collect();
+        return Err(format!(
+            "ambiguous AGENTS.md landing instructions in {source_path}: the Landing \
+             section lists multiple different strategies ({}); keep exactly one",
+            names.join(", ")
+        ));
+    }
+    let strategy = distinct.first().copied().unwrap_or(LandingStrategy::Merge);
+
+    Ok(LandingInstructions {
+        source_path: source_path.to_owned(),
+        strategy,
+        test_commands,
+        conflict_policy,
+    })
+}
+
+/// Discover the landing instructions for a landing run.
+///
+/// Authoritative copy: `AGENTS.md` in the MAIN checkout (`<main_dir>
+/// /AGENTS.md`) — the checkout landing fast-forwards. The ticket
+/// worktree copy is used only when the main checkout has none, so a
+/// ticket branch cannot rewrite the landing gate for its own card
+/// by editing AGENTS.md in its worktree.
+fn discover_landing_instructions(
+    main_dir: &str,
+    worktree: &str,
+) -> Result<LandingInstructions, String> {
+    let candidates = [
+        Path::new(main_dir).join("AGENTS.md"),
+        Path::new(worktree).join("AGENTS.md"),
+    ];
+    for candidate in &candidates {
+        if candidate.is_file() {
+            let content = std::fs::read_to_string(candidate).map_err(|err| {
+                format!(
+                    "could not read AGENTS.md landing instructions at {}: {err}",
+                    candidate.display()
+                )
+            })?;
+            return parse_landing_instructions(&content, &candidate.display().to_string());
+        }
+    }
+    Err(format!(
+        "no AGENTS.md found in the main checkout ({}) or the ticket worktree ({}): \
+         the board has no AGENTS.md landing instructions to follow",
+        candidates[0].display(),
+        candidates[1].display()
+    ))
+}
+
+/// The "steps followed" block appended to every landing outcome
+/// comment, so a card always shows which AGENTS.md instructions were
+/// used and which steps ran (and, on failure, how far it got).
+fn landing_steps_block(steps: &[String], instructions: Option<&LandingInstructions>) -> String {
+    if steps.is_empty() {
+        return match instructions {
+            Some(instr) => format!(
+                "\nAGENTS.md landing instructions (source: {}): {}",
+                instr.source_path,
+                instr.describe()
+            ),
+            None => String::new(),
+        };
+    }
+    let source = match instructions {
+        Some(instr) => format!(" (source: {})", instr.source_path),
+        None => String::new(),
+    };
+    format!(
+        "\nAGENTS.md landing steps followed{source}:\n- {}",
+        steps.join("\n- ")
+    )
+}
+
+fn landing_failure_body(
+    step: &str,
+    detail: &str,
+    remedy: &str,
+    steps: &[String],
+    instructions: Option<&LandingInstructions>,
+) -> String {
+    format!(
+        "Landing failed at step {step}: {detail} Remedy: {remedy}{}",
+        landing_steps_block(steps, instructions)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fail_landing_step(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    step: &str,
+    detail: &str,
+    remedy: &str,
+    steps: &[String],
+    instructions: Option<&LandingInstructions>,
+) {
+    let body = landing_failure_body(step, detail, remedy, steps, instructions);
+    fail_landing(state, card_id, project_id, &body).await;
+}
+
+fn landing_success_body(
+    first_line: &str,
+    steps: &[String],
+    instructions: &LandingInstructions,
+) -> String {
+    format!(
+        "{first_line}{}",
+        landing_steps_block(steps, Some(instructions))
+    )
+}
+
 async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &str) {
     // Post the comment before flipping the status so observers polling
     // `landing_status` never see "failed" before the explanation exists.
@@ -7255,35 +7619,34 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    let main_dir = match sqlx::query_scalar::<_, String>(
-        "SELECT directory FROM projects WHERE id = ?",
-    )
-    .bind(&project_id)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(Some(dir)) => dir,
-        Ok(None) => {
-            fail_landing(
-                &state,
-                &card_id,
-                &project_id,
-                "Landing failed: project not found",
-            )
-            .await;
-            return;
-        }
-        Err(err) => {
-            fail_landing(
-                &state,
-                &card_id,
-                &project_id,
-                &format!("Landing failed: could not load project: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
+    let main_dir =
+        match sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                fail_landing(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "Landing failed: project not found",
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                fail_landing(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    &format!("Landing failed: could not load project: {err}"),
+                )
+                .await;
+                return;
+            }
+        };
 
     let Some(worktree) = worktree_dir else {
         fail_landing(
@@ -7306,18 +7669,107 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
+    // Landing follows the target project's AGENTS.md (see
+    // `parse_landing_instructions` for the convention and the
+    // authoritative-copy rule). The human Approve click and the
+    // serialized `landing_lock` above still gate everything; the
+    // AGENTS.md only decides *how* an approved card lands. Missing
+    // or ambiguous instructions fail here rather than guessing.
+    let mut steps: Vec<String> = Vec::new();
+    let instructions = match discover_landing_instructions(&main_dir, &worktree) {
+        Ok(instructions) => {
+            steps.push(format!(
+                "discover-landing-instructions: AGENTS.md landing section at {} ({})",
+                instructions.source_path,
+                instructions.describe()
+            ));
+            instructions
+        }
+        Err(detail) => {
+            fail_landing_step(
+                &state,
+                &card_id,
+                &project_id,
+                "discover-landing-instructions",
+                &detail,
+                "add a clearly headed landing section to AGENTS.md in the project \
+                 root (main checkout), e.g. a `## Landing` heading with \
+                 `- strategy: merge`, `- test-command: <command to run>`, and \
+                 `- conflict-policy: <text>`, then approve again; main was not touched",
+                &steps,
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+
+    // Preflight: the ticket worktree must be clean. Staged but
+    // uncommitted work (OPENCO-31) has no commit for the ticket
+    // branch to land — fail naming the files instead of letting the
+    // branch-creation/merge steps fail opaquely further down.
+    let (ok, out) = run_git(&worktree, &["status", "--porcelain"]).await;
+    if !ok {
+        fail_landing_step(
+            &state,
+            &card_id,
+            &project_id,
+            "preflight-ticket-worktree",
+            &format!("could not determine ticket worktree status: {}", out.trim()),
+            "check that the ticket worktree exists and is still a git worktree, \
+             then approve again",
+            &steps,
+            Some(&instructions),
+        )
+        .await;
+        return;
+    }
+    if !out.trim().is_empty() {
+        let files: Vec<String> = out
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let path = line.get(3..).unwrap_or(line).trim();
+                match path.rsplit_once(" -> ") {
+                    Some((_, renamed)) => renamed.trim().to_owned(),
+                    None => path.to_owned(),
+                }
+            })
+            .collect();
+        fail_landing_step(
+            &state,
+            &card_id,
+            &project_id,
+            "preflight-ticket-worktree",
+            &format!(
+                "ticket worktree is dirty with uncommitted or staged changes: {}",
+                files.join(", ")
+            ),
+            "commit all work on the ticket branch in the ticket worktree and \
+             leave the worktree clean before finishing (agents must commit \
+             before review — see the AGENTS.md `## Landing` section), then \
+             approve again; landing is safely retryable and nothing was merged",
+            &steps,
+            Some(&instructions),
+        )
+        .await;
+        return;
+    }
+    steps.push("preflight-ticket-worktree: ticket worktree is clean".to_owned());
+
     // Ticket branch: current worktree branch, or force-create
     // `board/<cardid8>` at the detached worktree HEAD.
     let (ok, out) = run_git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     if !ok {
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
-            &format!(
-                "Landing failed: could not determine worktree branch: {}",
-                out.trim()
-            ),
+            "ticket-branch",
+            &format!("could not determine worktree branch: {}", out.trim()),
+            "check that the ticket worktree is still a git worktree, then approve again",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
@@ -7327,14 +7779,15 @@ async fn run_landing(state: AppState, card_id: String) {
         let desired = format!("board/{}", card_id8(&card_id));
         let (ok, out) = run_git(&worktree, &["checkout", "-B", &desired]).await;
         if !ok {
-            fail_landing(
+            fail_landing_step(
                 &state,
                 &card_id,
                 &project_id,
-                &format!(
-                    "Landing failed: could not create ticket branch {desired}: {}",
-                    out.trim()
-                ),
+                "ticket-branch",
+                &format!("could not create ticket branch {desired}: {}", out.trim()),
+                "check the ticket worktree state, then approve again",
+                &steps,
+                Some(&instructions),
             )
             .await;
             return;
@@ -7343,6 +7796,7 @@ async fn run_landing(state: AppState, card_id: String) {
     } else {
         current
     };
+    steps.push(format!("ticket-branch: {branch}"));
     let now = Utc::now().to_rfc3339();
     if let Err(err) =
         sqlx::query("UPDATE cards SET landing_branch = ?, updated_at = ? WHERE id = ?")
@@ -7362,24 +7816,31 @@ async fn run_landing(state: AppState, card_id: String) {
     // the final fast-forward if dirty files in main would be overwritten.
     let (ok, out) = run_git(&main_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     if !ok {
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
-            &format!(
-                "Landing failed: could not determine main checkout branch: {}",
-                out.trim()
-            ),
+            "preflight-main-checkout",
+            &format!("could not determine main checkout branch: {}", out.trim()),
+            "check the main checkout exists and is a git checkout, then approve again",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
     }
-    if out.trim() == "HEAD" || out.trim().is_empty() {
-        fail_landing(
+    let main_branch = out.trim().to_owned();
+    if main_branch == "HEAD" || main_branch.is_empty() {
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
-            "Landing failed: main checkout is detached (main checkout must be on a branch)",
+            "preflight-main-checkout",
+            "main checkout is detached (main checkout must be on a branch)",
+            "put the main checkout back on its branch, then approve again; \
+             landing is safely retryable",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
@@ -7387,29 +7848,259 @@ async fn run_landing(state: AppState, card_id: String) {
 
     let (ok, out) = run_git(&main_dir, &["rev-parse", "HEAD"]).await;
     if !ok {
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
-            &format!(
-                "Landing failed: could not read main HEAD: {}",
-                out.trim()
-            ),
+            "preflight-main-checkout",
+            &format!("could not read main HEAD: {}", out.trim()),
+            "check the main checkout is a valid git checkout, then approve again",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
     }
     let main_head0 = out.trim().to_owned();
     if main_head0.is_empty() {
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
-            "Landing failed: could not read main HEAD: empty",
+            "preflight-main-checkout",
+            "could not read main HEAD: empty",
+            "check the main checkout is a valid git checkout, then approve again",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
     }
+    steps.push(format!(
+        "preflight-main-checkout: main checkout is on branch {main_branch} at {}",
+        short_commit_hash(&main_head0)
+    ));
+
+    // AGENTS.md `strategy: mark-done-only`: approval alone is the
+    // landing — no merge, no fast-forward, and no test commands run
+    // (any listed are reported as skipped, never silently dropped).
+    if instructions.strategy == LandingStrategy::MarkDoneOnly {
+        steps.push(
+            "strategy: mark-done-only per AGENTS.md — no merge, no fast-forward, \
+             no test commands run"
+                .to_owned(),
+        );
+        if !instructions.test_commands.is_empty() {
+            steps.push(format!(
+                "test-command(s) listed in AGENTS.md are skipped for mark-done-only: {}",
+                instructions
+                    .test_commands
+                    .iter()
+                    .map(|c| format!("`{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let (ok, out) = run_git(&worktree, &["rev-parse", "HEAD"]).await;
+        let ticket_head = if ok && !out.trim().is_empty() {
+            Some(out.trim().to_owned())
+        } else {
+            None
+        };
+        let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "move-to-done",
+                    "done list missing",
+                    "restore the board lists for this project, then approve again",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                tracing::error!("landing: failed to find done list for {card_id}: {err:?}");
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "move-to-done",
+                    "done list missing",
+                    "restore the board lists for this project, then approve again",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+        };
+        let now = Utc::now().to_rfc3339();
+        if let Err(err) = sqlx::query(
+            "UPDATE cards SET list_id = ?, landing_branch = ?, landing_commit = ?, \
+             permission_pending = 0, permission_request_id = NULL, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&done_id)
+        .bind(&branch)
+        .bind(&ticket_head)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::error!("landing: failed to move card {card_id} to done: {err}");
+            fail_landing_step(
+                &state,
+                &card_id,
+                &project_id,
+                "move-to-done",
+                "could not move marked-done card to done",
+                "approve again once the board database is writable",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        let first_line = match &ticket_head {
+            Some(head) => format!(
+                "Landed {branch} as {} ({head}): marked done only per AGENTS.md \
+                 landing strategy for ticket {}; main HEAD unchanged at {}.",
+                short_commit_hash(head),
+                card_id8(&card_id),
+                short_commit_hash(&main_head0)
+            ),
+            None => format!(
+                "Landed {branch}: marked done only per AGENTS.md landing strategy \
+                 for ticket {}; main HEAD unchanged at {}.",
+                card_id8(&card_id),
+                short_commit_hash(&main_head0)
+            ),
+        };
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            &landing_success_body(&first_line, &steps, &instructions),
+        )
+        .await;
+        let now = Utc::now().to_rfc3339();
+        if let Err(err) =
+            sqlx::query("UPDATE cards SET landing_status = 'landed', updated_at = ? WHERE id = ?")
+                .bind(&now)
+                .bind(&card_id)
+                .execute(&state.pool)
+                .await
+        {
+            tracing::error!("landing: failed to mark card {card_id} landed: {err}");
+        }
+        publish_board_changed(&state, &project_id, Some(&card_id));
+        return;
+    }
+
+    // Preflight: the ticket branch must actually have commits to
+    // land. A branch whose HEAD equals its merge-base with main has
+    // nothing to merge (the OPENCO-31 shape once the worktree is
+    // clean) — say so, with the remedy, instead of failing later at
+    // the merge commit. Stale bases are fine: merging as-is (no
+    // automatic rebase) is this project's documented behaviour,
+    // with conflicts surfaced at the merge step below.
+    let (ok, out) = run_git(&main_dir, &["merge-base", &main_head0, &branch]).await;
+    if !ok || out.trim().is_empty() {
+        fail_landing_step(
+            &state,
+            &card_id,
+            &project_id,
+            "preflight-ticket-branch",
+            &format!(
+                "could not determine the merge-base of {branch} and main HEAD {}: {}",
+                short_commit_hash(&main_head0),
+                out.trim()
+            ),
+            "check the ticket branch still exists in the main repository, \
+             then approve again",
+            &steps,
+            Some(&instructions),
+        )
+        .await;
+        return;
+    }
+    let merge_base = out.trim().to_owned();
+    let ahead_arg = format!("{merge_base}..{branch}");
+    let (ok, out) = run_git(&main_dir, &["rev-list", "--count", &ahead_arg]).await;
+    if !ok {
+        fail_landing_step(
+            &state,
+            &card_id,
+            &project_id,
+            "preflight-ticket-branch",
+            &format!(
+                "could not count commits on {branch} ahead of its merge-base: {}",
+                out.trim()
+            ),
+            "check the ticket branch still exists in the main repository, \
+             then approve again",
+            &steps,
+            Some(&instructions),
+        )
+        .await;
+        return;
+    }
+    let ahead: i64 = out.trim().parse().unwrap_or(0);
+    if ahead == 0 {
+        fail_landing_step(
+            &state,
+            &card_id,
+            &project_id,
+            "preflight-ticket-branch",
+            &format!(
+                "ticket branch {branch} has no commits ahead of merge-base {} \
+                 (branch HEAD equals its merge-base, so there is nothing to merge)",
+                short_commit_hash(&merge_base)
+            ),
+            "commit the work on the ticket branch in the ticket worktree \
+             (staged or uncommitted worktree changes cannot be landed), \
+             then approve again; landing is safely retryable",
+            &steps,
+            Some(&instructions),
+        )
+        .await;
+        return;
+    }
+    steps.push(format!(
+        "preflight-ticket-branch: {branch} is {ahead} commit(s) ahead of merge-base {}",
+        short_commit_hash(&merge_base)
+    ));
+
+    // The test gate comes from AGENTS.md. Only a landing section
+    // that lists no test-command at all falls back to the board's
+    // `LANDING_TEST_COMMAND` — and that fallback is logged as a
+    // step, never applied silently.
+    let effective_test_commands: Vec<String> = if !instructions.test_commands.is_empty() {
+        steps.push(format!(
+            "test-gate: running AGENTS.md test-command(s) {} (board \
+             LANDING_TEST_COMMAND ignored)",
+            instructions
+                .test_commands
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        instructions.test_commands.clone()
+    } else {
+        steps.push(format!(
+            "test-gate: no test-command listed in the AGENTS.md landing \
+             section; using board LANDING_TEST_COMMAND fallback `{}`",
+            state.landing_test_command
+        ));
+        vec![state.landing_test_command.clone()]
+    };
 
     // Isolated landing worktree, sibling of the main checkout:
     // `<parent_of_main>/.board-landings/<main_basename>-<cardid8>`.
@@ -7421,11 +8112,15 @@ async fn run_landing(state: AppState, card_id: String) {
             basename.to_string_lossy().into_owned(),
         ),
         _ => {
-            fail_landing(
+            fail_landing_step(
                 &state,
                 &card_id,
                 &project_id,
-                "Landing failed: could not derive landing worktree path from main checkout",
+                "create-landing-worktree",
+                "could not derive landing worktree path from main checkout",
+                "check the main checkout path, then approve again",
+                &steps,
+                Some(&instructions),
             )
             .await;
             return;
@@ -7451,95 +8146,166 @@ async fn run_landing(state: AppState, card_id: String) {
     .await;
     if !ok {
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
-            &format!(
-                "Landing failed: could not create isolated landing worktree: {}",
-                out.trim()
-            ),
+            "create-landing-worktree",
+            &format!("could not create isolated landing worktree: {}", out.trim()),
+            "remove any stale landing worktree next to the main checkout, \
+             then approve again; landing is safely retryable",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
     }
 
-    // Merge (no commit yet) in the landing worktree so the landing test
-    // command can gate completing it, without touching main.
-    let (ok, out) = run_git(&landing_dir, &["merge", "--no-ff", "--no-commit", &branch]).await;
+    // Merge (no commit yet) in the landing worktree so the AGENTS.md
+    // test gate can complete it without touching main. `merge` keeps
+    // a merge commit; `squash` stages one squashed commit instead.
+    let (ok, out) = if instructions.strategy == LandingStrategy::Squash {
+        steps.push(format!(
+            "merge: git merge --squash --no-commit {branch} in isolated landing worktree"
+        ));
+        run_git(&landing_dir, &["merge", "--squash", "--no-commit", &branch]).await
+    } else {
+        steps.push(format!(
+            "merge: git merge --no-ff --no-commit {branch} in isolated landing worktree"
+        ));
+        run_git(&landing_dir, &["merge", "--no-ff", "--no-commit", &branch]).await
+    };
     if !ok {
+        // Name the conflicted files and the project's own conflict
+        // policy (OPENCO-33: a trivial additive conflict should be
+        // resolvable from the card comment, not an opaque abort).
+        let (conflict_ok, conflict_out) =
+            run_git(&landing_dir, &["diff", "--name-only", "--diff-filter=U"]).await;
+        let conflicted_files = if conflict_ok {
+            conflict_out
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            String::new()
+        };
         let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
-        fail_landing(
+        let policy_text = instructions.conflict_policy.clone().unwrap_or_else(|| {
+            "no conflict-policy listed in AGENTS.md (default hint: for additive \
+             changes such as CSS prefer a union/keep-both resolution when safe)"
+                .to_owned()
+        });
+        let files_text = if conflicted_files.is_empty() {
+            out.trim().to_owned()
+        } else {
+            conflicted_files
+        };
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
+            "merge",
             &format!(
-                "Landing failed: merge conflict while merging {branch} into the \
-                 isolated landing worktree; aborted. {}",
+                "merge conflict while merging {branch} into the isolated \
+                 landing worktree; conflicted file(s): {files_text}; \
+                 AGENTS.md conflict-policy: {policy_text}; aborted. {}",
                 out.trim()
             ),
+            "resolve the conflict per the AGENTS.md conflict policy — fix it \
+             on the ticket branch and approve again, or land the resolution \
+             by hand and correct the pill with mark_landed; landing is \
+             safely retryable and main was not touched",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
     }
 
-    // Gate on the landing test command in the landing worktree.
-    let test_output = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(&state.landing_test_command)
-        .current_dir(&landing_dir)
-        .output()
-        .await;
-    match test_output {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
-            cleanup_landing_worktree(&main_dir, &landing_dir).await;
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-            let snippet: String = combined.chars().take(2000).collect();
-            fail_landing(
-                &state,
-                &card_id,
-                &project_id,
-                &format!(
-                    "Landing failed: landing test command failed (test exit {}): {}",
-                    output.status,
-                    snippet.trim()
-                ),
-            )
+    // Gate on the AGENTS.md test command(s), in order, in the landing
+    // worktree. Each command that runs is a logged step.
+    for command in &effective_test_commands {
+        let test_output = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&landing_dir)
+            .output()
             .await;
-            return;
-        }
-        Err(err) => {
-            let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
-            cleanup_landing_worktree(&main_dir, &landing_dir).await;
-            fail_landing(
-                &state,
-                &card_id,
-                &project_id,
-                &format!("Landing failed: landing test command could not run (test): {err}"),
-            )
-            .await;
-            return;
+        match test_output {
+            Ok(output) if output.status.success() => {
+                steps.push(format!("test: `{command}` passed"));
+            }
+            Ok(output) => {
+                let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+                cleanup_landing_worktree(&main_dir, &landing_dir).await;
+                let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                let snippet: String = combined.chars().take(2000).collect();
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "test",
+                    &format!(
+                        "landing test command failed: `{command}` (test exit {}): {}",
+                        output.status,
+                        snippet.trim()
+                    ),
+                    "fix the failure on the ticket branch so the AGENTS.md \
+                     test-command passes in the landing worktree, then \
+                     approve again; main was not touched",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+                cleanup_landing_worktree(&main_dir, &landing_dir).await;
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "test",
+                    &format!("landing test command could not run: `{command}` (test): {err}"),
+                    "check the AGENTS.md test-command is runnable with `sh -c`, \
+                     then approve again; main was not touched",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
         }
     }
 
-    // Complete the merge in the landing worktree.
-    let message = format!("merge: land ticket {} '{}'", id8, title);
+    // Complete the merge (or the squashed commit) in the landing
+    // worktree.
+    let message = if instructions.strategy == LandingStrategy::Squash {
+        format!("land ticket {} '{}' (squash of {branch})", id8, title)
+    } else {
+        format!("merge: land ticket {} '{}'", id8, title)
+    };
     let (ok, out) = run_git(&landing_dir, &["commit", "-m", &message]).await;
     if !ok {
         let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
+            "commit",
             &format!(
-                "Landing failed: could not complete the landing merge commit: {}",
+                "could not complete the landing commit (merge commit): {}",
                 out.trim()
             ),
+            "approve again; landing is safely retryable and main was not touched",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
@@ -7548,34 +8314,43 @@ async fn run_landing(state: AppState, card_id: String) {
     let (ok, out) = run_git(&landing_dir, &["rev-parse", "HEAD"]).await;
     if !ok {
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
-            &format!(
-                "Landing failed: could not read landing commit: {}",
-                out.trim()
-            ),
+            "commit",
+            &format!("could not read landing commit: {}", out.trim()),
+            "approve again; landing is safely retryable and main was not touched",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
     }
     let landing_commit = out.trim().to_owned();
-    let short_hash: String = landing_commit.chars().take(7).collect();
+    let short_hash = short_commit_hash(&landing_commit);
+    steps.push(format!(
+        "commit: `{message}` -> {short_hash} in isolated landing worktree"
+    ));
 
     // Fast-forward main, but only if it has not moved since landing
     // started. Git itself protects dirty overlapping files here;
     // unrelated dirty files in main are preserved untouched.
     let (ok, out) = run_git(&main_dir, &["rev-parse", "HEAD"]).await;
-    let current_main_head = if ok { out.trim().to_owned() } else { String::new() };
+    let current_main_head = if ok {
+        out.trim().to_owned()
+    } else {
+        String::new()
+    };
     if !ok || current_main_head != main_head0 {
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
+            "fast-forward-main",
             &format!(
-                "Landing failed: main moved since landing started (main HEAD is {}, \
+                "main moved since landing started (main HEAD is {}, \
                  expected {}); refusing to fast-forward. {}",
                 if current_main_head.is_empty() {
                     out.trim()
@@ -7585,6 +8360,10 @@ async fn run_landing(state: AppState, card_id: String) {
                 main_head0,
                 if ok { "" } else { out.trim() }
             ),
+            "approve again so landing retries against the new main HEAD; \
+             landing is safely retryable",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
@@ -7593,19 +8372,31 @@ async fn run_landing(state: AppState, card_id: String) {
     let (ok, out) = run_git(&main_dir, &["merge", "--ff-only", &landing_commit]).await;
     if !ok {
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
-        fail_landing(
+        fail_landing_step(
             &state,
             &card_id,
             &project_id,
+            "fast-forward-main",
             &format!(
-                "Landing failed: main checkout is dirty or files would be overwritten \
-                 by the landing fast-forward (dirty overlapping work); refusing to land. {}",
+                "main checkout is dirty or files would be overwritten \
+                 by the landing fast-forward (dirty overlapping work); \
+                 refusing to land. {}",
                 out.trim()
             ),
+            "clear or commit the overlapping dirty files in the main \
+             checkout, then approve again (unrelated dirty files in main \
+             do not block landing)",
+            &steps,
+            Some(&instructions),
         )
         .await;
         return;
     }
+    steps.push(format!(
+        "fast-forward-main: git merge --ff-only {short_hash} in main checkout \
+         ({} -> {short_hash})",
+        short_commit_hash(&main_head0)
+    ));
 
     // Main now points at the merge commit; the landing worktree is done.
     cleanup_landing_worktree(&main_dir, &landing_dir).await;
@@ -7662,14 +8453,20 @@ async fn run_landing(state: AppState, card_id: String) {
     revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
     // Comment before flipping landing_status so pollers that observe
     // "landed" also observe the outcome comment.
+    let commit_kind = if instructions.strategy == LandingStrategy::Squash {
+        "squash commit"
+    } else {
+        "merge commit"
+    };
+    let first_line = format!(
+        "Landed {branch} as {short_hash} ({landing_commit}): {commit_kind} \
+         for ticket {}.",
+        card_id8(&card_id)
+    );
     post_outcome_comment(
         &state.pool,
         &card_id,
-        &format!(
-            "Landed {branch} as {short_hash} ({landing_commit}): merge commit \
-             for ticket {}.",
-            card_id8(&card_id)
-        ),
+        &landing_success_body(&first_line, &steps, &instructions),
     )
     .await;
     let now = Utc::now().to_rfc3339();
@@ -11739,5 +12536,88 @@ mod create_task_from_session_tests {
         let task = parse_generated_task_text(&extract_generate_text(&value), "fallback");
         assert_eq!(task.title, "T");
         assert_eq!(task.description, "D");
+    }
+}
+
+#[cfg(test)]
+mod landing_instructions_tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_canonical_structured_section() {
+        let content = "# P\n\n## Landing\n- strategy: squash\n\
+            - test-command: cargo test --test landing\n\
+            - test-command: `cargo clippy`\n\
+            - conflict-policy: union for additive CSS\n\n## Other\n- strategy: merge\n";
+        let parsed = parse_landing_instructions(content, "AGENTS.md").expect("valid section");
+        assert_eq!(parsed.strategy, LandingStrategy::Squash);
+        assert_eq!(
+            parsed.test_commands,
+            ["cargo test --test landing", "cargo clippy"]
+        );
+        assert_eq!(
+            parsed.conflict_policy.as_deref(),
+            Some("union for additive CSS")
+        );
+    }
+
+    #[test]
+    fn defaults_to_merge_when_only_test_commands_are_listed() {
+        let parsed =
+            parse_landing_instructions("## Landing / approval\ntest-command: make test\n", "A.md")
+                .expect("test-command only is unambiguous");
+        assert_eq!(parsed.strategy, LandingStrategy::Merge);
+        assert_eq!(parsed.test_commands, ["make test"]);
+    }
+
+    #[test]
+    fn missing_section_and_empty_or_prose_only_sections_are_rejected() {
+        let missing = parse_landing_instructions("# P\n\n## Build\n- strategy: merge\n", "A.md")
+            .expect_err("no landing heading");
+        assert!(missing.contains("no landing section"), "{missing}");
+
+        let prose_only = parse_landing_instructions("## Landing\nLanding is automatic.\n", "A.md")
+            .expect_err("prose only");
+        assert!(prose_only.contains("ambiguous"), "{prose_only}");
+
+        let empty_command = parse_landing_instructions("## Landing\n- test-command: \n", "A.md")
+            .expect_err("empty test-command");
+        assert!(empty_command.contains("ambiguous"), "{empty_command}");
+
+        let unknown = parse_landing_instructions(
+            "## Landing\n- strategy: rebase-onto-main\n- test-command: true\n",
+            "A.md",
+        )
+        .expect_err("unknown strategy");
+        assert!(unknown.contains("ambiguous"), "{unknown}");
+    }
+
+    #[test]
+    fn keys_inside_code_fences_are_not_executed_instructions() {
+        let content = "## Landing\n- strategy: merge\n- test-command: true\n\n\
+            ```markdown\n- strategy: squash\n- test-command: false\n```\n";
+        let parsed = parse_landing_instructions(content, "A.md").expect("fenced example ignored");
+        assert_eq!(parsed.strategy, LandingStrategy::Merge);
+        assert_eq!(parsed.test_commands, ["true"]);
+    }
+
+    #[test]
+    fn this_repos_agents_md_parses_as_merge_with_cargo_test() {
+        // The canonical example must stay parseable: board approval
+        // landing this very project reads §11 of this file.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("AGENTS.md");
+        let content = std::fs::read_to_string(&path).expect("AGENTS.md readable");
+        let parsed = parse_landing_instructions(&content, &path.display().to_string())
+            .expect("this repo's AGENTS.md landing section parses");
+        assert_eq!(parsed.strategy, LandingStrategy::Merge);
+        assert_eq!(parsed.test_commands, ["cargo test"]);
+        assert!(
+            parsed
+                .conflict_policy
+                .as_deref()
+                .is_some_and(|policy| policy.contains("union")),
+            "conflict policy should mention union resolution: {:?}",
+            parsed.conflict_policy
+        );
     }
 }

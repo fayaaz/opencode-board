@@ -28,8 +28,10 @@ FROM rust:1-bookworm
 # curl: HEALTHCHECK (and debugging). ca-certificates: TLS roots.
 # gosu: entrypoint starts as root only to fix /data ownership, then drops
 # privileges to appuser before exec'ing the board.
-# git + cargo: the safe-landing job merges ticket branches and runs
-# LANDING_TEST_COMMAND (default `cargo test`) inside the main checkout.
+# git + cargo: the landing job merges ticket branches and runs the
+# test-command(s) from each project's AGENTS.md `## Landing` section
+# (`LANDING_TEST_COMMAND`, default `cargo test`, is only the fallback
+# when a project lists none) in an isolated landing worktree.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git gosu \
     && rm -rf /var/lib/apt/lists/*

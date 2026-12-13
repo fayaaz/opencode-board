@@ -6,7 +6,14 @@
 //!   always carries these three fields (null by default).
 //! - Config: `pub landing_test_command: String`
 //!   (`for_test` default `"true"`; main env `LANDING_TEST_COMMAND`
-//!   default `"cargo test"`).
+//!   default `"cargo test"`) is now only a *fallback* gate, used
+//!   when a project's AGENTS.md landing section lists no
+//!   test-command. Landing behaviour itself comes from the target
+//!   project's AGENTS.md `## Landing` section (strategy /
+//!   test-command(s) / conflict-policy), with the main checkout's
+//!   copy authoritative — see §8 at the end of this file. The
+//!   fixtures below therefore commit a default AGENTS.md landing
+//!   section (`DEFAULT_AGENTS_MD`) into each temp repo.
 //! - `POST /api/cards/{id}/approve`:
 //!   * card not in review -> 400 (existing).
 //!   * card in review WITHOUT a worktree (or project not git) -> move to
@@ -16,30 +23,44 @@
 //!     `{"status":"landing","card_id":...}`; card STAYS in review while
 //!     landing, `landing_status="landing"`. Approving again while
 //!     landing -> 409.
-//! - Landing job (server-side, steps) — NEW isolated-worktree protocol
-//!   (main may routinely be dirty with UNRELATED uncommitted work, which
-//!   must NOT block landing):
-//!   1. In the worktree dir, `git rev-parse --abbrev-ref HEAD`; if
-//!      detached ("HEAD") -> `git checkout -B board/<cardid8>` (force-
-//!      create the ticket branch at the worktree HEAD), else use the
-//!      current branch name. Store `landing_branch`.
+//! - Landing job (server-side, steps) — AGENTS.md-driven, in an
+//!   isolated landing worktree (main may routinely be dirty with
+//!   UNRELATED uncommitted work, which must NOT block landing). Every
+//!   outcome comment lists the AGENTS.md steps followed and commands
+//!   run; every failure names the failing step and remedy:
+//!   0. Discover the project's AGENTS.md `## Landing` section (main
+//!      checkout's copy authoritative, ticket-worktree copy only as
+//!      fallback): parse strategy (merge|squash|mark-done-only),
+//!      repeatable test-command(s), conflict-policy. Missing or
+//!      ambiguous instructions -> fail at
+//!      `discover-landing-instructions` with an actionable example.
+//!   1. Preflight: ticket worktree clean (`git status --porcelain`
+//!      empty, else fail naming files + "commit" remedy); ticket
+//!      branch = worktree branch or force-created
+//!      `board/<cardid8>` when detached, stored as `landing_branch`;
+//!      branch ahead of its merge-base with main (else fail
+//!      "no commits ahead"); main checkout on a branch, record its
+//!      HEAD. `mark-done-only` skips merge/tests entirely (its
+//!      `landing_commit` is the ticket HEAD).
 //!   2. Create an isolated landing worktree, sibling of the main
 //!      checkout: `<parent_of_project>/.board-landings/<project_basename>-<cardid8>`
 //!      via `git -C <main> worktree add --detach <landing_dir> <mainHEAD>`
-//!      (clean up a stale landing dir/worktree first if present). Main
-//!      checkout = `project.directory`: must be on a branch (not
-//!      detached) else fail. Record main HEAD at landing start.
-//!   3. In the landing worktree: `git merge --no-ff --no-commit <branch>`.
-//!      Exit != 0 (conflict) -> abort there, remove landing worktree,
-//!      fail comment containing "conflict", card stays Review, main
-//!      HEAD/worktree untouched.
-//!   4. Run `landing_test_command` via `sh -c` in the LANDING worktree.
+//!      (clean up a stale landing dir/worktree first if present).
+//!   3. In the landing worktree: `git merge --no-ff --no-commit <branch>`
+//!      (or `--squash` for the squash strategy). Exit != 0 (conflict)
+//!      -> record conflicted files (`diff --name-only --diff-filter=U`),
+//!      quote the AGENTS.md conflict-policy, abort, remove landing
+//!      worktree, fail comment containing "conflict", card stays
+//!      Review, main HEAD/worktree untouched.
+//!   4. Run each AGENTS.md test-command via `sh -c` in the LANDING
+//!      worktree (fallback: `landing_test_command` when none listed).
 //!      Exit != 0 -> abort/remove landing worktree, fail comment
 //!      containing "test", card stays Review, main untouched.
-//!   5. Pass -> commit the merge in the landing worktree
-//!      (`git commit -m "merge: land ticket <cardid8>"` completing the
-//!      --no-commit merge); `merge_commit` = its HEAD. Fast-forward
-//!      main: `git -C <main> merge --ff-only <merge_commit>`. If main
+//!   5. Pass -> commit in the landing worktree (`git commit -m
+//!      "merge: land ticket <cardid8> '...'"` completing the
+//!      --no-commit merge, or the squash equivalent); that commit is
+//!      `landing_commit`. Fast-forward main:
+//!      `git -C <main> merge --ff-only <landing_commit>`. If main
 //!      HEAD moved since landing started OR the FF is refused due to
 //!      dirty overlapping files -> cleanup, fail comment (mentioning
 //!      "dirty" when the refusal is dirty-related / main moved), card
@@ -47,12 +68,13 @@
 //!      UNRELATED dirty tracked files in main do NOT block: landing
 //!      succeeds and they remain present+uncommitted afterwards.
 //!   6. Success -> `landing_status="landed"`, `landing_commit` = the
-//!      merge commit (new main HEAD); move card to Done; outcome
-//!      comment containing "Landed", the branch name and the short
-//!      hash; landing worktree removed afterwards (dir gone / not in
-//!      `git worktree list`). All failures: `landing_status="failed"`,
-//!      card remains in review, WS board_changed published, landing
-//!      worktree removed.
+//!      merge/squash commit (new main HEAD); move card to Done;
+//!      outcome comment containing "Landed", the branch name, the
+//!      short hash, and the AGENTS.md steps block; landing worktree
+//!      removed afterwards (dir gone / not in `git worktree list`).
+//!      All failures: `landing_status="failed"`, card remains in
+//!      review, WS board_changed published, landing worktree removed,
+//!      and landing is safely retryable.
 //! - Dispatch prompt: the initial work prompt must instruct committing
 //!   work on branch `board/<cardid8>` in the worktree and never
 //!   committing/merging into the main checkout (landing is automatic
@@ -182,14 +204,36 @@ fn write_and_commit(dir: &Path, file: &str, content: &str, message: &str) {
     git_ok(dir, &["commit", "-m", message]);
 }
 
+/// Default AGENTS.md committed into the landing-test fixture repos: a
+/// valid `## Landing` section for the merge strategy with a passing
+/// test gate (mirrors the old `Config::for_test` `"true"` default, now
+/// expressed per-project in AGENTS.md rather than board-side config).
+const DEFAULT_AGENTS_MD: &str = "# Test project\n\n## Landing\n\
+- strategy: merge\n\
+- test-command: true\n\
+- conflict-policy: union for additive changes; keep both sides when safe\n";
+
+/// Build an AGENTS.md with a `## Landing` section from its parts.
+fn agents_md_with(strategy: &str, test_command: &str, conflict_policy: &str) -> String {
+    format!(
+        "# Test project\n\n## Landing\n- strategy: {strategy}\n\
+- test-command: {test_command}\n- conflict-policy: {conflict_policy}\n"
+    )
+}
+
 /// Real main repo: `git init -b master`, user config, base commit with
-/// `base.txt` = "original line". Returns the canonicalized dir.
-fn init_main_repo(dir: &Path) -> PathBuf {
+/// `base.txt` = "original line". When `agents_md` is `Some`, that
+/// content is committed as `AGENTS.md`; `None` leaves the repo without
+/// one. Returns the canonicalized dir.
+fn init_main_repo_with_agents(dir: &Path, agents_md: Option<&str>) -> PathBuf {
     std::fs::create_dir_all(dir).expect("main repo dir should be creatable");
     git_ok(dir, &["init", "-b", "master"]);
     git_ok(dir, &["config", "user.email", "test@example.com"]);
     git_ok(dir, &["config", "user.name", "Test User"]);
     write_and_commit(dir, "base.txt", "original line\n", "base");
+    if let Some(content) = agents_md {
+        write_and_commit(dir, "AGENTS.md", content, "add AGENTS.md landing section");
+    }
     std::fs::canonicalize(dir).expect("main repo dir should canonicalize")
 }
 
@@ -198,7 +242,10 @@ fn create_worktree(main_dir: &Path, wt: &Path) {
     if let Some(parent) = wt.parent() {
         std::fs::create_dir_all(parent).expect("worktree parent should be creatable");
     }
-    git_ok(main_dir, &["worktree", "add", "--detach", &wt.display().to_string()]);
+    git_ok(
+        main_dir,
+        &["worktree", "add", "--detach", &wt.display().to_string()],
+    );
     assert!(
         wt.join(".git").exists(),
         "pre-created worktree should have a .git entry at {}",
@@ -965,6 +1012,17 @@ fn find_coordinator_comment<'a>(comments: &'a [Value], needles: &[&str]) -> Opti
     })
 }
 
+/// All Coordinator comment bodies joined — landing outcome comments are
+/// attributed to "Coordinator", and the AGENTS.md-driven landing
+/// contract is asserted against their full text.
+fn coordinator_comment_bodies(comments: &[Value]) -> String {
+    coordinator_comments(comments)
+        .iter()
+        .map(|c| c["body"].as_str().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
 fn prompt_bodies(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
     fake.lock().expect("fake state lock").prompt_bodies.clone()
 }
@@ -973,7 +1031,11 @@ fn prompt_bodies(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
 /// Returns the session id.
 async fn dispatch_pending(s: &Setup, project_id: &str, card_id: &str) -> String {
     let body = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(body["dispatched"], json!(1), "tick1 should dispatch 1: {body}");
+    assert_eq!(
+        body["dispatched"],
+        json!(1),
+        "tick1 should dispatch 1: {body}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
         "ready",
@@ -1088,8 +1150,18 @@ struct GitEnv {
 /// worktree, synced as an OpenCode project so dispatch takes the
 /// worktree path and the card gains a `worktree_dir`.
 async fn setup_git(landing_test_command: Option<&str>) -> GitEnv {
+    setup_git_with_agents(landing_test_command, Some(DEFAULT_AGENTS_MD)).await
+}
+
+/// Like [`setup_git`], but the main repo's initial `AGENTS.md` content
+/// is caller-chosen (`None` = no AGENTS.md at all, for the
+/// missing-instructions case).
+async fn setup_git_with_agents(
+    landing_test_command: Option<&str>,
+    agents_md: Option<&str>,
+) -> GitEnv {
     let root = temp_project_root();
-    let main_dir = init_main_repo(&root.join("repo"));
+    let main_dir = init_main_repo_with_agents(&root.join("repo"), agents_md);
     let worktree = root.join("wt").join("task-work");
     create_worktree(&main_dir, &worktree);
     let worktree_dir = worktree.display().to_string();
@@ -1457,7 +1529,11 @@ async fn conflict_aborts_cleanly() {
 
 #[tokio::test]
 async fn test_failure_aborts() {
-    let env = setup_git(Some("false")).await;
+    // The failing gate now comes from the project's AGENTS.md
+    // (`test-command: exit 7`), while the board-side default would
+    // pass ("true"): AGENTS.md is the source of truth for landing.
+    let agents = agents_md_with("merge", "exit 7", "union for additive changes");
+    let env = setup_git_with_agents(Some("true"), Some(&agents)).await;
     let s = &env.s;
 
     let card_id = create_ready_card(
@@ -1713,7 +1789,10 @@ async fn landing_works_without_configured_git_identity() {
     git_ok(&main_raw, &["init", "-b", "master"]);
     std::fs::write(main_raw.join("base.txt"), "original line\n")
         .expect("base.txt should be writable");
+    std::fs::write(main_raw.join("AGENTS.md"), DEFAULT_AGENTS_MD)
+        .expect("AGENTS.md should be writable");
     git_setup(&main_raw, &["add", "base.txt"]);
+    git_setup(&main_raw, &["add", "AGENTS.md"]);
     git_setup(&main_raw, &["commit", "-m", "base"]);
     let main_dir = std::fs::canonicalize(&main_raw).expect("main repo dir should canonicalize");
     let has_local_identity = Command::new("git")
@@ -1830,5 +1909,410 @@ async fn landing_works_without_configured_git_identity() {
     assert!(
         head_subject.contains(&format!("merge: land ticket {}", card_id8(&card_id))),
         "main HEAD should be the landing merge commit, got subject: {head_subject:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. AGENTS.md-driven landing (this ticket)
+//
+// Contract under test: on Approve of a worktree card, landing reads
+// the `## Landing` section of the project's AGENTS.md (main-checkout
+// copy authoritative) — `strategy:` (merge|squash|mark-done-only),
+// repeatable `test-command:` lines, `conflict-policy:` — and follows
+// it with zero board-side per-project configuration. Two projects
+// with different AGENTS.md instructions therefore land differently
+// under the identical board config (for_test default "true").
+// Missing/ambiguous instructions fail at the
+// `discover-landing-instructions` step with an actionable message.
+// Preflight failures (dirty/staged ticket worktree — OPENCO-31, no
+// commits ahead of merge-base, conflicts — OPENCO-33) name the
+// failing step, the files involved, and the remedy. Every landing
+// outcome comment lists the AGENTS.md steps followed and commands
+// run. (Catalogue of the original failures: OPENCO-31 work staged
+// but uncommitted in the ticket worktree; OPENCO-26 clean work
+// blocked by a transient precondition on a stale base; OPENCO-33
+// trivial additive-CSS conflict needing a union policy.)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn agents_md_squash_strategy_lands_without_merge_commit() {
+    let agents = agents_md_with("squash", "true", "union for additive changes");
+    let env = setup_git_with_agents(None, Some(&agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Squash landing work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "squash-landed card should be in Done"
+    );
+    let commit = landed["landing_commit"]
+        .as_str()
+        .unwrap_or_else(|| panic!("squash landing should record landing_commit, got: {landed}"))
+        .to_owned();
+    assert_eq!(
+        commit,
+        git_head(&env.main_dir),
+        "landing_commit is new main HEAD"
+    );
+
+    let feature = std::fs::read_to_string(env.main_dir.join("feature.txt"))
+        .expect("main should contain feature.txt after squash landing");
+    assert!(feature.contains("hello"), "feature content: {feature:?}");
+
+    // Squash = exactly one parent (the previous main HEAD), NOT a
+    // two-parent merge commit: `rev-list --parents` prints the
+    // commit itself followed by its parent(s).
+    let parents = git_ok(&env.main_dir, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "squash landing commit should have exactly one parent (not a merge), rev-list --parents: {parents:?}"
+    );
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    assert!(
+        !merges.contains("land ticket"),
+        "squash landing must not create a merge commit, merges: {merges:?}"
+    );
+    let subject = git_ok(&env.main_dir, &["log", "-1", "--format=%s"]);
+    assert!(
+        subject.contains(&format!("land ticket {}", card_id8(&card_id))),
+        "squash commit subject should name the ticket, got: {subject:?}"
+    );
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("squash") && bodies.contains("AGENTS.md") && bodies.contains("true"),
+        "squash outcome comment should list the AGENTS.md steps, strategy and test command run, got: {bodies}"
+    );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
+}
+
+#[tokio::test]
+async fn agents_md_mark_done_only_skips_merge_and_tests() {
+    // test-command would fail if run: mark-done-only must not run it.
+    let agents = agents_md_with("mark-done-only", "exit 7", "union for additive changes");
+    let env = setup_git_with_agents(None, Some(&agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Mark done only work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let ticket_head = git_head(&env.worktree);
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "mark-done-only card should be in Done"
+    );
+    assert_eq!(
+        landed["landing_commit"],
+        json!(ticket_head),
+        "mark-done-only should record the ticket branch HEAD as landing_commit, got: {landed}"
+    );
+    assert_eq!(
+        git_head(&env.main_dir),
+        main_head_before,
+        "mark-done-only must not move main HEAD"
+    );
+    assert!(
+        !env.main_dir.join("feature.txt").exists(),
+        "mark-done-only must not merge the ticket work into main"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("mark-done-only"),
+        "outcome comment should name the mark-done-only strategy, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn missing_agents_md_fails_with_actionable_message() {
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "No AGENTS.md work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "missing-AGENTS.md landing failure should leave the card in Review"
+    );
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+    assert!(!env.main_dir.join("feature.txt").exists(), "nothing merged");
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    for needle in ["AGENTS.md", "Landing", "strategy:", "test-command:"] {
+        assert!(
+            bodies.contains(needle),
+            "missing-AGENTS.md failure comment should be actionable and contain {needle:?}, got: {bodies}"
+        );
+    }
+    assert_landing_dir_removed(&env.main_dir, &card_id);
+}
+
+#[tokio::test]
+async fn ambiguous_agents_md_landing_fails_clearly() {
+    let agents = "# Test project\n\n## Landing\n- strategy: merge\n- strategy: squash\n\
+- test-command: true\n";
+    let env = setup_git_with_agents(None, Some(agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Ambiguous AGENTS.md work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "ambiguous-AGENTS.md landing failure should leave the card in Review"
+    );
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("ambiguous"),
+        "ambiguous failure comment should say the AGENTS.md landing section is ambiguous, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn dirty_staged_ticket_worktree_fails_naming_step_files_and_remedy() {
+    // OPENCO-31 shape: work staged but uncommitted in the ticket
+    // worktree, branch HEAD still at the merge-base.
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Staged but uncommitted work",
+        "Adds feature.txt in the worktree without committing",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    std::fs::write(env.worktree.join("feature.txt"), "hello\n").expect("write feature.txt");
+    git_ok(&env.worktree, &["add", "feature.txt"]);
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "dirty-worktree landing failure should leave the card in Review"
+    );
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+    assert!(!env.main_dir.join("feature.txt").exists(), "nothing merged");
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("dirty") && bodies.contains("feature.txt"),
+        "failure comment should name the dirty ticket worktree and the staged file, got: {bodies}"
+    );
+    assert!(
+        bodies.contains("commit"),
+        "failure comment should give the remedy (commit in the ticket worktree), got: {bodies}"
+    );
+    // The staged work is still there afterwards (landing must not eat it).
+    let porcelain = git_ok(&env.worktree, &["status", "--porcelain"]);
+    assert!(
+        porcelain.contains("feature.txt"),
+        "staged worktree change should survive the failed landing, got: {porcelain:?}"
+    );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
+}
+
+#[tokio::test]
+async fn clean_ticket_branch_with_no_new_commits_fails_clearly() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "No commits work",
+        "Forgets to commit anything in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "no-commits landing failure should leave the card in Review"
+    );
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("no commits ahead") && bodies.contains("merge-base"),
+        "failure comment should explain the branch has no commits ahead of its merge-base, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn conflict_failure_lists_files_and_agents_policy() {
+    // OPENCO-33 shape: a real but trivial content conflict; the
+    // AGENTS.md conflict-policy text must surface in the failure
+    // comment alongside the conflicted file list.
+    let policy = "union-additive keep both sides additions";
+    let agents = agents_md_with("merge", "true", policy);
+    let env = setup_git_with_agents(None, Some(&agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Conflicting CSS work",
+        "Changes base.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    write_and_commit(&env.main_dir, "base.txt", "main version\n", "main advance");
+    write_and_commit(
+        &env.worktree,
+        "base.txt",
+        "ticket version\n",
+        "ticket change",
+    );
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "conflict landing failure should leave the card in Review"
+    );
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("conflict") && bodies.contains("base.txt"),
+        "failure comment should name the conflict and the conflicted file, got: {bodies}"
+    );
+    assert!(
+        bodies.contains(policy),
+        "failure comment should quote the AGENTS.md conflict-policy {policy:?}, got: {bodies}"
+    );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
+}
+
+#[tokio::test]
+async fn main_agents_md_is_authoritative_over_ticket_worktree_copy() {
+    // Main says the gate is `exit 7`; the ticket branch tries to
+    // relax its own gate to `true`. Main's copy must win: a ticket
+    // cannot rewrite the rules for landing itself.
+    let agents = agents_md_with("merge", "exit 7", "union for additive changes");
+    let env = setup_git_with_agents(Some("true"), Some(&agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Self-relaxing gate work",
+        "Adds feature.txt and edits AGENTS.md in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    std::fs::write(env.worktree.join("feature.txt"), "hello\n").expect("write feature.txt");
+    std::fs::write(
+        env.worktree.join("AGENTS.md"),
+        agents_md_with("merge", "true", "union for additive changes"),
+    )
+    .expect("rewrite worktree AGENTS.md");
+    git_ok(&env.worktree, &["add", "feature.txt"]);
+    git_ok(&env.worktree, &["add", "AGENTS.md"]);
+    git_ok(
+        &env.worktree,
+        &["commit", "-m", "feature plus relaxed gate"],
+    );
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("exit 7"),
+        "landing must follow the MAIN checkout's AGENTS.md test-command (exit 7), got: {bodies}"
+    );
+    let main_agents = env.main_dir.join("AGENTS.md");
+    assert!(
+        bodies.contains(&main_agents.display().to_string()),
+        "outcome comment should name the authoritative main-checkout AGENTS.md path {}, got: {bodies}",
+        main_agents.display()
     );
 }
