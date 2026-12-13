@@ -17,7 +17,15 @@
 //!   logic). If the fetch SUCCEEDS but yields zero assistant texts, move
 //!   the card to Blocked (NOT review), `last_error` contains "no output",
 //!   outcome comment contains "no output". If the fetch FAILS (500/network),
-//!   existing behavior (Review).
+//!   existing behavior (Review) — subject to the git-evidence gate below.
+//! - Git-evidence gate (OPENCO-68): for a card with a ticket worktree in
+//!   a real git project, Review additionally requires HEAD on the ticket
+//!   branch (not detached), a clean worktree, and >=1 commit ahead of
+//!   the merge-base with the project base branch; any failure -> Blocked
+//!   naming the gate/remedy (fetch failure does not bypass it). A
+//!   still-running tool part in the transcript skips the finish entirely
+//!   (stage-0 liveness). `session_seen_active` resets on entering/
+//!   leaving In Progress. Non-git projects keep legacy Review.
 //! - `docker-compose.yml` mounts the host worktree dir identity-rw:
 //!   contains ".local/share/opencode/worktree" twice (host:container same
 //!   path).
@@ -87,6 +95,80 @@ fn make_git_dir(dir: &Path) {
     std::fs::create_dir_all(dir.join(".git")).expect(".git dir should be creatable");
 }
 
+/// Run a real git command in `dir`, asserting success.
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap_or_else(|err| panic!("git {args:?} in {} should run: {err}", dir.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} should succeed, got status {} stdout: {} stderr: {}",
+        dir.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Initialise a real main repo (`master` + one base commit) at `dir`.
+fn init_real_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("repo dir should be creatable");
+    git_ok(dir, &["init", "-b", "master"]);
+    git_ok(dir, &["config", "user.email", "test@example.com"]);
+    git_ok(dir, &["config", "user.name", "Test User"]);
+    std::fs::write(dir.join("base.txt"), "original line\n").expect("base.txt should be writable");
+    // Board-copied agent files under .opencode/ are local state, not
+    // agent work (as in the live project, where they are gitignored).
+    std::fs::write(dir.join(".gitignore"), ".opencode/\n").expect(".gitignore should be writable");
+    git_ok(dir, &["add", "base.txt", ".gitignore"]);
+    git_ok(dir, &["commit", "-m", "base"]);
+}
+
+/// Ticket branch name the board prompt instructs agents to commit on.
+fn ticket_branch(card_id: &str) -> String {
+    format!("board/{}", &card_id[..8.min(card_id.len())])
+}
+
+/// Switch the (detached) ticket worktree onto its ticket branch.
+fn checkout_ticket_branch(worktree: &Path, card_id: &str) {
+    let branch = ticket_branch(card_id);
+    git_ok(worktree, &["checkout", "-b", &branch]);
+}
+
+/// Write + commit a file in the ticket worktree (simulated agent work).
+fn commit_worktree_file(worktree: &Path, name: &str, content: &str, message: &str) {
+    std::fs::write(worktree.join(name), content)
+        .unwrap_or_else(|err| panic!("should write {name} in {}: {err}", worktree.display()));
+    git_ok(worktree, &["add", name]);
+    git_ok(worktree, &["commit", "-m", message]);
+}
+
+/// Real-git project: main repo at `<root>/repo` with a real (detached)
+/// worktree pre-created at the fake's worktree dir, synced as an
+/// OpenCode project so dispatch records `worktree_dir`.
+async fn setup_real_git_project(s: &Setup) -> (PathBuf, String) {
+    let main_dir = s.root.join("repo");
+    init_real_repo(&main_dir);
+    let worktree = PathBuf::from(&s.worktree_dir);
+    if let Some(parent) = worktree.parent() {
+        std::fs::create_dir_all(parent).expect("worktree parent should be creatable");
+    }
+    git_ok(
+        &main_dir,
+        &["worktree", "add", "--detach", &worktree.display().to_string()],
+    );
+    let (_dir, project_id) = setup_synced_project(s, "repo", true, "oc-repo").await;
+    (main_dir, project_id)
+}
+
 // ---------------------------------------------------------------------------
 // Fake OpenCode server (merged real shapes)
 // ---------------------------------------------------------------------------
@@ -112,6 +194,9 @@ struct FakeState {
     assistant_texts: Vec<String>,
     /// When true, `GET /api/session/{id}/message` returns 500.
     fail_messages: bool,
+    /// When true, the transcript carries a still-running tool part
+    /// (stage-0 liveness: the agent is still working).
+    running_tool: bool,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -353,11 +438,15 @@ async fn fake_session_messages(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let (fail, texts) = {
+    let (fail, texts, running_tool) = {
         let mut st = state.lock().expect("fake state lock");
         st.calls
             .push(format!("GET /api/session/{id}/message "));
-        (st.fail_messages, st.assistant_texts.clone())
+        (
+            st.fail_messages,
+            st.assistant_texts.clone(),
+            st.running_tool,
+        )
     };
     if fail {
         return Err((
@@ -370,9 +459,17 @@ async fn fake_session_messages(
         "content": [{ "type": "text", "text": "work on it" }]
     })];
     for text in texts {
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        if running_tool {
+            content.push(json!({
+                "type": "tool",
+                "tool": "task",
+                "state": { "status": "running", "input": {} }
+            }));
+        }
         data.push(json!({
             "role": "assistant",
-            "content": [{ "type": "text", "text": text }]
+            "content": content
         }));
     }
     Ok(Json(json!({ "data": data })))
@@ -467,6 +564,7 @@ async fn spawn_fake_opencode(
         agent_location_dir: root.display().to_string(),
         assistant_texts: vec![SUMMARY.to_owned()],
         fail_messages: false,
+        running_tool: false,
     }));
     let app = Router::new()
         .route("/api/worktree", post(fake_worktree))
@@ -967,6 +1065,37 @@ fn set_message_mode_fail(fake: &Arc<Mutex<FakeState>>) {
     st.fail_messages = true;
 }
 
+fn set_running_tool(fake: &Arc<Mutex<FakeState>>, running: bool) {
+    fake.lock().expect("fake state lock").running_tool = running;
+}
+
+fn set_session_active(fake: &Arc<Mutex<FakeState>>, session_id: &str, active: bool) {
+    let mut st = fake.lock().expect("fake state lock");
+    if active {
+        st.active.insert(session_id.to_owned());
+    } else {
+        st.active.remove(session_id);
+    }
+}
+
+/// Manually PATCH a card into the named list kind (human drag / move).
+async fn move_card_to_kind(s: &Setup, project_id: &str, card_id: &str, kind: &str) {
+    let board = get_board_ok(s.app.clone(), &s.cookie, project_id).await;
+    let list_id = list_id_by_kind(&board, kind);
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": list_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "manual move of card to {kind} should succeed, got: {body}"
+    );
+}
+
 /// Tick 1: dispatch (card Ready-pending, session active in fake by default).
 /// Returns the session id.
 async fn dispatch_pending(s: &Setup, project_id: &str, card_id: &str) -> String {
@@ -1228,7 +1357,7 @@ async fn no_output_completion_blocks_instead_of_review() {
 #[tokio::test]
 async fn completion_with_output_still_review() {
     let s = setup().await;
-    let (_repo_dir, project_id) = setup_synced_project(&s, "repo", true, "oc-repo").await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
 
     let _agent = create_agent_ok(
         s.app.clone(),
@@ -1249,6 +1378,11 @@ async fn completion_with_output_still_review() {
     let session_id = dispatch_pending(&s, &project_id, &card_id).await;
     accept_pending(&s, &project_id, &card_id).await;
 
+    // Simulated agent work: committed on the ticket branch, clean tree.
+    let worktree = PathBuf::from(&s.worktree_dir);
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
     set_message_mode_normal(&s.fake);
     let tick3 = finish_tick(&s, &session_id).await;
     assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
@@ -1266,7 +1400,7 @@ async fn completion_with_output_still_review() {
 #[tokio::test]
 async fn transcript_fetch_failure_still_review() {
     let s = setup().await;
-    let (_repo_dir, project_id) = setup_synced_project(&s, "repo", true, "oc-repo").await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
 
     let _agent = create_agent_ok(
         s.app.clone(),
@@ -1286,6 +1420,12 @@ async fn transcript_fetch_failure_still_review() {
 
     let session_id = dispatch_pending(&s, &project_id, &card_id).await;
     accept_pending(&s, &project_id, &card_id).await;
+
+    // Clean + ahead on the ticket branch: a transcript fetch failure
+    // must not block the earned Review.
+    let worktree = PathBuf::from(&s.worktree_dir);
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
 
     set_message_mode_fail(&s.fake);
     let tick3 = finish_tick(&s, &session_id).await;
@@ -1355,5 +1495,283 @@ async fn non_git_in_place_unchanged() {
         0,
         "non-git project must not attempt a worktree; session directories: {:?}",
         session_directories(&s.fake)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Git-evidence gate: Review is earned by committed, clean worktree
+//    evidence, not by idle + any assistant text (OPENCO-68).
+// ---------------------------------------------------------------------------
+
+/// Drive a real-git card to in_progress; returns (project_id, card_id,
+/// session_id, worktree). The worktree starts detached at the base
+/// commit, clean, with zero commits ahead.
+async fn drive_real_git_to_in_progress(s: &Setup, title: &str) -> (String, String, String, PathBuf) {
+    let (_main_dir, project_id) = setup_real_git_project(s).await;
+    let _agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        title,
+        "Real git-evidence work",
+    )
+    .await;
+    let session_id = dispatch_pending(s, &project_id, &card_id).await;
+    accept_pending(s, &project_id, &card_id).await;
+    let worktree = PathBuf::from(&s.worktree_dir);
+    (project_id, card_id, session_id, worktree)
+}
+
+async fn assert_blocked_with(s: &Setup, project_id: &str, card_id: &str, needles: &[&str]) -> String {
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
+        "blocked",
+        "card should be Blocked (not Review) when a git-evidence gate fails"
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, card_id).await;
+    let last_error = card["last_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("blocked card should have last_error, got: {card}"))
+        .to_owned();
+    for needle in needles {
+        assert!(
+            last_error.contains(needle),
+            "last_error should contain {needle:?}, got: {last_error:?} (card: {card})"
+        );
+    }
+    let comments = list_comments_ok(s, card_id).await;
+    let _comment = find_coordinator_comment(&comments, needles).unwrap_or_else(|| {
+        panic!(
+            "expected a Coordinator comment containing {needles:?}, got: {comments:?}"
+        )
+    });
+    last_error
+}
+
+#[tokio::test]
+async fn zero_commits_on_ticket_branch_blocks_instead_of_review() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "No commits work").await;
+
+    // On the ticket branch and clean, but the branch has no commits
+    // ahead of its merge-base with the base branch: nothing to review.
+    checkout_ticket_branch(&worktree, &card_id);
+
+    set_message_mode_normal(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
+    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
+    let branch = ticket_branch(&card_id);
+    assert_blocked_with(
+        &s,
+        &project_id,
+        &card_id,
+        &["before any commit", &branch],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn dirty_worktree_blocks_naming_files() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Dirty worktree work").await;
+
+    // Committed work on the ticket branch, then left dirty.
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+    std::fs::write(worktree.join("dirty.txt"), "uncommitted\n")
+        .expect("dirty.txt should be writable");
+
+    set_message_mode_normal(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
+    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
+    assert_blocked_with(
+        &s,
+        &project_id,
+        &card_id,
+        &["dirty", "dirty.txt", "ticket branch"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn detached_head_blocks_instead_of_review() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Detached head work").await;
+
+    // Clean and genuinely ahead, but HEAD is detached (not on the
+    // ticket branch): there is no ticket branch to land.
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
+    set_message_mode_normal(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
+    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
+    assert_blocked_with(&s, &project_id, &card_id, &["detached"]).await;
+}
+
+#[tokio::test]
+async fn transcript_fetch_failure_with_zero_commits_blocks() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Unfetchable zero-commit work").await;
+
+    checkout_ticket_branch(&worktree, &card_id);
+
+    // A failed transcript fetch must not bypass a failing git gate.
+    set_message_mode_fail(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
+    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
+    assert_blocked_with(
+        &s,
+        &project_id,
+        &card_id,
+        &["before any commit"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn non_git_project_keeps_legacy_output_review() {
+    let s = setup().await;
+    let (_support_dir, project_id) =
+        setup_synced_project(&s, "support", false, "oc-sup").await;
+
+    let _agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Non-git support work",
+        "Runs in the project directory with no worktree",
+    )
+    .await;
+
+    let session_id = dispatch_pending(&s, &project_id, &card_id).await;
+    accept_pending(&s, &project_id, &card_id).await;
+
+    set_message_mode_normal(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "non-git project with no worktree keeps the legacy output-based Review"
+    );
+}
+
+#[tokio::test]
+async fn running_tool_in_transcript_skips_finish_until_idle() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Still-working work").await;
+
+    // Earned evidence (on branch, committed, clean) — but the
+    // transcript shows a tool/subagent call still running (stage-0
+    // liveness): the finish transition must be skipped entirely.
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
+    set_message_mode_normal(&s.fake);
+    set_running_tool(&s.fake, true);
+    set_session_active(&s.fake, &session_id, false);
+    let tick3 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
+    assert_eq!(tick3["failed"], json!(0), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "in_progress",
+        "card with a running tool in its transcript must stay in_progress"
+    );
+
+    // Once the tool finishes, the same evidence earns Review.
+    set_running_tool(&s.fake, false);
+    let tick4 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick4["completed"], json!(1), "tick4: {tick4}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "card should move to Review once no tool is running and git evidence passes"
+    );
+}
+
+#[tokio::test]
+async fn manual_move_back_to_in_progress_stays_until_seen_active() {
+    let s = setup().await;
+    let (_repo_dir, project_id) = setup_synced_project(&s, "repo", true, "oc-repo").await;
+
+    let _agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Flip-flop work",
+        "Manually moved back to in_progress with an idle prior session",
+    )
+    .await;
+
+    let session_id = dispatch_pending(&s, &project_id, &card_id).await;
+    accept_pending(&s, &project_id, &card_id).await;
+    set_message_mode_normal(&s.fake);
+    let _tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "precondition: card should be in Review after completion"
+    );
+
+    // Human moves it back to in_progress while its prior session is
+    // idle: entry must reset seen-active, so ticks while idle must
+    // NOT flip it straight back to Review.
+    move_card_to_kind(&s, &project_id, &card_id, "in_progress").await;
+    for _ in 0..2 {
+        let tick = tick_ok(s.app.clone(), &s.cookie).await;
+        assert_eq!(tick["completed"], json!(0), "idle re-entry tick: {tick}");
+        assert_eq!(
+            card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+            "in_progress",
+            "manually re-entered card must stay in_progress until its session is seen active again"
+        );
+    }
+
+    // Seen active again in this residency, then idle: finish applies.
+    set_session_active(&s.fake, &session_id, true);
+    let _tick_active = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "in_progress",
+        "card should stay in_progress while its session is active"
+    );
+    set_session_active(&s.fake, &session_id, false);
+    let tick_done = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick_done["completed"], json!(1), "tick_done: {tick_done}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "card should finish to Review after being seen active again in this residency"
     );
 }
