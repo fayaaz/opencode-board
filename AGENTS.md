@@ -288,6 +288,13 @@ Edge cases:
 - Project sync/creation is limited to canonical directories under
   `BOARD_PROJECT_ROOTS`; agent slugs are validated and unique per project,
   and agent definitions are written to `<project>/.opencode/agents/<slug>.md`.
+  File-defined agents sync into board rows on agents-list load (and via
+  `POST /api/projects/{id}/agents/sync`): `agents.source='file'` rows track
+  their file (stable DB id, edits reflected, deletions surface as
+  `orphaned:true` rows kept, malformed files reported in `agent_files`
+  without breaking the list), while `source='board'` rows are never
+  overwritten by a rescan — the board writes those files itself with only
+  preset permissions, so file content must not clobber the board profile.
 - The board is LAN-only plain HTTP by default; do not add unauthenticated
   endpoints. First-user bootstrap is first-come-first-served until an admin
   exists.
