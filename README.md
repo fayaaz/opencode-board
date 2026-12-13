@@ -242,6 +242,13 @@ project-wide across sessions. Existing single-session histories are
 migrated automatically on startup — the old conversation becomes the
 first session in the selector.
 
+A coordinator turn's reply is durable. If the reply capture times out
+(60s by default) the partial text and any board-actions it already
+contains are persisted with a `capture_timeout` chip, and the background
+coordinator tick later reconciles the same message: late text, tool parts
+and the remaining board-actions are applied exactly once instead of being
+dropped. The chip clears when the turn completes.
+
 The coordinator does not act on a stale board snapshot from its first
 turn: each follow-up prompt carries a compact delta of what changed
 since its last turn (created/moved/completed cards, landing-status
@@ -764,6 +771,18 @@ make clean            # cargo clean
      (`{"password": ...}`). The board reads it once at startup — recreate the
      container after fixing/rotating it.
   4. `docker compose logs board` for the upstream error text.
+- **Coordinator chat shows a reply but its board-actions do not apply.**
+  Check the message's action chips first. A `capture_timeout` chip means
+  the 60s capture ended before the upstream turn finished: the partial
+  reply and its actions are already persisted and the background
+  coordinator tick reconciles the same message when the turn completes
+  (nothing needs to be re-sent). If NO action chips were persisted, the
+  running board may predate the fix: rebuild/restart it from current main
+  (`docker compose up --build -d`) and check the logs. Also make sure the
+  `board` CLI on PATH is current (`board mark-landed --help` must list the
+  subcommand; reinstall with
+  `install -m 0755 tools/board ~/.local/bin/board`) so agents and the
+  coordinator do not hit `invalid choice: mark-landed`.
 - **Container unhealthy / board unreachable.** `docker compose ps` (health
   status), `docker compose logs board`, and from inside:
   `docker compose exec board curl -fs http://127.0.0.1:8787/healthz`
