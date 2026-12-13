@@ -209,6 +209,37 @@ agent's own model remains under `pinned_agent_*`. Changing a ticket's model
 after dispatch takes effect on the next dispatch (Retry / re-dispatch), just
 like re-pinning its agent.
 
+### When landing fails but the work landed anyway
+
+Automatic landing can fail (merge conflict, dirty overlapping files in
+main, a failing landing test, main moving underneath it) while the work
+still ends up in main through another commit — merged or cherry-picked
+by hand, or fixed up and landed directly. The card then sits in Review
+with a red **Landing failed** pill even though it is done.
+
+The coordinator (orchestrator) chat can correct the pill:
+`mark_landed{card_id, landing_commit?, landing_branch?, reason?}` — or
+the generic `update_landing_status{card_id, landing_status, ...}` with
+`landing_status` `"landed"`, `"failed"` or `null` (clear) — flips the
+pill, records the other commit/branch, posts a *Marked landed* outcome
+comment, and (for `landed`) moves the card to **Done** and revokes its
+API tokens, exactly like a successful automatic landing. The same
+fields ride along on `update_card{..., landing_status, landing_commit?,
+landing_branch?}`. The coordinator prompt shows each card's
+`landing_status`/`landing_commit` when set, so it can see a failed pill
+without being told.
+
+Outside chat, `PATCH /api/cards/{id}` accepts `landing_status`
+(`landed`|`failed`|`null`; `"landing"` is owned by the running landing
+job and is rejected), `landing_commit` and `landing_branch`, and the
+CLI exposes it as `board mark-landed <id> --commit <hash> [--branch
+<branch>] [--reason <text>]` and `board update <id> --landing-status
+landed|failed|clear [--landing-commit <hash>] [--landing-branch
+<branch>]`. Manual landing updates are refused while a landing job is
+in flight. Because the pill is landing bookkeeping rather than card
+content, card-scoped dispatch tokens cannot set these fields (`403`) —
+only cookie users and the project-scoped coordinator token can.
+
 ### Markdown checklists in card descriptions
 
 Card descriptions support GitHub-style task lists (`- [ ]` / `- [x]`, also
@@ -359,6 +390,9 @@ board create --title "Follow-up" --list-kind backlog \
              --model anthropic/claude-sonnet-5#high
 board update <card-id> --title "..." --description "..." \
              --priority medium --labels cli --model provider/model
+board update <card-id> --landing-status landed|failed|clear \
+             --landing-commit <hash> --landing-branch <branch>
+board mark-landed <card-id> --commit <hash> [--branch <branch>] [--reason <text>]
 board move <card-id> review       # backlog|ready|in_progress|review|done|blocked
 board assign <card-id> <agent-slug>
 board assign-model <card-id> <provider/model[#variant]>

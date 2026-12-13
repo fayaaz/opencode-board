@@ -18,6 +18,9 @@ Commands:
                  [--provider-id P --model-id M [--variant V]]
     board update <id> [--title T] [--description D] [--priority P] [--labels a,b]
                  [--model provider/model[#variant]] [--clear-model]
+                 [--landing-status landed|failed|clear]
+                 [--landing-commit HASH] [--landing-branch NAME]
+    board mark-landed <id> [--commit HASH] [--branch NAME] [--reason TEXT]
     board move <id> <kind>
     board assign <id> <agent-slug>
     board assign-model <id> <provider/model[#variant]> [--variant V]
@@ -357,12 +360,40 @@ def cmd_update(args):
     if args.list_kind:
         payload["list_kind"] = normalize_kind(args.list_kind)
     payload.update(model_payload_from_args(args))
+    landing_status = getattr(args, "landing_status", None)
+    if landing_status is not None:
+        payload["landing_status"] = None if landing_status == "clear" else landing_status
+    if getattr(args, "landing_commit", None) is not None:
+        payload["landing_commit"] = args.landing_commit
+    if getattr(args, "landing_branch", None) is not None:
+        payload["landing_branch"] = args.landing_branch
     if not payload:
         print(
-            "error: nothing to update (pass --title/--description/--priority/--labels/--model)",
+            "error: nothing to update (pass --title/--description/--priority/--labels/--model/--landing-status)",
             file=sys.stderr,
         )
         return 1
+    code, card = call("PATCH", f"/api/cards/{args.id}", payload)
+    if code is not None:
+        return code
+    print_json(card)
+    return 0
+
+
+def cmd_mark_landed(args):
+    """Record that a card landed in another commit despite automatic
+    landing failing: flip the pill to Landed, record the commit/branch
+    and move the card to Done (server-side PATCH semantics)."""
+    payload = {"landing_status": "landed"}
+    commit = getattr(args, "landing_commit", None)
+    if commit is not None:
+        payload["landing_commit"] = commit
+    branch = getattr(args, "landing_branch", None)
+    if branch is not None:
+        payload["landing_branch"] = branch
+    reason = getattr(args, "reason", None)
+    if reason:
+        payload["reason"] = reason
     code, card = call("PATCH", f"/api/cards/{args.id}", payload)
     if code is not None:
         return code
@@ -637,7 +668,27 @@ def build_parser():
     p_update.add_argument("--list-kind", "--kind", dest="list_kind", default=None,
                           help="move to this list kind (see also: board move)")
     add_model_args(p_update, for_update=True)
+    p_update.add_argument("--landing-status", dest="landing_status", default=None,
+                          choices=["landed", "failed", "clear"],
+                          help="set the landing pill (landed|failed), or clear it to remove the pill")
+    p_update.add_argument("--landing-commit", dest="landing_commit", default=None,
+                          help="commit hash recorded for the landing (e.g. the other commit it landed in)")
+    p_update.add_argument("--landing-branch", dest="landing_branch", default=None,
+                          help="branch recorded for the landing")
     p_update.set_defaults(func=cmd_update)
+
+    p_mark_landed = sub.add_parser(
+        "mark-landed",
+        help="record that the card landed in another commit (flips the pill to Landed, moves to Done)",
+    )
+    p_mark_landed.add_argument("id")
+    p_mark_landed.add_argument("--commit", "--landing-commit", dest="landing_commit",
+                               default=None, help="commit hash it landed as")
+    p_mark_landed.add_argument("--branch", "--landing-branch", dest="landing_branch",
+                               default=None, help="branch it landed from")
+    p_mark_landed.add_argument("--reason", dest="reason", default=None,
+                               help="explanation recorded in the outcome comment")
+    p_mark_landed.set_defaults(func=cmd_mark_landed)
 
     p_move = sub.add_parser("move", help="move a card to a list kind")
     p_move.add_argument("id")
