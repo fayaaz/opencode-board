@@ -81,6 +81,9 @@ async fn main() -> anyhow::Result<()> {
     let acceptance_timeout_secs: u64 = env_or("ACCEPTANCE_TIMEOUT_SECS", "900")
         .parse()
         .unwrap_or(900);
+    let acceptance_grace_secs: u64 = env_or("ACCEPTANCE_GRACE_SECS", "60")
+        .parse()
+        .unwrap_or(60);
     let chat_reply_timeout_secs: u64 = env_or("CHAT_REPLY_TIMEOUT_SECS", "60")
         .parse()
         .unwrap_or(60);
@@ -95,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
         coordinator_enabled,
         coordinator_interval_secs,
         acceptance_timeout_secs,
+        acceptance_grace_secs,
         chat_reply_timeout_secs,
         landing_test_command,
     };

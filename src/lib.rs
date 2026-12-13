@@ -86,6 +86,11 @@ pub struct Config {
     pub coordinator_enabled: bool,
     pub coordinator_interval_secs: u64,
     pub acceptance_timeout_secs: u64,
+    /// Short grace period for a pending-acceptance session that is not
+    /// active and has produced no assistant output: it is surfaced as
+    /// Blocked after this many seconds instead of waiting for the full
+    /// `acceptance_timeout_secs`.
+    pub acceptance_grace_secs: u64,
     pub chat_reply_timeout_secs: u64,
     /// Fallback landing test gate (env `LANDING_TEST_COMMAND`), used
     /// only when a project's AGENTS.md `## Landing` section lists no
@@ -106,6 +111,7 @@ impl Config {
             coordinator_enabled: false,
             coordinator_interval_secs: 30,
             acceptance_timeout_secs: 900,
+            acceptance_grace_secs: 60,
             chat_reply_timeout_secs: 60,
             landing_test_command: "true".to_owned(),
         }
@@ -123,6 +129,7 @@ struct AppState {
     coordinator_enabled: bool,
     coordinator_interval_secs: u64,
     acceptance_timeout_secs: u64,
+    acceptance_grace_secs: u64,
     chat_reply_timeout_secs: u64,
     board_url: String,
     tx: broadcast::Sender<String>,
@@ -3446,6 +3453,20 @@ async fn patch_card(
     let project_id: String = row.get("project_id");
     user.require_project_scope(&project_id)?;
     let card_id: String = row.get("id");
+    // Old state, captured before the payload is merged: re-pinning the
+    // agent / changing the ticket model on a pending-acceptance or Blocked
+    // card (or dragging a Blocked card back to Ready) abandons the old
+    // session so the next tick redispatches instead of bouncing back.
+    let old_list_id: String = row.get("list_id");
+    let old_list_kind = card_list_kind(&state.pool, &old_list_id).await?;
+    let old_session_id: Option<String> = row
+        .get::<Option<String>, _>("session_id")
+        .filter(|s| !s.trim().is_empty());
+    let old_session_seen_active: i64 = row
+        .try_get::<Option<i64>, _>("session_seen_active")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
     // Manual landing-pill updates (the orchestrator recording that a
     // failed automatic landing actually landed in another commit, or
     // correcting the pill): `landing_status` (landed|failed|null;
@@ -3512,6 +3533,7 @@ async fn patch_card(
     let mut list_id: String = row.get("list_id");
     let mut position: f64 = row.get("position");
     let mut pinned_agent_id: Option<String> = row.get("pinned_agent_id");
+    let old_pinned_agent_id = pinned_agent_id.clone();
     let mut source_session_id: Option<String> = row.get("source_session_id");
     let mut source_card_id: Option<String> = row.get("source_card_id");
     // Ticket-picked model: merged with the stored pick (so a payload may
@@ -3519,6 +3541,7 @@ async fn patch_card(
     // nulls/empty strings clear components; clearing provider or model
     // without the other is a 400, clearing both removes the pick.
     let mut card_model = card_model_from_row(&row);
+    let old_card_model = card_model.clone();
     if let Some(update) = payload_card_model_update(&payload).map_err(|m| bad_request(&m))? {
         card_model =
             validate_card_model(update.apply_to(card_model)).map_err(|m| bad_request(&m))?;
@@ -3696,6 +3719,24 @@ async fn patch_card(
             return Err(bad_request("agent_slug must be a string or null"));
         }
     }
+    // A pin may only be set to an enabled agent: a disabled pin would be
+    // silently ignored at dispatch, so reject it instead of storing it.
+    let pin_field_present = payload.get("pinned_agent_id").is_some()
+        || payload.get("pinned_agent_slug").is_some()
+        || payload.get("agent_slug").is_some();
+    if pin_field_present {
+        if let Some(agent_id) = pinned_agent_id.as_deref() {
+            let enabled: Option<i64> =
+                sqlx::query_scalar("SELECT enabled FROM agents WHERE id = ?")
+                    .bind(agent_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
+            if enabled == Some(0) {
+                return Err(bad_request("agent is disabled"));
+            }
+        }
+    }
 
     // A manual "landed" marking mirrors a successful automatic
     // landing: the card moves to Done (and its tokens die below). The
@@ -3732,6 +3773,39 @@ async fn patch_card(
         post_outcome_comment(&state.pool, &card_id, &landing_failed_comment_body(reason)).await;
     }
 
+    // Abandon the old session when the change makes it stale: a new pin or
+    // ticket model on a Ready-pending-acceptance / Blocked card, or a
+    // manual Blocked -> Ready move (drag retry). Mirrors retry_card.
+    let new_list_kind = card_list_kind(&state.pool, &list_id).await?;
+    let pin_changed = pinned_agent_id != old_pinned_agent_id;
+    let model_changed = card_model != old_card_model;
+    let pending_acceptance = old_list_kind.as_deref() == Some("ready")
+        && old_session_id.is_some()
+        && old_session_seen_active == 0;
+    let was_blocked = old_list_kind.as_deref() == Some("blocked");
+    let abandon_reason = if was_blocked && new_list_kind.as_deref() == Some("ready") {
+        Some("moved from Blocked back to Ready")
+    } else if (pin_changed || model_changed) && pending_acceptance {
+        Some("agent pin or ticket model changed while pending acceptance")
+    } else if (pin_changed || model_changed) && was_blocked {
+        Some("agent pin or ticket model changed while Blocked")
+    } else {
+        None
+    };
+    let abandon_session = abandon_reason.is_some();
+    if let (Some(reason), Some(old_session_id)) = (abandon_reason, old_session_id.as_deref()) {
+        cancel_pending_forms_best_effort(&state, old_session_id).await;
+        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            &format!(
+                "Abandoned session {old_session_id} ({reason}); the card will be redispatched on the next coordinator tick."
+            ),
+        )
+        .await;
+    }
+
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
@@ -3763,6 +3837,22 @@ async fn patch_card(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
+
+    // Abandoned session: clear every dispatch/permission field so the next
+    // tick sees a clean Ready/Blocked card and redispatches.
+    if abandon_session {
+        sqlx::query(
+            "UPDATE cards SET session_id = NULL, dispatched_at = NULL, \
+             session_seen_active = 0, last_error = NULL, dispatch_warning = NULL, \
+             permission_pending = 0, permission_request_id = NULL, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    }
 
     // Tokens for this card die when it reaches Done/Blocked, whoever moved it.
     if let Ok(Some(kind)) = card_list_kind(&state.pool, &list_id).await {
@@ -5577,6 +5667,9 @@ async fn coordinator_tick_inner(
                             } else if let Some(blocked_id) =
                                 list_id_for_kind(&state.pool, &project_id, "blocked").await?
                             {
+                                // The session produced an assistant message
+                                // with no usable text: it finished without
+                                // doing anything.
                                 let err_msg = "agent produced no output (session ended without any assistant response)";
                                 sqlx::query(
                                     "UPDATE cards SET list_id = ?, last_error = ?, \
@@ -5612,6 +5705,64 @@ async fn coordinator_tick_inner(
                                 affected_project_ids.insert(project_id.clone());
                                 failed += 1;
                                 resolved_by_probe = true;
+                            }
+                        } else {
+                            // Not active and no assistant output at all. A
+                            // provably-dead dispatch should not sit silently
+                            // pending until the full acceptance timeout:
+                            // surface it as Blocked after a short grace.
+                            let grace_secs =
+                                state.acceptance_grace_secs.min(i64::MAX as u64) as i64;
+                            let grace_exceeded = dispatched_at
+                                .as_deref()
+                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                .map(|dt| dt.with_timezone(&Utc))
+                                .map(|dispatched_dt| {
+                                    now_dt > dispatched_dt + Duration::seconds(grace_secs)
+                                })
+                                .unwrap_or(false);
+                            if grace_exceeded {
+                                if let Some(blocked_id) =
+                                    list_id_for_kind(&state.pool, &project_id, "blocked").await?
+                                {
+                                    let agent_id: Option<String> = row.get("agent_id");
+                                    let agent_slug: Option<String> = row.get("agent_slug");
+                                    let attempts: i64 = row.get("attempts");
+                                    let label = agent_label_for_card(
+                                        &state.pool,
+                                        &card_id,
+                                        agent_id.as_deref(),
+                                        agent_slug.as_deref(),
+                                    )
+                                    .await;
+                                    let err_msg = format!(
+                                        "agent {label} never started: session {session_id} is not active and produced no assistant output within the {grace_secs}s acceptance grace (attempt {attempts}); retry, interrupt or pin another agent to recover"
+                                    );
+                                    sqlx::query(
+                                        "UPDATE cards SET list_id = ?, last_error = ?, \
+                                         permission_pending = 0, permission_request_id = NULL, \
+                                         updated_at = ? WHERE id = ?",
+                                    )
+                                    .bind(&blocked_id)
+                                    .bind(&err_msg)
+                                    .bind(&now)
+                                    .bind(&card_id)
+                                    .execute(&state.pool)
+                                    .await
+                                    .map_err(internal_error)?;
+                                    revoke_api_tokens_for_card_best_effort(&state.pool, &card_id)
+                                        .await;
+                                    post_outcome_comment(
+                                        &state.pool,
+                                        &card_id,
+                                        &format!(
+                                            "Agent {label} failed to start: session {session_id} was not active and produced no assistant output within the {grace_secs}s acceptance grace (attempt {attempts}). Card is Blocked: retry it, interrupt it, or pin another agent."
+                                        ),
+                                    )
+                                    .await;
+                                    affected_project_ids.insert(project_id.clone());
+                                    failed += 1;
+                                }
                             }
                         }
                     }
@@ -10236,10 +10387,14 @@ async fn interrupt_card(
     let Some(session_id) = session_id else {
         return Err(bad_request("card has no session"));
     };
-    state
+    // Best effort: an upstream failure must not 502 the interrupt or leave
+    // the card attached to the dead session. Log it and clear local state.
+    if let Err(err) = state
         .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
         .await
-        .map_err(bad_gateway)?;
+    {
+        tracing::warn!("upstream interrupt failed for session {session_id}: {err}");
+    }
     let ready_id = list_id_for_kind(&state.pool, &project_id, "ready")
         .await?
         .ok_or_else(|| internal_error("ready list missing"))?;
@@ -13854,6 +14009,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         coordinator_enabled: config.coordinator_enabled,
         coordinator_interval_secs: config.coordinator_interval_secs,
         acceptance_timeout_secs: config.acceptance_timeout_secs,
+        acceptance_grace_secs: config.acceptance_grace_secs,
         chat_reply_timeout_secs: config.chat_reply_timeout_secs,
         board_url,
         tx,
