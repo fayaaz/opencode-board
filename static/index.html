@@ -319,6 +319,21 @@
       <div id="drawer-landing-row" hidden><dt>Landing</dt><dd><span id="drawer-landing-text"></span></dd></div>
     </dl>
 
+    <div id="drawer-landing-choice" hidden>
+      <label>Landing strategy
+        <select id="drawer-landing-strategy">
+          <option value="merge">Merge commit</option>
+          <option value="squash">Squash</option>
+          <option value="rebase-ff">Rebase + fast-forward</option>
+          <option value="mark-done-only">Mark done only (no merge, no tests)</option>
+        </select>
+      </label>
+      <label>Test command <input id="drawer-landing-test-command" type="text" placeholder="e.g. cargo test (blank = board fallback)"></label>
+      <button id="drawer-landing-choice-btn" type="button">Land with this choice</button>
+      <button id="drawer-landing-cancel-btn" type="button">Cancel landing</button>
+      <p class="muted">The board could not confidently infer how to land this card (see the landing comment). Your choice is saved to <code>.opencode/landing.md</code> in the main checkout — local board state, not committed — so future approvals are deterministic.</p>
+    </div>
+
     <div class="drawer-actions">
       <button id="drawer-save-btn" type="button">Save</button>
       <button id="drawer-delete-btn" type="button">Delete</button>

@@ -2522,6 +2522,9 @@ function landingDrawerText(card) {
   if (status === "failed") {
     return "Landing failed — see comments below.";
   }
+  if (status === "needs-input") {
+    return "Landing needs your decision — choose below or see the landing comment.";
+  }
   if (status === "landed") {
     const short = landingShortCommit(card);
     if (short) {
@@ -2551,6 +2554,8 @@ function updateDrawerLandingRow(card) {
       approveBtn.textContent = "Approve";
     }
   }
+  const choiceRow = $("drawer-landing-choice");
+  if (choiceRow) choiceRow.hidden = status !== "needs-input";
 }
 
 function stopLandingPoll() {
@@ -2596,6 +2601,12 @@ function pollLanding(cardId) {
         await loadBoard(currentProjectId);
         updateDrawerLandingRow(updated);
         setMessage("Landing failed — see comments below.");
+      } else if (updated.landing_status === "needs-input") {
+        stopLandingPoll();
+        await loadComments(updated);
+        await loadBoard(currentProjectId);
+        updateDrawerLandingRow(updated);
+        setMessage("Landing needs your decision — choose in the drawer or see the landing comment.");
       }
     } finally {
       inFlight = false;
@@ -2777,6 +2788,8 @@ function renderCard(card, options) {
       variant = " landing-badge-ok ok";
       const short = landingShortCommit(card);
       text = short ? "Landed " + short : "Landed";
+    } else if (card.landing_status === "needs-input") {
+      text = "Landing needs input";
     }
     badge.className = "badge landing-badge" + variant;
     badge.textContent = text;
@@ -3450,6 +3463,8 @@ function closeDrawer() {
   if (landingRow) landingRow.hidden = true;
   const landingText = $("drawer-landing-text");
   if (landingText) landingText.textContent = "";
+  const landingChoice = $("drawer-landing-choice");
+  if (landingChoice) landingChoice.hidden = true;
   // Closing the drawer cancels any in-flight "create task from session"
   // generation so a late result can never reopen the form unexpectedly.
   cancelCreateTaskFromSession();
@@ -6171,6 +6186,66 @@ function wireEvents() {
     closeDrawer();
     await loadBoard(currentProjectId);
   });
+
+  async function submitLandingChoice(payload) {
+    if (!currentCard) return;
+    const cardId = currentCard.id;
+    try {
+      const res = await fetch(`/api/cards/${cardId}/landing-choice`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (e) { data = text; }
+      }
+      if (!res.ok) {
+        const msg = (data && data.error) || res.statusText || ("HTTP " + res.status);
+        setMessage("Landing choice failed: " + msg);
+        return;
+      }
+      if (res.status === 202 || (data && data.status === "landing")) {
+        setMessage("Landing choice saved — landing started…");
+        if (currentCard && String(currentCard.id) === String(cardId)) {
+          currentCard = { ...currentCard, landing_status: "landing" };
+          updateDrawerLandingRow(currentCard);
+        }
+        pollLanding(cardId);
+        return;
+      }
+      // Cancel path returns the updated card.
+      if (data && typeof data === "object") currentCard = data;
+      updateDrawerLandingRow(currentCard);
+      await loadComments(currentCard);
+      await loadBoard(currentProjectId);
+      setMessage("Landing cancelled — card stays in Review.");
+    } catch (e) {
+      setMessage("Landing choice failed: " + e.message);
+    }
+  }
+
+  const landingChoiceBtn = $("drawer-landing-choice-btn");
+  if (landingChoiceBtn) {
+    landingChoiceBtn.addEventListener("click", async () => {
+      const strategyEl = $("drawer-landing-strategy");
+      const testEl = $("drawer-landing-test-command");
+      const strategy = strategyEl ? strategyEl.value : "merge";
+      const testCommand = testEl ? testEl.value.trim() : "";
+      const payload = { strategy };
+      if (testCommand && strategy !== "mark-done-only") {
+        payload.test_commands = [testCommand];
+      }
+      await submitLandingChoice(payload);
+    });
+  }
+  const landingCancelBtn = $("drawer-landing-cancel-btn");
+  if (landingCancelBtn) {
+    landingCancelBtn.addEventListener("click", async () => {
+      await submitLandingChoice({ cancel: true });
+    });
+  }
 
   $("drawer-retry-btn").addEventListener("click", () => {
     if (!currentCard) return;
