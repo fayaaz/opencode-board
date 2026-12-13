@@ -29,7 +29,7 @@ FROM debian:bookworm-slim
 # gosu: entrypoint starts as root only to fix /data ownership, then drops
 # privileges to appuser before exec'ing the board.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gosu \
+    && apt-get install -y --no-install-recommends ca-certificates curl git gosu \
     && rm -rf /var/lib/apt/lists/*
 
 # The container user must match the host uid/gid that owns the bind-mounted

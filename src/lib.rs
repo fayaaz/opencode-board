@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
@@ -86,6 +87,7 @@ pub struct Config {
     pub coordinator_interval_secs: u64,
     pub acceptance_timeout_secs: u64,
     pub chat_reply_timeout_secs: u64,
+    pub landing_test_command: String,
 }
 
 impl Config {
@@ -100,6 +102,7 @@ impl Config {
             coordinator_interval_secs: 30,
             acceptance_timeout_secs: 900,
             chat_reply_timeout_secs: 60,
+            landing_test_command: "true".to_owned(),
         }
     }
 }
@@ -118,6 +121,8 @@ struct AppState {
     chat_reply_timeout_secs: u64,
     board_url: String,
     tx: broadcast::Sender<String>,
+    landing_test_command: String,
+    landing_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn publish_board_changed(state: &AppState, project_id: &str, card_id: Option<&str>) {
@@ -957,6 +962,23 @@ pub fn checklist_prompt_section(card_id: &str, description: &str) -> String {
     )
 }
 
+fn card_id8(card_id: &str) -> String {
+    card_id.chars().take(8).collect()
+}
+
+/// Dispatch-prompt section instructing the agent to commit its work on
+/// the ticket branch in its worktree so it can be landed automatically.
+fn landing_prompt_section(card_id: &str) -> String {
+    let branch = format!("board/{}", card_id8(card_id));
+    format!(
+        "\nLanding: Work only in your assigned worktree. Commit your work \
+         on branch {branch} (if you are in detached HEAD, create it with \
+         `git checkout -b {branch}`). Never commit to or merge into the \
+         main checkout. Landing is automatic after approval: the board \
+         will merge {branch} into the main checkout and run tests.\n"
+    )
+}
+
 fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let labels_text: String = row.get::<String, _>("labels");
     let labels: Value = serde_json::from_str(&labels_text).unwrap_or_else(|_| json!([]));
@@ -1000,6 +1022,18 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "source_card_id": row.get::<Option<String>, _>("source_card_id"),
         "worktree_dir": row.get::<Option<String>, _>("worktree_dir"),
         "branch": row.get::<Option<String>, _>("branch"),
+        "landing_status": row
+            .try_get::<Option<String>, _>("landing_status")
+            .ok()
+            .flatten(),
+        "landing_branch": row
+            .try_get::<Option<String>, _>("landing_branch")
+            .ok()
+            .flatten(),
+        "landing_commit": row
+            .try_get::<Option<String>, _>("landing_commit")
+            .ok()
+            .flatten(),
         "attempts": row.get::<i64, _>("attempts"),
         "last_error": row.get::<Option<String>, _>("last_error"),
         "warning": row.get::<Option<String>, _>("dispatch_warning"),
@@ -4558,6 +4592,7 @@ async fn coordinator_tick_inner(
              will then resume.\n",
         );
         prompt.push_str(&checklist_prompt_section(card_id, &description));
+        prompt.push_str(&landing_prompt_section(card_id));
 
         let unsent = unsent_comments(&state.pool, card_id).await?;
         let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
@@ -5573,11 +5608,406 @@ async fn reply_opencode_question(
     }
 }
 
+/// Run a git command in `dir`; returns (success, stdout+stderr combined).
+async fn run_git(dir: &str, args: &[&str]) -> (bool, String) {
+    match tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .await
+    {
+        Ok(output) => {
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            (output.status.success(), combined)
+        }
+        Err(err) => (false, format!("failed to run git: {err}")),
+    }
+}
+
+async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &str) {
+    // Post the comment before flipping the status so observers polling
+    // `landing_status` never see "failed" before the explanation exists.
+    post_outcome_comment(&state.pool, card_id, body).await;
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) = sqlx::query(
+        "UPDATE cards SET landing_status = 'failed', updated_at = ? WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!("landing: failed to mark card {card_id} failed: {err}");
+    }
+    publish_board_changed(state, project_id, Some(card_id));
+}
+
+async fn run_landing(state: AppState, card_id: String) {
+    let _guard = state.landing_lock.lock().await;
+
+    let row = match fetch_card_row(&state.pool, &card_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            tracing::error!("landing: card {card_id} not found");
+            return;
+        }
+        Err(err) => {
+            tracing::error!("landing: failed to load card {card_id}: {err}");
+            return;
+        }
+    };
+    let project_id: String = row.try_get("project_id").unwrap_or_default();
+    let title: String = row.try_get("title").unwrap_or_default();
+    let worktree_dir: Option<String> = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    if project_id.is_empty() {
+        tracing::error!("landing: card {card_id} has no project_id");
+        return;
+    }
+
+    let main_dir = match sqlx::query_scalar::<_, String>(
+        "SELECT directory FROM projects WHERE id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(dir)) => dir,
+        Ok(None) => {
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                "Landing failed: project not found",
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                &format!("Landing failed: could not load project: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Some(worktree) = worktree_dir else {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            "Landing failed: worktree missing (card has no worktree_dir)",
+        )
+        .await;
+        return;
+    };
+    if !Path::new(&worktree).exists() {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            "Landing failed: worktree missing (worktree directory does not exist)",
+        )
+        .await;
+        return;
+    }
+
+    // Ticket branch: current worktree branch, or force-create
+    // `board/<cardid8>` at the detached worktree HEAD.
+    let (ok, out) = run_git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    if !ok {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: could not determine worktree branch: {}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+    let current = out.trim().to_owned();
+    let branch = if current == "HEAD" || current.is_empty() {
+        let desired = format!("board/{}", card_id8(&card_id));
+        let (ok, out) = run_git(&worktree, &["checkout", "-B", &desired]).await;
+        if !ok {
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                &format!(
+                    "Landing failed: could not create ticket branch {desired}: {}",
+                    out.trim()
+                ),
+            )
+            .await;
+            return;
+        }
+        desired
+    } else {
+        current
+    };
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) =
+        sqlx::query("UPDATE cards SET landing_branch = ?, updated_at = ? WHERE id = ?")
+            .bind(&branch)
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+    {
+        tracing::error!("landing: failed to store landing_branch for {card_id}: {err}");
+    }
+
+    // Main checkout must be on a branch and clean.
+    let (ok, out) = run_git(&main_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    if !ok {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: could not determine main checkout branch: {}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+    if out.trim() == "HEAD" || out.trim().is_empty() {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            "Landing failed: main checkout is detached (main checkout must be on a branch)",
+        )
+        .await;
+        return;
+    }
+
+    let (ok, out) = run_git(
+        &main_dir,
+        &["status", "--porcelain", "--untracked-files=no"],
+    )
+    .await;
+    if !ok {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: could not check whether main checkout is dirty: {}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+    if !out.trim().is_empty() {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: main checkout is dirty; refusing to land. \
+                 Uncommitted changes:\n{}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+
+    // Merge (no commit yet) so tests can gate completing it.
+    let (ok, out) = run_git(&main_dir, &["merge", "--no-ff", "--no-commit", &branch]).await;
+    if !ok {
+        let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: merge conflict while merging {branch} into the \
+                 main checkout; aborted. {}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+
+    // Gate on the landing test command in the main checkout.
+    let test_output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(&state.landing_test_command)
+        .current_dir(&main_dir)
+        .output()
+        .await;
+    match test_output {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            let snippet: String = combined.chars().take(2000).collect();
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                &format!(
+                    "Landing failed: landing test command failed (test exit {}): {}",
+                    output.status,
+                    snippet.trim()
+                ),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                &format!("Landing failed: landing test command could not run (test): {err}"),
+            )
+            .await;
+            return;
+        }
+    }
+
+    // Complete the merge.
+    let message = format!("merge: land ticket {} '{}'", card_id8(&card_id), title);
+    let (ok, out) = run_git(&main_dir, &["commit", "-m", &message]).await;
+    if !ok {
+        let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: could not complete the landing merge commit: {}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let (ok, out) = run_git(&main_dir, &["rev-parse", "HEAD"]).await;
+    if !ok {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: could not read landing commit: {}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+    let landing_commit = out.trim().to_owned();
+    let short_hash: String = landing_commit.chars().take(7).collect();
+
+    let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                "Landing failed: done list missing",
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            tracing::error!("landing: failed to find done list for {card_id}: {err:?}");
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                "Landing failed: done list missing",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) = sqlx::query(
+        "UPDATE cards SET list_id = ?, landing_branch = ?, landing_commit = ?, \
+         permission_pending = 0, permission_request_id = NULL, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&done_id)
+    .bind(&branch)
+    .bind(&landing_commit)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!("landing: failed to move card {card_id} to done: {err}");
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            "Landing failed: could not move landed card to done",
+        )
+        .await;
+        return;
+    }
+    revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    // Comment before flipping landing_status so pollers that observe
+    // "landed" also observe the outcome comment.
+    post_outcome_comment(
+        &state.pool,
+        &card_id,
+        &format!(
+            "Landed {branch} as {short_hash} ({landing_commit}): merge commit \
+             for ticket {}.",
+            card_id8(&card_id)
+        ),
+    )
+    .await;
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) =
+        sqlx::query("UPDATE cards SET landing_status = 'landed', updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+    {
+        tracing::error!("landing: failed to mark card {card_id} landed: {err}");
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+}
+
 async fn approve_card(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let row = fetch_card_row(&state.pool, &card_id)
         .await
         .map_err(internal_error)?;
@@ -5589,24 +6019,77 @@ async fn approve_card(
     if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("review") {
         return Err(bad_request("card is not in review"));
     }
-    let done_id = list_id_for_kind(&state.pool, &project_id, "done")
-        .await?
-        .ok_or_else(|| internal_error("done list missing"))?;
+    let worktree_dir: Option<String> = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten();
+    let landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    let project_directory: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT directory FROM projects WHERE id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let project_is_git = project_directory
+        .as_deref()
+        .map(is_git_dir)
+        .unwrap_or(false);
+    let has_worktree = worktree_dir
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    if !has_worktree || !project_is_git {
+        let done_id = list_id_for_kind(&state.pool, &project_id, "done")
+            .await?
+            .ok_or_else(|| internal_error("done list missing"))?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE cards SET list_id = ?, permission_pending = 0, \
+             permission_request_id = NULL, updated_at = ? WHERE id = ?",
+        )
+            .bind(&done_id)
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        let updated = updated_card_json(&state, &card_id).await?;
+        publish_board_changed(&state, &project_id, Some(&card_id));
+        return Ok((StatusCode::OK, Json(updated)).into_response());
+    }
+
+    if landing_status.as_deref() == Some("landing") {
+        return Err(conflict("landing already in progress"));
+    }
+    let branch = format!("board/{}", card_id8(&card_id));
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE cards SET list_id = ?, permission_pending = 0, \
-         permission_request_id = NULL, updated_at = ? WHERE id = ?",
+        "UPDATE cards SET landing_status = 'landing', landing_branch = ?, \
+         updated_at = ? WHERE id = ?",
     )
-        .bind(&done_id)
+        .bind(&branch)
         .bind(&now)
         .bind(&card_id)
         .execute(&state.pool)
         .await
         .map_err(internal_error)?;
-    revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
-    let updated = updated_card_json(&state, &card_id).await?;
     publish_board_changed(&state, &project_id, Some(&card_id));
-    Ok(Json(updated))
+    let landing_state = state.clone();
+    let landing_card_id = card_id.clone();
+    tokio::spawn(async move {
+        run_landing(landing_state, landing_card_id).await;
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "status": "landing", "card_id": card_id })),
+    )
+        .into_response())
 }
 
 async fn create_card_comment(
@@ -7137,6 +7620,8 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         chat_reply_timeout_secs: config.chat_reply_timeout_secs,
         board_url,
         tx,
+        landing_test_command: config.landing_test_command,
+        landing_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     if state.coordinator_enabled {

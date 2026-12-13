@@ -1,0 +1,1439 @@
+//! RED-phase tests for automatic landing after approval.
+//!
+//! Contract under test (future implementation):
+//! - Migration: `cards` gains `landing_status TEXT NULL`,
+//!   `landing_branch TEXT NULL`, `landing_commit TEXT NULL`. Card JSON
+//!   always carries these three fields (null by default).
+//! - Config: `pub landing_test_command: String`
+//!   (`for_test` default `"true"`; main env `LANDING_TEST_COMMAND`
+//!   default `"cargo test"`).
+//! - `POST /api/cards/{id}/approve`:
+//!   * card not in review -> 400 (existing).
+//!   * card in review WITHOUT a worktree (or project not git) -> move to
+//!     Done immediately, 200 card JSON (existing behavior).
+//!   * card in review WITH `worktree_dir` (git project): start an async
+//!     landing job (serialized globally), respond 202
+//!     `{"status":"landing","card_id":...}`; card STAYS in review while
+//!     landing, `landing_status="landing"`. Approving again while
+//!     landing -> 409.
+//! - Landing job (server-side, steps):
+//!   1. In the worktree dir, `git rev-parse --abbrev-ref HEAD`; if
+//!      detached ("HEAD") -> `git checkout -B board/<cardid8>` (force-
+//!      create the ticket branch at the worktree HEAD), else use the
+//!      current branch name. Store `landing_branch`.
+//!   2. Main checkout = `project.directory`: must be on a branch (not
+//!      detached) else fail. Dirty check
+//!      `git status --porcelain --untracked-files=no` non-empty ->
+//!      fail: `landing_status="failed"`, Coordinator comment containing
+//!      "dirty", card stays Review.
+//!   3. `git merge --no-ff --no-commit <branch>` in main. Exit != 0
+//!      (conflict) -> `git merge --abort`, fail comment containing
+//!      "conflict", card stays Review, main HEAD unchanged.
+//!   4. Run `landing_test_command` via `sh -c` in main dir. Exit != 0
+//!      -> `git merge --abort`, fail comment containing "test", card
+//!      stays Review.
+//!   5. Success -> `git commit -m "merge: land ticket <cardid8>"`
+//!      completing the merge; `landing_status="landed"`,
+//!      `landing_commit` = full hash of new HEAD; move card to Done;
+//!      outcome comment containing "Landed", the branch name and the
+//!      short hash. All failures: `landing_status="failed"`, card
+//!      remains in review, WS board_changed published.
+//! - Dispatch prompt: the initial work prompt must instruct committing
+//!   work on branch `board/<cardid8>` in the worktree and never
+//!   committing/merging into the main checkout (landing is automatic
+//!   after approval).
+//!
+//! Test harness: real temp git repos via `std::process::Command` git
+//! (`init -b master`, config user, commit base). Fake OpenCode (real
+//! shapes, merged from tests/worktree_agents.rs + outcome_comments.rs):
+//! `POST /api/worktree` returns `{"directory": state.worktree_dir}`
+//! PRE-CREATED via `git worktree add --detach <wt>` from the main repo
+//! in setup; session activates on create; active map; messages
+//! assistant text. Drive: dispatch tick -> accept tick -> remove
+//! active -> tick -> review. Then the test commits a change in the
+//! WORKTREE (detached HEAD commit) simulating agent work — done AFTER
+//! review is reached, BEFORE approve.
+//!
+//! No custom agent is created for the git projects: the builtin
+//! fallback candidate dispatches with slug "build" and writes no agent
+//! files into the main checkout, so `git status --porcelain` in main
+//! is genuinely empty (no untracked `.opencode/agents/*.md` noise).
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use opencode_board::{build_app, Config};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const EMAIL: &str = "admin@example.com";
+const NAME: &str = "Admin User";
+const PASSWORD: &str = "correct-horse-battery";
+// base64("opencode:testpw") == "b3BlbmNvZGU6dGVzdHB3"
+const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
+const SUMMARY: &str = "Refactored the parser; tests pass";
+
+// ---------------------------------------------------------------------------
+// Temp dirs / DB
+// ---------------------------------------------------------------------------
+
+fn temp_database_url() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "opencode-board-landing-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    format!("sqlite://{}?mode=rwc", path.display())
+}
+
+fn temp_project_root() -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "opencode-board-landing-root-{}",
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("project root should be creatable");
+    std::fs::canonicalize(&root).expect("project root should canonicalize")
+}
+
+// ---------------------------------------------------------------------------
+// Real git helpers
+// ---------------------------------------------------------------------------
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap_or_else(|err| panic!("git {args:?} in {} should run: {err}", dir.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} should succeed, got status {} stdout: {} stderr: {}",
+        dir.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn git_head(dir: &Path) -> String {
+    git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+fn write_and_commit(dir: &Path, file: &str, content: &str, message: &str) {
+    std::fs::write(dir.join(file), content)
+        .unwrap_or_else(|err| panic!("should write {file} in {}: {err}", dir.display()));
+    git_ok(dir, &["add", file]);
+    git_ok(dir, &["commit", "-m", message]);
+}
+
+/// Real main repo: `git init -b master`, user config, base commit with
+/// `base.txt` = "original line". Returns the canonicalized dir.
+fn init_main_repo(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("main repo dir should be creatable");
+    git_ok(dir, &["init", "-b", "master"]);
+    git_ok(dir, &["config", "user.email", "test@example.com"]);
+    git_ok(dir, &["config", "user.name", "Test User"]);
+    write_and_commit(dir, "base.txt", "original line\n", "base");
+    std::fs::canonicalize(dir).expect("main repo dir should canonicalize")
+}
+
+/// Pre-create the worktree the fake reports, detached, from main.
+fn create_worktree(main_dir: &Path, wt: &Path) {
+    if let Some(parent) = wt.parent() {
+        std::fs::create_dir_all(parent).expect("worktree parent should be creatable");
+    }
+    git_ok(main_dir, &["worktree", "add", "--detach", &wt.display().to_string()]);
+    assert!(
+        wt.join(".git").exists(),
+        "pre-created worktree should have a .git entry at {}",
+        wt.display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fake OpenCode server (real shapes; worktree pre-created)
+// ---------------------------------------------------------------------------
+
+struct FakeState {
+    calls: Vec<String>,
+    agent_bodies: Vec<String>,
+    model_bodies: Vec<String>,
+    prompt_bodies: Vec<String>,
+    session_directories: Vec<String>,
+    active: HashSet<String>,
+    session_counter: u32,
+    /// Default true: newly created sessions are immediately active.
+    activate_on_create: bool,
+    worktree_calls: usize,
+    worktree_dir: String,
+    project_list: Value,
+    assistant_texts: Vec<String>,
+    fail_messages: bool,
+}
+
+fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let got = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if got == EXPECTED_AUTH {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
+    }
+}
+
+fn invalid_request() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "_tag": "InvalidRequestError" })),
+    )
+}
+
+fn body_text(body: &Bytes) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn parse_body(raw: &str) -> Option<Value> {
+    serde_json::from_str(raw).ok()
+}
+
+/// Real agent endpoint: body MUST be exactly `{"agent": "<Agent.ID>"}`.
+fn is_valid_agent_body(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.len() == 1
+        && obj
+            .get("agent")
+            .and_then(Value::as_str)
+            .is_some_and(|agent| !agent.is_empty())
+}
+
+/// Real model endpoint: body MUST be
+/// `{"model": {"id": ..., "providerID": ..., "variant": ...?}}`.
+fn is_valid_model_body(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.len() != 1 {
+        return false;
+    }
+    let Some(model) = obj.get("model").and_then(Value::as_object) else {
+        return false;
+    };
+    let allowed: HashSet<&str> = ["id", "providerID", "variant"].into_iter().collect();
+    if !model.keys().all(|key| allowed.contains(key.as_str())) {
+        return false;
+    }
+    let id_ok = model
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let provider_ok = model
+        .get("providerID")
+        .and_then(Value::as_str)
+        .is_some_and(|provider| !provider.is_empty());
+    let variant_ok = model
+        .get("variant")
+        .map(|variant| variant.as_str().is_some_and(|v| !v.is_empty()))
+        .unwrap_or(true);
+    id_ok && provider_ok && variant_ok
+}
+
+fn session_directory_from_body(raw: &str) -> String {
+    let value: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    value
+        .get("location")
+        .and_then(|loc| loc.get("directory"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("directory").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn fake_worktree(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let worktree_dir = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/worktree {}", body_text(&body)));
+        st.worktree_calls += 1;
+        st.worktree_dir.clone()
+    };
+    // Pre-created by setup via `git worktree add --detach`; do NOT mkdir.
+    assert!(
+        Path::new(&worktree_dir).exists(),
+        "fake worktree dir should be pre-created by setup: {worktree_dir}"
+    );
+    // Real shape: `{"directory": "..."}`.
+    Ok(Json(json!({ "directory": worktree_dir })))
+}
+
+async fn fake_create_session(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let id = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push(format!("POST /api/session {raw}"));
+        st.session_directories.push(session_directory_from_body(&raw));
+        st.session_counter += 1;
+        let id = format!("ses_{}", st.session_counter);
+        if st.activate_on_create {
+            st.active.insert(id.clone());
+        }
+        id
+    };
+    // Real shape: the session is wrapped in `data`.
+    Ok(Json(json!({ "data": { "id": id, "projectID": "oc-1" } })))
+}
+
+async fn fake_session_agent(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.agent_bodies.push(raw.clone());
+    }
+    match parse_body(&raw) {
+        Some(value) if is_valid_agent_body(&value) => Ok(Json(json!({ "data": {} }))),
+        _ => Err(invalid_request()),
+    }
+}
+
+async fn fake_session_model(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.model_bodies.push(raw.clone());
+    }
+    match parse_body(&raw) {
+        Some(value) if is_valid_model_body(&value) => Ok(Json(json!({ "data": {} }))),
+        _ => Err(invalid_request()),
+    }
+}
+
+async fn fake_session_prompt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/session/{id}/prompt {raw}"));
+        st.prompt_bodies.push(raw.clone());
+    }
+    match parse_body(&raw) {
+        Some(value)
+            if value
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty()) =>
+        {
+            Ok(Json(json!({ "data": {} })))
+        }
+        _ => Err(invalid_request()),
+    }
+}
+
+async fn fake_session_interrupt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push(format!(
+            "POST /api/session/{id}/interrupt {}",
+            body_text(&body)
+        ));
+        st.active.remove(&id);
+    }
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_active(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let ids = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/session/active ".to_owned());
+        let mut ids: Vec<String> = st.active.iter().cloned().collect();
+        ids.sort();
+        ids
+    };
+    // Real shape: `data` is an object keyed by session ID, NOT an array.
+    let mut map = serde_json::Map::new();
+    for id in ids {
+        map.insert(id, json!({ "type": "running" }));
+    }
+    Ok(Json(json!({ "data": Value::Object(map) })))
+}
+
+/// Transcript endpoint: assistant texts from `state.assistant_texts`
+/// (normal = [SUMMARY]); 500 when `fail_messages` is set.
+async fn fake_session_messages(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let (fail, texts) = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("GET /api/session/{id}/message "));
+        (st.fail_messages, st.assistant_texts.clone())
+    };
+    if fail {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "boom" })),
+        ));
+    }
+    let mut data = vec![json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "work on it" }]
+    })];
+    for text in texts {
+        data.push(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }]
+        }));
+    }
+    Ok(Json(json!({ "data": data })))
+}
+
+async fn fake_info(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/info ".to_owned());
+    }
+    Ok(Json(json!({ "version": "2.4.5" })))
+}
+
+async fn fake_project(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let list = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/project ".to_owned());
+        st.project_list.clone()
+    };
+    Ok(Json(list))
+}
+
+async fn fake_default_model(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/model/default ".to_owned());
+    }
+    Ok(Json(json!({
+        "id": "muse-ember-1.1-free",
+        "providerID": "opencode",
+        "modelID": "muse-ember-1.1-free",
+        "name": "Muse Ember 1.1 Free"
+    })))
+}
+
+async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState>>) {
+    let state = Arc::new(Mutex::new(FakeState {
+        calls: Vec::new(),
+        agent_bodies: Vec::new(),
+        model_bodies: Vec::new(),
+        prompt_bodies: Vec::new(),
+        session_directories: Vec::new(),
+        active: HashSet::new(),
+        session_counter: 0,
+        activate_on_create: true,
+        worktree_calls: 0,
+        worktree_dir: worktree_dir.to_owned(),
+        project_list: json!([]),
+        assistant_texts: vec![SUMMARY.to_owned()],
+        fail_messages: false,
+    }));
+    let app = Router::new()
+        .route("/api/worktree", post(fake_worktree))
+        .route("/api/session", post(fake_create_session))
+        .route("/api/session/active", get(fake_session_active))
+        .route("/api/session/{id}/agent", post(fake_session_agent))
+        .route("/api/session/{id}/model", post(fake_session_model))
+        .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
+        .route("/api/session/{id}/message", get(fake_session_messages))
+        .route("/api/info", get(fake_info))
+        .route("/api/project", get(fake_project))
+        .route("/api/model/default", get(fake_default_model))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake opencode should bind");
+    let addr = listener
+        .local_addr()
+        .expect("fake opencode should have a local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+// ---------------------------------------------------------------------------
+// App helpers (mirroring tests/worktree_agents.rs / outcome_comments.rs)
+// ---------------------------------------------------------------------------
+
+async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body should be readable")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn session_cookie_pair(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(header::SET_COOKIE)
+        .expect("response should have a Set-Cookie header")
+        .to_str()
+        .expect("Set-Cookie should be valid UTF-8");
+    raw.split(';')
+        .map(str::trim)
+        .find(|part| part.starts_with("session="))
+        .expect("Set-Cookie should contain a session= cookie")
+        .to_owned()
+}
+
+async fn request_json(
+    app: Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    payload: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if payload.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let body = match payload {
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
+        None => Body::empty(),
+    };
+    let request = builder.body(body).expect("request should build");
+    let (status, headers, bytes) = send(app, request).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "POST", uri, cookie, Some(payload)).await
+}
+
+async fn get_json(
+    app: Router,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "GET", uri, cookie, None).await
+}
+
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "PATCH", uri, cookie, Some(payload)).await
+}
+
+struct Setup {
+    app: Router,
+    cookie: String,
+    fake: Arc<Mutex<FakeState>>,
+}
+
+/// Spawn the fake, build the app (optionally overriding the landing
+/// test command), and bootstrap the admin user.
+async fn bootstrap(
+    root: PathBuf,
+    worktree_dir: String,
+    landing_test_command: Option<&str>,
+) -> Setup {
+    let (fake_url, fake) = spawn_fake_opencode(&worktree_dir).await;
+
+    let mut config = Config::for_test(&temp_database_url());
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![root.clone()];
+    if let Some(command) = landing_test_command {
+        config.landing_test_command = command.to_owned();
+    }
+    let app = build_app(config).await.expect("build_app should succeed");
+
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
+    let cookie = session_cookie_pair(&headers);
+
+    Setup { app, cookie, fake }
+}
+
+// ---------------------------------------------------------------------------
+// Project / board / card helpers
+// ---------------------------------------------------------------------------
+
+fn project_id_of(project: &Value) -> String {
+    project["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
+        .to_owned()
+}
+
+async fn list_projects_ok(s: &Setup) -> Vec<Value> {
+    let (status, _h, body) = get_json(s.app.clone(), "/api/projects", Some(&s.cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {body}"
+    );
+    body.as_array()
+        .unwrap_or_else(|| panic!("GET /api/projects should be an array, got: {body}"))
+        .clone()
+}
+
+fn find_project_by_directory(projects: &[Value], directory: &Path) -> Value {
+    let want = directory.display().to_string();
+    projects
+        .iter()
+        .find(|p| p["directory"].as_str() == Some(want.as_str()))
+        .unwrap_or_else(|| panic!("projects list should contain {want}, got: {projects:?}"))
+        .clone()
+}
+
+/// Sync the fake OpenCode project list so `dir` (a real git repo)
+/// gains an `opencode_project_id`; returns the board project id.
+async fn setup_synced_project(s: &Setup, dir: &Path, opencode_id: &str) -> String {
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.project_list = json!([
+            { "id": opencode_id, "canonical": dir.display().to_string() }
+        ]);
+    }
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/projects/sync",
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "sync should succeed, got: {body}");
+
+    let projects = list_projects_ok(s).await;
+    let entry = find_project_by_directory(&projects, dir);
+    assert_eq!(
+        entry["opencode_project_id"],
+        json!(opencode_id),
+        "synced project should carry opencode_project_id, entry: {entry}"
+    );
+    project_id_of(&entry)
+}
+
+async fn get_board_ok(app: Router, cookie: &str, project_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/board"),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get board should succeed, got body: {body}"
+    );
+    body
+}
+
+fn lists(board: &Value) -> &Vec<Value> {
+    board["lists"]
+        .as_array()
+        .expect("board.lists should be an array")
+}
+
+fn list_by_kind<'a>(board: &'a Value, kind: &str) -> &'a Value {
+    lists(board)
+        .iter()
+        .find(|list| list["kind"].as_str() == Some(kind))
+        .unwrap_or_else(|| panic!("board should have a {kind} list, got: {board}"))
+}
+
+fn list_id_by_kind(board: &Value, kind: &str) -> String {
+    list_by_kind(board, kind)["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{kind} list should have a string id, got: {board}"))
+        .to_owned()
+}
+
+fn card_ids_in_kind(board: &Value, kind: &str) -> Vec<String> {
+    let list = list_by_kind(board, kind);
+    list["cards"]
+        .as_array()
+        .expect("list.cards should be an array")
+        .iter()
+        .map(|card| {
+            card.as_str()
+                .map(str::to_owned)
+                .or_else(|| card["id"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| panic!("board card should have an id, got: {card}"))
+        })
+        .collect()
+}
+
+async fn card_kind(app: Router, cookie: &str, project_id: &str, card_id: &str) -> String {
+    let board = get_board_ok(app, cookie, project_id).await;
+    for list in lists(&board) {
+        let kind = list["kind"]
+            .as_str()
+            .unwrap_or_else(|| panic!("list should have kind, got: {list}"))
+            .to_owned();
+        if card_ids_in_kind(&board, &kind).contains(&card_id.to_owned()) {
+            return kind;
+        }
+    }
+    panic!("card {card_id} not found on board: {board}");
+}
+
+async fn fetch_card_ok(app: Router, cookie: &str, card_id: &str) -> Value {
+    let (status, _h, body) = get_json(app, &format!("/api/cards/{card_id}"), Some(cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get card should succeed, got body: {body}"
+    );
+    body
+}
+
+fn id_of(value: &Value, what: &str) -> String {
+    value["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{what} should have a string id, got: {value}"))
+        .to_owned()
+}
+
+fn card_id8(card_id: &str) -> String {
+    card_id.chars().take(8).collect()
+}
+
+async fn create_card_ok(
+    app: Router,
+    cookie: &str,
+    project_id: &str,
+    title: &str,
+    description: &str,
+) -> Value {
+    let (status, _h, body) = post_json(
+        app,
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": title,
+            "description": description,
+        }),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create card should succeed, got: {body}"
+    );
+    body
+}
+
+async fn move_card_to_kind(s: &Setup, project_id: &str, card_id: &str, kind: &str) {
+    let board = get_board_ok(s.app.clone(), &s.cookie, project_id).await;
+    let list_id = list_id_by_kind(&board, kind);
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": list_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "moving card to {kind} should succeed, got: {body}"
+    );
+}
+
+/// Create a card and PATCH it into the Ready list; returns the card id.
+async fn create_ready_card(
+    app: Router,
+    cookie: &str,
+    project_id: &str,
+    title: &str,
+    description: &str,
+) -> String {
+    let card = create_card_ok(app.clone(), cookie, project_id, title, description).await;
+    let card_id = id_of(&card, "card");
+    let board = get_board_ok(app.clone(), cookie, project_id).await;
+    let ready_id = list_id_by_kind(&board, "ready");
+    let (status, _h, body) = patch_json(
+        app,
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": ready_id }),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "moving card to Ready should succeed, got: {body}"
+    );
+    card_id
+}
+
+async fn tick_ok(app: Router, cookie: &str) -> Value {
+    let (status, _h, body) =
+        post_json(app, "/api/coordinator/tick", &json!({}), Some(cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "tick should succeed, got status {status} body: {body}"
+    );
+    body
+}
+
+// ---------------------------------------------------------------------------
+// Comment / fake-state / drive helpers
+// ---------------------------------------------------------------------------
+
+async fn list_comments_ok(s: &Setup, card_id: &str) -> Vec<Value> {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/comments"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list comments should succeed, got status {status} body: {body}"
+    );
+    body.as_array()
+        .unwrap_or_else(|| panic!("list comments should return an array, got: {body}"))
+        .clone()
+}
+
+fn coordinator_comments(comments: &[Value]) -> Vec<&Value> {
+    comments
+        .iter()
+        .filter(|c| c["author_name"].as_str() == Some("Coordinator"))
+        .collect()
+}
+
+fn find_coordinator_comment<'a>(comments: &'a [Value], needles: &[&str]) -> Option<&'a Value> {
+    coordinator_comments(comments).into_iter().find(|c| {
+        let body = c["body"].as_str().unwrap_or("");
+        needles.iter().all(|n| body.contains(n))
+    })
+}
+
+fn prompt_bodies(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
+    fake.lock().expect("fake state lock").prompt_bodies.clone()
+}
+
+/// Tick 1: dispatch (card Ready-pending, session active in fake).
+/// Returns the session id.
+async fn dispatch_pending(s: &Setup, project_id: &str, card_id: &str) -> String {
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "tick1 should dispatch 1: {body}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
+        "ready",
+        "card should be Ready-pending after tick1 dispatch"
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, card_id).await;
+    card["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("dispatched card should have a session_id, got: {card}"))
+        .to_owned()
+}
+
+/// Tick 2: session still active -> accepted into in_progress.
+async fn accept_pending(s: &Setup, project_id: &str, card_id: &str) {
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["completed"], json!(0), "tick2: {tick2}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
+        "in_progress",
+        "card should be in_progress after tick2 acceptance"
+    );
+}
+
+/// Tick 3: remove the session from the fake active map, then tick ->
+/// review (normal transcript mode: one assistant SUMMARY text).
+async fn finish_to_review(s: &Setup, project_id: &str, card_id: &str, session_id: &str) {
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.active.remove(session_id);
+    }
+    let tick3 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
+        "review",
+        "card should be in Review after tick3"
+    );
+}
+
+/// Drive a fresh Ready card all the way to Review.
+async fn drive_to_review(s: &Setup, project_id: &str, card_id: &str) {
+    let session_id = dispatch_pending(s, project_id, card_id).await;
+    accept_pending(s, project_id, card_id).await;
+    finish_to_review(s, project_id, card_id, &session_id).await;
+}
+
+// ---------------------------------------------------------------------------
+// Landing helpers
+// ---------------------------------------------------------------------------
+
+async fn approve_card(s: &Setup, card_id: &str) -> (StatusCode, Value) {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/approve"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    (status, body)
+}
+
+fn assert_landing_started(status: StatusCode, body: &Value, card_id: &str) {
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "approve of a worktree card in review should start landing and respond 202, got status {status} body: {body}"
+    );
+    assert_eq!(body["status"], json!("landing"), "202 body: {body}");
+    assert_eq!(body["card_id"], json!(card_id), "202 body: {body}");
+}
+
+/// Poll GET card every 200ms up to 10s until `landing_status == want`.
+async fn poll_landing_status(s: &Setup, card_id: &str, want: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let card = fetch_card_ok(s.app.clone(), &s.cookie, card_id).await;
+        if card["landing_status"].as_str() == Some(want) {
+            return card;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after 10s polling for landing_status={want:?} on card {card_id}, last card: {card}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git-project setup
+// ---------------------------------------------------------------------------
+
+struct GitEnv {
+    s: Setup,
+    main_dir: PathBuf,
+    worktree: PathBuf,
+    project_id: String,
+}
+
+/// Real main repo (`master` + base commit) + pre-created detached
+/// worktree, synced as an OpenCode project so dispatch takes the
+/// worktree path and the card gains a `worktree_dir`.
+async fn setup_git(landing_test_command: Option<&str>) -> GitEnv {
+    let root = temp_project_root();
+    let main_dir = init_main_repo(&root.join("repo"));
+    let worktree = root.join("wt").join("task-work");
+    create_worktree(&main_dir, &worktree);
+    let worktree_dir = worktree.display().to_string();
+
+    let s = bootstrap(root, worktree_dir, landing_test_command).await;
+    let project_id = setup_synced_project(&s, &main_dir, "oc-repo").await;
+
+    GitEnv {
+        s,
+        main_dir,
+        worktree,
+        project_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Landing succeeds on a clean main
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn landing_succeeds_clean_main() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Landing happy path",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    // Card should carry a worktree_dir from dispatch.
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["worktree_dir"],
+        json!(env.worktree.display().to_string()),
+        "dispatched git card should record the worktree_dir, got: {card}"
+    );
+
+    // Simulate agent work: commit feature.txt in the WORKTREE
+    // (detached HEAD) after review, before approve.
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    let id8 = card_id8(&card_id);
+    let branch = format!("board/{id8}");
+
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "landed card should be in Done"
+    );
+    assert_eq!(
+        landed["landing_status"],
+        json!("landed"),
+        "landed card: {landed}"
+    );
+    assert_eq!(
+        landed["landing_branch"],
+        json!(branch),
+        "landed card should record landing_branch=board/{id8}, got: {landed}"
+    );
+    let commit = landed["landing_commit"]
+        .as_str()
+        .unwrap_or_else(|| panic!("landed card should have a landing_commit string, got: {landed}"))
+        .to_owned();
+    assert!(
+        commit.len() >= 40,
+        "landing_commit should be a full hash (>=40 chars), got: {commit:?} (card: {landed})"
+    );
+    assert_eq!(
+        commit,
+        git_head(&env.main_dir),
+        "landing_commit should be the new main HEAD"
+    );
+
+    let feature = env.main_dir.join("feature.txt");
+    let content = std::fs::read_to_string(&feature).unwrap_or_else(|err| {
+        panic!(
+            "main repo should contain feature.txt after landing, got error: {err}"
+        )
+    });
+    assert!(
+        content.contains("hello"),
+        "main feature.txt should contain the worktree content, got: {content:?}"
+    );
+
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    let subjects = git_ok(&env.main_dir, &["log", "--format=%s", "-n", "5"]);
+    assert!(
+        merges.contains(&format!("merge: land ticket {id8}")) || subjects.contains(&format!("merge: land ticket {id8}")),
+        "git log in main should have the merge commit \"merge: land ticket {id8}\", merges: {merges:?} recent subjects: {subjects:?}"
+    );
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let short_hash = &commit[..7];
+    let _comment = find_coordinator_comment(&comments, &["Landed", &branch, short_hash])
+        .unwrap_or_else(|| panic!(
+            "expected a Coordinator comment containing \"Landed\", branch {branch:?} and short hash {short_hash:?} (full {commit}), got: {comments:?}"
+        ));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dirty main aborts, untouched
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dirty_main_aborts_untouched() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Dirty main work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    // Dirty the main checkout (tracked file, uncommitted).
+    std::fs::write(env.main_dir.join("base.txt"), "dirty change\n")
+        .expect("dirtying main base.txt should succeed");
+    let head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(failed["landing_status"], json!("failed"), "card: {failed}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "dirty-main landing failure should leave the card in Review"
+    );
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let _comment = find_coordinator_comment(&comments, &["dirty"])
+        .unwrap_or_else(|| panic!(
+            "expected a Coordinator comment containing \"dirty\", got: {comments:?}"
+        ));
+
+    assert_eq!(
+        git_head(&env.main_dir),
+        head_before,
+        "main HEAD should be unchanged after a dirty abort"
+    );
+    assert!(
+        !env.main_dir.join("feature.txt").exists(),
+        "feature.txt must NOT appear in main after a dirty abort"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Conflict aborts cleanly
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conflict_aborts_cleanly() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Conflicting work",
+        "Changes base.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    // Main advances the same line (committed)...
+    write_and_commit(&env.main_dir, "base.txt", "main version\n", "main advance");
+    // ...and the worktree commit changes the same line differently.
+    write_and_commit(
+        &env.worktree,
+        "base.txt",
+        "ticket version\n",
+        "ticket change",
+    );
+
+    let head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(failed["landing_status"], json!("failed"), "card: {failed}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "conflicting landing failure should leave the card in Review"
+    );
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let _comment = find_coordinator_comment(&comments, &["conflict"])
+        .unwrap_or_else(|| panic!(
+            "expected a Coordinator comment containing \"conflict\", got: {comments:?}"
+        ));
+
+    assert_eq!(
+        git_head(&env.main_dir),
+        head_before,
+        "main HEAD should be unchanged after a conflict abort"
+    );
+    let porcelain = git_ok(&env.main_dir, &["status", "--porcelain"]);
+    assert!(
+        porcelain.is_empty(),
+        "main working tree should be clean after conflict abort (no merge state), git status --porcelain: {porcelain:?}"
+    );
+    assert!(
+        !env.main_dir.join(".git").join("MERGE_HEAD").exists(),
+        "no merge state (.git/MERGE_HEAD) should remain after conflict abort"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Landing test-command failure aborts
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_failure_aborts() {
+    let env = setup_git(Some("false")).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Failing landing tests",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(failed["landing_status"], json!("failed"), "card: {failed}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "test-failure landing abort should leave the card in Review"
+    );
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let _comment = find_coordinator_comment(&comments, &["test"])
+        .unwrap_or_else(|| panic!(
+            "expected a Coordinator comment containing \"test\", got: {comments:?}"
+        ));
+
+    assert_eq!(
+        git_head(&env.main_dir),
+        head_before,
+        "main HEAD should be unchanged after a test-failure abort"
+    );
+    let porcelain = git_ok(&env.main_dir, &["status", "--porcelain"]);
+    assert!(
+        porcelain.is_empty(),
+        "main working tree should be clean after test-failure abort, git status --porcelain: {porcelain:?}"
+    );
+    assert!(
+        !env.main_dir.join("feature.txt").exists(),
+        "feature.txt must NOT appear in main after a test-failure abort"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Approve without a worktree goes straight to Done (existing behavior)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn approve_without_worktree_done_immediately() {
+    let root = temp_project_root();
+    let dir = root.join("manual");
+    std::fs::create_dir_all(&dir).expect("manual project dir should be creatable");
+    let dir = std::fs::canonicalize(&dir).expect("manual project dir should canonicalize");
+    assert!(
+        !dir.join(".git").exists(),
+        "precondition: manual project must not be a git repo"
+    );
+    let worktree_dir = root.join("wt").join("task-work").display().to_string();
+    let s = bootstrap(root, worktree_dir, None).await;
+
+    // Manual project (no sync / no OpenCode worktree dispatch path).
+    let (status, _h, project) = post_json(
+        s.app.clone(),
+        "/api/projects",
+        &json!({ "name": "Manual", "directory": dir.display().to_string() }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create manual project should succeed, got: {project}"
+    );
+    let project_id = project_id_of(&project);
+
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "No worktree work",
+        "Approved without any worktree",
+    )
+    .await;
+    let card_id = id_of(&card, "card");
+
+    // Move straight to Review via PATCH (no dispatch, no worktree_dir).
+    move_card_to_kind(&s, &project_id, &card_id, "review").await;
+    let before = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        before["worktree_dir"].is_null(),
+        "precondition: card should have no worktree_dir, got: {before}"
+    );
+
+    let (status, body) = approve_card(&s, &card_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "approve without a worktree should immediately succeed with 200 card JSON, got status {status} body: {body}"
+    );
+    assert_eq!(body["id"], json!(card_id), "approve body: {body}");
+    // Landing fields are present always, null by default.
+    assert!(
+        body.get("landing_status") == Some(&Value::Null),
+        "approve-without-worktree card should carry landing_status=null (present, null), got: {body}"
+    );
+    assert!(
+        body.get("landing_branch") == Some(&Value::Null),
+        "card should carry landing_branch=null, got: {body}"
+    );
+    assert!(
+        body.get("landing_commit") == Some(&Value::Null),
+        "card should carry landing_commit=null, got: {body}"
+    );
+
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "done",
+        "approve without a worktree should move the card to Done immediately"
+    );
+    let done = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        done.get("landing_status") == Some(&Value::Null),
+        "done card landing_status should stay null (no landing ran), got: {done}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Dispatch prompt carries landing instructions
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dispatch_prompt_has_landing_instructions() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Prompted landing work",
+        "Prompt must mention the ticket branch",
+    )
+    .await;
+
+    let _session_id = dispatch_pending(s, &env.project_id, &card_id).await;
+
+    let bodies = prompt_bodies(&s.fake);
+    assert!(
+        !bodies.is_empty(),
+        "dispatch should have recorded at least one prompt body"
+    );
+    let joined = bodies.join("\n");
+    let branch = format!("board/{}", card_id8(&card_id));
+    assert!(
+        joined.contains("board/"),
+        "dispatch prompt should contain \"board/\", got prompts: {bodies:?}"
+    );
+    assert!(
+        joined.contains(&branch),
+        "dispatch prompt should instruct committing on branch {branch:?}, got prompts: {bodies:?}"
+    );
+    assert!(
+        joined.contains("main checkout"),
+        "dispatch prompt should instruct never committing/merging into the \"main checkout\", got prompts: {bodies:?}"
+    );
+}

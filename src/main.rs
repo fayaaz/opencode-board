@@ -84,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
     let chat_reply_timeout_secs: u64 = env_or("CHAT_REPLY_TIMEOUT_SECS", "60")
         .parse()
         .unwrap_or(60);
+    let landing_test_command = env_or("LANDING_TEST_COMMAND", "cargo test");
 
     let config = Config {
         database_url,
@@ -95,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
         coordinator_interval_secs,
         acceptance_timeout_secs,
         chat_reply_timeout_secs,
+        landing_test_command,
     };
 
     let app = build_app(config).await?;
