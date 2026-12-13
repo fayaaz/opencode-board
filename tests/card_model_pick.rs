@@ -240,6 +240,7 @@ struct Setup {
     app: Router,
     cookie: String,
     project_id: String,
+    dir: std::path::PathBuf,
     fake: Arc<Mutex<FakeState>>,
 }
 
@@ -278,26 +279,33 @@ async fn setup() -> Setup {
         .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
         .to_owned();
 
-    Setup { app, cookie, project_id, fake }
+    Setup { app, cookie, project_id, dir, fake }
 }
 
 async fn create_agent(s: &Setup, slug: &str, provider: &str, model: &str) -> String {
-    let (status, _h, body) = post_json(
+    // Agents are file-defined: write the .md file, then list (sync).
+    let agents_dir = s.dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    std::fs::write(
+        agents_dir.join(format!("{slug}.md")),
+        format!("---\ndescription: {slug}\nmodel: {provider}/{model}#agent-variant\nmax_concurrent: 3\n---\n\nAgent {slug}.\n"),
+    )
+    .expect("agent file");
+    let (status, _h, body) = get_json(
         s.app.clone(),
         &format!("/api/projects/{}/agents", s.project_id),
-        &json!({
-            "slug": slug,
-            "description": slug,
-            "provider_id": provider,
-            "model_id": model,
-            "variant": "agent-variant",
-            "max_concurrent": 3,
-        }),
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create agent should succeed, got: {body}");
-    body["id"].as_str().expect("agent should have an id").to_owned()
+    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["slug"].as_str() == Some(slug))
+        .and_then(|a| a["id"].as_str())
+        .expect("agent should have an id")
+        .to_owned()
 }
 
 async fn create_card(s: &Setup, payload: &Value) -> (StatusCode, Value) {

@@ -270,23 +270,27 @@ async fn file_defined_agents_appear_in_list_with_parsed_fields_and_can_be_pinned
     let plain = find_agent(agents, "plain")
         .unwrap_or_else(|| panic!("plain should be present in agents, got: {body}"));
 
-    // source/orphaned on every agent entry
+    // No board/file duality or preset survives in the payload: agents
+    // are file-defined, full stop.
     for agent in agents {
         let slug = agent["slug"].as_str().unwrap_or("<missing>");
         assert!(
-            agent["source"] == "file" || agent["source"] == "board",
-            "agent {slug} should have source 'file' or 'board', got: {body}"
+            agent.get("source").is_none(),
+            "agent {slug} should have no source field, got: {body}"
+        );
+        assert!(
+            agent.get("permission_preset").is_none(),
+            "agent {slug} should have no permission_preset field, got: {body}"
         );
         assert!(
             agent["orphaned"].is_boolean(),
             "agent {slug} should have boolean orphaned, got: {body}"
         );
+        assert!(
+            agent["file_path"].is_string(),
+            "agent {slug} should carry its defining file_path, got: {body}"
+        );
     }
-
-    assert_eq!(
-        tester["source"], "file",
-        "tdd-go-tester source, got: {body}"
-    );
     assert_eq!(
         tester["orphaned"],
         json!(false),
@@ -312,10 +316,6 @@ async fn file_defined_agents_appear_in_list_with_parsed_fields_and_can_be_pinned
         tester["variant"], "high",
         "tdd-go-tester variant, got: {body}"
     );
-    assert_eq!(
-        tester["permission_preset"], "full",
-        "tdd-go-tester permission_preset (*/* allow => full), got: {body}"
-    );
     let system = tester["system"]
         .as_str()
         .unwrap_or_else(|| panic!("tdd-go-tester system should be a string, got: {body}"));
@@ -335,7 +335,11 @@ async fn file_defined_agents_appear_in_list_with_parsed_fields_and_can_be_pinned
         "tdd-go-tester should have a non-empty id, got: {body}"
     );
 
-    assert_eq!(plain["source"], "file", "plain source, got: {body}");
+    assert_eq!(
+        plain["file_path"].as_str(),
+        Some(plain_path.to_string_lossy().as_ref()),
+        "plain file_path, got: {body}"
+    );
     assert_eq!(
         plain["orphaned"],
         json!(false),
@@ -573,9 +577,9 @@ async fn deleted_file_surfaces_orphan_and_keeps_row() {
         json!(true),
         "deleted file should surface as orphaned:true, got: {second}"
     );
-    assert_eq!(
-        second_agent["source"], "file",
-        "orphaned file-defined row should retain source=file, got: {second}"
+    assert!(
+        second_agent.get("source").is_none(),
+        "orphaned row should have no source field, got: {second}"
     );
 }
 
@@ -634,7 +638,7 @@ this never closes
     let good = find_agent(agents, "good-agent").unwrap_or_else(|| {
         panic!("good-agent should be present despite other malformed files, got: {body}")
     });
-    assert_eq!(good["source"], "file", "good-agent source, got: {body}");
+    assert!(good.get("source").is_none(), "good-agent should have no source, got: {body}");
     assert_eq!(
         good["description"], "Good agent",
         "good-agent description, got: {body}"
@@ -752,7 +756,7 @@ Late body.
         .unwrap_or_else(|| panic!("agents should be an array, got: {listed}"));
     let late = find_agent(agents, "late-agent")
         .unwrap_or_else(|| panic!("late-agent should be listed after sync, got: {listed}"));
-    assert_eq!(late["source"], "file", "late-agent source, got: {listed}");
+    assert!(late.get("source").is_none(), "late-agent should have no source, got: {listed}");
     assert_eq!(
         late["description"], "Added later",
         "late-agent description, got: {listed}"
@@ -765,7 +769,7 @@ Late body.
 }
 
 #[tokio::test]
-async fn agents_ui_shows_source_badge_sync_button_and_file_errors() {
+async fn agents_ui_is_read_only_directory_with_sync_and_file_errors() {
     let mut config = Config::for_test(&temp_database_url());
     config.project_roots = vec![temp_project_root()];
     let app = build_app(config).await.expect("build_app should succeed");
@@ -775,15 +779,127 @@ async fn agents_ui_shows_source_badge_sync_button_and_file_errors() {
         &app_js,
         "GET /app.js",
         &[
-            "agent-source-badge",
-            "agent-source-file",
-            "agent-source-board",
+            "agent-file-path",
             "orphaned",
             "agent-file-error",
             "/agents/sync",
         ],
     );
+    for forbidden in [
+        "create-agent-form",
+        "agent-permission-preset",
+        "permission_preset",
+        "agents/from-opencode",
+        "/clone",
+        "agent-clone-btn",
+        "agent-edit-btn",
+    ] {
+        assert!(
+            !app_js.contains(forbidden),
+            "app.js must not offer board agent mutation via {forbidden}"
+        );
+    }
 
     let index = get_ok_text(app, "/").await;
-    assert_contains_all(&index, "GET /", &["agents-sync-btn"]);
+    assert_contains_all(&index, "GET /", &["agents-sync-btn", ".opencode/agents"]);
+    assert!(
+        !index.contains("create-agent-form"),
+        "index must not contain a create/edit agent form"
+    );
+    assert!(
+        !index.contains("agent-permission-preset"),
+        "index must not contain a permission preset picker"
+    );
+}
+
+#[tokio::test]
+async fn board_agent_write_endpoints_are_gone_and_never_touch_files() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+    let path = write_agent_file(&dir, "file-agent", plain_md());
+    let before = std::fs::read_to_string(&path).expect("agent file readable");
+
+    // Listing/syncing is read-only ingestion: file content unchanged.
+    let (status, _h, _body) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _h, _sync) = request_json(
+        app.clone(),
+        "POST",
+        &format!("/api/projects/{project_id}/agents/sync"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("agent file readable"),
+        before,
+        "listing/syncing must never write an agent file"
+    );
+
+    let (status, _h, listed) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list: {listed}");
+    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
+
+    for (method, uri, payload) in [
+        (
+            "POST",
+            format!("/api/projects/{project_id}/agents"),
+            json!({ "slug": "nope", "description": "x" }),
+        ),
+        (
+            "POST",
+            format!("/api/projects/{project_id}/agents/from-opencode"),
+            json!({ "slug": "file-agent" }),
+        ),
+        (
+            "POST",
+            format!("/api/projects/{project_id}/agents/{agent_id}/clone"),
+            json!({ "slug": "file-agent-copy" }),
+        ),
+        (
+            "PATCH",
+            format!("/api/projects/{project_id}/agents/{agent_id}"),
+            json!({ "description": "changed" }),
+        ),
+    ] {
+        let (status, _h, body) = request_json(app.clone(), method, &uri, Some(&cookie), Some(&payload)).await;
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "{method} {uri} should be a 410 stub, got: {body}"
+        );
+    }
+    let (status, _h, body) = request_json(
+        app.clone(),
+        "DELETE",
+        &format!("/api/projects/{project_id}/agents/{agent_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "DELETE agent should be 410, got: {body}");
+
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("agent file readable"),
+        before,
+        "gone write endpoints must not modify the agent file"
+    );
+    assert!(
+        !agents_dir(&dir).join("nope.md").exists(),
+        "board create stub must not write a new agent file"
+    );
+    assert!(
+        !agents_dir(&dir).join("file-agent-copy.md").exists(),
+        "board clone stub must not write a new agent file"
+    );
 }

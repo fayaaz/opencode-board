@@ -88,81 +88,33 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. app.js: Edit button + edit-mode plumbing on the create agent form
+// Agents are file-defined: no edit button, form, or PATCH plumbing in UI.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn app_js_edit_button_and_edit_mode() {
-    let app = test_app().await;
-    let body = get_ok_text(app, "/app.js").await;
-    assert_contains_all(
-        &body,
-        "GET /app.js",
-        &[
-            "agent-edit-btn",
-            "\"Edit\"",
-            "startAgentEdit",
-            "editingAgentId",
-            "clearAgentEditMode",
-            "Edit agent",
-            "Save changes",
-            // Edit saves in place via PATCH on the editing agent's id
-            // (not the create endpoint and not the clone endpoint).
-            "/api/projects/${currentProjectId}/agents/${editingAgentId}",
-            "jsonOptions(\"PATCH\"",
-            // Clone behaviour is preserved.
-            "startAgentClone",
-            "/clone",
-        ],
-    );
+fn assert_contains_none(body: &str, uri: &str, needles: &[&str]) {
+    let present: Vec<&str> = needles.iter().copied().filter(|n| body.contains(n)).collect();
+    assert!(present.is_empty(), "{uri} must not contain {needles:?}; present: {present:?}");
 }
 
-// ---------------------------------------------------------------------------
-// 2. app.js: edit pre-fills every editable agent setting from the agent
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
-async fn app_js_edit_prefills_agent_form_fields() {
+async fn app_js_has_no_edit_button_or_edit_mode() {
     let app = test_app().await;
     let body = get_ok_text(app, "/app.js").await;
-    assert_contains_all(
-        &body,
-        "GET /app.js",
-        &[
-            "agent-slug",
-            "agent-description",
-            "agent-provider",
-            "agent-model",
-            "agent-variant",
-            "agent-system",
-            "agent-permission-preset",
-            "agent-color",
-            "agent-max-concurrent",
-            "agent-tags",
-            "agent-enabled",
-        ],
-    );
+    assert_contains_none(&body, "GET /app.js", &["agent-edit-btn", "startAgentEdit", "editingAgentId", "clearAgentEditMode", "agent-clone-btn", "startAgentClone"]);
+    assert_contains_all(&body, "GET /app.js", &["agent-file-path", "orphaned", "/agents/sync"]);
 }
 
-// ---------------------------------------------------------------------------
-// 3. index.html: form hooks the edit mode toggles (title / submit / cancel)
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn app_js_has_no_agent_edit_form_fields() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/app.js").await;
+    assert_contains_none(&body, "GET /app.js", &["agent-slug", "agent-description", "agent-variant", "agent-system", "agent-permission-preset", "agent-color", "agent-max-concurrent", "agent-tags", "agent-enabled", "permission_preset"]);
+}
 
 #[tokio::test]
-async fn index_html_edit_form_hooks() {
+async fn index_html_has_no_agent_form() {
     let app = test_app().await;
     let body = get_ok_text(app, "/").await;
-    assert_contains_all(
-        &body,
-        "GET /",
-        &[
-            "agent-form-title",
-            "agent-form-submit-btn",
-            "agent-edit-source",
-            "agent-edit-cancel-btn",
-            "agent-clone-source",
-            "agent-clone-cancel-btn",
-            "Cancel edit",
-        ],
-    );
+    assert_contains_none(&body, "GET /", &["agent-form-title", "agent-form-submit-btn", "agent-edit-source", "agent-edit-cancel-btn", "create-agent-form"]);
+    assert_contains_all(&body, "GET /", &["agents-sync-btn", ".opencode/agents"]);
 }

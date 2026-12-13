@@ -700,21 +700,11 @@ async fn ws_receives_event_on_coordinator_tick() {
 
     let project_id = create_project_ok(&h).await;
 
-    let _agent = post_json_ok(
-        &h,
-        &format!("/api/projects/{project_id}/agents"),
-        &json!({
-            "slug": "fast-coder",
-            "description": "Fast coder",
-            "provider_id": "opencode-go",
-            "model_id": "deepseek-v4.1-flash",
-            "variant": "high",
-            "max_concurrent": 2,
-        }),
-        201,
-        "create agent",
-    )
-    .await;
+    {
+        let agents_dir = h.dir.join(".opencode").join("agents");
+        std::fs::create_dir_all(&agents_dir).expect("agents dir");
+        std::fs::write(agents_dir.join("fast-coder.md"), "---\ndescription: Fast coder\nmodel: opencode-go/deepseek-v4.1-flash#high\nmax_concurrent: 2\n---\n\nShip fast.\n").expect("agent file");
+    }
 
     // Ready card BEFORE connecting, so only the tick can publish now.
     let _card_id = create_ready_card_ok(&h, &project_id, "Tick me").await;

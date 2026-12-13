@@ -153,17 +153,6 @@ let allProjects = [];
 let allProjectsBoard = null;
 let projectNameById = {};
 let agentsByProjectId = {};
-// Agent-clone mode for the create-agent form: while set, submitting the
-// form clones this existing agent (with the edited form values as
-// overrides) instead of creating a brand-new agent from scratch.
-let cloningAgentId = null;
-let cloningAgentSlug = null;
-// Agent-edit mode for the same form: while set, submitting the form
-// saves in place via PATCH on this agent (keeping its id), instead of
-// creating a new agent. Slug is immutable in edit mode (see
-// startAgentEdit), so it is shown disabled.
-let editingAgentId = null;
-let editingAgentSlug = null;
 let boardFilterText = "";
 let boardFilterLabels = new Set();
 let boardFilterAgentId = "";
@@ -7668,20 +7657,6 @@ function renderGlobalAgent(entry, projectId) {
   modelBadge.textContent = globalAgentModelLabel(entry);
   box.appendChild(modelBadge);
 
-  const importBtn = document.createElement("button");
-  importBtn.type = "button";
-  importBtn.textContent = "Import";
-  importBtn.addEventListener("click", async () => {
-    if (!slug) return;
-    try {
-      await fetchJson(`/api/projects/${projectId}/agents/from-opencode`, jsonOptions("POST", { slug: slug }));
-      await loadAgents(projectId);
-    } catch (e) {
-      setMessage("Failed to import global agent: " + e.message);
-    }
-  });
-  box.appendChild(document.createTextNode(" "));
-  box.appendChild(importBtn);
   return box;
 }
 
@@ -7693,12 +7668,12 @@ function renderAgent(agent, projectId) {
   title.textContent = agent.slug || agent.name || agent.id;
   box.appendChild(title);
 
-  const isFileAgent = agent.source === "file";
-  const sourceBadge = document.createElement("span");
-  sourceBadge.className = "badge agent-source-badge " + (isFileAgent ? "agent-source-file" : "agent-source-board");
-  sourceBadge.textContent = isFileAgent ? "File" : "Board";
-  box.appendChild(document.createTextNode(" "));
-  box.appendChild(sourceBadge);
+  if (agent.file_path) {
+    const pathEl = document.createElement("div");
+    pathEl.className = "agent-file-path";
+    pathEl.textContent = agent.file_path;
+    box.appendChild(pathEl);
+  }
   if (agent.orphaned) {
     const orphanBadge = document.createElement("span");
     orphanBadge.className = "badge agent-source-orphaned";
@@ -7710,17 +7685,11 @@ function renderAgent(agent, projectId) {
   const details = document.createElement("div");
   const bits = [];
   if (agent.description) bits.push(agent.description);
+  if (agent.mode) bits.push("mode: " + agent.mode);
   if (agent.provider_id || agent.model_id) {
     bits.push([agent.provider_id, agent.model_id].filter(Boolean).join("/"));
   }
-  if (agent.permission_preset) bits.push("permissions: " + agent.permission_preset);
-  if (agent.max_concurrent !== undefined && agent.max_concurrent !== null) {
-    bits.push("max_concurrent: " + agent.max_concurrent);
-  }
-  if (agent.color) bits.push("color: " + agent.color);
-  const tags = parseCommaList(labelsToText(agent.tags));
-  if (tags.length) bits.push("tags: " + tags.join(", "));
-  details.textContent = bits.join(" · ");
+  details.textContent = bits.join(" \u00b7 ");
   box.appendChild(details);
 
   const modelBadge = document.createElement("span");
@@ -7730,227 +7699,7 @@ function renderAgent(agent, projectId) {
       ? formatProviderModel(agent.provider_id, agent.model_id, agent.variant)
       : "default model";
   box.appendChild(modelBadge);
-
-  const actions = document.createElement("div");
-  actions.className = "agent-actions";
-
-  const enabledLabel = document.createElement("label");
-  enabledLabel.style.flexDirection = "row";
-  enabledLabel.style.alignItems = "center";
-  const enabledToggle = document.createElement("input");
-  enabledToggle.type = "checkbox";
-  enabledToggle.checked = !!agent.enabled;
-  enabledToggle.title = "Enabled";
-  const enabledText = document.createElement("span");
-  enabledText.textContent = "Enabled";
-  enabledLabel.append(enabledToggle, enabledText);
-
-  const toggleBtn = document.createElement("button");
-  toggleBtn.type = "button";
-  toggleBtn.textContent = agent.enabled ? "Disable" : "Enable";
-  async function applyEnabled(flag) {
-    try {
-      await fetchJson(`/api/projects/${projectId}/agents/${agent.id}`,
-        jsonOptions("PATCH", { enabled: flag }));
-      await loadAgents(projectId);
-    } catch (e) {
-      setMessage("Failed to update agent: " + e.message);
-    }
-  }
-  enabledToggle.addEventListener("change", () => applyEnabled(enabledToggle.checked));
-  toggleBtn.addEventListener("click", () => applyEnabled(!agent.enabled));
-
-  const editBtn = document.createElement("button");
-  editBtn.type = "button";
-  editBtn.className = "agent-edit-btn";
-  editBtn.textContent = "Edit";
-  editBtn.title = "Edit this agent in place, pre-filling the form below with its current settings";
-  editBtn.addEventListener("click", () => startAgentEdit(agent));
-
-  const cloneBtn = document.createElement("button");
-  cloneBtn.type = "button";
-  cloneBtn.className = "agent-clone-btn";
-  cloneBtn.textContent = "Clone";
-  cloneBtn.title = "Clone this agent, pre-filling the form below so its settings (e.g. model) can be changed";
-  cloneBtn.addEventListener("click", () => startAgentClone(agent));
-
-  const deleteBtn = document.createElement("button");
-  deleteBtn.type = "button";
-  deleteBtn.className = "danger";
-  deleteBtn.textContent = "Delete";
-  deleteBtn.addEventListener("click", async () => {
-    if (!confirm("Delete agent " + (agent.slug || agent.id) + "?")) return;
-    try {
-      await fetchJson(`/api/projects/${projectId}/agents/${agent.id}`, { method: "DELETE" });
-      await loadAgents(projectId);
-    } catch (e) {
-      setMessage("Failed to delete agent: " + e.message);
-    }
-  });
-
-  actions.append(enabledLabel, toggleBtn, editBtn, cloneBtn, deleteBtn);
-  box.appendChild(actions);
   return box;
-}
-
-function suggestedCloneSlug(slug) {
-  const base = String(slug || "").trim();
-  return base ? base + "-copy" : "agent-copy";
-}
-
-// Leave clone mode: back to plain "Create agent" submission.
-function clearAgentCloneMode() {
-  cloningAgentId = null;
-  cloningAgentSlug = null;
-  const titleEl = $("agent-form-title");
-  if (titleEl) titleEl.textContent = "Create agent";
-  const submitBtn = $("agent-form-submit-btn");
-  if (submitBtn) submitBtn.textContent = "Create agent";
-  const sourceEl = $("agent-clone-source");
-  if (sourceEl) {
-    sourceEl.hidden = true;
-    sourceEl.textContent = "";
-  }
-  const cancelBtn = $("agent-clone-cancel-btn");
-  if (cancelBtn) cancelBtn.hidden = true;
-}
-
-// Leave edit mode: back to plain "Create agent" submission. The slug
-// input is re-enabled (edit mode disables it: the slug is immutable
-// when editing, unlike clone mode where a new `<slug>-copy` is named).
-function clearAgentEditMode() {
-  editingAgentId = null;
-  editingAgentSlug = null;
-  const titleEl = $("agent-form-title");
-  if (titleEl) titleEl.textContent = "Create agent";
-  const submitBtn = $("agent-form-submit-btn");
-  if (submitBtn) submitBtn.textContent = "Create agent";
-  const sourceEl = $("agent-edit-source");
-  if (sourceEl) {
-    sourceEl.hidden = true;
-    sourceEl.textContent = "";
-  }
-  const cancelBtn = $("agent-edit-cancel-btn");
-  if (cancelBtn) cancelBtn.hidden = true;
-  const slugEl = $("agent-slug");
-  if (slugEl) {
-    slugEl.disabled = false;
-    slugEl.removeAttribute("title");
-  }
-}
-
-// Prepare an in-place edit of `agent`: copy all of its current settings
-// into the create-agent form so the user can review and change them —
-// e.g. pick a different model — before submitting, which PATCHes the
-// same agent (keeping its id). The slug is immutable in edit mode: it
-// names the agent file/OpenCode agent, so the input is disabled here
-// (renaming stays clone-plus-delete).
-function startAgentEdit(agent) {
-  if (!agent || !agent.id) return;
-  clearAgentCloneMode();
-  editingAgentId = agent.id;
-  editingAgentSlug = agent.slug || agent.name || agent.id;
-
-  fillAgentForm(agent, agent.slug || agent.name || "");
-
-  const slugEl = $("agent-slug");
-  if (slugEl) {
-    slugEl.disabled = true;
-    slugEl.title = "Slug is immutable when editing an agent";
-  }
-  const titleEl = $("agent-form-title");
-  if (titleEl) titleEl.textContent = "Edit agent";
-  const submitBtn = $("agent-form-submit-btn");
-  if (submitBtn) submitBtn.textContent = "Save changes";
-  const sourceEl = $("agent-edit-source");
-  if (sourceEl) {
-    sourceEl.hidden = false;
-    sourceEl.textContent =
-      "Editing " + editingAgentSlug + " — change any settings (e.g. the model) and save to update this agent in place. The slug cannot be changed.";
-  }
-  const cancelBtn = $("agent-edit-cancel-btn");
-  if (cancelBtn) cancelBtn.hidden = false;
-
-  const form = $("create-agent-form");
-  if (form && typeof form.scrollIntoView === "function") {
-    form.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-  const descriptionEl = $("agent-description");
-  if (descriptionEl) descriptionEl.focus();
-  setMessage("Editing agent " + editingAgentSlug + ": review or change its settings below, then save.");
-}
-
-// Copy `agent`'s settings into the create-agent form (used by both
-// clone mode, with a suggested `<slug>-copy` slug, and edit mode, with
-// the agent's own slug) so the user can review and change them — e.g.
-// pick a different model — before submitting.
-function fillAgentForm(agent, slugValue) {
-  const providerId = agent.provider_id || "";
-  const modelId = agent.model_id || "";
-  const tags = parseCommaList(labelsToText(agent.tags));
-
-  $("agent-slug").value = slugValue;
-  $("agent-description").value = agent.description || "";
-  $("agent-provider").value = providerId;
-  $("agent-model").value = modelId;
-  // Populate the model select for the agent's provider, then re-apply the
-  // provider/model selections (populate* preserves the manual inputs too).
-  populateModelSelect(providerId);
-  if ($("agent-provider-select")) $("agent-provider-select").value = providerId;
-  if ($("agent-model-select")) $("agent-model-select").value = modelId;
-  $("agent-provider").value = providerId;
-  $("agent-model").value = modelId;
-  $("agent-variant").value = agent.variant || "";
-  $("agent-system").value = agent.system || "";
-  $("agent-permission-preset").value = agent.permission_preset || "edit";
-  $("agent-color").value = agent.color || "";
-  $("agent-max-concurrent").value =
-    agent.max_concurrent !== undefined && agent.max_concurrent !== null
-      ? String(agent.max_concurrent)
-      : "3";
-  $("agent-tags").value = tags.join(", ");
-  const enabledEl = $("agent-enabled");
-  if (enabledEl) {
-    enabledEl.checked =
-      agent.enabled === undefined || agent.enabled === null ? true : !!agent.enabled;
-  }
-  updateAgentModelPreview();
-}
-
-// Prepare a clone of `agent`: copy all of its settings into the
-// create-agent form (with a suggested `<slug>-copy` slug) so the user can
-// review and change them — e.g. pick a different model — before submitting.
-function startAgentClone(agent) {
-  if (!agent || !agent.id) return;
-  clearAgentEditMode();
-  cloningAgentId = agent.id;
-  cloningAgentSlug = agent.slug || agent.name || agent.id;
-
-  fillAgentForm(agent, suggestedCloneSlug(agent.slug || agent.name));
-
-  const titleEl = $("agent-form-title");
-  if (titleEl) titleEl.textContent = "Clone agent";
-  const submitBtn = $("agent-form-submit-btn");
-  if (submitBtn) submitBtn.textContent = "Create clone";
-  const sourceEl = $("agent-clone-source");
-  if (sourceEl) {
-    sourceEl.hidden = false;
-    sourceEl.textContent =
-      "Cloning " + cloningAgentSlug + " — change any settings (e.g. the model) and submit to create the copy.";
-  }
-  const cancelBtn = $("agent-clone-cancel-btn");
-  if (cancelBtn) cancelBtn.hidden = false;
-
-  const form = $("create-agent-form");
-  if (form && typeof form.scrollIntoView === "function") {
-    form.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-  const slugEl = $("agent-slug");
-  if (slugEl) {
-    slugEl.focus();
-    if (typeof slugEl.select === "function") slugEl.select();
-  }
-  setMessage("Cloning agent " + cloningAgentSlug + ": review or change its settings below, then submit.");
 }
 
 async function loadProvidersAndModels(projectId) {
@@ -7977,73 +7726,8 @@ async function loadProvidersAndModels(projectId) {
     allModels = [];
   }
   if (generation !== providersModelsGeneration) return;
-  populateProviderSelect();
-  populateModelSelect($("agent-provider-select").value || $("agent-provider").value || "");
-}
-
-function populateProviderSelect() {
-  const select = $("agent-provider-select");
-  const manual = $("agent-provider");
-  const previous = manual.value || select.value || "";
-  select.innerHTML = "";
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = allProviders.length ? "Select provider…" : "(no providers; type manually)";
-  select.appendChild(placeholder);
-  for (const provider of allProviders) {
-    const value = provider.id || provider.providerID || provider.name || "";
-    if (!value) continue;
-    const opt = document.createElement("option");
-    opt.value = value;
-    opt.textContent = provider.name || value;
-    select.appendChild(opt);
-  }
-  if (previous) select.value = previous;
-}
-
-function populateModelSelect(providerId) {
-  const select = $("agent-model-select");
-  const manual = $("agent-model");
-  const previous = manual.value || select.value || "";
-  select.innerHTML = "";
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = allModels.length ? "Select model…" : "(no models; type manually)";
-  select.appendChild(placeholder);
-  const filtered = allModels.filter((model) => {
-    const owner = model.providerID || model.providerId || model.provider_id;
-    if (!providerId || !owner) return true;
-    return owner === providerId;
-  });
-  for (const model of filtered) {
-    const value = model.modelID || model.modelId || model.model_id || model.id || "";
-    if (!value) continue;
-    const opt = document.createElement("option");
-    opt.value = value;
-    opt.textContent = model.name || value;
-    select.appendChild(opt);
-  }
-  if (previous) select.value = previous;
-}
-
-function updateAgentModelPreview() {
-  const el = $("agent-model-preview");
-  if (!el) return;
-  const providerEl = $("agent-provider");
-  const providerSelect = $("agent-provider-select");
-  const modelEl = $("agent-model");
-  const modelSelect = $("agent-model-select");
-  const variantEl = $("agent-variant");
-  const provider =
-    ((providerEl && providerEl.value) || (providerSelect && providerSelect.value) || "").trim();
-  const model =
-    ((modelEl && modelEl.value) || (modelSelect && modelSelect.value) || "").trim();
-  const variant = variantEl ? variantEl.value.trim() : "";
-  const label =
-    provider || model
-      ? formatProviderModel(provider || null, model || null, variant || null)
-      : "default model";
-  el.textContent = "Will run: " + label;
+  // allProviders/allModels now feed the ticket-model picker only;
+  // agents themselves are file-defined (no agent form to populate).
 }
 
 // ---------------------------------------------------------------- permissions inbox
@@ -8783,15 +8467,6 @@ function wireEvents() {
     }
   });
 
-  $("agent-provider-select").addEventListener("change", (event) => {
-    $("agent-provider").value = event.target.value;
-    populateModelSelect(event.target.value);
-    updateAgentModelPreview();
-  });
-  $("agent-model-select").addEventListener("change", (event) => {
-    $("agent-model").value = event.target.value;
-    updateAgentModelPreview();
-  });
   // Ticket-model picker in the card drawer: selecting a provider filters
   // the model choices; the manual inputs mirror the selects (as in the
   // agent form) so a provider/model can also be typed.
@@ -8824,106 +8499,6 @@ function wireEvents() {
     });
     el.addEventListener("change", updateDrawerModelPreview);
   }
-  for (const id of [
-    "agent-provider-select",
-    "agent-provider",
-    "agent-model-select",
-    "agent-model",
-    "agent-variant",
-  ]) {
-    const el = $(id);
-    if (!el) continue;
-    el.addEventListener("input", updateAgentModelPreview);
-    el.addEventListener("change", updateAgentModelPreview);
-  }
-  updateAgentModelPreview();
-
-  const cloneCancelBtn = $("agent-clone-cancel-btn");
-  if (cloneCancelBtn) {
-    cloneCancelBtn.addEventListener("click", () => {
-      $("create-agent-form").reset();
-      $("agent-max-concurrent").value = "3";
-      clearAgentCloneMode();
-      populateModelSelect("");
-      updateAgentModelPreview();
-      setMessage("Clone cancelled.");
-    });
-  }
-
-  const editCancelBtn = $("agent-edit-cancel-btn");
-  if (editCancelBtn) {
-    editCancelBtn.addEventListener("click", () => {
-      $("create-agent-form").reset();
-      $("agent-max-concurrent").value = "3";
-      clearAgentEditMode();
-      populateModelSelect("");
-      updateAgentModelPreview();
-      setMessage("Edit cancelled.");
-    });
-  }
-
-  $("create-agent-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (!currentProjectId || isAllProjectsView) {
-      setMessage("Select a project first.");
-      return;
-    }
-    const providerId =
-      $("agent-provider").value.trim() || $("agent-provider-select").value.trim();
-    const modelId =
-      $("agent-model").value.trim() || $("agent-model-select").value.trim();
-    const maxConcurrent = parseInt($("agent-max-concurrent").value, 10);
-    const payload = {
-      slug: $("agent-slug").value.trim(),
-      description: $("agent-description").value,
-      provider_id: providerId || null,
-      model_id: modelId || null,
-      variant: $("agent-variant").value.trim() || null,
-      system: $("agent-system").value,
-      permission_preset: $("agent-permission-preset").value,
-      color: $("agent-color").value.trim() || null,
-      max_concurrent: Number.isFinite(maxConcurrent) ? maxConcurrent : 3,
-      tags: parseCommaList($("agent-tags").value),
-      enabled: $("agent-enabled") ? $("agent-enabled").checked : true,
-    };
-    const isClone = !!cloningAgentId;
-    const isEdit = !!editingAgentId;
-    const cloneSourceSlug = cloningAgentSlug;
-    const editSourceSlug = editingAgentSlug;
-    try {
-      if (isEdit) {
-        await fetchJson(
-          `/api/projects/${currentProjectId}/agents/${editingAgentId}`,
-          jsonOptions("PATCH", payload));
-      } else if (isClone) {
-        await fetchJson(
-          `/api/projects/${currentProjectId}/agents/${cloningAgentId}/clone`,
-          jsonOptions("POST", payload));
-      } else {
-        await fetchJson(`/api/projects/${currentProjectId}/agents`, jsonOptions("POST", payload));
-      }
-      // On failure the catch below leaves the form (and edit/clone
-      // mode) untouched, so the entered settings are not lost; only a
-      // successful submit resets the form.
-      event.target.reset();
-      $("agent-max-concurrent").value = "3";
-      clearAgentCloneMode();
-      clearAgentEditMode();
-      updateAgentModelPreview();
-      await loadAgents(currentProjectId);
-      if (isEdit) {
-        setMessage("Updated agent " + (editSourceSlug || payload.slug) + ".");
-      } else if (isClone) {
-        setMessage("Cloned agent " + (cloneSourceSlug || "") + " as " + payload.slug + ".");
-      }
-    } catch (e) {
-      setMessage(
-        (isEdit ? "Failed to update agent: "
-          : isClone ? "Failed to clone agent: "
-          : "Failed to create agent: ") + e.message);
-    }
-  });
-
   // Drawer buttons.
   $("drawer-close-btn").addEventListener("click", closeDrawer);
 
