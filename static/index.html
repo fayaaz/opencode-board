@@ -152,7 +152,22 @@
       <button id="drawer-close-btn" type="button">Close</button>
     </div>
     <label>Title <input id="drawer-title" type="text"></label>
-    <label>Description <textarea id="drawer-description" rows="5"></textarea></label>
+    <div class="description-editor">
+      <div class="description-editor-tabs" role="tablist" aria-label="Description editor">
+        <button id="drawer-description-write-tab" type="button" role="tab" aria-selected="true" class="desc-tab description-tab active" data-description-tab="write">Write</button>
+        <button id="drawer-description-preview-tab" type="button" role="tab" aria-selected="false" class="desc-tab description-tab" data-description-tab="preview">Preview</button>
+        <span id="drawer-checklist-progress" class="badge checklist-progress" hidden></span>
+      </div>
+      <div id="drawer-description-write-pane" class="description-write-pane">
+        <label>Description
+          <textarea id="drawer-description" rows="5" placeholder="- [ ] first step&#10;- [x] done step"></textarea>
+        </label>
+      </div>
+      <div id="drawer-description-preview-pane" class="description-preview-pane" hidden>
+        <div id="drawer-description-preview" class="description-preview markdown-lite"></div>
+        <p class="muted">Preview — checklist checkboxes are clickable and save back into the Markdown description.</p>
+      </div>
+    </div>
     <label>Priority
       <select id="drawer-priority">
         <option value="low">low</option>

@@ -727,6 +727,19 @@ function renderCard(card) {
     badge.textContent = "attempts: " + card.attempts;
     meta.appendChild(badge);
   }
+  const checklist = cardChecklistProgress(card);
+  if (checklist.total > 0) {
+    const badge = document.createElement("span");
+    badge.className =
+      "badge checklist-progress" +
+      (checklist.done === checklist.total ? " checklist-complete" : "");
+    badge.textContent = "☑ " + checklist.done + "/" + checklist.total;
+    badge.title =
+      "Checklist: " + checklist.done + " of " + checklist.total + " done";
+    badge.setAttribute("data-checklist-done", String(checklist.done));
+    badge.setAttribute("data-checklist-total", String(checklist.total));
+    meta.appendChild(badge);
+  }
   if (card.warning) {
     const badge = document.createElement("span");
     badge.className = "badge warning";
@@ -806,6 +819,8 @@ async function openDrawer(card) {
   currentCardKind = cardKindOf(card);
   $("drawer-title").value = card.title || "";
   $("drawer-description").value = card.description || "";
+  setDescriptionEditorMode("write");
+  renderDescriptionPreview();
   const priorityEl = $("drawer-priority");
   if (card.priority) {
     if (!Array.from(priorityEl.options).some((o) => o.value === card.priority)) {
@@ -1000,7 +1015,127 @@ function sessionTextOf(msg) {
   return "";
 }
 
-function markdownLite(text) {
+// ---------------------------------------------------------------------------
+// Markdown checklists in card descriptions: "- [ ]" / "- [x]" task lists.
+//
+// The rendered preview (see renderDescriptionPreview) is built with the
+// same markdownLite() used by the session viewer; markdownLite escapes
+// HTML first (escapeHtml) before any markup is produced. Checklist lines
+// become clickable checkboxes whose indices match the raw Markdown lines
+// (ignoring fenced code blocks), so toggling one can be persisted back
+// into the saved Markdown description.
+
+const CHECKLIST_LINE_RE = /^([ \t]*)([-*+])[ \t]+\[([ xX])\][ \t]?([^\n]*)$/;
+
+function parseChecklistLine(line) {
+  const match = CHECKLIST_LINE_RE.exec(line == null ? "" : String(line));
+  if (!match) return null;
+  return {
+    indent: match[1] || "",
+    bullet: match[2] || "-",
+    checked: match[3] === "x" || match[3] === "X",
+    text: (match[4] || "").trim(),
+  };
+}
+
+function isFenceLine(line) {
+  const trimmed = String(line || "").replace(/^\s+/, "");
+  return trimmed.startsWith("```") || trimmed.startsWith("~~~");
+}
+
+// All "- [ ]" / "- [x]" items in a Markdown description, in order,
+// ignoring items inside fenced code blocks.
+function checklistItems(markdown) {
+  const items = [];
+  let inFence = false;
+  for (const rawLine of String(markdown == null ? "" : markdown).split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (isFenceLine(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const parsed = parseChecklistLine(line);
+    if (parsed) {
+      items.push({ index: items.length, checked: parsed.checked, text: parsed.text });
+    }
+  }
+  return items;
+}
+
+// {done, total} progress for a raw Markdown description string.
+function checklistProgress(markdown) {
+  const items = checklistItems(markdown);
+  let done = 0;
+  for (const item of items) {
+    if (item.checked) done += 1;
+  }
+  return { done: done, total: items.length };
+}
+
+// Progress for a card object: prefer the server-computed fields
+// (checklist_done/checklist_total, or checklist/checklist_progress
+// objects), falling back to parsing the description locally.
+function cardChecklistProgress(card) {
+  if (!card) return { done: 0, total: 0 };
+  if (typeof card.checklist_done === "number" && typeof card.checklist_total === "number") {
+    return { done: card.checklist_done, total: card.checklist_total };
+  }
+  const nested = card.checklist || card.checklist_progress || null;
+  if (nested && typeof nested.done === "number" && typeof nested.total === "number") {
+    return { done: nested.done, total: nested.total };
+  }
+  return checklistProgress(card.description || "");
+}
+
+function formatChecklistProgress(progress) {
+  if (!progress || !progress.total) return "";
+  return progress.done + "/" + progress.total;
+}
+
+// Return `markdown` with the index-th checklist item (0-based, fenced
+// code ignored) set to `checked` ("- [x]" when true, "- [ ]" when false),
+// preserving every other line byte-for-byte. Null when out of range.
+function setChecklistItemChecked(markdown, index, checked) {
+  const lines = String(markdown == null ? "" : markdown).split("\n");
+  let inFence = false;
+  let current = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const cr = rawLine.endsWith("\r") ? "\r" : "";
+    const line = cr ? rawLine.slice(0, -1) : rawLine;
+    if (isFenceLine(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const parsed = parseChecklistLine(line);
+    if (!parsed) continue;
+    current += 1;
+    if (current !== index) continue;
+    const bracketAt = line.indexOf("[");
+    if (bracketAt < 0) return null;
+    lines[i] =
+      line.slice(0, bracketAt) +
+      "[" + (checked ? "x" : " ") + "]" +
+      line.slice(bracketAt + 3) +
+      cr;
+    return lines.join("\n");
+  }
+  return null;
+}
+
+function toggleChecklistItemInMarkdown(markdown, index) {
+  const items = checklistItems(markdown);
+  const item = items[index];
+  if (!item) return null;
+  return setChecklistItemChecked(markdown, index, !item.checked);
+}
+
+function markdownLite(text, options) {
+  const opts = options || {};
+  // Always escape HTML first; every transform below works on the escaped
+  // text, so user-authored markup can never become live HTML.
   let html = escapeHtml(text == null ? "" : text);
   const codeBlocks = [];
   html = html.replace(/```[^\n]*\n?([\s\S]*?)```/g, (match, code) => {
@@ -1008,11 +1143,131 @@ function markdownLite(text) {
     return "\u0000" + (codeBlocks.length - 1) + "\u0000";
   });
   html = html.replace(/^#{1,6}\s+([^\n]+)$/gm, "<h4>$1</h4>");
+  // Task-list items before generic bullets. In the description preview
+  // (opts.interactiveChecklist) these are clickable checkboxes carrying
+  // data-checklist-index; elsewhere (session viewer) they render disabled.
+  let checklistIndex = 0;
+  html = html.replace(
+    /^([ \t]*)(?:[-*+])[ \t]+\[([ xX])\][ \t]?([^\n]*)$/gm,
+    (match, indent, mark, itemText) => {
+      const idx = checklistIndex;
+      checklistIndex += 1;
+      const checked = mark === "x" || mark === "X";
+      return (
+        '<div class="task-list-item checklist-item' +
+        (checked ? " is-done done" : "") +
+        '" data-checklist-index="' + idx + '" data-checked="' + checked + '">' +
+        '<input type="checkbox" class="checklist-checkbox task-list-checkbox"' +
+        ' data-checklist-index="' + idx + '"' +
+        (checked ? " checked" : "") +
+        (opts.interactiveChecklist ? "" : " disabled") +
+        "> " +
+        '<span class="task-list-text">' + (itemText || "") + "</span></div>"
+      );
+    }
+  );
   html = html.replace(/^\s*[-*]\s+([^\n]+)$/gm, "• $1");
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   html = html.replace(/\u0000(\d+)\u0000/g, (match, idx) => '<pre class="sv-code">' + codeBlocks[Number(idx)] + "</pre>");
   return html;
+}
+
+// ---------------------------------------------------------------------------
+// Description editor: Write / Preview tabs + clickable checklist preview
+
+let descriptionEditorMode = "write";
+
+function setDescriptionEditorMode(mode) {
+  descriptionEditorMode = mode === "preview" ? "preview" : "write";
+  const writePane = $("drawer-description-write-pane");
+  const previewPane = $("drawer-description-preview-pane");
+  const writeTab = $("drawer-description-write-tab");
+  const previewTab = $("drawer-description-preview-tab");
+  if (writePane) writePane.hidden = descriptionEditorMode !== "write";
+  if (previewPane) previewPane.hidden = descriptionEditorMode !== "preview";
+  if (writeTab) {
+    writeTab.classList.toggle("active", descriptionEditorMode === "write");
+    writeTab.setAttribute("aria-selected", descriptionEditorMode === "write" ? "true" : "false");
+  }
+  if (previewTab) {
+    previewTab.classList.toggle("active", descriptionEditorMode === "preview");
+    previewTab.setAttribute("aria-selected", descriptionEditorMode === "preview" ? "true" : "false");
+  }
+  if (descriptionEditorMode === "preview") renderDescriptionPreview();
+}
+
+function updateDrawerChecklistProgress() {
+  const badge = $("drawer-checklist-progress");
+  if (!badge) return;
+  const textarea = $("drawer-description");
+  const progress = checklistProgress(textarea ? textarea.value : "");
+  if (progress.total > 0) {
+    badge.hidden = false;
+    badge.textContent = "☑ " + progress.done + "/" + progress.total;
+    badge.title = "Checklist: " + progress.done + " of " + progress.total + " done";
+    badge.classList.toggle("checklist-complete", progress.done === progress.total);
+  } else {
+    badge.hidden = true;
+    badge.textContent = "";
+  }
+}
+
+function renderDescriptionPreview() {
+  const preview = $("drawer-description-preview");
+  if (!preview) return;
+  const textarea = $("drawer-description");
+  const markdown = textarea ? textarea.value : "";
+  if (!markdown.trim()) {
+    preview.innerHTML = '<p class="muted">Nothing to preview yet.</p>';
+  } else {
+    // Reuses markdownLite (which escapes HTML first); checklist items
+    // render as clickable checkboxes (interactiveChecklist).
+    preview.innerHTML = markdownLite(markdown, { interactiveChecklist: true });
+  }
+  updateDrawerChecklistProgress();
+}
+
+// Persist a preview-checkbox toggle back into the saved Markdown:
+// when the textarea matches the saved description we use the dedicated
+// checklist toggle endpoint; otherwise we PATCH the edited Markdown
+// description so unsaved edits are preserved.
+async function toggleChecklistItem(index, checked, checkboxEl) {
+  if (!currentCard) return;
+  const textarea = $("drawer-description");
+  const markdown = textarea ? textarea.value : (currentCard.description || "");
+  const updatedMarkdown = setChecklistItemChecked(markdown, index, checked);
+  if (updatedMarkdown === null) {
+    setMessage("Checklist item not found in description");
+    renderDescriptionPreview();
+    return;
+  }
+  if (checkboxEl) checkboxEl.disabled = true;
+  try {
+    let updatedCard;
+    if (markdown === (currentCard.description || "")) {
+      updatedCard = await fetchJson(
+        `/api/cards/${currentCard.id}/checklist/toggle`,
+        jsonOptions("POST", { index: index, checked: checked })
+      );
+    } else {
+      updatedCard = await fetchJson(
+        `/api/cards/${currentCard.id}`,
+        jsonOptions("PATCH", { description: updatedMarkdown })
+      );
+    }
+    if (updatedCard) {
+      currentCard = updatedCard;
+      if (textarea) textarea.value = updatedCard.description || updatedMarkdown;
+    } else if (textarea) {
+      textarea.value = updatedMarkdown;
+    }
+    renderDescriptionPreview();
+    await loadBoard(currentProjectId);
+  } catch (e) {
+    setMessage("Failed to save checklist item: " + e.message);
+    renderDescriptionPreview();
+  }
 }
 
 function sessionModelRef(msg, card) {
@@ -1896,6 +2151,36 @@ function wireEvents() {
 
   // Drawer buttons.
   $("drawer-close-btn").addEventListener("click", closeDrawer);
+
+  // Description editor Write/Preview tabs.
+  const descWriteTab = $("drawer-description-write-tab");
+  if (descWriteTab) {
+    descWriteTab.addEventListener("click", () => setDescriptionEditorMode("write"));
+  }
+  const descPreviewTab = $("drawer-description-preview-tab");
+  if (descPreviewTab) {
+    descPreviewTab.addEventListener("click", () => setDescriptionEditorMode("preview"));
+  }
+  const descTextarea = $("drawer-description");
+  if (descTextarea) {
+    descTextarea.addEventListener("input", () => {
+      renderDescriptionPreview();
+      updateDrawerChecklistProgress();
+    });
+  }
+  // Clickable checklist checkboxes in the preview (event delegation, so
+  // re-rendered previews stay wired): toggling persists back into the
+  // saved Markdown description.
+  const descPreview = $("drawer-description-preview");
+  if (descPreview) {
+    descPreview.addEventListener("change", (event) => {
+      const target = event.target;
+      if (!target || !target.classList || !target.classList.contains("checklist-checkbox")) return;
+      const idx = Number(target.getAttribute("data-checklist-index"));
+      if (Number.isNaN(idx)) return;
+      toggleChecklistItem(idx, target.checked, target);
+    });
+  }
 
   $("drawer-save-btn").addEventListener("click", async () => {
     if (!currentCard) return;

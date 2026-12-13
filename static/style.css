@@ -67,6 +67,22 @@ button.danger { background: transparent; border-color: var(--danger); color: var
 .badge.warning { color: var(--warn); border-color: var(--warn); }
 .quick-add { display: flex; gap: 6px; margin-top: 10px; }
 .quick-add input { flex: 1; }
+.checklist-progress { color: var(--accent); }
+.checklist-progress.checklist-complete { color: var(--ok); border-color: var(--ok); }
+.description-editor { display: flex; flex-direction: column; gap: 8px; }
+.description-editor-tabs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.desc-tab, .description-tab { padding: 5px 12px; border-radius: 6px; }
+.desc-tab.active, .description-tab.active { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+.description-preview-pane { display: flex; flex-direction: column; gap: 6px; }
+.description-preview { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 10px; white-space: pre-wrap; word-break: break-word; line-height: 1.45; min-height: 80px; }
+.description-preview pre, .markdown-lite pre { background: #0b0e13; border: 1px solid var(--border); border-radius: 6px; padding: 10px; white-space: pre-wrap; word-break: break-word; overflow: auto; }
+.description-preview code, .markdown-lite code { background: #0b0e13; padding: 1px 4px; border-radius: 4px; font-size: 12px; }
+.description-preview .muted { margin: 0; }
+.task-list-item, .checklist-item { display: flex; gap: 8px; align-items: flex-start; padding: 2px 0; }
+.task-list-item.is-done .task-list-text, .checklist-item.is-done .task-list-text { color: var(--muted); text-decoration: line-through; }
+.checklist-checkbox, .task-list-checkbox { width: auto; flex: 0 0 auto; margin-top: 3px; accent-color: var(--ok); cursor: pointer; }
+.checklist-checkbox:disabled, .task-list-checkbox:disabled { cursor: default; }
+.task-list-text { flex: 1; min-width: 0; }
 #agents-panel { width: 340px; flex: 0 0 340px; background: var(--panel); border-left: 1px solid var(--border); padding: 16px; overflow-y: auto; }
 .agent-profile { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
 .agent-profile .agent-actions { display: flex; gap: 6px; margin-top: 8px; align-items: center; flex-wrap: wrap; }

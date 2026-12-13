@@ -152,6 +152,29 @@ Request changes sends your feedback as a new prompt to the same session and
 returns the card to In Progress. Interrupt stops the session and returns the
 card to Ready.
 
+### Markdown checklists in card descriptions
+
+Card descriptions support GitHub-style task lists (`- [ ]` / `- [x]`, also
+`*`/`+` bullets and indented items; items inside fenced code blocks are
+ignored):
+
+- The card drawer description editor has **Write** and **Preview** tabs.
+  The preview reuses the session viewer's markdown-lite renderer (which
+  escapes HTML first) and renders each task-list item with a **clickable
+  checkbox** that persists the change back into the saved Markdown
+  description (via `PATCH /api/cards/{id}` with the edited description, or
+  `POST /api/cards/{id}/checklist/toggle` with `{index, checked}` when
+  there are no unsaved edits).
+- The card face shows checklist progress (e.g. `☑ 2/5`) when the
+  description contains task-list items. Card JSON also carries
+  `checklist_done` / `checklist_total` and a `checklist` object with the
+  per-item state.
+- When a dispatched card's description contains a checklist, the dispatch
+  prompt tells the agent to tick each item off (`- [ ]` → `- [x]`) as it
+  completes it — via a `board update` CLI if one is available in the
+  agent's environment, otherwise by reporting completed items in a
+  session prompt follow-up so they can be ticked off on the board.
+
 ## Agents
 
 Creating an agent for a project writes a Markdown agent definition to

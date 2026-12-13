@@ -359,6 +359,8 @@ fn api_token_route_allowed(method: &axum::http::Method, path: &str) -> bool {
             | ("POST", ["api", "cards"])
             | ("GET", ["api", "cards", _])
             | ("PATCH", ["api", "cards", _])
+            | ("POST", ["api", "cards", _, "checklist", "toggle"])
+            | ("POST", ["api", "cards", _, "toggle-checklist-item"])
             | ("GET", ["api", "cards", _, "comments"])
             | ("POST", ["api", "cards", _, "comments"])
     )
@@ -735,15 +737,215 @@ fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     })
 }
 
+/// One `- [ ]` / `- [x]` task-list item parsed from a card description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecklistItem {
+    pub index: usize,
+    pub checked: bool,
+    pub text: String,
+}
+
+struct ParsedChecklistLine {
+    checked: bool,
+    text: String,
+    /// Byte offset of the `[` in the original line.
+    bracket_start: usize,
+}
+
+/// Parse a single Markdown line as a task-list item (`- [ ]`, `* [x]`,
+/// `+ [X]`, optionally indented). Returns `None` for ordinary lines.
+fn parse_checklist_line(line: &str) -> Option<ParsedChecklistLine> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let indent_len = line.len() - trimmed.len();
+    let mut chars = trimmed.char_indices();
+    let (bullet_offset, bullet) = chars.next()?;
+    if !matches!(bullet, '-' | '*' | '+') {
+        return None;
+    }
+    let _ = bullet_offset;
+    let after_bullet = indent_len + bullet.len_utf8();
+    let rest = &line[after_bullet..];
+    // At least one space/tab between the bullet and the checkbox.
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+    let bracket_start = line.len() - rest_trimmed.len();
+    let checkbox = rest_trimmed.strip_prefix('[')?;
+    let mut checkbox_chars = checkbox.chars();
+    let mark = checkbox_chars.next()?;
+    if !matches!(mark, ' ' | 'x' | 'X') {
+        return None;
+    }
+    let after_mark = &checkbox[mark.len_utf8()..];
+    let after = after_mark.strip_prefix(']')?;
+    Some(ParsedChecklistLine {
+        checked: mark == 'x' || mark == 'X',
+        text: after.trim().to_owned(),
+        bracket_start,
+    })
+}
+
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// All checklist items in `description`, in order, ignoring items inside
+/// fenced code blocks.
+pub fn checklist_items(description: &str) -> Vec<ChecklistItem> {
+    let mut items = Vec::new();
+    let mut in_fence = false;
+    for line in description.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(parsed) = parse_checklist_line(line) {
+            let index = items.len();
+            items.push(ChecklistItem {
+                index,
+                checked: parsed.checked,
+                text: parsed.text,
+            });
+        }
+    }
+    items
+}
+
+/// `(done, total)` checklist progress for a description.
+pub fn checklist_progress(description: &str) -> (usize, usize) {
+    let items = checklist_items(description);
+    let done = items.iter().filter(|item| item.checked).count();
+    (done, items.len())
+}
+
+/// Return `description` with the `index`-th checklist item (0-based, in
+/// document order, fenced code ignored) set to `checked`, preserving every
+/// other byte of the Markdown. `None` when there is no such item.
+pub fn set_checklist_item_checked(
+    description: &str,
+    index: usize,
+    checked: bool,
+) -> Option<String> {
+    let mut in_fence = false;
+    let mut current = 0usize;
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    for raw_line in description.split('\n') {
+        let (line, cr) = match raw_line.strip_suffix('\r') {
+            Some(stripped) => (stripped, "\r"),
+            None => (raw_line, ""),
+        };
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+            out.push(raw_line.to_owned());
+            continue;
+        }
+        if !in_fence && !found {
+            if let Some(parsed) = parse_checklist_line(line) {
+                if current == index {
+                    let mark = if checked { 'x' } else { ' ' };
+                    let mut new_line = String::with_capacity(line.len());
+                    new_line.push_str(&line[..parsed.bracket_start]);
+                    new_line.push('[');
+                    new_line.push(mark);
+                    new_line.push(']');
+                    new_line.push_str(&line[parsed.bracket_start + 3..]);
+                    out.push(format!("{new_line}{cr}"));
+                    found = true;
+                    current += 1;
+                    continue;
+                }
+                current += 1;
+            }
+        }
+        out.push(raw_line.to_owned());
+    }
+    if found {
+        Some(out.join("\n"))
+    } else {
+        None
+    }
+}
+
+/// Flip the `index`-th checklist item in `description`.
+pub fn toggle_checklist_item(description: &str, index: usize) -> Option<String> {
+    let items = checklist_items(description);
+    let item = items.into_iter().nth(index)?;
+    set_checklist_item_checked(description, index, !item.checked)
+}
+
+fn checklist_json(description: &str) -> Value {
+    let items = checklist_items(description);
+    let done = items.iter().filter(|item| item.checked).count();
+    let total = items.len();
+    let items_json: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "index": item.index,
+                "text": item.text,
+                "checked": item.checked,
+                "done": item.checked,
+            })
+        })
+        .collect();
+    json!({
+        "done": done,
+        "checked": done,
+        "total": total,
+        "open": total - done,
+        "items": items_json,
+    })
+}
+
+/// Dispatch-prompt section instructing the agent to tick checklist items
+/// off as it completes them. Empty when the description has no checklist.
+pub fn checklist_prompt_section(card_id: &str, description: &str) -> String {
+    let (done, total) = checklist_progress(description);
+    if total == 0 {
+        return String::new();
+    }
+    format!(
+        "\nChecklist: {done}/{total} done. The description above contains a \
+         Markdown checklist (`- [ ]` / `- [x]`). As you complete each \
+         checklist item, tick it off as you go: mark it `- [x]` (change \
+         `- [ ]` to `- [x]`) and keep completed items ticked. Tick items \
+         off on the board with the `board` CLI when one is available for \
+         this card (see the CLI section of this prompt): `board update \
+         {card_id} --description '<the full updated description with \
+         completed items marked - [x]>'`, prefixing BOARD_TOKEN=/BOARD_URL= \
+         as shown there. If the CLI is unavailable or fails, report the \
+         items you completed via a session prompt follow-up message so \
+         they can be ticked off on the board. Do not tick off items you \
+         did not complete.\n"
+    )
+}
+
 fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let labels_text: String = row.get::<String, _>("labels");
     let labels: Value = serde_json::from_str(&labels_text).unwrap_or_else(|_| json!([]));
+    let description: String = row.get::<String, _>("description");
+    let (checklist_done, checklist_total) = checklist_progress(&description);
+    let checklist = checklist_json(&description);
     json!({
         "id": row.get::<String, _>("id"),
         "project_id": row.get::<String, _>("project_id"),
         "list_id": row.get::<String, _>("list_id"),
         "title": row.get::<String, _>("title"),
-        "description": row.get::<String, _>("description"),
+        "description": description,
+        "checklist_done": checklist_done,
+        "checklist_total": checklist_total,
+        "checklist": checklist,
+        "checklist_progress": {
+            "done": checklist_done,
+            "total": checklist_total,
+        },
         "priority": row.get::<String, _>("priority"),
         "labels": labels,
         "position": row.get::<f64, _>("position"),
@@ -1982,6 +2184,67 @@ async fn patch_card(
     };
     let updated_project_id: String = updated.get("project_id");
     publish_board_changed(&state, &updated_project_id, Some(&card_id));
+    Ok(Json(card_json_with_agent(&state.pool, &updated).await?))
+}
+
+/// Tick one checklist item on/off, persisting the change back into the
+/// saved Markdown description. Body: `{ "index": N, "checked": bool }`
+/// (`done`/`completed` accepted as aliases for `checked`; omitting it
+/// flips the current state). This is the endpoint a future
+/// `board update` CLI (and the drawer's clickable preview checkboxes)
+/// uses to tick items off.
+async fn toggle_card_checklist(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let index_value = payload
+        .get("index")
+        .or_else(|| payload.get("item_index"))
+        .or_else(|| payload.get("item"));
+    let Some(index) = index_value
+        .and_then(Value::as_u64)
+        .or_else(|| index_value.and_then(Value::as_i64).map(|n| n as u64))
+    else {
+        return Err(bad_request("index is required"));
+    };
+    let index = index as usize;
+    let requested = payload
+        .get("checked")
+        .or_else(|| payload.get("done"))
+        .or_else(|| payload.get("completed"))
+        .and_then(Value::as_bool);
+    let description: String = row.get("description");
+    let updated_description = match requested {
+        Some(checked) => set_checklist_item_checked(&description, index, checked),
+        None => toggle_checklist_item(&description, index),
+    };
+    let Some(updated_description) = updated_description else {
+        return Err(bad_request("checklist index out of range"));
+    };
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE cards SET description = ?, updated_at = ? WHERE id = ?")
+        .bind(&updated_description)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let updated = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(updated) = updated else {
+        return Err(not_found());
+    };
+    let project_id: String = updated.get("project_id");
+    publish_board_changed(&state, &project_id, Some(&card_id));
     Ok(Json(card_json_with_agent(&state.pool, &updated).await?))
 }
 
@@ -3236,6 +3499,7 @@ async fn coordinator_tick_inner(
             "\nPlease complete this task. When you are done, report completion. \
              If you are blocked, report that you are blocked and why.\n",
         );
+        prompt.push_str(&checklist_prompt_section(card_id, &description));
 
         let unsent = unsent_comments(&state.pool, card_id).await?;
         let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
@@ -5124,6 +5388,14 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/cards/{id}",
             get(get_card).patch(patch_card).delete(delete_card),
+        )
+        .route(
+            "/api/cards/{id}/checklist/toggle",
+            post(toggle_card_checklist),
+        )
+        .route(
+            "/api/cards/{id}/toggle-checklist-item",
+            post(toggle_card_checklist),
         )
         .route("/api/cards/{id}/approve", post(approve_card))
         .route(
