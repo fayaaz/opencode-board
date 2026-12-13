@@ -112,6 +112,7 @@ struct AppState {
     coordinator_interval_secs: u64,
     acceptance_timeout_secs: u64,
     chat_reply_timeout_secs: u64,
+    board_url: String,
     tx: broadcast::Sender<String>,
 }
 
@@ -267,12 +268,44 @@ async fn seed_project_lists(
 }
 
 #[derive(Clone)]
+struct ApiTokenScope {
+    project_id: String,
+    #[allow(dead_code)]
+    card_id: Option<String>,
+    #[allow(dead_code)]
+    session_id: Option<String>,
+    agent_slug: Option<String>,
+}
+
+#[derive(Clone)]
 struct AuthUser {
     id: String,
     email: String,
     name: String,
     is_admin: bool,
     token_hash: String,
+    api_token: Option<ApiTokenScope>,
+}
+
+impl AuthUser {
+    fn is_api_token(&self) -> bool {
+        self.api_token.is_some()
+    }
+
+    /// Hard project-scope enforcement for Bearer API tokens: a token may
+    /// only touch its own project. Cookie (user session) auth is
+    /// unrestricted, preserving existing behaviour.
+    fn require_project_scope(
+        &self,
+        project_id: &str,
+    ) -> Result<(), (StatusCode, Json<Value>)> {
+        if let Some(scope) = &self.api_token {
+            if scope.project_id != project_id {
+                return Err(forbidden());
+            }
+        }
+        Ok(())
+    }
 }
 
 type Unauthorized = (StatusCode, Json<Value>);
@@ -300,6 +333,37 @@ fn conflict(message: &str) -> (StatusCode, Json<Value>) {
     (StatusCode::CONFLICT, Json(json!({ "error": message })))
 }
 
+/// Extract a Bearer token, if an `Authorization: Bearer ...` header is
+/// present at all (even if malformed/empty, so callers can reject it with
+/// 401 instead of silently falling back to cookie auth).
+fn bearer_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let rest = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))?;
+    Some(rest.trim().to_owned())
+}
+
+/// Routes a Bearer API token may use at all. Anything else is rejected
+/// with 403 for a *valid* token (authenticated, but not authorised for
+/// that surface): tokens are limited to the card/board/comment (+ agent
+/// list, for slug resolution) endpoints the `board` CLI needs. In
+/// particular there is no delete surface for tokens in v1.
+fn api_token_route_allowed(method: &axum::http::Method, path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        (method.as_str(), segs.as_slice()),
+        ("GET", ["api", "projects"])
+            | ("GET", ["api", "projects", _, "board"])
+            | ("GET", ["api", "projects", _, "agents"])
+            | ("POST", ["api", "cards"])
+            | ("GET", ["api", "cards", _])
+            | ("PATCH", ["api", "cards", _])
+            | ("GET", ["api", "cards", _, "comments"])
+            | ("POST", ["api", "cards", _, "comments"])
+    )
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = Unauthorized;
 
@@ -307,6 +371,55 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        // Bearer API-token auth (used by the `board` CLI) takes precedence
+        // when an Authorization: Bearer header is present.
+        if let Some(raw_token) = bearer_token_from_headers(&parts.headers) {
+            if raw_token.is_empty() {
+                return Err(unauthorized());
+            }
+            let token_hash = sha256_hex(raw_token.as_bytes());
+            let now = Utc::now().to_rfc3339();
+            let row = sqlx::query(
+                "SELECT id, project_id, card_id, session_id, agent_slug, expires_at, revoked_at \
+                 FROM api_tokens WHERE token_hash = ?",
+            )
+            .bind(&token_hash)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| unauthorized())?;
+            let Some(row) = row else {
+                return Err(unauthorized());
+            };
+            if row.get::<Option<String>, _>("revoked_at").is_some() {
+                return Err(unauthorized());
+            }
+            let expires_at: String = row.get("expires_at");
+            if expires_at <= now {
+                return Err(unauthorized());
+            }
+            if !api_token_route_allowed(&parts.method, parts.uri.path()) {
+                return Err(forbidden());
+            }
+            let agent_slug: Option<String> = row.get("agent_slug");
+            let name = agent_slug
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "agent".to_owned());
+            return Ok(AuthUser {
+                id: row.get("id"),
+                email: String::new(),
+                name,
+                is_admin: false,
+                token_hash,
+                api_token: Some(ApiTokenScope {
+                    project_id: row.get("project_id"),
+                    card_id: row.get("card_id"),
+                    session_id: row.get("session_id"),
+                    agent_slug,
+                }),
+            });
+        }
+
         let token = session_token_from_headers(&parts.headers).ok_or_else(unauthorized)?;
         let token_hash = sha256_hex(token.as_bytes());
         let now = Utc::now().to_rfc3339();
@@ -336,6 +449,7 @@ impl FromRequestParts<AppState> for AuthUser {
             name: row.get("name"),
             is_admin: row.get::<i64, _>("is_admin") != 0,
             token_hash,
+            api_token: None,
         })
     }
 }
@@ -422,6 +536,136 @@ async fn create_session(pool: &SqlitePool, user_id: &str) -> anyhow::Result<Stri
     .await?;
 
     Ok(token)
+}
+
+/// Lifetime of an ephemeral per-session API token (used by the `board`
+/// CLI). Tokens are rotated on every follow-up prompt to the session and
+/// revoked as soon as their card reaches Done/Blocked, so 24h is an upper
+/// bound rather than the expected lifetime.
+const API_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
+
+async fn revoke_api_tokens_for_card(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE api_tokens SET revoked_at = ? WHERE card_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Best-effort revocation used after a card transition has already been
+/// committed: a revocation failure must not fail the transition itself.
+async fn revoke_api_tokens_for_card_best_effort(pool: &SqlitePool, card_id: &str) {
+    if let Err(err) = revoke_api_tokens_for_card(pool, card_id).await {
+        tracing::error!("failed to revoke api tokens for card {card_id}: {err}");
+    }
+}
+
+/// Mint a fresh API token scoped to `project_id` (and bound to the given
+/// card/session when known). Any previous active tokens for the same card
+/// are revoked first, so a follow-up prompt rotates the token.
+async fn mint_api_token(
+    pool: &SqlitePool,
+    project_id: &str,
+    card_id: Option<&str>,
+    session_id: Option<&str>,
+    agent_slug: Option<&str>,
+) -> Result<String, sqlx::Error> {
+    if let Some(card_id) = card_id {
+        revoke_api_tokens_for_card(pool, card_id).await?;
+    }
+    let token = hex_encode(&random_bytes::<32>());
+    let token_hash = sha256_hex(token.as_bytes());
+    let now = Utc::now();
+    let expires_at = now + Duration::seconds(API_TOKEN_TTL_SECS);
+    sqlx::query(
+        "INSERT INTO api_tokens \
+         (id, token_hash, project_id, card_id, session_id, agent_slug, created_at, expires_at, revoked_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&token_hash)
+    .bind(project_id)
+    .bind(card_id)
+    .bind(session_id)
+    .bind(agent_slug)
+    .bind(now.to_rfc3339())
+    .bind(expires_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(token)
+}
+
+async fn bind_api_token_session(
+    pool: &SqlitePool,
+    token: &str,
+    session_id: &str,
+) -> Result<(), sqlx::Error> {
+    let token_hash = sha256_hex(token.as_bytes());
+    sqlx::query("UPDATE api_tokens SET session_id = ? WHERE token_hash = ?")
+        .bind(session_id)
+        .bind(&token_hash)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Normalise a list-kind identifier typed by a human/agent (`Review`,
+/// `in-progress`, `In Progress`, `in_progress`) to the stored kind.
+fn normalize_list_kind(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // A UUID (list id) is passed through untouched for id resolution.
+    if trimmed.len() == 36
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return trimmed.to_owned();
+    }
+    let lowered = trimmed.to_ascii_lowercase().replace('-', "_");
+    let joined = lowered.split_whitespace().collect::<Vec<_>>().join("_");
+    match joined.as_str() {
+        "inprogress" | "in_progress" => "in_progress".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Prompt section telling a dispatched agent how to use the `board` CLI.
+/// The token is embedded in the prompt text (never in the session
+/// environment, whose endpoint replaces the whole shell env), so every
+/// example prefixes the invocation with BOARD_TOKEN=/BOARD_URL=.
+fn board_cli_section(state: &AppState, token: &str, card_id: &str, _project_id: &str) -> String {
+    let prefix = format!(
+        "BOARD_TOKEN={token} BOARD_URL={}",
+        state.board_url.trim_end_matches('/')
+    );
+    format!(
+        "\n\nYou can also manage this board yourself with the `board` CLI \
+         (installed at `~/.local/bin/board`). Your shell calls do not share \
+         an environment, so prefix every invocation with the token and URL \
+         below:\n\n\
+         {prefix} board list\n\
+         {prefix} board list --list-kind ready\n\
+         {prefix} board get {card_id}\n\
+         {prefix} board create --title \"Follow-up task\" --list-kind backlog --priority medium --labels cli --description \"...\"\n\
+         {prefix} board update {card_id} --priority high\n\
+         {prefix} board assign {card_id} <agent-slug>\n\
+         {prefix} board comment {card_id} \"Outcome: ...\"\n\
+         {prefix} board move {card_id} review\n\
+         {prefix} board wait <other-card-id> --timeout 600\n\n\
+         List kinds for move/create/list are: backlog, ready, in_progress, \
+         review, done, blocked. Comment your outcome before moving this card \
+         to done or blocked, because its token is revoked once it gets there. \
+         `board wait` exit codes encode the outcome: 0 = review, 2 = done, \
+         3 = blocked, 124 = timeout, 1 = error (including an expired or \
+         revoked token).\n"
+    )
 }
 
 fn user_json(id: &str, email: &str, name: &str, is_admin: bool) -> Value {
@@ -526,6 +770,19 @@ async fn card_json_with_agent(
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
     let mut value = card_json(row);
+    // Surface the list kind alongside list_id so API/CLI clients (e.g.
+    // `board wait`) can branch on review/done/blocked without a board fetch.
+    let list_id_for_kind: String = row.get("list_id");
+    if let Ok(Some(kind)) =
+        sqlx::query_scalar::<_, String>("SELECT kind FROM lists WHERE id = ?")
+            .bind(&list_id_for_kind)
+            .fetch_optional(pool)
+            .await
+    {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("list_kind".to_owned(), Value::String(kind));
+        }
+    }
     let agent_id: Option<String> = row.get::<Option<String>, _>("agent_id");
     let pinned_agent_id: Option<String> = row.get::<Option<String>, _>("pinned_agent_id");
     let mut candidates: Vec<String> = Vec::new();
@@ -1156,15 +1413,28 @@ async fn create_user(
 
 async fn list_projects(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> Result<Json<Vec<Value>>, (StatusCode, Json<Value>)> {
-    let rows = sqlx::query(
-        "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
-         FROM projects ORDER BY created_at ASC, rowid ASC",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    // A Bearer token only ever sees its own project (this is also how the
+    // `board` CLI discovers its scoped project from BOARD_TOKEN alone).
+    let rows = if let Some(scope) = &user.api_token {
+        sqlx::query(
+            "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+             FROM projects WHERE id = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(&scope.project_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?
+    } else {
+        sqlx::query(
+            "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+             FROM projects ORDER BY created_at ASC, rowid ASC",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?
+    };
     Ok(Json(rows.iter().map(project_json).collect()))
 }
 
@@ -1251,9 +1521,10 @@ async fn create_project(
 
 async fn get_board(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
     let project_row = sqlx::query(
         "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
          FROM projects WHERE id = ?",
@@ -1307,7 +1578,7 @@ async fn create_card(
     user: AuthUser,
     Json(payload): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    let project_id = payload
+    let mut project_id = payload
         .get("project_id")
         .and_then(Value::as_str)
         .unwrap_or_default()
@@ -1321,6 +1592,15 @@ async fn create_card(
         .to_owned();
     if title.is_empty() {
         return Err(bad_request("title is required"));
+    }
+    // Bearer tokens are scoped to one project: a missing project_id means
+    // the token's project, a foreign one is a hard 403.
+    if let Some(scope) = &user.api_token {
+        if project_id.is_empty() {
+            project_id = scope.project_id.clone();
+        } else if project_id != scope.project_id {
+            return Err(forbidden());
+        }
     }
     if project_id.is_empty() {
         return Err(not_found());
@@ -1350,6 +1630,27 @@ async fn create_card(
                 return Err(bad_request("list does not belong to project"));
             }
             requested.to_owned()
+        }
+        _ if payload
+            .get("list_kind")
+            .or_else(|| payload.get("kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        => {
+            let kind_raw = payload
+                .get("list_kind")
+                .or_else(|| payload.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (resolved, _kind) = resolve_chat_list(
+                &state.pool,
+                &project_id,
+                &normalize_list_kind(kind_raw),
+            )
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| bad_request("list not found"))?;
+            resolved
         }
         _ => {
             let row = sqlx::query_scalar::<_, String>(
@@ -1418,7 +1719,11 @@ async fn create_card(
     .bind(&priority)
     .bind(&labels)
     .bind(position)
-    .bind(&user.id)
+    .bind(if user.is_api_token() {
+        None::<String>
+    } else {
+        Some(user.id.clone())
+    })
     .bind(&now)
     .bind(&now)
     .execute(&state.pool)
@@ -1440,7 +1745,7 @@ async fn create_card(
 
 async fn get_card(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let row = fetch_card_row(&state.pool, &card_id)
@@ -1449,12 +1754,14 @@ async fn get_card(
     let Some(row) = row else {
         return Err(not_found());
     };
+    let card_project_id: String = row.get("project_id");
+    user.require_project_scope(&card_project_id)?;
     Ok(Json(card_json_with_agent(&state.pool, &row).await?))
 }
 
 async fn patch_card(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -1466,6 +1773,7 @@ async fn patch_card(
     };
 
     let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
     let mut title: String = row.get("title");
     let mut description: String = row.get("description");
     let mut priority: String = row.get("priority");
@@ -1524,6 +1832,34 @@ async fn patch_card(
             list_id = requested;
         }
     }
+    // `list_kind` (used by `board move <id> <kind>`): resolve within the
+    // card's own project and append at the end of the target list.
+    if let Some(value) = payload
+        .get("list_kind")
+        .or_else(|| payload.get("kind"))
+        .or_else(|| payload.get("to"))
+    {
+        if !value.is_null() {
+            let raw = value.as_str().unwrap_or_default();
+            if raw.trim().is_empty() {
+                return Err(bad_request("list not found"));
+            }
+            let (resolved, _resolved_kind) = resolve_chat_list(
+                &state.pool,
+                &project_id,
+                &normalize_list_kind(raw),
+            )
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| bad_request("list not found"))?;
+            if resolved != list_id {
+                position = chat_max_position(&state.pool, &resolved)
+                    .await
+                    .map_err(internal_error)?;
+                list_id = resolved;
+            }
+        }
+    }
     if let Some(value) = payload.get("position") {
         if let Some(number) = value.as_f64() {
             position = number;
@@ -1543,12 +1879,73 @@ async fn patch_card(
                     .await
                     .map_err(internal_error)?;
                 if exists == 0 {
-                    return Err(bad_request("unknown agent"));
+                    // Accept a slug in this field too (resolve within the
+                    // card's project) before rejecting it as unknown.
+                    let by_slug: Option<String> = sqlx::query_scalar(
+                        "SELECT id FROM agents WHERE project_id = ? AND slug = ?",
+                    )
+                    .bind(&project_id)
+                    .bind(trimmed)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
+                    match by_slug {
+                        Some(id) => pinned_agent_id = Some(id),
+                        None => return Err(bad_request("unknown agent")),
+                    }
+                } else {
+                    pinned_agent_id = Some(trimmed.to_owned());
                 }
-                pinned_agent_id = Some(trimmed.to_owned());
             }
         } else {
             return Err(bad_request("pinned_agent_id must be a string or null"));
+        }
+    }
+    // `pinned_agent_slug` / `agent_slug` (used by `board assign <id> <slug>`).
+    if let Some(value) = payload
+        .get("pinned_agent_slug")
+        .or_else(|| payload.get("agent_slug"))
+    {
+        if value.is_null() {
+            pinned_agent_id = None;
+        } else if let Some(text) = value.as_str() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                pinned_agent_id = None;
+            } else {
+                let by_slug: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM agents WHERE project_id = ? AND slug = ?",
+                )
+                .bind(&project_id)
+                .bind(trimmed)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?;
+                if let Some(id) = by_slug {
+                    pinned_agent_id = Some(id);
+                } else {
+                    let by_id: Option<String> = sqlx::query_scalar(
+                        "SELECT id FROM agents WHERE project_id = ? AND id = ?",
+                    )
+                    .bind(&project_id)
+                    .bind(trimmed)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
+                    if let Some(id) = by_id {
+                        pinned_agent_id = Some(id);
+                    } else {
+                        // Built-in / OpenCode-only slug: materialise it like
+                        // the coordinator-chat assign action does.
+                        match materialize_opencode_agent(&state, &project_id, trimmed).await {
+                            Ok(id) => pinned_agent_id = Some(id),
+                            Err(_) => return Err(bad_request("unknown agent")),
+                        }
+                    }
+                }
+            }
+        } else {
+            return Err(bad_request("agent_slug must be a string or null"));
         }
     }
 
@@ -1569,6 +1966,13 @@ async fn patch_card(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
+
+    // Tokens for this card die when it reaches Done/Blocked, whoever moved it.
+    if let Ok(Some(kind)) = card_list_kind(&state.pool, &list_id).await {
+        if matches!(kind.as_str(), "done" | "blocked") {
+            revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        }
+    }
 
     let updated = fetch_card_row(&state.pool, &card_id)
         .await
@@ -2059,9 +2463,10 @@ async fn create_agent(
 
 async fn list_agents(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
@@ -2575,6 +2980,7 @@ async fn coordinator_tick_inner(
                         .execute(&state.pool)
                         .await
                         .map_err(internal_error)?;
+                        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
                         let attempts: i64 = row.get("attempts");
                         post_outcome_comment(
                             &state.pool,
@@ -2651,6 +3057,7 @@ async fn coordinator_tick_inner(
                         .execute(&state.pool)
                         .await
                         .map_err(internal_error)?;
+                        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
                         post_outcome_comment(
                             &state.pool,
                             &card_id,
@@ -2836,6 +3243,20 @@ async fn coordinator_tick_inner(
             prompt.push_str(&comments_prompt_section(&unsent));
         }
 
+        // Ephemeral per-session token for the `board` CLI, delivered in
+        // the prompt itself. The session id is only known after dispatch
+        // creates the session, so it is bound onto the token row below.
+        let board_token = mint_api_token(
+            &state.pool,
+            &project_id,
+            Some(card_id),
+            None,
+            Some(&candidate.slug),
+        )
+        .await
+        .map_err(internal_error)?;
+        prompt.push_str(&board_cli_section(state, &board_token, card_id, &project_id));
+
         let attempt = dispatch_to_opencode(
             state,
             card_id,
@@ -2864,6 +3285,7 @@ async fn coordinator_tick_inner(
                     .execute(&state.pool)
                     .await
                     .map_err(internal_error)?;
+                    revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
                     post_outcome_comment(&state.pool, card_id, &format!("Dispatch failed: {err}"))
                         .await;
                 }
@@ -2893,6 +3315,13 @@ async fn coordinator_tick_inner(
                 .execute(&state.pool)
                 .await
                 .map_err(internal_error)?;
+                if let Err(err) =
+                    bind_api_token_session(&state.pool, &board_token, &session_id).await
+                {
+                    tracing::error!(
+                        "failed to bind api token to session {session_id} for card {card_id}: {err}"
+                    );
+                }
                 mark_comments_sent(&state.pool, &unsent_ids).await?;
                 affected_project_ids.insert(project_id.clone());
                 dispatched += 1;
@@ -3032,6 +3461,22 @@ async fn post_card_session_prompt(
     if matches!(kind.as_deref(), Some("done") | Some("blocked")) {
         return Err(bad_request("session closed for card"));
     }
+    // Follow-up prompt: rotate the card's `board` CLI token and deliver
+    // the fresh one in-band, like at dispatch.
+    let agent_slug: Option<String> = row.get("agent_slug");
+    let fresh_token = mint_api_token(
+        &state.pool,
+        &project_id,
+        Some(&card_id),
+        Some(&session_id),
+        agent_slug.as_deref(),
+    )
+    .await
+    .map_err(internal_error)?;
+    let text = format!(
+        "{text}{}",
+        board_cli_section(&state, &fresh_token, &card_id, &project_id)
+    );
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
@@ -3119,6 +3564,7 @@ async fn approve_card(
         .execute(&state.pool)
         .await
         .map_err(internal_error)?;
+    revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
     let updated = updated_card_json(&state, &card_id).await?;
     publish_board_changed(&state, &project_id, Some(&card_id));
     Ok(Json(updated))
@@ -3137,6 +3583,7 @@ async fn create_card_comment(
         return Err(not_found());
     };
     let project_id: String = card_row.get("project_id");
+    user.require_project_scope(&project_id)?;
     let body = payload
         .get("body")
         .and_then(Value::as_str)
@@ -3146,12 +3593,27 @@ async fn create_card_comment(
     if body.is_empty() {
         return Err(bad_request("body is required"));
     }
-    let author_name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
-        .bind(&user.id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(internal_error)?
-        .unwrap_or_else(|| user.name.clone());
+    // Token comments are attributed to the agent slug, not a user row
+    // (author_id stays NULL, like Coordinator outcome comments).
+    let (author_id, author_name): (Option<String>, String) =
+        if let Some(scope) = &user.api_token {
+            let card_agent_slug: Option<String> = card_row.get("agent_slug");
+            let name = scope
+                .agent_slug
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| card_agent_slug.filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "agent".to_owned());
+            (None, name)
+        } else {
+            let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
+                .bind(&user.id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?
+                .unwrap_or_else(|| user.name.clone());
+            (Some(user.id.clone()), name)
+        };
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     sqlx::query(
@@ -3161,7 +3623,7 @@ async fn create_card_comment(
     )
     .bind(&id)
     .bind(&card_id)
-    .bind(&user.id)
+    .bind(&author_id)
     .bind(&author_name)
     .bind(&body)
     .bind(&now)
@@ -3180,15 +3642,17 @@ async fn create_card_comment(
 
 async fn list_card_comments(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let card_row = fetch_card_row(&state.pool, &card_id)
         .await
         .map_err(internal_error)?;
-    if card_row.is_none() {
+    let Some(card_row) = card_row else {
         return Err(not_found());
-    }
+    };
+    let project_id: String = card_row.get("project_id");
+    user.require_project_scope(&project_id)?;
     let comments = list_comments(&state.pool, &card_id).await?;
     let values: Vec<Value> = comments.iter().map(|c| c.to_json()).collect();
     Ok(Json(Value::Array(values)))
@@ -3254,9 +3718,21 @@ async fn send_card_comment_to_agent(
     ) {
         return Err(bad_request("card is not in progress or review"));
     }
+    let agent_slug: Option<String> = card_row.get("agent_slug");
+    let fresh_token = mint_api_token(
+        &state.pool,
+        &project_id,
+        Some(&card_id),
+        Some(&session_id),
+        agent_slug.as_deref(),
+    )
+    .await
+    .map_err(internal_error)?;
     let prompt_text = format!(
-        "Card comment from {}:\n{}\n\nPlease take this into account.",
-        comment.author_name, comment.body
+        "Card comment from {}:\n{}\n\nPlease take this into account.{}",
+        comment.author_name,
+        comment.body,
+        board_cli_section(&state, &fresh_token, &card_id, &project_id)
     );
     state
         .oc_post(
@@ -3336,6 +3812,22 @@ async fn request_changes_card(
     } else {
         format!("{}{}", feedback, comments_prompt_section(&unsent))
     };
+    // Follow-up: rotate the card's `board` CLI token and deliver the fresh
+    // one in the prompt (the previous token for this card is revoked).
+    let agent_slug: Option<String> = row.get("agent_slug");
+    let fresh_token = mint_api_token(
+        &state.pool,
+        &project_id,
+        Some(&card_id),
+        Some(&session_id),
+        agent_slug.as_deref(),
+    )
+    .await
+    .map_err(internal_error)?;
+    let prompt_text = format!(
+        "{prompt_text}{}",
+        board_cli_section(&state, &fresh_token, &card_id, &project_id)
+    );
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
@@ -3444,6 +3936,8 @@ async fn interrupt_card(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
+    // The session is stopped: its `board` CLI token dies with it.
+    revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
     post_outcome_comment(
         &state.pool,
         &card_id,
@@ -4513,6 +5007,27 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
 
     let oc_client = reqwest::Client::builder().build()?;
     let opencode_url = config.opencode_url.trim().trim_end_matches('/').to_owned();
+    // URL advertised to dispatched agents for the `board` CLI. The board's
+    // own listen port is only known to `main`, which sets BOARD_URL from
+    // PORT when unset; honour an explicit public URL otherwise.
+    let board_url = std::env::var("BOARD_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("BOARD_PUBLIC_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            let port = std::env::var("PORT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "8787".to_owned());
+            format!("http://127.0.0.1:{port}")
+        })
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
 
     let (tx, _rx) = broadcast::channel::<String>(256);
 
@@ -4527,6 +5042,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         coordinator_interval_secs: config.coordinator_interval_secs,
         acceptance_timeout_secs: config.acceptance_timeout_secs,
         chat_reply_timeout_secs: config.chat_reply_timeout_secs,
+        board_url,
         tx,
     };
 

@@ -116,6 +116,7 @@ OpenCode on port 49374) — override them on any other host.
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (agent definitions, worktrees) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
+| `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
 
 ## How the coordinator works
 
@@ -170,6 +171,87 @@ as described above. Slugs must be lowercase `[a-z0-9_-]` starting with a
 letter or digit, and unique per project. OpenCode's built-in agents
 (`build`, `plan`, `general`, `explore`) are listed alongside custom ones.
 
+## Agent `board` CLI
+
+Agents working on a card can manage the board themselves with a small,
+zero-dependency Python CLI (standard library only) instead of needing MCP.
+The script lives at `tools/board` in this repository; install it once on
+the host where OpenCode runs agents:
+
+```sh
+install -m 0755 tools/board ~/.local/bin/board
+# make sure ~/.local/bin is on PATH, then check:
+board --help
+```
+
+### How agents authenticate
+
+When the coordinator dispatches a card it mints an **ephemeral per-session
+token** for that card's session and puts it in the dispatch prompt together
+with `BOARD_URL` and usage instructions, e.g.:
+
+```
+BOARD_TOKEN=<token> BOARD_URL=http://127.0.0.1:8787 board move <card-id> review
+```
+
+The token is delivered in the prompt text — not via the session
+environment, because OpenCode's session-environment endpoint replaces the
+whole shell environment — so every example prefixes the invocation.
+Properties of these tokens:
+
+- Stored **hashed** (SHA-256) in the `api_tokens` table; the plaintext only
+  ever appears in the prompt sent to the owning session.
+- **Scoped to the card's project + session**: a token can only touch its
+  own project (cross-project use is `403`), and only on the card/board/
+  comment endpoints the CLI needs. There is no `delete` command in v1, and
+  tokens cannot delete cards/comments or use privileged surfaces (user
+  management, coordinator tick, session transcripts, …).
+- **Ephemeral**: expires after 24 hours, is **revoked as soon as its card
+  reaches Done or Blocked** (and when its session is interrupted), and is
+  **rotated on follow-ups** — request-changes, a sent card comment, and
+  manual session prompts re-issue a fresh token in the new prompt and
+  revoke the previous one. Expired/revoked/unknown tokens get `401`.
+
+Because the token is project-scoped, the CLI needs only `BOARD_TOKEN` and
+`BOARD_URL` — it discovers its project from the server. (`--project <id>` /
+`BOARD_PROJECT_ID` are optional overrides.)
+
+### Usage
+
+```sh
+export BOARD_TOKEN=...            # per invocation is fine too (see above)
+export BOARD_URL=http://127.0.0.1:8787
+
+board list                        # all cards in the token's project (JSON)
+board list --list-kind ready      # only cards in one list kind
+board get <card-id>
+board create --title "Follow-up" --list-kind backlog \
+             --priority high --labels cli,agents --description "..."
+board update <card-id> --title "..." --description "..." \
+             --priority medium --labels cli
+board move <card-id> review       # backlog|ready|in_progress|review|done|blocked
+board assign <card-id> <agent-slug>
+board comment <card-id> "Outcome: ..."
+board wait <other-card-id> --timeout 600
+```
+
+All commands except `wait` print the resulting card/comment as JSON and
+exit `1` (with the server's `HTTP <status>: <error>` on stderr) on failure.
+Comment your outcome *before* moving a card to Done/Blocked — its token is
+revoked on arrival there.
+
+`board wait <id>` polls until the card reaches **Review**, **Done**, or
+**Blocked**, then exits with a code encoding the outcome, so shell scripts
+can branch on it:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | card reached **Review** |
+| `2` | card reached **Done** |
+| `3` | card reached **Blocked** |
+| `124` | `--timeout` elapsed first |
+| `1` | error (including `401` expired/revoked token, `403`, network) |
+
 ## Security notes
 
 - **LAN only, plain HTTP.** The board is served over unencrypted HTTP and
@@ -199,6 +281,13 @@ letter or digit, and unique per project. OpenCode's built-in agents
   This is mitigated by the other controls: the container still runs as a
   non-root user, the OpenCode password file is mounted read-only, and
   project access remains limited by the `BOARD_PROJECT_ROOTS` allowlist.
+- **Agent API tokens are short-lived and single-project.** Tokens minted
+  at dispatch for the `board` CLI are stored hashed, expire after 24h,
+  rotate on follow-up prompts, are revoked on Done/Blocked/interrupt, and
+  are hard-scoped to one project (`403` cross-project, `401`
+  expired/revoked). They appear in plaintext only in the dispatch/follow-up
+  prompt to their own session — treat session transcripts accordingly, and
+  do not hand a token to a less-trusted agent than you would the board.
 - **Non-root container user.** The image runs the board as `appuser`
   (uid/gid from `APP_UID`/`APP_GID`, default 1002) via a `gosu` entrypoint —
   root is used only briefly to `chown /data`. This keeps host files created

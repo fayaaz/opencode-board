@@ -58,6 +58,19 @@ async fn main() -> anyhow::Result<()> {
         .collect();
     let cookie_secure = truthy(std::env::var("COOKIE_SECURE").ok());
     let port: u16 = env_or("PORT", "8787").parse().unwrap_or(8787);
+    // Advertise this board's URL to dispatched agents (for the `board`
+    // CLI) unless the operator configured an explicit public URL.
+    if std::env::var("BOARD_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .is_none()
+        && std::env::var("BOARD_PUBLIC_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_none()
+    {
+        std::env::set_var("BOARD_URL", format!("http://127.0.0.1:{port}"));
+    }
 
     let coordinator_enabled = std::env::var("COORDINATOR_ENABLED")
         .map(|v| truthy(Some(v)))

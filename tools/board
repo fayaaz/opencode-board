@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""board: zero-dependency CLI for agents to manage OpenCode Board cards.
+
+Agents typically receive a token in their dispatch prompt and run, e.g.:
+
+    BOARD_TOKEN=... BOARD_URL=http://127.0.0.1:8787 board move <card-id> review
+
+Only BOARD_TOKEN and BOARD_URL are required. The token is scoped to a
+single project, which the CLI discovers from the server, so no project id
+needs to be configured. There is intentionally no `delete` command in v1.
+
+Commands:
+    board list [--list-kind KIND]
+    board get <id>
+    board create --title TITLE [--list-kind KIND] [--priority P]
+                 [--labels a,b] [--description TEXT]
+    board update <id> [--title T] [--description D] [--priority P] [--labels a,b]
+    board move <id> <kind>
+    board assign <id> <agent-slug>
+    board comment <id> <text...>
+    board wait <id> [--timeout SECONDS]
+
+`board wait` exit codes: 0 = review, 2 = done, 3 = blocked,
+124 = timeout, 1 = error (including 401 expired/revoked token).
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+KINDS = ("backlog", "ready", "in_progress", "review", "done", "blocked")
+
+# `board wait` exit codes.
+WAIT_REVIEW = 0
+WAIT_ERROR = 1
+WAIT_DONE = 2
+WAIT_BLOCKED = 3
+WAIT_TIMEOUT = 124
+
+
+def normalize_kind(raw):
+    text = str(raw).strip()
+    # A UUID (list id) is passed through untouched for the server to resolve.
+    if len(text) == 36 and all(c in "0123456789abcdefABCDEF-" for c in text):
+        return text
+    text = text.lower().replace("-", "_")
+    text = "_".join(text.split())
+    if text in ("inprogress", "in_progress"):
+        return "in_progress"
+    return text
+
+
+def base_url():
+    url = os.environ.get("BOARD_URL", "").strip() or "http://127.0.0.1:8787"
+    return url.rstrip("/")
+
+
+def token():
+    return os.environ.get("BOARD_TOKEN", "").strip()
+
+
+def api(method, path, payload=None):
+    """Return (status, parsed_json_or_text). Network failures raise."""
+    url = base_url() + path
+    data = None
+    headers = {"Accept": "application/json"}
+    tok = token()
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request) as response:
+            raw = response.read().decode("utf-8", "replace")
+            return response.status, parse_body(raw)
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", "replace")
+        return err.code, parse_body(raw)
+
+
+def parse_body(raw):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def print_json(value):
+    print(json.dumps(value, indent=2))
+
+
+def error_exit(status, body):
+    message = None
+    if isinstance(body, dict):
+        message = body.get("error") or body.get("message")
+    if not message:
+        message = body if isinstance(body, str) and body else "request failed"
+    print(f"error: HTTP {status}: {message}", file=sys.stderr)
+    return 1
+
+
+def require_token():
+    if not token():
+        print(
+            "error: BOARD_TOKEN is not set "
+            "(prefix each invocation, e.g. BOARD_TOKEN=... BOARD_URL=... board list)",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def call(method, path, payload=None):
+    """API call that turns HTTP/network failures into exit code 1.
+
+    Returns (exit_code_or_None, body). On success exit code is None here
+    and the caller exits 0 (or a `wait` outcome code)."""
+    try:
+        status, body = api(method, path, payload)
+    except urllib.error.URLError as err:
+        print(f"error: could not reach board at {base_url()}: {err.reason}", file=sys.stderr)
+        return 1, None
+    except Exception as err:  # defensive: never dump a traceback on agents
+        print(f"error: {err}", file=sys.stderr)
+        return 1, None
+    if status < 200 or status >= 300:
+        return error_exit(status, body), None
+    return None, body
+
+
+def resolve_project_id(explicit=None):
+    """Discover the token's (single) project unless one is given explicitly."""
+    if explicit:
+        return explicit
+    env_project = os.environ.get("BOARD_PROJECT_ID", "").strip()
+    if env_project:
+        return env_project
+    code, projects = call("GET", "/api/projects")
+    if code is not None:
+        return code
+    if not isinstance(projects, list) or not projects:
+        print("error: no project visible to this token", file=sys.stderr)
+        return 1
+    if len(projects) > 1:
+        ids = ", ".join(str(p.get("id")) for p in projects if isinstance(p, dict))
+        print(
+            f"error: token sees multiple projects ({ids}); pass --project <id> "
+            "or set BOARD_PROJECT_ID",
+            file=sys.stderr,
+        )
+        return 1
+    return projects[0].get("id")
+
+
+def parse_labels(values):
+    labels = []
+
+    def add(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                add(item)
+            return
+        for part in str(value).split(","):
+            part = part.strip()
+            if part:
+                labels.append(part)
+
+    for value in values or []:
+        add(value)
+    return labels
+
+
+def fetch_board(project_id):
+    return call("GET", f"/api/projects/{project_id}/board")
+
+
+def card_kind_from_board(project_id, card_id):
+    code, board = fetch_board(project_id)
+    if code is not None or not isinstance(board, dict):
+        return None
+    for lst in board.get("lists", []):
+        for card in lst.get("cards", []):
+            if isinstance(card, dict) and card.get("id") == card_id:
+                return normalize_kind(lst.get("kind") or card.get("list_kind") or "")
+    return None
+
+
+def cmd_list(args):
+    project_id = resolve_project_id(getattr(args, "project", None))
+    if isinstance(project_id, int):
+        return project_id
+    code, board = fetch_board(project_id)
+    if code is not None:
+        return code
+    cards = []
+    for lst in (board or {}).get("lists", []):
+        kind = lst.get("kind")
+        for card in lst.get("cards", []):
+            if isinstance(card, dict):
+                card = dict(card)
+                card.setdefault("list_kind", kind)
+                cards.append(card)
+    wanted = normalize_kind(args.list_kind) if args.list_kind else None
+    if wanted:
+        cards = [c for c in cards if normalize_kind(c.get("list_kind") or "") == wanted]
+    print_json(cards)
+    return 0
+
+
+def cmd_get(args):
+    code, card = call("GET", f"/api/cards/{args.id}")
+    if code is not None:
+        return code
+    print_json(card)
+    return 0
+
+
+def cmd_create(args):
+    project_id = resolve_project_id(getattr(args, "project", None))
+    if isinstance(project_id, int):
+        return project_id
+    payload = {"project_id": project_id, "title": args.title}
+    if args.list_kind:
+        payload["list_kind"] = normalize_kind(args.list_kind)
+    if args.priority:
+        payload["priority"] = args.priority
+    if args.description is not None:
+        payload["description"] = args.description
+    if args.labels:
+        payload["labels"] = parse_labels(args.labels)
+    code, card = call("POST", "/api/cards", payload)
+    if code is not None:
+        return code
+    print_json(card)
+    return 0
+
+
+def cmd_update(args):
+    payload = {}
+    if args.title is not None:
+        payload["title"] = args.title
+    if args.description is not None:
+        payload["description"] = args.description
+    if args.priority is not None:
+        payload["priority"] = args.priority
+    if args.labels:
+        payload["labels"] = parse_labels(args.labels)
+    if args.list_kind:
+        payload["list_kind"] = normalize_kind(args.list_kind)
+    if not payload:
+        print(
+            "error: nothing to update (pass --title/--description/--priority/--labels)",
+            file=sys.stderr,
+        )
+        return 1
+    code, card = call("PATCH", f"/api/cards/{args.id}", payload)
+    if code is not None:
+        return code
+    print_json(card)
+    return 0
+
+
+def cmd_move(args):
+    kind_raw = getattr(args, "to", None) or getattr(args, "list_kind", None) or args.kind
+    if not kind_raw:
+        print("error: move target kind is required", file=sys.stderr)
+        return 2
+    kind = normalize_kind(kind_raw)
+    code, card = call("PATCH", f"/api/cards/{args.id}", {"list_kind": kind})
+    if code is not None:
+        return code
+    print_json(card)
+    return 0
+
+
+def cmd_assign(args):
+    slug = getattr(args, "agent", None) or args.agent_slug
+    if not slug:
+        print("error: agent slug is required", file=sys.stderr)
+        return 2
+    code, card = call("GET", f"/api/cards/{args.id}")
+    if code is not None:
+        return code
+    project_id = (card or {}).get("project_id") if isinstance(card, dict) else None
+    pinned = None
+    if project_id:
+        code, listing = call("GET", f"/api/projects/{project_id}/agents")
+        if code is not None:
+            return code
+        for agent in (listing or {}).get("agents", []):
+            if isinstance(agent, dict) and slug in (agent.get("slug"), agent.get("id")):
+                pinned = agent.get("id")
+                break
+    if pinned:
+        payload = {"pinned_agent_id": pinned}
+    else:
+        # Let the server resolve/materialise the slug (built-ins etc.).
+        payload = {"pinned_agent_slug": slug}
+    code, updated = call("PATCH", f"/api/cards/{args.id}", payload)
+    if code is not None:
+        return code
+    print_json(updated)
+    return 0
+
+
+def cmd_comment(args):
+    text = " ".join(args.text).strip()
+    if not text:
+        print("error: comment text is required", file=sys.stderr)
+        return 1
+    code, comment = call("POST", f"/api/cards/{args.id}/comments", {"body": text})
+    if code is not None:
+        return code
+    print_json(comment)
+    return 0
+
+
+def cmd_wait(args):
+    timeout = args.timeout
+    interval = max(0.05, float(args.interval))
+    deadline = None if timeout is None else time.monotonic() + float(timeout)
+    last_card = None
+    while True:
+        try:
+            status, body = api("GET", f"/api/cards/{args.id}")
+        except urllib.error.URLError as err:
+            print(
+                f"error: could not reach board at {base_url()}: {err.reason}",
+                file=sys.stderr,
+            )
+            return WAIT_ERROR
+        except Exception as err:
+            print(f"error: {err}", file=sys.stderr)
+            return WAIT_ERROR
+        if status == 401:
+            # Expired/revoked (revocation also happens at done/blocked for
+            # the token's own card). There is no kind left to observe.
+            message = ""
+            if isinstance(body, dict):
+                message = body.get("error") or ""
+            print(
+                f"error: HTTP 401: {message or 'unauthorized'} "
+                "(token expired or revoked)",
+                file=sys.stderr,
+            )
+            return WAIT_ERROR
+        if status < 200 or status >= 300:
+            return error_exit(status, body)
+        last_card = body if isinstance(body, dict) else {}
+        kind = last_card.get("list_kind")
+        if not kind:
+            pid = last_card.get("project_id")
+            found = card_kind_from_board(pid, args.id) if pid else None
+            if found:
+                kind = found
+                last_card = dict(last_card)
+                last_card["list_kind"] = found
+        kind = normalize_kind(kind or "")
+        if kind == "review":
+            print_json(last_card)
+            return WAIT_REVIEW
+        if kind == "done":
+            print_json(last_card)
+            return WAIT_DONE
+        if kind == "blocked":
+            print_json(last_card)
+            return WAIT_BLOCKED
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if last_card is not None:
+                    print_json(last_card)
+                print(
+                    f"error: timeout waiting for card {args.id} "
+                    f"(last list kind: {kind or 'unknown'})",
+                    file=sys.stderr,
+                )
+                return WAIT_TIMEOUT
+            time.sleep(min(interval, remaining))
+        else:
+            time.sleep(interval)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="board",
+        description=(
+            "Manage OpenCode Board cards from a shell. Requires BOARD_TOKEN "
+            "and BOARD_URL (prefix every invocation: "
+            "BOARD_TOKEN=... BOARD_URL=... board <command>). "
+            "There is no delete command in v1."
+        ),
+    )
+    parser.add_argument("--token", default=None, help="API token (else $BOARD_TOKEN)")
+    parser.add_argument("--url", default=None, help="Board URL (else $BOARD_URL)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="list cards in the token's project")
+    p_list.add_argument("--list-kind", "--kind", dest="list_kind", default=None,
+                        help="only cards in this list kind")
+    p_list.add_argument("--project", "--project-id", dest="project", default=None,
+                        help="project id (default: token's project)")
+    p_list.set_defaults(func=cmd_list)
+
+    p_get = sub.add_parser("get", help="show one card as JSON")
+    p_get.add_argument("id")
+    p_get.set_defaults(func=cmd_get)
+
+    p_create = sub.add_parser("create", help="create a card")
+    p_create.add_argument("--title", required=True)
+    p_create.add_argument("--list-kind", "--kind", dest="list_kind", default=None)
+    p_create.add_argument("--priority", default=None)
+    p_create.add_argument("--labels", "--label", dest="labels", action="append", nargs="+",
+                          default=None, help="labels, comma- or space-separated (repeatable)")
+    p_create.add_argument("--description", default=None)
+    p_create.add_argument("--project", "--project-id", dest="project", default=None,
+                          help="project id (default: token's project)")
+    p_create.set_defaults(func=cmd_create)
+
+    p_update = sub.add_parser("update", help="update a card's fields")
+    p_update.add_argument("id")
+    p_update.add_argument("--title", default=None)
+    p_update.add_argument("--description", default=None)
+    p_update.add_argument("--priority", default=None)
+    p_update.add_argument("--labels", "--label", dest="labels", action="append", nargs="+",
+                          default=None, help="labels, comma- or space-separated (repeatable)")
+    p_update.add_argument("--list-kind", "--kind", dest="list_kind", default=None,
+                          help="move to this list kind (see also: board move)")
+    p_update.set_defaults(func=cmd_update)
+
+    p_move = sub.add_parser("move", help="move a card to a list kind")
+    p_move.add_argument("id")
+    p_move.add_argument("kind", nargs="?", default=None,
+                        help="backlog|ready|in_progress|review|done|blocked")
+    p_move.add_argument("--to", dest="to", default=None, help="target list kind (alias)")
+    p_move.add_argument("--list-kind", "--kind", dest="list_kind", default=None,
+                        help="target list kind (alias)")
+    p_move.set_defaults(func=cmd_move)
+
+    p_assign = sub.add_parser("assign", help="pin an agent (by slug) on a card")
+    p_assign.add_argument("id")
+    p_assign.add_argument("agent_slug", nargs="?", default=None)
+    p_assign.add_argument("--agent", "--slug", dest="agent", default=None,
+                          help="agent slug (alias)")
+    p_assign.set_defaults(func=cmd_assign)
+
+    p_comment = sub.add_parser("comment", help="comment on a card")
+    p_comment.add_argument("id")
+    p_comment.add_argument("text", nargs="+")
+    p_comment.set_defaults(func=cmd_comment)
+
+    p_wait = sub.add_parser(
+        "wait",
+        help="poll until the card reaches review/done/blocked "
+             "(exit 0=review, 2=done, 3=blocked, 124=timeout, 1=error)",
+    )
+    p_wait.add_argument("id")
+    p_wait.add_argument("--timeout", "--timeout-secs", dest="timeout", type=float, default=None,
+                        help="seconds to wait before exiting 124 (default: no timeout)")
+    p_wait.add_argument("--interval", type=float, default=1.0,
+                        help="poll interval in seconds (default: 1)")
+    p_wait.set_defaults(func=cmd_wait)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # Optional explicit flags (before the subcommand) override the env.
+    if getattr(args, "token", None):
+        os.environ["BOARD_TOKEN"] = args.token
+    if getattr(args, "url", None):
+        os.environ["BOARD_URL"] = args.url
+    if not require_token():
+        return 1
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
