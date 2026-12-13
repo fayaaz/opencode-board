@@ -82,9 +82,9 @@ Then:
    whose directories are under `BOARD_PROJECT_ROOTS`, and seeds each board with
    the lists Backlog → Ready → In Progress → Review → Done (+ Blocked).
    (Projects can also be created manually if their directory is under a root.)
-4. **Create an agent** for the project (Agents panel): pick a slug, model and
-   permission preset. This writes `.opencode/agents/<slug>.md` into the
-   project directory on the host (see [Agents](#agents)).
+4. **Define an agent** for the project by creating
+   `.opencode/agents/<slug>.md` in the project directory, then click
+   **Sync agents** in the Agents panel (see [Agents](#agents)).
 5. **Create a card** and drag it into **Ready** (optionally pin an agent and/or
    pick a model on the card — see
    [Picking a model for a ticket](#picking-a-model-for-a-ticket)). The
@@ -530,72 +530,61 @@ Card JSON additionally carries `attachments` (metadata, no bytes) and
 
 ## Agents
 
-Creating an agent for a project writes a Markdown agent definition to
+Agents are defined **only** by OpenCode agent files — the board is never
+a second source of truth and never creates, edits, renders, or deletes an
+agent definition:
 
 ```
 <project-directory>/.opencode/agents/<slug>.md
 ```
 
-on the host (the project tree is bind-mounted read-write), with front matter
-for `description`, `mode`, `model` (`provider/model#variant`), `color`,
-`steps` and `permissions`, followed by the system prompt as the body.
-Permission presets: `readonly` (deny everything except read/grep/glob),
-`edit` (allow all, but `git push *` asks), `full` (allow all). The board
-also stores the agent record (enabled flag, `max_concurrent`, tags) in its
-database; enabled state and concurrency caps are honoured by the coordinator
-as described above. Slugs must be lowercase `[a-z0-9_-]` starting with a
-letter or digit, and unique per project. OpenCode's built-in agents
-(`build`, `plan`, `general`, `explore`) are listed alongside custom ones.
+with front matter for `description`, `mode`, `model`
+(`provider/model#variant`), `color`, `steps` and `permission:`/`permissions:`
+(the fine-grained permissions live there, in the file — there is no board
+permission preset), followed by the system prompt as the body. Slugs are
+the file names: lowercase `[a-z0-9_-]` starting with a letter or digit,
+unique per project. The board keeps a read-model cache of the files for
+the dispatch picker and per-card assignment: listing agents, the Agents
+panel's **Sync agents** button, `board agent sync`, and every coordinator
+dispatch tick re-ingest the files into that cache (a file edit is
+reflected on the next sync with the same agent id; a deleted file keeps
+its row as `orphaned: true`; a malformed file is reported in
+`agent_files` without breaking the list). Listing/syncing never writes an
+agent file. Local-only definitions (e.g. a gitignored `.opencode/`) are
+copied into ticket worktrees at dispatch so the dispatched session sees
+exactly the agent you defined; OpenCode built-in/global agents are
+discovered upstream (never copied verbatim into a project) and can be
+assigned to a card by slug like any other agent. OpenCode's built-in
+agents (`build`, `plan`, `general`, `explore`) are listed alongside
+custom ones.
 
-Agents can be created from the Agents panel, via
-`POST /api/projects/{id}/agents`, from the coordinator chat's
-`create_agent` board-action, or with `board agent create`. Creation writes
-both the database row and the Markdown file. An existing slug is never
-silently clobbered: the request fails with `409` (a per-action error in
-chat) unless it explicitly passes `overwrite: true`, which deliberately
-replaces the profile and rewrites the file. `board agent sync` upserts a
-JSON definition file the same way (`--no-overwrite` to fail instead), and
-`--from-opencode` imports agents OpenCode exposes but the board does not
-have yet.
+The Agents panel is a read-only directory (slug, description, mode,
+model, source file path, orphaned badge) — there is deliberately no
+in-browser file editor and no create/edit/clone/delete forms: edit the
+`.md` file in your editor/OpenCode, then Sync. The former board write
+paths are permanent `410 Gone` stubs for humans and are not reachable by
+API tokens at all (`403`):
 
-API-token access follows the same split as manual landing updates: agent
-creation/import is allowed only for project-scoped coordinator-session
-tokens (`card_id NULL`). Card-scoped dispatch tokens get `403`, and
-deleting an agent remains human-only (cookie auth) in v1.
+| Former path | End state |
+| --- | --- |
+| `POST /api/projects/{id}/agents` | `410` stub |
+| `POST /api/projects/{id}/agents/from-opencode` | `410` stub (globals are discovered, not imported) |
+| `POST /api/projects/{id}/agents/{agentId}/clone` | `410` stub |
+| `PATCH`/`DELETE /api/projects/{id}/agents/{agentId}` | `410` stub |
+| coordinator-chat `create_agent` board-action | per-action error pointing at `.opencode/agents/*.md` |
+| `board agent create` | refused locally (exit 2, no API call) |
+| `board agent sync <files>` / `--from-opencode` | refused locally; bare `board agent sync` re-ingests the files (`POST /api/projects/{id}/agents/sync`, allowed for API tokens) |
 
-The import list (`opencode_agents` from `GET /api/projects/{id}/agents`, also
-served raw by `GET /api/projects/{id}/opencode/agents`) is scoped to the
-project directory: the board sends the host's `x-opencode-directory` header
-(the host API has no query-parameter scoping for `/api/agent`), so agents
-defined in `<project>/.opencode/agents/*.md` appear next to the host-global
-ones. Entries whose slug already exists as a board agent for that project
-are de-duplicated out of the list. Importing one
-(`POST /api/projects/{id}/agents/from-opencode`) materializes a normal agent
-profile with its parsed model (`provider/model#variant` preserved).
-
-Each custom agent in the Agents panel has a **Clone** button: it copies the
-agent's settings into the create-agent form (suggesting the slug
-`<slug>-copy`) so you can change any of them — e.g. the provider/model —
-before submitting to create the copy. This is backed by
-`POST /api/projects/{id}/agents/{agentId}/clone`, which copies the source
-profile, applies any settings present in the request body as overrides
-(explicit `null` clears an optional setting such as the model), writes the
-new `<slug>.md` file, and returns the new profile (`201`).
-
-Each custom agent also has an **Edit** button: it pre-fills the same form
-with the agent's current settings (description, provider/model/variant,
-system prompt, permission preset, color, max concurrent, tags and enabled
-state) and switches the form to *Edit agent* / *Save changes* (with a
-*Cancel edit* that exits without changes, like clone's cancel). Saving
-updates that agent in place via `PATCH /api/projects/{id}/agents/{agentId}`
-— the agent keeps its id and slug, and its `<slug>.md` file is rewritten —
-then reloads the panel; a failed save shows the error inline and keeps the
-form contents. The **slug is immutable in edit mode** (the input is
-disabled; it names the agent file and the OpenCode agent, so renaming
-remains clone-plus-delete), and `PATCH` likewise ignores a differing slug
-while applying the other fields. Built-in and global/OpenCode agents stay
-read-only in the panel (global agents can still be imported, after which
-they are custom agents and editable like any other).
+The import/directory list (`opencode_agents` from
+`GET /api/projects/{id}/agents`, also served raw by
+`GET /api/projects/{id}/opencode/agents`) is scoped to the project
+directory: the board sends the host's `x-opencode-directory` header (the
+host API has no query-parameter scoping for `/api/agent`), so agents
+defined in `<project>/.opencode/agents/*.md` appear next to the
+host-global ones, de-duplicated by slug against the project's
+file-defined agents. Assigning a global agent to a card by slug
+materialises only the board's read-model row for it — no file is created
+in the project.
 
 ## Agent `board` CLI
 
@@ -667,11 +656,7 @@ board assign <card-id> <agent-slug>
 board assign-model <card-id> <provider/model[#variant]>
 board assign-model <card-id> --clear-model   # back to the agent/default model
 board agent list                        # agents + upstream OpenCode agents (JSON)
-board agent create my-agent --description "..." \
-              --model provider/model#variant --permission-preset edit
-board agent create my-agent --description "updated" --overwrite
-board agent sync agents.json            # upsert JSON definitions by slug
-board agent sync --from-opencode        # import OpenCode agents the board lacks
+board agent sync                        # re-read .opencode/agents/*.md into the board
 board comment <card-id> "Outcome: ..."
 board upload <card-id> screenshot.png   # image attachments (alias: attach)
 board attachments <card-id>             # list a card's attachments

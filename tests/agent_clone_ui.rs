@@ -86,69 +86,33 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. app.js: Clone button + clone-mode plumbing on the create agent form
+// Agents are file-defined: no clone button, form, or clone endpoint in UI.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn app_js_clone_button_and_clone_mode() {
-    let app = test_app().await;
-    let body = get_ok_text(app, "/app.js").await;
-    assert_contains_all(
-        &body,
-        "GET /app.js",
-        &[
-            "agent-clone-btn",
-            "\"Clone\"",
-            "startAgentClone",
-            "cloningAgentId",
-            "/clone",
-        ],
-    );
+fn assert_contains_none(body: &str, uri: &str, needles: &[&str]) {
+    let present: Vec<&str> = needles.iter().copied().filter(|n| body.contains(n)).collect();
+    assert!(present.is_empty(), "{uri} must not contain {needles:?}; present: {present:?}");
 }
 
-// ---------------------------------------------------------------------------
-// 2. app.js: clone pre-fills every editable agent setting from the source
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
-async fn app_js_clone_prefills_agent_form_fields() {
+async fn app_js_has_no_clone_button_or_clone_mode() {
     let app = test_app().await;
     let body = get_ok_text(app, "/app.js").await;
-    assert_contains_all(
-        &body,
-        "GET /app.js",
-        &[
-            "-copy",
-            "agent-slug",
-            "agent-description",
-            "agent-provider",
-            "agent-model",
-            "agent-variant",
-            "agent-system",
-            "agent-permission-preset",
-            "agent-color",
-            "agent-max-concurrent",
-            "agent-tags",
-        ],
-    );
+    assert_contains_none(&body, "GET /app.js", &["agent-clone-btn", "startAgentClone", "cloningAgentId", "/clone", "agent-edit-btn", "startAgentEdit"]);
+    assert_contains_all(&body, "GET /app.js", &["agent-file-path", "orphaned", "/agents/sync"]);
 }
 
-// ---------------------------------------------------------------------------
-// 3. index.html: form hooks the clone mode toggles (title / submit / cancel)
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn app_js_has_no_agent_edit_form_fields() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/app.js").await;
+    assert_contains_none(&body, "GET /app.js", &["agent-slug", "agent-description", "agent-variant", "agent-system", "agent-permission-preset", "agent-color", "agent-max-concurrent", "agent-tags", "permission_preset"]);
+}
 
 #[tokio::test]
-async fn index_html_clone_form_hooks() {
+async fn index_html_has_no_agent_form() {
     let app = test_app().await;
     let body = get_ok_text(app, "/").await;
-    assert_contains_all(
-        &body,
-        "GET /",
-        &[
-            "agent-form-title",
-            "agent-form-submit-btn",
-            "agent-clone-source",
-            "agent-clone-cancel-btn",
-        ],
-    );
+    assert_contains_none(&body, "GET /", &["agent-form-title", "agent-form-submit-btn", "agent-clone-source", "agent-clone-cancel-btn", "create-agent-form"]);
+    assert_contains_all(&body, "GET /", &["agents-sync-btn", ".opencode/agents"]);
 }

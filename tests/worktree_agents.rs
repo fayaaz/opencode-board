@@ -845,19 +845,75 @@ async fn pin_card_ok(app: Router, cookie: &str, card_id: &str, agent_id: &str) {
 }
 
 async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &Value) -> Value {
-    let (status, _h, body) = post_json(
+    // Agents are file-defined: write .opencode/agents/<slug>.md from the
+    // payload, then list agents (which syncs files into the read-model).
+    let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    let directory = projects
+        .as_array()
+        .expect("projects array")
+        .iter()
+        .find(|p| p["id"].as_str() == Some(project_id))
+        .and_then(|p| p["directory"].as_str())
+        .expect("project directory")
+        .to_owned();
+    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let mut md = String::from("---\n");
+    if let Some(v) = payload.get("description").and_then(Value::as_str) {
+        md.push_str(&format!("description: {v}\n"));
+    }
+    if let Some(v) = payload.get("mode").and_then(Value::as_str) {
+        md.push_str(&format!("mode: {v}\n"));
+    }
+    match (
+        payload.get("provider_id").and_then(Value::as_str),
+        payload.get("model_id").and_then(Value::as_str),
+    ) {
+        (Some(provider), Some(model)) => {
+            let variant = payload.get("variant").and_then(Value::as_str).unwrap_or("");
+            if variant.is_empty() {
+                md.push_str(&format!("model: {provider}/{model}\n"));
+            } else {
+                md.push_str(&format!("model: {provider}/{model}#{variant}\n"));
+            }
+        }
+        (None, Some(model)) => md.push_str(&format!("model: {model}\n")),
+        _ => {}
+    }
+    if payload.get("enabled") == Some(&Value::Bool(false)) {
+        md.push_str("disable: true\n");
+    }
+    if let Some(v) = payload.get("max_concurrent").and_then(Value::as_i64) {
+        md.push_str(&format!("max_concurrent: {v}\n"));
+    }
+    if let Some(v) = payload.get("color").and_then(Value::as_str) {
+        md.push_str(&format!("color: {v}\n"));
+    }
+    if let Some(v) = payload.get("steps").and_then(Value::as_i64) {
+        md.push_str(&format!("steps: {v}\n"));
+    }
+    md.push_str("---\n\n");
+    if let Some(system) = payload.get("system").and_then(Value::as_str) {
+        md.push_str(system);
+        md.push('\n');
+    }
+    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
-        payload,
         Some(cookie),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "create agent should succeed, got: {body}"
-    );
-    body
+    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["slug"].as_str() == Some(slug.as_str()))
+        .cloned()
+        .unwrap_or_else(|| panic!("file-defined agent {slug} should be listed, got: {body}"))
 }
 
 fn agent_payload(slug: &str, max_concurrent: i64) -> Value {
@@ -1142,28 +1198,40 @@ async fn missing_agent_source_file_blocks() {
 #[tokio::test]
 async fn imported_global_agent_needs_no_copy() {
     let s = setup().await;
-    let (_repo_dir, project_id) = setup_synced_project(&s, "repo", true, "oc-repo").await;
-
-    let profile = import_ok(&s, &project_id, "deep-reviewer").await;
-    assert!(
-        profile.get("file_path").is_some() && profile["file_path"].is_null(),
-        "imported profile should carry file_path=null (no .md written), got: {profile}"
-    );
-    let imported_id = id_of(&profile, "imported agent");
+    let (repo_dir, project_id) = setup_synced_project(&s, "repo", true, "oc-repo").await;
 
     let card_id = create_ready_card(
         s.app.clone(),
         &s.cookie,
         &project_id,
-        "Imported reviewer work",
-        "Dispatch to the imported global agent in a worktree",
+        "Global reviewer work",
+        "Dispatch to the global agent in a worktree",
     )
     .await;
-    pin_card_ok(s.app.clone(), &s.cookie, &card_id, &imported_id).await;
+
+    // Assign the OpenCode global agent by slug: this materialises only
+    // the board read-model row (file_path null) - no .md is written or
+    // copied into the project/worktree.
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_slug": "deep-reviewer" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pinning global slug should succeed, got: {body}");
+    assert!(
+        !repo_dir.join(".opencode").join("agents").join("deep-reviewer.md").exists(),
+        "global agent must not be copied verbatim into the project"
+    );
 
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "tick body: {body}");
     assert_eq!(body["failed"], json!(0), "tick body: {body}");
+    assert!(
+        !repo_dir.join(".opencode").join("agents").join("deep-reviewer.md").exists(),
+        "dispatch must not copy a global agent into the project"
+    );
 }
 
 // ---------------------------------------------------------------------------

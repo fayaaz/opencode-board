@@ -44,7 +44,7 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
 | HTTP server + all API/coordinator/landing logic | `src/lib.rs` | Single-module Axum app (~7.9k lines: routing, handlers, auth, coordinator, landing, OpenCode proxying). Entry point is `pub async fn build_app(Config)` (`src/lib.rs`, near the end). |
 | Binary / env parsing | `src/main.rs` | Thin `#[tokio::main]`: reads env vars into `Config`, calls `build_app`, binds `0.0.0.0:$PORT`. Almost no logic lives here. |
 | Web UI | `static/index.html`, `static/app.js`, `static/style.css` | Vanilla HTML/CSS/JS single-page app, **embedded at compile time** via `rust-embed` (`Assets` in `src/lib.rs`) and served at `/`, `/app.js`, `/style.css` with `Cache-Control: no-cache`. Talks to the JSON API and subscribes to live updates over WebSocket (`/api/ws`). |
-| Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0022_…` (`0021` adds durable coordinator turns; `0022` adds `chat_messages.parts_json`: full upstream parts of coordinator turns, returned as `parts` by the messages endpoint). |
+| Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0024_…` (`0022` adds `chat_messages.parts_json`; `0024` retires board-managed agents: drops `agents.source`/`permission_preset` so the table is a pure file-sync cache). |
 | Coordinator | `coordinator_tick_inner` / `coordinator_tick` in `src/lib.rs` | Background loop (spawned in `build_app` when `COORDINATOR_ENABLED`) and on-demand via `POST /api/coordinator/tick`. Detects pending agent questions, reconciles sessions, accepts dispatched cards, and dispatches Ready cards (`dispatch_to_opencode`). |
 | Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **discovers the plan in precedence order** (§11 is this repo's canonical example — there is no per-project board-side landing config): (1) local `.opencode/landing.md` in the **main checkout only** (local board state, never ticket-worktree, not committed), (2) the structured AGENTS.md `## Landing` section (main checkout authoritative, ticket-worktree copy only a fallback when main has none, so a ticket cannot rewrite its own landing gate), (3) a plan inferred from the whole project guidance when confident — logged with evidence and persisted to the local file after a successful landing — or (4) ask the user (`landing_status="needs-input"` + card comment + drawer/`POST /api/cards/{id}/landing-choice`, whose answer is persisted locally; conflicting instructions are surfaced, never guessed). It parses strategy (merge, squash, rebase-ff or mark-done-only), test-command(s) and conflict-policy, then preflights step by step (ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges/squashes --no-commit or rebases detached in an isolated landing worktree, runs the plan's test-command(s) there, commits (except rebase-ff), fast-forwards main (only if main has not moved and no dirty overlapping files block it; unrelated dirty files in main never block), and moves the card to Done. Every outcome comment lists the landing steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A plan listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
 | OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_delete_value` in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE`) for projects, agents, models, providers, sessions, diffs, messages, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`). |
@@ -283,20 +283,27 @@ Edge cases:
   stored; plaintext tokens exist only in the dispatch prompt to their own
   session.
 - API (`board` CLI) tokens are project-scoped (cross-project = `403`),
-  route-allowlisted (`api_token_route_allowed` — notably **no delete**), and
-  expire after 24 h (`API_TOKEN_TTL_SECS`). Agent creation/import is further
-  limited to coordinator-session tokens (`card_id NULL`): card-scoped
-  dispatch tokens get `403`, and agent deletion stays human-only.
+  route-allowlisted (`api_token_route_allowed` — notably **no delete, and
+  no agent mutation at all**), and expire after 24 h
+  (`API_TOKEN_TTL_SECS`).
 - Project sync/creation is limited to canonical directories under
   `BOARD_PROJECT_ROOTS`; agent slugs are validated and unique per project,
-  and agent definitions are written to `<project>/.opencode/agents/<slug>.md`.
-  File-defined agents sync into board rows on agents-list load (and via
-  `POST /api/projects/{id}/agents/sync`): `agents.source='file'` rows track
-  their file (stable DB id, edits reflected, deletions surface as
-  `orphaned:true` rows kept, malformed files reported in `agent_files`
-  without breaking the list), while `source='board'` rows are never
-  overwritten by a rescan — the board writes those files itself with only
-  preset permissions, so file content must not clobber the board profile.
+  and agent definitions live **only** in
+  `<project>/.opencode/agents/<slug>.md` files (single source of truth;
+  there is no `agents.source`/`permission_preset` duality since migration
+  `0024` — existing board-sourced rows re-ingest from the file they were
+  rendered to, files always win, never clobbered). The board keeps only a
+  read-model cache (`agents` rows keyed by slug/file, stable DB id while
+  the file exists) synced on agents-list load, via
+  `POST /api/projects/{id}/agents/sync` (the one token-allowed agent
+  write, and it writes no files), and before coordinator dispatch
+  picks an agent. Deletions surface as `orphaned:true` rows kept;
+  malformed files are reported in `agent_files` without breaking the
+  list. No board code path writes an agent file: the former
+  create/patch/clone/delete/import endpoints, the coordinator-chat
+  `create_agent` action, and `board agent create` are removed/`410`
+  stubs, and the Agents tab is a read-only directory. Permissions live
+  in file frontmatter.
 - The board is LAN-only plain HTTP by default; do not add unauthenticated
   endpoints. First-user bootstrap is first-come-first-served until an admin
   exists.

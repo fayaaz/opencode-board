@@ -424,22 +424,12 @@ async fn setup_internal(listener: Option<tokio::net::TcpListener>) -> Setup {
     assert_eq!(status, StatusCode::CREATED, "create project: {project}");
     let project_id = project["id"].as_str().expect("project id").to_owned();
 
-    let (status, _h, agent) = post_json(
-        app.clone(),
-        &format!("/api/projects/{project_id}/agents"),
-        &json!({
-            "slug": "fast-coder",
-            "description": "Fast coder",
-            "provider_id": "opencode-go",
-            "model_id": "deepseek-v4.1-flash",
-            "variant": "high",
-            "max_concurrent": 4,
-        }),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create agent: {agent}");
-    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+    let agents_dir = dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    std::fs::write(agents_dir.join("fast-coder.md"), "---\ndescription: Fast coder\nmodel: opencode-go/deepseek-v4.1-flash#high\nmax_concurrent: 4\n---\n\nShip fast.\n").expect("agent file");
+    let (status, _h, listed) = get_json(app.clone(), &format!("/api/projects/{project_id}/agents"), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "list agents: {listed}");
+    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
 
     Setup { app, cookie, root, dir, project_id, agent_id, fake, db_url, board_url }
 }
@@ -1112,104 +1102,78 @@ async fn cli_against_spawned_server() {
         "agent list should include the upstream agent: {stdout}"
     );
 
-    // create writes the DB row and the markdown file.
-    let (code, stdout, stderr) = run_cli(
+    // Agent creation via the CLI is removed: the board never writes
+    // agent definition files. The create stub fails before any API call.
+    let agent_file = s.dir.join(".opencode").join("agents").join("cli-coder.md");
+    let (code, _stdout, stderr) = run_cli(
         &[
             "agent", "create", "cli-coder",
             "--description", "From the CLI",
             "--model", "opencode-go/deepseek-v4.1-flash#high",
-            "--permission-preset", "readonly",
             "--system", "Be brief.",
         ],
         coordinator_token,
         &board_url,
     )
     .await;
-    assert_eq!(code, 0, "board agent create: {stderr}");
-    let created = cli_json_stdout(&stdout);
-    let created_id = created["id"].as_str().expect("created agent id").to_owned();
-    assert_eq!(created["slug"], json!("cli-coder"));
-    assert_eq!(created["permission_preset"], json!("readonly"));
-    assert_eq!(created["provider_id"], json!("opencode-go"));
-    assert_eq!(created["model_id"], json!("deepseek-v4.1-flash"));
-    assert_eq!(created["variant"], json!("high"));
-    let agent_file = s.dir.join(".opencode").join("agents").join("cli-coder.md");
-    let content = std::fs::read_to_string(&agent_file).expect("agent file should be written");
-    assert!(content.contains("description: From the CLI"), "file: {content}");
-    assert!(content.contains("model: opencode-go/deepseek-v4.1-flash#high"), "file: {content}");
-
-    // A second create with the same slug is an explicit conflict, not a
-    // silent clobber.
-    let (code, _stdout, stderr) = run_cli(
-        &["agent", "create", "cli-coder", "--description", "Duplicate"],
-        coordinator_token,
-        &board_url,
-    )
-    .await;
-    assert_eq!(code, 1, "duplicate create should fail: {stderr}");
+    assert_eq!(code, 2, "board agent create should be refused: {stderr}");
     assert!(
-        stderr.contains("409") || stderr.contains("already exists"),
-        "duplicate create stderr should explain the conflict: {stderr}"
+        stderr.contains(".opencode/agents"),
+        "create refusal should point at the agent files: {stderr}"
     );
-    assert!(
-        std::fs::read_to_string(&agent_file).expect("agent file").contains("From the CLI"),
-        "a refused duplicate must not clobber the file"
-    );
+    assert!(!agent_file.exists(), "CLI create stub must not write an agent file");
 
-    // --overwrite is the deliberate upsert: same id, updated fields.
-    let (code, stdout, stderr) = run_cli(
-        &["agent", "create", "cli-coder", "--description", "Updated", "--overwrite"],
-        coordinator_token,
-        &board_url,
-    )
-    .await;
-    assert_eq!(code, 0, "board agent create --overwrite: {stderr}");
-    let updated = cli_json_stdout(&stdout);
-    assert_eq!(updated["id"], json!(created_id));
-    assert_eq!(updated["description"], json!("Updated"));
-
-    // sync from a JSON definition file upserts by slug.
+    // JSON-definition sync and --from-opencode import are removed too.
     let defs = s.root.join("agent-definitions.json");
     std::fs::write(
         &defs,
-        json!([
-            { "slug": "synced-one", "description": "one" },
-            { "slug": "synced-two", "description": "two", "permission_preset": "full" }
-        ])
-        .to_string(),
+        json!([{ "slug": "synced-one", "description": "one" }]).to_string(),
     )
     .expect("definitions file should be writable");
-    let (code, stdout, stderr) = run_cli(
-        &["agent", "sync", defs.to_str().expect("defs path")],
-        coordinator_token,
-        &board_url,
-    )
-    .await;
-    assert_eq!(code, 0, "board agent sync: {stderr}");
-    let synced = cli_json_stdout(&stdout);
-    assert_eq!(synced.as_array().expect("sync results").len(), 2, "sync: {stdout}");
-
-    // --from-opencode imports the upstream agent that is not in the DB yet.
-    let (code, stdout, stderr) = run_cli(
-        &["agent", "sync", "--from-opencode"],
-        coordinator_token,
-        &board_url,
-    )
-    .await;
-    assert_eq!(code, 0, "board agent sync --from-opencode: {stderr}");
-    let imported = cli_json_stdout(&stdout);
+    for args in [
+        vec!["agent", "sync", defs.to_str().expect("defs path")],
+        vec!["agent", "sync", "--from-opencode"],
+    ] {
+        let (code, _stdout, stderr) = run_cli(&args, coordinator_token, &board_url).await;
+        assert_eq!(code, 2, "board agent sync {args:?} should be refused: {stderr}");
+        assert!(stderr.contains(".opencode/agents"), "sync refusal: {stderr}");
+    }
     assert!(
-        imported.as_array().expect("import results").iter().any(|entry| {
-            entry["slug"] == json!("upstream-helper") && entry["status"] == json!("ok")
-        }),
-        "sync --from-opencode should import upstream-helper: {stdout}"
+        !s.dir.join(".opencode").join("agents").join("synced-one.md").exists(),
+        "refused sync must not write agent files"
+    );
+
+    // Defining the agent as a file (the user's editor/OpenCode) then
+    // running the read-only ingestion sync surfaces it in the list.
+    std::fs::create_dir_all(agent_file.parent().expect("agents dir")).expect("agents dir");
+    std::fs::write(
+        &agent_file,
+        "---\ndescription: From the CLI\nmodel: opencode-go/deepseek-v4.1-flash#high\n---\n\nBe brief.\n",
+    )
+    .expect("agent file written by the user, not the board");
+    let before = std::fs::read_to_string(&agent_file).expect("agent file");
+    let (code, stdout, stderr) = run_cli(&["agent", "sync"], coordinator_token, &board_url).await;
+    assert_eq!(code, 0, "board agent sync (ingestion): {stderr}");
+    let report = cli_json_stdout(&stdout);
+    assert!(report["created"].as_i64().unwrap_or(0) >= 1, "sync report: {stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&agent_file).expect("agent file"),
+        before,
+        "ingestion sync must never rewrite the agent file"
+    );
+    let (code, stdout, stderr) = run_cli(&["agent", "list"], coordinator_token, &board_url).await;
+    assert_eq!(code, 0, "board agent list after sync: {stderr}");
+    let listing = cli_json_stdout(&stdout);
+    assert!(
+        listing["agents"].as_array().expect("agents array").iter().any(|a| a["slug"] == json!("cli-coder")),
+        "file-defined cli-coder should be listed after sync: {stdout}"
     );
 
     // A card-scoped token cannot use the agent management commands.
     let (_card_id, card_token) = dispatch_one(&s, "CLI agent guard").await;
     let (code, _stdout, stderr) = run_cli(&["agent", "create", "nope"], &card_token, &board_url).await;
-    assert_eq!(code, 1, "card token agent create should fail: {stderr}");
-    assert!(stderr.contains("403"), "card token agent create stderr should mention 403: {stderr}");
+    assert_eq!(code, 2, "card token agent create should be refused: {stderr}");
+    assert!(stderr.contains(".opencode/agents"), "card token agent create stderr should explain the removal: {stderr}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,7 +1181,7 @@ async fn cli_against_spawned_server() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn agent_creation_is_coordinator_only_never_card_scoped() {
+async fn agent_writes_are_forbidden_for_tokens_and_gone_for_humans() {
     let s = setup().await;
     let (_card_id, card_token) = dispatch_one(&s, "Agent guard card").await;
     let coordinator_token = "coordinator-agent-token";
@@ -1226,47 +1190,46 @@ async fn agent_creation_is_coordinator_only_never_card_scoped() {
     let create_uri = format!("/api/projects/{}/agents", s.project_id);
     let import_uri = format!("/api/projects/{}/agents/from-opencode", s.project_id);
 
-    // Card-scoped dispatch tokens keep getting 403 on agent creation and
-    // import (the coordinator-session token is the only API-token path).
-    for uri in [&create_uri, &import_uri] {
-        let (status, body) = post_token(
-            s.app.clone(),
-            uri,
-            &card_token,
-            &json!({ "slug": "card-made-agent" }),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "card token POST {uri} should be 403: {body}"
-        );
+    // No API token may mutate agents: agent write routes are not on the
+    // token allowlist at all, for card-scoped and coordinator tokens alike.
+    for token in [card_token.as_str(), coordinator_token] {
+        for uri in [&create_uri, &import_uri] {
+            let (status, body) = post_token(
+                s.app.clone(),
+                uri,
+                token,
+                &json!({ "slug": "token-made-agent" }),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "token POST {uri} should be 403: {body}"
+            );
+        }
     }
 
-    // The coordinator-session token (card_id NULL) can create an agent...
-    let (status, body) = post_token(
-        s.app.clone(),
-        &create_uri,
-        &coordinator_token,
-        &json!({ "slug": "coordinator-made", "description": "made by the coordinator" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "coordinator token create agent: {body}");
-    let agent_id = body["id"].as_str().expect("created agent id").to_owned();
-    assert_eq!(body["slug"], json!("coordinator-made"));
+    // Humans get the explicit 410 stub instead.
+    for uri in [&create_uri, &import_uri] {
+        let (status, _h, body) = post_json(
+            s.app.clone(),
+            uri,
+            &json!({ "slug": "human-made" }),
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "human POST {uri} should be 410: {body}");
+    }
+    assert!(
+        !s.dir.join(".opencode").join("agents").join("human-made.md").exists(),
+        "410 stub must not write agent files"
+    );
+    assert!(
+        !s.dir.join(".opencode").join("agents").join("token-made-agent.md").exists(),
+        "forbidden token writes must not write agent files"
+    );
 
-    // ... and import an upstream OpenCode agent.
-    let (status, body) = post_token(
-        s.app.clone(),
-        &import_uri,
-        &coordinator_token,
-        &json!({ "slug": "upstream-helper" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "coordinator token import agent: {body}");
-    assert_eq!(body["slug"], json!("upstream-helper"));
-
-    // Cross-project use stays 403 even for the coordinator token.
+    // Cross-project token use stays 403.
     let other_dir = project_dir(&s.root, "beta-agent-guard");
     let (status, _h, other) = post_json(
         s.app.clone(),
@@ -1286,7 +1249,8 @@ async fn agent_creation_is_coordinator_only_never_card_scoped() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "cross-project coordinator create: {body}");
 
-    // Deletion stays human-only: even the coordinator token gets 403...
+    // Deletion: tokens 403 (never allowlisted), humans 410 (removed).
+    let agent_id = s.agent_id.clone();
     let delete_uri = format!("/api/projects/{}/agents/{agent_id}", s.project_id);
     let (status, _h, body) = request_json(
         s.app.clone(),
@@ -1299,7 +1263,6 @@ async fn agent_creation_is_coordinator_only_never_card_scoped() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "coordinator token delete agent should be 403: {body}");
 
-    // ... while the cookie-authenticated human can delete it.
     let (status, _h, body) = request_json(
         s.app.clone(),
         "DELETE",
@@ -1309,5 +1272,9 @@ async fn agent_creation_is_coordinator_only_never_card_scoped() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "human delete agent: {body}");
+    assert_eq!(status, StatusCode::GONE, "human delete agent should be 410: {body}");
+    assert!(
+        s.dir.join(".opencode").join("agents").join("fast-coder.md").exists(),
+        "410 delete stub must not remove the agent file"
+    );
 }

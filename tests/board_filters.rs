@@ -452,15 +452,13 @@ async fn board_label_and_agent_query_filters() {
     let (app, cookie, root) = setup().await;
     let project_id = create_project_ok(app.clone(), &cookie, "Alpha", &project_dir(&root, "alpha")).await;
 
-    let (status, _h, agent) = post_json(
-        app.clone(),
-        &format!("/api/projects/{project_id}/agents"),
-        &json!({ "slug": "fast-coder", "description": "Fast coder", "system": "Ship fast." }),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create agent should succeed, got: {agent}");
-    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+    let dir = project_dir(&root, "alpha");
+    let agents_dir = dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    std::fs::write(agents_dir.join("fast-coder.md"), "---\ndescription: Fast coder\n---\n\nShip fast.\n").expect("agent file");
+    let (status, _h, listed) = get_json(app.clone(), &format!("/api/projects/{project_id}/agents"), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {listed}");
+    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
 
     let bug_card = create_card_ok(
         app.clone(),

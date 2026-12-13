@@ -239,38 +239,7 @@
       <div id="builtins-list"></div>
       <div id="global-agents-list"></div>
 
-      <form id="create-agent-form">
-        <h3 id="agent-form-title">Create agent</h3>
-        <p id="agent-clone-source" class="agent-clone-source" hidden></p>
-        <p id="agent-edit-source" class="agent-edit-source" hidden></p>
-        <label>Slug <input id="agent-slug" name="slug" type="text" required placeholder="my-agent"></label>
-        <label>Description <input id="agent-description" name="description" type="text"></label>
-        <label>Provider
-          <select id="agent-provider-select"></select>
-          <input id="agent-provider" name="provider_id" type="text" placeholder="provider id (manual)">
-        </label>
-        <label>Model
-          <select id="agent-model-select"></select>
-          <input id="agent-model" name="model_id" type="text" placeholder="model id (manual)">
-        </label>
-        <label>Variant <input id="agent-variant" name="variant" type="text"></label>
-        <p id="agent-model-preview" class="agent-model-preview">Will run: default model</p>
-        <label>System <textarea id="agent-system" name="system" rows="4"></textarea></label>
-        <label>Permission preset
-          <select id="agent-permission-preset" name="permission_preset">
-            <option value="readonly">readonly</option>
-            <option value="edit" selected>edit</option>
-            <option value="full">full</option>
-          </select>
-        </label>
-        <label>Color <input id="agent-color" name="color" type="text" placeholder="#888888"></label>
-        <label>Max concurrent <input id="agent-max-concurrent" name="max_concurrent" type="number" min="1" value="3"></label>
-        <label>Tags (comma-separated) <input id="agent-tags" name="tags" type="text" placeholder="backend, review"></label>
-        <label style="flex-direction: row; align-items: center;">Enabled <input id="agent-enabled" name="enabled" type="checkbox" checked></label>
-        <button id="agent-form-submit-btn" type="submit">Create agent</button>
-        <button id="agent-clone-cancel-btn" type="button" hidden>Cancel clone</button>
-        <button id="agent-edit-cancel-btn" type="button" hidden>Cancel edit</button>
-      </form>
+      <p class="muted">Agents are defined by <code>.opencode/agents/*.md</code> files in this project (plus OpenCode builtins/globals). Edit those files in your editor/OpenCode, then Sync — the board never creates or edits agent definitions.</p>
     </aside>
   </div>
 

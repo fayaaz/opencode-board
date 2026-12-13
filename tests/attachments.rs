@@ -440,22 +440,12 @@ async fn setup_internal(listener: Option<tokio::net::TcpListener>) -> Setup {
     assert_eq!(status, StatusCode::CREATED, "create project: {project}");
     let project_id = project["id"].as_str().expect("project id").to_owned();
 
-    let (status, _h, agent) = post_json(
-        app.clone(),
-        &format!("/api/projects/{project_id}/agents"),
-        &json!({
-            "slug": "fast-coder",
-            "description": "Fast coder",
-            "provider_id": "opencode-go",
-            "model_id": "deepseek-v4.1-flash",
-            "variant": "high",
-            "max_concurrent": 4,
-        }),
-        Some(&cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create agent: {agent}");
-    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+    let agents_dir = dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    std::fs::write(agents_dir.join("fast-coder.md"), "---\ndescription: Fast coder\nmodel: opencode-go/deepseek-v4.1-flash#high\nmax_concurrent: 4\n---\n\nShip fast.\n").expect("agent file");
+    let (status, _h, listed) = get_json(app.clone(), &format!("/api/projects/{project_id}/agents"), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "list agents: {listed}");
+    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
 
     Setup {
         app,

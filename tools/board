@@ -26,12 +26,7 @@ Commands:
     board assign-model <id> <provider/model[#variant]> [--variant V]
     board assign-model <id> --clear-model
     board agent list [--project P]
-    board agent create <slug> [--name N] [--description D] [--mode M]
-                       [--model provider/model[#variant]] [--permission-preset P]
-                       [--system TEXT | --system-file PATH] [--color C]
-                       [--steps N] [--tags a,b] [--max-concurrent N]
-                       [--disabled] [--overwrite]
-    board agent sync [FILE ...] [--from-opencode] [--no-overwrite]
+    board agent sync   (re-read .opencode/agents/*.md into the board)
     board comment <id> <text...>
     board upload <id> <image-path> [--filename NAME] [--content-type TYPE]
     board attachments <id>
@@ -486,171 +481,39 @@ def cmd_agent_list(args):
 
 
 def cmd_agent_create(args):
-    project_id = resolve_project_id(getattr(args, "project", None))
-    if isinstance(project_id, int):
-        return project_id
-    payload = {"slug": args.slug}
-    if args.name is not None:
-        payload["name"] = args.name
-    if args.description is not None:
-        payload["description"] = args.description
-    if args.mode is not None:
-        payload["mode"] = args.mode
-    if args.permission_preset is not None:
-        payload["permission_preset"] = args.permission_preset
-    if args.color is not None:
-        payload["color"] = args.color
-    if args.steps is not None:
-        payload["steps"] = args.steps
-    if args.tags:
-        payload["tags"] = parse_labels(args.tags)
-    if args.max_concurrent is not None:
-        payload["max_concurrent"] = args.max_concurrent
-    if args.disabled:
-        payload["enabled"] = False
-    if args.system_file:
-        try:
-            with open(args.system_file, encoding="utf-8") as handle:
-                payload["system"] = handle.read()
-        except OSError as err:
-            print(f"error: could not read {args.system_file}: {err}", file=sys.stderr)
-            return 1
-    elif args.system is not None:
-        payload["system"] = args.system
-    payload.update(model_payload_from_args(args))
-    if args.overwrite:
-        payload["overwrite"] = True
-    code, agent = call("POST", f"/api/projects/{project_id}/agents", payload)
-    if code is not None:
-        return code
-    print_json(agent)
-    return 0
-
-
-def parse_agent_definitions(text, source):
-    """Agent definition(s) from JSON text: one object, an array (or an
-    ``{"agents": [...]}`` wrapper), or JSONL. Markdown agent files are not
-    parsed here: the board's file sync owns ``.opencode/agents/*.md``."""
-    text = text.strip()
-    if not text:
-        return []
-    try:
-        value = json.loads(text)
-    except ValueError:
-        value = None
-    if value is not None:
-        if isinstance(value, list):
-            return value
-        if isinstance(value, dict):
-            if isinstance(value.get("agents"), list):
-                return value["agents"]
-            return [value]
-        raise ValueError(f"{source}: expected an agent object or array of objects")
-    items = []
-    for lineno, line in enumerate(text.splitlines(), 1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            items.append(json.loads(line))
-        except ValueError:
-            raise ValueError(
-                f"{source}:{lineno}: expected JSON agent definition(s); markdown "
-                "agent files are synced by the board's Agents file sync"
-            )
-    return items
+    # Agents are defined by .opencode/agents/<slug>.md files now; the
+    # board never creates agent definitions.
+    print(
+        "error: board-managed agents removed: create/edit "
+        ".opencode/agents/<slug>.md in the project instead",
+        file=sys.stderr,
+    )
+    return 2
 
 
 def cmd_agent_sync(args):
-    project_id = resolve_project_id(getattr(args, "project", None))
-    if isinstance(project_id, int):
-        return project_id
-    if args.from_opencode:
-        if args.files:
-            print("error: --from-opencode does not take files", file=sys.stderr)
-            return 2
-        code, listing = call("GET", f"/api/projects/{project_id}/agents")
-        if code is not None:
-            return code
-        listing = listing if isinstance(listing, dict) else {}
-        existing = {
-            agent.get("slug")
-            for agent in listing.get("agents", [])
-            if isinstance(agent, dict)
-        }
-        upstream = [
-            agent for agent in listing.get("opencode_agents", []) if isinstance(agent, dict)
-        ]
-        targets = [
-            agent.get("id")
-            for agent in upstream
-            if agent.get("id") and agent.get("id") not in existing
-        ]
-        results = []
-        failed = False
-        for slug in targets:
-            code, body = call(
-                "POST",
-                f"/api/projects/{project_id}/agents/from-opencode",
-                {"slug": slug},
-            )
-            if code is not None:
-                failed = True
-                results.append({"slug": slug, "status": "error", "error": body})
-            else:
-                results.append({"slug": slug, "status": "ok", "agent": body})
-        print_json(results)
-        return 1 if failed else 0
+    """Re-ingest .opencode/agents/*.md into the board read-model.
 
-    if not args.files:
+    The board never writes agent files: defining agents in JSON or
+    importing them from OpenCode via the CLI is removed — edit the
+    .md files (project or global OpenCode config) instead.
+    """
+    if getattr(args, "files", None) or getattr(args, "from_opencode", False):
         print(
-            "error: pass JSON agent definition file(s) (or - for stdin), "
-            "or --from-opencode",
+            "error: board-managed agents removed: define agents in "
+            ".opencode/agents/*.md files; `board agent sync` only "
+            "re-reads those files",
             file=sys.stderr,
         )
         return 2
-    definitions = []
-    for path in args.files:
-        try:
-            if path == "-":
-                text = sys.stdin.read()
-            else:
-                with open(path, encoding="utf-8") as handle:
-                    text = handle.read()
-        except OSError as err:
-            print(f"error: could not read {path}: {err}", file=sys.stderr)
-            return 1
-        try:
-            definitions.extend(parse_agent_definitions(text, path))
-        except ValueError as err:
-            print(f"error: {err}", file=sys.stderr)
-            return 1
-    results = []
-    failed = False
-    for definition in definitions:
-        if not isinstance(definition, dict) or not definition.get("slug"):
-            failed = True
-            results.append(
-                {
-                    "status": "error",
-                    "error": "each agent definition needs a slug",
-                    "definition": definition,
-                }
-            )
-            continue
-        payload = dict(definition)
-        if args.no_overwrite:
-            payload.pop("overwrite", None)
-        else:
-            payload["overwrite"] = True
-        code, body = call("POST", f"/api/projects/{project_id}/agents", payload)
-        if code is not None:
-            failed = True
-            results.append({"slug": payload.get("slug"), "status": "error", "error": body})
-        else:
-            results.append({"slug": payload.get("slug"), "status": "ok", "agent": body})
-    print_json(results)
-    return 1 if failed else 0
+    project_id = resolve_project_id(getattr(args, "project", None))
+    if isinstance(project_id, int):
+        return project_id
+    code, report = call("POST", f"/api/projects/{project_id}/agents/sync", {})
+    if code is not None:
+        return code
+    print_json(report)
+    return 0
 
 
 def cmd_comment(args):
@@ -906,7 +769,7 @@ def build_parser():
     add_model_args(p_assign_model, for_update=True)
     p_assign_model.set_defaults(func=cmd_assign_model)
 
-    p_agent = sub.add_parser("agent", help="manage agents (list/create/sync)")
+    p_agent = sub.add_parser("agent", help="list agents and sync agent files (agents are defined by .opencode/agents/*.md)")
     agent_sub = p_agent.add_subparsers(dest="agent_command", required=True)
 
     p_agent_list = agent_sub.add_parser("list", help="list the project's agents (JSON)")
@@ -916,15 +779,13 @@ def build_parser():
 
     p_agent_create = agent_sub.add_parser(
         "create",
-        help="create an agent (or --overwrite an existing slug) in the token's project",
+        help="removed: agents are defined by .opencode/agents/<slug>.md files",
     )
     p_agent_create.add_argument("slug")
     p_agent_create.add_argument("--name", default=None)
     p_agent_create.add_argument("--description", default=None)
     p_agent_create.add_argument("--mode", default=None,
                                 help="primary|subagent|all (default: all)")
-    p_agent_create.add_argument("--permission-preset", dest="permission_preset",
-                                default=None, choices=["readonly", "edit", "full"])
     p_agent_create.add_argument("--system", default=None,
                                 help="system prompt body (inline)")
     p_agent_create.add_argument("--system-file", dest="system_file", default=None,
@@ -947,14 +808,14 @@ def build_parser():
 
     p_agent_sync = agent_sub.add_parser(
         "sync",
-        help="upsert agents from JSON definition file(s), or import OpenCode agents",
+        help="re-read .opencode/agents/*.md into the board (read-only ingestion)",
     )
     p_agent_sync.add_argument("files", nargs="*",
-                              help="JSON definition file(s): one object, an array or JSONL ('-' = stdin)")
+                              help="removed: agent definitions live in .opencode/agents/*.md")
     p_agent_sync.add_argument("--from-opencode", dest="from_opencode", action="store_true",
-                              help="import agents exposed by OpenCode that are not on the board yet")
+                              help="removed: OpenCode agents are discovered automatically")
     p_agent_sync.add_argument("--no-overwrite", dest="no_overwrite", action="store_true",
-                              help="fail on an existing slug instead of upserting it")
+                              help="removed (sync never writes agent files)")
     p_agent_sync.add_argument("--project", "--project-id", dest="project", default=None,
                               help="project id (default: token's project)")
     p_agent_sync.set_defaults(func=cmd_agent_sync)

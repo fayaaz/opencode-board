@@ -858,19 +858,75 @@ async fn create_ready_card(
 }
 
 async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &Value) -> Value {
-    let (status, _h, body) = post_json(
+    // Agents are file-defined: write .opencode/agents/<slug>.md from the
+    // payload, then list agents (which syncs files into the read-model).
+    let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    let directory = projects
+        .as_array()
+        .expect("projects array")
+        .iter()
+        .find(|p| p["id"].as_str() == Some(project_id))
+        .and_then(|p| p["directory"].as_str())
+        .expect("project directory")
+        .to_owned();
+    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let mut md = String::from("---\n");
+    if let Some(v) = payload.get("description").and_then(Value::as_str) {
+        md.push_str(&format!("description: {v}\n"));
+    }
+    if let Some(v) = payload.get("mode").and_then(Value::as_str) {
+        md.push_str(&format!("mode: {v}\n"));
+    }
+    match (
+        payload.get("provider_id").and_then(Value::as_str),
+        payload.get("model_id").and_then(Value::as_str),
+    ) {
+        (Some(provider), Some(model)) => {
+            let variant = payload.get("variant").and_then(Value::as_str).unwrap_or("");
+            if variant.is_empty() {
+                md.push_str(&format!("model: {provider}/{model}\n"));
+            } else {
+                md.push_str(&format!("model: {provider}/{model}#{variant}\n"));
+            }
+        }
+        (None, Some(model)) => md.push_str(&format!("model: {model}\n")),
+        _ => {}
+    }
+    if payload.get("enabled") == Some(&Value::Bool(false)) {
+        md.push_str("disable: true\n");
+    }
+    if let Some(v) = payload.get("max_concurrent").and_then(Value::as_i64) {
+        md.push_str(&format!("max_concurrent: {v}\n"));
+    }
+    if let Some(v) = payload.get("color").and_then(Value::as_str) {
+        md.push_str(&format!("color: {v}\n"));
+    }
+    if let Some(v) = payload.get("steps").and_then(Value::as_i64) {
+        md.push_str(&format!("steps: {v}\n"));
+    }
+    md.push_str("---\n\n");
+    if let Some(system) = payload.get("system").and_then(Value::as_str) {
+        md.push_str(system);
+        md.push('\n');
+    }
+    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
-        payload,
         Some(cookie),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "create agent should succeed, got: {body}"
-    );
-    body
+    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["slug"].as_str() == Some(slug.as_str()))
+        .cloned()
+        .unwrap_or_else(|| panic!("file-defined agent {slug} should be listed, got: {body}"))
 }
 
 fn entry_id(entry: &Value) -> Option<String> {
@@ -1077,23 +1133,34 @@ async fn project_agents_visible_in_import_list_and_passthrough() {
 /// from the `provider/model#variant` string form preserved) and then disappears
 /// from the import list because the list de-duplicates against DB slugs.
 #[tokio::test]
-async fn import_project_agent_materializes_fields_and_dedupes_list() {
+async fn file_project_agent_appears_in_list_and_dedupes_opencode_list() {
     let s = setup().await;
 
-    let profile = import_ok(&s, &s.project_id, "project-reviewer").await;
-    assert_eq!(profile["slug"], json!("project-reviewer"), "profile: {profile}");
-    assert_eq!(profile["name"], json!("Project Reviewer"), "profile: {profile}");
-    assert_eq!(
-        profile["description"],
-        json!("Project-local reviewer"),
-        "profile: {profile}"
-    );
+    // The project-local agent is defined by its file (single source of
+    // truth): writing .opencode/agents/project-reviewer.md is enough.
+    let agents_dir = s.dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    std::fs::write(
+        agents_dir.join("project-reviewer.md"),
+        "---\ndescription: Project-local reviewer\nmode: subagent\nmodel: opencode-go/muse-ember-1.1-free#high\n---\n\nReview project code.\n",
+    )
+    .expect("agent file");
+
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let agents = body["agents"].as_array().expect("agents array");
+    let profile = agents
+        .iter()
+        .find(|a| a["slug"] == json!("project-reviewer"))
+        .unwrap_or_else(|| panic!("project-reviewer should be listed from its file, got: {body}"))
+        .clone();
+    assert_eq!(profile["name"], json!("project-reviewer"), "profile: {profile}");
+    assert_eq!(profile["description"], json!("Project-local reviewer"), "profile: {profile}");
     assert_eq!(profile["mode"], json!("subagent"), "profile: {profile}");
     assert_eq!(profile["provider_id"], json!("opencode-go"), "profile: {profile}");
     assert_eq!(profile["model_id"], json!("muse-ember-1.1-free"), "profile: {profile}");
     assert_eq!(profile["variant"], json!("high"), "profile: {profile}");
+    assert!(profile.get("permission_preset").is_none(), "profile: {profile}");
 
-    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
     let opencode_agents = body["opencode_agents"]
         .as_array()
         .unwrap_or_else(|| panic!("body.opencode_agents should be an array, got: {body}"));
@@ -1101,14 +1168,24 @@ async fn import_project_agent_materializes_fields_and_dedupes_list() {
         !opencode_agents
             .iter()
             .any(|a| entry_id(a).as_deref() == Some("project-reviewer")),
-        "imported slug should be de-duplicated out of the import list, got: {opencode_agents:?}"
+        "file-defined slug should be de-duplicated out of the opencode list, got: {opencode_agents:?}"
     );
     assert!(
         opencode_agents
             .iter()
             .any(|a| entry_id(a).as_deref() == Some("deep-reviewer")),
-        "non-imported global agents should remain in the import list, got: {opencode_agents:?}"
+        "global agents should remain in the opencode list, got: {opencode_agents:?}"
     );
+
+    // The former import endpoint is a 410 stub.
+    let (status, body) = import_from_opencode(
+        s.app.clone(),
+        Some(&s.cookie),
+        &s.project_id,
+        "project-reviewer",
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "import should be 410, got: {body}");
 }
 
 /// Project-local agents belong to one project only: a second project sees the
@@ -1141,67 +1218,48 @@ async fn project_agents_scoped_to_their_project() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn import_global_agent_profile_fields() {
+async fn global_agents_are_listed_but_not_importable() {
     let s = setup().await;
 
-    let (status, profile) = import_from_opencode(
-        s.app.clone(),
-        Some(&s.cookie),
-        &s.project_id,
-        "deep-reviewer",
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "import deep-reviewer should be 201, got status {status} body: {profile}"
-    );
-    assert_eq!(profile["slug"], json!("deep-reviewer"), "profile: {profile}");
-    assert_eq!(profile["provider_id"], json!("anthropic"), "profile: {profile}");
-    assert_eq!(profile["model_id"], json!("claude-sonnet-5"), "profile: {profile}");
-    assert_eq!(profile["variant"], json!("high"), "profile: {profile}");
-    assert_eq!(profile["mode"], json!("all"), "profile: {profile}");
-    assert_eq!(profile["name"], json!("Deep Reviewer"), "profile: {profile}");
-    assert_eq!(profile["enabled"], json!(true), "profile: {profile}");
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let opencode_agents = body["opencode_agents"].as_array().expect("opencode_agents array");
+    let deep = opencode_agents
+        .iter()
+        .find(|a| entry_id(a).as_deref() == Some("deep-reviewer"))
+        .unwrap_or_else(|| panic!("global deep-reviewer should be listed, got: {body}"))
+        .clone();
+    assert_eq!(deep["name"], json!("Deep Reviewer"), "entry: {deep}");
+    assert_eq!(deep["model"]["providerID"], json!("anthropic"), "entry: {deep}");
+    assert_eq!(deep["model"]["id"], json!("claude-sonnet-5"), "entry: {deep}");
+
+    // No DB profile is created for a global agent until it is assigned
+    // to a card (assignment materialises the read-model cache row).
     assert!(
-        profile.get("file_path").is_some(),
-        "profile JSON should include the file_path field (null for imports), got: {profile}"
+        !body["agents"].as_array().expect("agents array").iter().any(|a| a["slug"] == json!("deep-reviewer")),
+        "global agent should not be in board agents before assignment, got: {body}"
     );
 
-    // Second import of the same slug into the same project -> 409.
-    let (status, body) = import_from_opencode(
-        s.app.clone(),
-        Some(&s.cookie),
-        &s.project_id,
-        "deep-reviewer",
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "second import of the same slug should be 409, got status {status} body: {body}"
-    );
-
-    // Unknown slug -> 404 {"error": ...}.
-    let (status, body) =
-        import_from_opencode(s.app.clone(), Some(&s.cookie), &s.project_id, "nope").await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "import of unknown slug should be 404, got status {status} body: {body}"
-    );
-    assert!(
-        body.get("error").is_some(),
-        "404 body should contain an \"error\" field, got: {body}"
-    );
-
-    // Unauthenticated -> 401.
+    for slug in ["deep-reviewer", "nope"] {
+        let (status, import_body) = import_from_opencode(
+            s.app.clone(),
+            Some(&s.cookie),
+            &s.project_id,
+            slug,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "import of {slug} should be a 410 stub, got status {status} body: {import_body}"
+        );
+    }
     let (status, _body) =
         import_from_opencode(s.app.clone(), None, &s.project_id, "deep-reviewer").await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "unauthenticated import should be 401"
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated import should be 401");
+
+    assert!(
+        !s.dir.join(".opencode").join("agents").join("deep-reviewer.md").exists(),
+        "board must never copy a global agent into the project"
     );
 }
 
@@ -1210,25 +1268,18 @@ async fn import_global_agent_profile_fields() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn import_string_model_form() {
+async fn global_agent_string_model_form_stays_listed_verbatim() {
     let s = setup().await;
 
-    let profile = import_ok(&s, &s.project_id, "fast-explore").await;
-    assert_eq!(profile["slug"], json!("fast-explore"), "profile: {profile}");
-    assert_eq!(profile["provider_id"], json!("opencode-go"), "profile: {profile}");
-    assert_eq!(
-        profile["model_id"],
-        json!("deepseek-v4.1-flash"),
-        "profile: {profile}"
-    );
-    let variant = profile
-        .get("variant")
-        .unwrap_or_else(|| panic!("profile should contain a variant field, got: {profile}"));
-    assert!(
-        variant.is_null(),
-        "string model form without #variant should import variant null, got: {profile}"
-    );
-    assert_eq!(profile["mode"], json!("subagent"), "profile: {profile}");
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let opencode_agents = body["opencode_agents"].as_array().expect("opencode_agents array");
+    let fast = opencode_agents
+        .iter()
+        .find(|a| entry_id(a).as_deref() == Some("fast-explore"))
+        .unwrap_or_else(|| panic!("fast-explore should be listed, got: {body}"))
+        .clone();
+    assert_eq!(fast["model"], json!("opencode-go/deepseek-v4.1-flash"), "entry: {fast}");
+    assert_eq!(fast["mode"], json!("subagent"), "entry: {fast}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,32 +1287,35 @@ async fn import_string_model_form() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn imported_agent_dispatches_with_model() {
+async fn global_agent_assigned_by_slug_dispatches_with_model() {
     let s = setup().await;
-
-    let profile = import_ok(&s, &s.project_id, "deep-reviewer").await;
-    let imported_id = agent_id_of(&profile);
 
     let card_id = create_ready_card(
         s.app.clone(),
         &s.cookie,
         &s.project_id,
-        "Imported reviewer work",
-        "Dispatch to the imported deep-reviewer",
+        "Global reviewer work",
+        "Dispatch to the global deep-reviewer",
     )
     .await;
 
+    // Assigning by slug to an OpenCode global agent materialises only
+    // the board's read-model cache row; no agent file is written.
     let (status, _h, body) = patch_json(
         s.app.clone(),
         &format!("/api/cards/{card_id}"),
-        &json!({ "pinned_agent_id": imported_id }),
+        &json!({ "pinned_agent_slug": "deep-reviewer" }),
         Some(&s.cookie),
     )
     .await;
     assert_eq!(
         status,
         StatusCode::OK,
-        "pinning card to imported agent should succeed, got: {body}"
+        "pinning card to a global agent slug should succeed, got: {body}"
+    );
+    assert!(
+        !s.dir.join(".opencode").join("agents").join("deep-reviewer.md").exists(),
+        "global agents must not be copied verbatim into the project"
     );
 
     let body = tick_ok(s.app.clone(), &s.cookie).await;
@@ -1272,7 +1326,7 @@ async fn imported_agent_dispatches_with_model() {
     assert_eq!(
         agent_body,
         json!({ "agent": "deep-reviewer" }),
-        "agent call should switch to the imported slug, got: {agent_body}"
+        "agent call should switch to the global slug, got: {agent_body}"
     );
 
     let model_body = last_model_body(&s.fake);
@@ -1285,25 +1339,13 @@ async fn imported_agent_dispatches_with_model() {
                 "variant": "high",
             }
         }),
-        "model call should carry the imported agent's provider/model/variant, got: {model_body}"
+        "model call should carry the global agent's provider/model/variant, got: {model_body}"
     );
 
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert_eq!(
-        card["agent_provider_id"],
-        json!("anthropic"),
-        "card enrichment should show provider anthropic, got: {card}"
-    );
-    assert_eq!(
-        card["agent_model_id"],
-        json!("claude-sonnet-5"),
-        "card enrichment should show model claude-sonnet-5, got: {card}"
-    );
-    assert_eq!(
-        card["agent_variant"],
-        json!("high"),
-        "card enrichment should show variant high, got: {card}"
-    );
+    assert_eq!(card["agent_provider_id"], json!("anthropic"), "card: {card}");
+    assert_eq!(card["agent_model_id"], json!("claude-sonnet-5"), "card: {card}");
+    assert_eq!(card["agent_variant"], json!("high"), "card: {card}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,20 +1353,35 @@ async fn imported_agent_dispatches_with_model() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn import_available_in_second_project() {
+async fn global_agent_assignable_in_both_projects() {
     let s = setup().await;
 
-    // Import into the first project...
-    let _first = import_ok(&s, &s.project_id, "deep-reviewer").await;
-
-    // ...then the same slug into a second, separate project must also succeed
-    // (profiles are per-project, not globally unique).
-    let project2_id =
-        create_project_ok(s.app.clone(), &s.cookie, &s.root, "beta", "Beta").await;
-    let second = import_ok(&s, &project2_id, "deep-reviewer").await;
-    assert_eq!(second["slug"], json!("deep-reviewer"), "profile: {second}");
-    assert_eq!(second["provider_id"], json!("anthropic"), "profile: {second}");
-    assert_eq!(second["model_id"], json!("claude-sonnet-5"), "profile: {second}");
+    // Assigning the same global slug in two projects each materialises
+    // that project's own read-model row (profiles are per-project).
+    for project_id in [s.project_id.clone(), create_project_ok(s.app.clone(), &s.cookie, &s.root, "beta", "Beta").await] {
+        let card = create_card_ok(
+            s.app.clone(),
+            &s.cookie,
+            &project_id,
+            "Needs deep review",
+            "Assign the global deep-reviewer",
+        )
+        .await;
+        let card_id = card["id"].as_str().expect("card id").to_owned();
+        let (status, _h, body) = patch_json(
+            s.app.clone(),
+            &format!("/api/cards/{card_id}"),
+            &json!({ "pinned_agent_slug": "deep-reviewer" }),
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "assign global slug in {project_id}: {body}");
+        let listing = get_agents_ok(s.app.clone(), &s.cookie, &project_id).await;
+        let agent = listing["agents"].as_array().expect("agents array").iter().find(|a| a["slug"] == json!("deep-reviewer")).cloned();
+        let agent = agent.unwrap_or_else(|| panic!("deep-reviewer read-model row in {project_id}: {listing}"));
+        assert_eq!(agent["provider_id"], json!("anthropic"), "agent: {agent}");
+        assert_eq!(agent["model_id"], json!("claude-sonnet-5"), "agent: {agent}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,11 +1538,15 @@ async fn frontend_hooks() {
 
     let (status, _h, text) = request_raw(s.app, "GET", "/app.js", Some(&s.cookie)).await;
     assert_eq!(status, StatusCode::OK, "GET /app.js should be 200, got body: {text}");
-    for needle in ["/from-opencode", "Global agents"] {
+    for needle in ["Global agents", "agent-file-path"] {
         assert!(
             text.contains(needle),
             "app.js should contain {needle:?}, got (truncated): {}",
             &text[..text.len().min(2000)]
         );
     }
+    assert!(
+        !text.contains("/from-opencode"),
+        "app.js must not offer board-side agent import"
+    );
 }

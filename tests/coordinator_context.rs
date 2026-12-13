@@ -234,6 +234,7 @@ struct Setup {
     app: Router,
     cookie: String,
     project_id: String,
+    dir: PathBuf,
     db_url: String,
     fake: Arc<Mutex<FakeState>>,
 }
@@ -268,6 +269,7 @@ async fn setup() -> Setup {
     Setup {
         app,
         cookie,
+        dir,
         project_id: project["id"].as_str().expect("project id").to_owned(),
         db_url,
         fake,
@@ -345,20 +347,11 @@ async fn external_changes_visible_on_followup_as_compact_delta() {
         &json!({ "landing_status": "failed", "landing_commit": "abc123" }),
     )
     .await;
-    let (status, _h, agent) = post_json(
-        s.app.clone(),
-        &format!("/api/projects/{}/agents", s.project_id),
-        &json!({
-            "slug": "brand-new-agent",
-            "description": "New",
-            "provider_id": "opencode-go",
-            "model_id": "deepseek-v4.1-flash",
-            "max_concurrent": 1,
-        }),
-        Some(&s.cookie),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "create agent: {agent}");
+    let agents_dir = s.dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    std::fs::write(agents_dir.join("brand-new-agent.md"), "---\ndescription: New\nmodel: opencode-go/deepseek-v4.1-flash\nmax_concurrent: 1\n---\n\nNew agent.\n").expect("agent file");
+    let (status, _h, sync) = post_json(s.app.clone(), &format!("/api/projects/{}/agents/sync", s.project_id), &json!({}), Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK, "sync agents: {sync}");
 
     let (status, body) = post_chat(&s, "what changed?").await;
     assert_eq!(status, StatusCode::OK, "second turn: {body}");

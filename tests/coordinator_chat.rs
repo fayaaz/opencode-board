@@ -565,19 +565,75 @@ fn id_of(value: &Value, what: &str) -> String {
 }
 
 async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &Value) -> Value {
-    let (status, _h, body) = post_json(
+    // Agents are file-defined: write .opencode/agents/<slug>.md from the
+    // payload, then list agents (which syncs files into the read-model).
+    let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    let directory = projects
+        .as_array()
+        .expect("projects array")
+        .iter()
+        .find(|p| p["id"].as_str() == Some(project_id))
+        .and_then(|p| p["directory"].as_str())
+        .expect("project directory")
+        .to_owned();
+    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let mut md = String::from("---\n");
+    if let Some(v) = payload.get("description").and_then(Value::as_str) {
+        md.push_str(&format!("description: {v}\n"));
+    }
+    if let Some(v) = payload.get("mode").and_then(Value::as_str) {
+        md.push_str(&format!("mode: {v}\n"));
+    }
+    match (
+        payload.get("provider_id").and_then(Value::as_str),
+        payload.get("model_id").and_then(Value::as_str),
+    ) {
+        (Some(provider), Some(model)) => {
+            let variant = payload.get("variant").and_then(Value::as_str).unwrap_or("");
+            if variant.is_empty() {
+                md.push_str(&format!("model: {provider}/{model}\n"));
+            } else {
+                md.push_str(&format!("model: {provider}/{model}#{variant}\n"));
+            }
+        }
+        (None, Some(model)) => md.push_str(&format!("model: {model}\n")),
+        _ => {}
+    }
+    if payload.get("enabled") == Some(&Value::Bool(false)) {
+        md.push_str("disable: true\n");
+    }
+    if let Some(v) = payload.get("max_concurrent").and_then(Value::as_i64) {
+        md.push_str(&format!("max_concurrent: {v}\n"));
+    }
+    if let Some(v) = payload.get("color").and_then(Value::as_str) {
+        md.push_str(&format!("color: {v}\n"));
+    }
+    if let Some(v) = payload.get("steps").and_then(Value::as_i64) {
+        md.push_str(&format!("steps: {v}\n"));
+    }
+    md.push_str("---\n\n");
+    if let Some(system) = payload.get("system").and_then(Value::as_str) {
+        md.push_str(system);
+        md.push('\n');
+    }
+    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
-        payload,
         Some(cookie),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "create agent should succeed, got: {body}"
-    );
-    body
+    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["slug"].as_str() == Some(slug.as_str()))
+        .cloned()
+        .unwrap_or_else(|| panic!("file-defined agent {slug} should be listed, got: {body}"))
 }
 
 async fn create_fast_coder(s: &Setup) -> String {
@@ -1558,7 +1614,7 @@ async fn frontend_hooks() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn chat_create_agent_action_creates_upserts_and_refuses_silent_clobber() {
+async fn chat_create_agent_action_is_refused_and_writes_no_file() {
     let s = setup().await;
     let agent_file = s
         .dir
@@ -1566,41 +1622,37 @@ async fn chat_create_agent_action_creates_upserts_and_refuses_silent_clobber() {
         .join("agents")
         .join("chat-coder.md");
 
-    // Create (from a `model` string alias) writes the DB row and the file.
-    queue_replies(
-        &s.fake,
-        vec![reply_with_actions(
-            "Created the agent.",
-            json!([{
-                "op": "create_agent",
-                "slug": "chat-coder",
-                "description": "first pass",
-                "mode": "subagent",
-                "model": "opencode-go/deepseek-v4.1-flash#high",
-                "permission_preset": "readonly",
-                "system": "Be nice."
-            }]),
-        )],
-    );
-    let (status, body) = post_chat(&s, &s.project_id, "create chat-coder").await;
-    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
-    let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
-    assert_eq!(applied[0]["op"], json!("create_agent"), "applied: {applied:?}");
-    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
-    assert_eq!(applied[0]["created"], json!(true), "applied: {applied:?}");
-    let agent_id = applied[0]["agent_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("agent_id should be a string: {applied:?}"))
-        .to_owned();
-
-    let content = std::fs::read_to_string(&agent_file).expect("agent file should be written");
-    assert!(content.contains("description: first pass"), "file: {content}");
-    assert!(
-        content.contains("model: opencode-go/deepseek-v4.1-flash#high"),
-        "file: {content}"
-    );
-    assert!(content.contains("Be nice."), "file: {content}");
+    // The create_agent board-action is removed: agents are defined by
+    // .opencode/agents/*.md files the board must never write.
+    for payload in [
+        json!([{
+            "op": "create_agent",
+            "slug": "chat-coder",
+            "description": "first pass",
+            "mode": "subagent",
+            "model": "opencode-go/deepseek-v4.1-flash#high",
+            "system": "Be nice."
+        }]),
+        json!([{ "op": "create_agent", "slug": "chat-coder", "description": "second pass", "overwrite": true }]),
+        json!([{ "op": "create_agent", "slug": "Bad Slug!" }]),
+    ] {
+        queue_replies(&s.fake, vec![reply_with_actions("Tried to create an agent.", payload)]);
+        let (status, body) = post_chat(&s, &s.project_id, "create chat-coder").await;
+        assert_eq!(status, StatusCode::OK, "coordinator-chat turn itself should succeed: {body}");
+        let applied = actions_applied(&body);
+        assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+        assert_eq!(applied[0]["op"], json!("create_agent"), "applied: {applied:?}");
+        assert_eq!(applied[0]["status"], json!("error"), "applied: {applied:?}");
+        let error = applied[0]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains(".opencode/agents"),
+            "refusal should point at the agent files: {applied:?}"
+        );
+        assert!(
+            !agent_file.exists(),
+            "board actions must never write an agent file"
+        );
+    }
 
     let (status, _h, listing) = get_json(
         s.app.clone(),
@@ -1610,74 +1662,14 @@ async fn chat_create_agent_action_creates_upserts_and_refuses_silent_clobber() {
     .await;
     assert_eq!(status, StatusCode::OK, "list agents: {listing}");
     assert!(
-        listing["agents"]
-            .as_array()
-            .expect("agents array")
-            .iter()
-            .any(|agent| agent["id"] == json!(agent_id)),
-        "the chat-created agent should be listed: {listing}"
+        listing["agents"].as_array().expect("agents array").is_empty(),
+        "refused create_agent must not add agents: {listing}"
     );
 
-    // Same slug without overwrite: an explicit per-action error, and the
-    // existing (possibly UI-edited) agent/file is left untouched.
-    queue_replies(
-        &s.fake,
-        vec![reply_with_actions(
-            "Tried again.",
-            json!([{ "op": "create_agent", "slug": "chat-coder", "description": "second pass" }]),
-        )],
-    );
-    let (status, body) = post_chat(&s, &s.project_id, "create it again").await;
-    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
-    let applied = actions_applied(&body);
-    assert_eq!(applied[0]["status"], json!("error"), "applied: {applied:?}");
+    // The coordinator prompt must no longer advertise the create op.
+    let prompts = fake_prompt_texts(&s.fake);
     assert!(
-        applied[0]["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("already exists"),
-        "conflict error should be explicit: {applied:?}"
+        prompts.iter().all(|prompt| !prompt.contains("create_agent{")),
+        "coordinator prompt must not offer create_agent: {prompts:?}"
     );
-    let content = std::fs::read_to_string(&agent_file).expect("agent file");
-    assert!(
-        content.contains("description: first pass"),
-        "a refused overwrite must not clobber the file: {content}"
-    );
-
-    // overwrite:true deliberately updates the same agent id.
-    queue_replies(
-        &s.fake,
-        vec![reply_with_actions(
-            "Overwrote it.",
-            json!([{
-                "op": "create_agent",
-                "slug": "chat-coder",
-                "description": "second pass",
-                "overwrite": true
-            }]),
-        )],
-    );
-    let (status, body) = post_chat(&s, &s.project_id, "overwrite it").await;
-    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
-    let applied = actions_applied(&body);
-    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
-    assert_eq!(applied[0]["updated"], json!(true), "applied: {applied:?}");
-    assert_eq!(applied[0]["agent_id"], json!(agent_id), "applied: {applied:?}");
-    let content = std::fs::read_to_string(&agent_file).expect("agent file");
-    assert!(content.contains("description: second pass"), "file: {content}");
-
-    // Invalid slug: a per-action error, never a failed chat turn.
-    queue_replies(
-        &s.fake,
-        vec![reply_with_actions(
-            "Bad slug.",
-            json!([{ "op": "create_agent", "slug": "Bad Slug!" }]),
-        )],
-    );
-    let (status, body) = post_chat(&s, &s.project_id, "bad slug").await;
-    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
-    let applied = actions_applied(&body);
-    assert_eq!(applied[0]["status"], json!("error"), "applied: {applied:?}");
-    assert_eq!(applied[0]["op"], json!("create_agent"), "applied: {applied:?}");
 }
-

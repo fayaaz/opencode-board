@@ -700,19 +700,75 @@ async fn create_ready_card(
 }
 
 async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &Value) -> Value {
-    let (status, _h, body) = post_json(
+    // Agents are file-defined: write .opencode/agents/<slug>.md from the
+    // payload, then list agents (which syncs files into the read-model).
+    let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    let directory = projects
+        .as_array()
+        .expect("projects array")
+        .iter()
+        .find(|p| p["id"].as_str() == Some(project_id))
+        .and_then(|p| p["directory"].as_str())
+        .expect("project directory")
+        .to_owned();
+    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let mut md = String::from("---\n");
+    if let Some(v) = payload.get("description").and_then(Value::as_str) {
+        md.push_str(&format!("description: {v}\n"));
+    }
+    if let Some(v) = payload.get("mode").and_then(Value::as_str) {
+        md.push_str(&format!("mode: {v}\n"));
+    }
+    match (
+        payload.get("provider_id").and_then(Value::as_str),
+        payload.get("model_id").and_then(Value::as_str),
+    ) {
+        (Some(provider), Some(model)) => {
+            let variant = payload.get("variant").and_then(Value::as_str).unwrap_or("");
+            if variant.is_empty() {
+                md.push_str(&format!("model: {provider}/{model}\n"));
+            } else {
+                md.push_str(&format!("model: {provider}/{model}#{variant}\n"));
+            }
+        }
+        (None, Some(model)) => md.push_str(&format!("model: {model}\n")),
+        _ => {}
+    }
+    if payload.get("enabled") == Some(&Value::Bool(false)) {
+        md.push_str("disable: true\n");
+    }
+    if let Some(v) = payload.get("max_concurrent").and_then(Value::as_i64) {
+        md.push_str(&format!("max_concurrent: {v}\n"));
+    }
+    if let Some(v) = payload.get("color").and_then(Value::as_str) {
+        md.push_str(&format!("color: {v}\n"));
+    }
+    if let Some(v) = payload.get("steps").and_then(Value::as_i64) {
+        md.push_str(&format!("steps: {v}\n"));
+    }
+    md.push_str("---\n\n");
+    if let Some(system) = payload.get("system").and_then(Value::as_str) {
+        md.push_str(system);
+        md.push('\n');
+    }
+    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
-        payload,
         Some(cookie),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "create agent should succeed, got: {body}"
-    );
-    body
+    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["slug"].as_str() == Some(slug.as_str()))
+        .cloned()
+        .unwrap_or_else(|| panic!("file-defined agent {slug} should be listed, got: {body}"))
 }
 
 async fn create_fast_coder(s: &Setup) -> String {
