@@ -16,28 +16,43 @@
 //!     `{"status":"landing","card_id":...}`; card STAYS in review while
 //!     landing, `landing_status="landing"`. Approving again while
 //!     landing -> 409.
-//! - Landing job (server-side, steps):
+//! - Landing job (server-side, steps) — NEW isolated-worktree protocol
+//!   (main may routinely be dirty with UNRELATED uncommitted work, which
+//!   must NOT block landing):
 //!   1. In the worktree dir, `git rev-parse --abbrev-ref HEAD`; if
 //!      detached ("HEAD") -> `git checkout -B board/<cardid8>` (force-
 //!      create the ticket branch at the worktree HEAD), else use the
 //!      current branch name. Store `landing_branch`.
-//!   2. Main checkout = `project.directory`: must be on a branch (not
-//!      detached) else fail. Dirty check
-//!      `git status --porcelain --untracked-files=no` non-empty ->
-//!      fail: `landing_status="failed"`, Coordinator comment containing
-//!      "dirty", card stays Review.
-//!   3. `git merge --no-ff --no-commit <branch>` in main. Exit != 0
-//!      (conflict) -> `git merge --abort`, fail comment containing
-//!      "conflict", card stays Review, main HEAD unchanged.
-//!   4. Run `landing_test_command` via `sh -c` in main dir. Exit != 0
-//!      -> `git merge --abort`, fail comment containing "test", card
-//!      stays Review.
-//!   5. Success -> `git commit -m "merge: land ticket <cardid8>"`
-//!      completing the merge; `landing_status="landed"`,
-//!      `landing_commit` = full hash of new HEAD; move card to Done;
-//!      outcome comment containing "Landed", the branch name and the
-//!      short hash. All failures: `landing_status="failed"`, card
-//!      remains in review, WS board_changed published.
+//!   2. Create an isolated landing worktree, sibling of the main
+//!      checkout: `<parent_of_project>/.board-landings/<project_basename>-<cardid8>`
+//!      via `git -C <main> worktree add --detach <landing_dir> <mainHEAD>`
+//!      (clean up a stale landing dir/worktree first if present). Main
+//!      checkout = `project.directory`: must be on a branch (not
+//!      detached) else fail. Record main HEAD at landing start.
+//!   3. In the landing worktree: `git merge --no-ff --no-commit <branch>`.
+//!      Exit != 0 (conflict) -> abort there, remove landing worktree,
+//!      fail comment containing "conflict", card stays Review, main
+//!      HEAD/worktree untouched.
+//!   4. Run `landing_test_command` via `sh -c` in the LANDING worktree.
+//!      Exit != 0 -> abort/remove landing worktree, fail comment
+//!      containing "test", card stays Review, main untouched.
+//!   5. Pass -> commit the merge in the landing worktree
+//!      (`git commit -m "merge: land ticket <cardid8>"` completing the
+//!      --no-commit merge); `merge_commit` = its HEAD. Fast-forward
+//!      main: `git -C <main> merge --ff-only <merge_commit>`. If main
+//!      HEAD moved since landing started OR the FF is refused due to
+//!      dirty overlapping files -> cleanup, fail comment (mentioning
+//!      "dirty" when the refusal is dirty-related / main moved), card
+//!      stays Review, main HEAD/worktree unchanged by landing.
+//!      UNRELATED dirty tracked files in main do NOT block: landing
+//!      succeeds and they remain present+uncommitted afterwards.
+//!   6. Success -> `landing_status="landed"`, `landing_commit` = the
+//!      merge commit (new main HEAD); move card to Done; outcome
+//!      comment containing "Landed", the branch name and the short
+//!      hash; landing worktree removed afterwards (dir gone / not in
+//!      `git worktree list`). All failures: `landing_status="failed"`,
+//!      card remains in review, WS board_changed published, landing
+//!      worktree removed.
 //! - Dispatch prompt: the initial work prompt must instruct committing
 //!   work on branch `board/<cardid8>` in the worktree and never
 //!   committing/merging into the main checkout (landing is automatic
@@ -127,6 +142,37 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
 
 fn git_head(dir: &Path) -> String {
     git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+/// Expected isolated landing worktree dir under the new protocol:
+/// `<parent_of_project>/.board-landings/<project_basename>-<cardid8>`.
+fn landing_dir_for(main_dir: &Path, card_id: &str) -> PathBuf {
+    let parent = main_dir
+        .parent()
+        .unwrap_or_else(|| panic!("main dir {} should have a parent", main_dir.display()));
+    let basename = main_dir
+        .file_name()
+        .unwrap_or_else(|| panic!("main dir {} should have a basename", main_dir.display()))
+        .to_string_lossy()
+        .into_owned();
+    parent
+        .join(".board-landings")
+        .join(format!("{basename}-{}", card_id8(card_id)))
+}
+
+fn assert_landing_dir_removed(main_dir: &Path, card_id: &str) {
+    let dir = landing_dir_for(main_dir, card_id);
+    assert!(
+        !dir.exists(),
+        "landing worktree dir {} should be removed after landing, but it still exists",
+        dir.display()
+    );
+    let list = git_ok(main_dir, &["worktree", "list"]);
+    assert!(
+        !list.contains(&dir.display().to_string()),
+        "landing worktree {} should not appear in `git worktree list` after landing, got: {list:?}",
+        dir.display()
+    );
 }
 
 fn write_and_commit(dir: &Path, file: &str, content: &str, message: &str) {
@@ -1007,6 +1053,18 @@ async fn poll_landing_status(s: &Setup, card_id: &str, want: &str) -> Value {
         if card["landing_status"].as_str() == Some(want) {
             return card;
         }
+        // Fail fast (clear RED) instead of burning the full timeout when
+        // the opposite terminal state is reached.
+        if want == "landed" && card["landing_status"].as_str() == Some("failed") {
+            panic!(
+                "landing failed while polling for landing_status=\"landed\" on card {card_id}, card: {card}"
+            );
+        }
+        if want == "failed" && card["landing_status"].as_str() == Some("landed") {
+            panic!(
+                "landing landed while polling for landing_status=\"failed\" on card {card_id}, card: {card}"
+            );
+        }
         assert!(
             Instant::now() < deadline,
             "timed out after 10s polling for landing_status={want:?} on card {card_id}, last card: {card}"
@@ -1138,14 +1196,24 @@ async fn landing_succeeds_clean_main() {
         .unwrap_or_else(|| panic!(
             "expected a Coordinator comment containing \"Landed\", branch {branch:?} and short hash {short_hash:?} (full {commit}), got: {comments:?}"
         ));
+
+    assert_landing_dir_removed(&env.main_dir, &card_id);
 }
 
 // ---------------------------------------------------------------------------
-// 2. Dirty main aborts, untouched
+// 2. Dirty OVERLAPPING main file aborts the fast-forward, untouched
+//
+// New protocol: the merge+tests happen in an isolated landing worktree
+// at main HEAD, where they succeed (main HEAD has not moved). The final
+// `git -C <main> merge --ff-only <merge_commit>` must then refuse because
+// main's working tree has an uncommitted modification to the SAME file
+// (base.txt) that the merge commit changes -> fail comment containing
+// "dirty", card stays Review, main HEAD unchanged, main's uncommitted
+// change still present, landing worktree removed.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn dirty_main_aborts_untouched() {
+async fn dirty_overlapping_main_aborts() {
     let env = setup_git(None).await;
     let s = &env.s;
 
@@ -1153,16 +1221,24 @@ async fn dirty_main_aborts_untouched() {
         s.app.clone(),
         &s.cookie,
         &env.project_id,
-        "Dirty main work",
-        "Adds feature.txt in the worktree",
+        "Dirty overlapping main work",
+        "Changes base.txt in the worktree",
     )
     .await;
     drive_to_review(s, &env.project_id, &card_id).await;
 
-    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    // Ticket commit modifies base.txt (committed in the worktree).
+    write_and_commit(
+        &env.worktree,
+        "base.txt",
+        "ticket version\n",
+        "ticket change",
+    );
 
-    // Dirty the main checkout (tracked file, uncommitted).
-    std::fs::write(env.main_dir.join("base.txt"), "dirty change\n")
+    // Main working tree modifies the SAME file differently, UNCOMMITTED
+    // (main HEAD does not move, so the landing-worktree merge+tests
+    // succeed; only the final FF into main must refuse).
+    std::fs::write(env.main_dir.join("base.txt"), "main dirty change\n")
         .expect("dirtying main base.txt should succeed");
     let head_before = git_head(&env.main_dir);
 
@@ -1174,7 +1250,7 @@ async fn dirty_main_aborts_untouched() {
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
         "review",
-        "dirty-main landing failure should leave the card in Review"
+        "dirty-overlapping landing failure should leave the card in Review"
     );
 
     let comments = list_comments_ok(s, &card_id).await;
@@ -1186,12 +1262,128 @@ async fn dirty_main_aborts_untouched() {
     assert_eq!(
         git_head(&env.main_dir),
         head_before,
-        "main HEAD should be unchanged after a dirty abort"
+        "main HEAD should be unchanged after a dirty-overlapping abort"
     );
+    // Main's uncommitted change must still be present afterwards.
+    let main_base = std::fs::read_to_string(env.main_dir.join("base.txt"))
+        .expect("main base.txt should still exist after dirty-overlapping abort");
+    assert_eq!(
+        main_base, "main dirty change\n",
+        "main's uncommitted base.txt change should still be present after the abort"
+    );
+    let porcelain = git_ok(&env.main_dir, &["status", "--porcelain"]);
     assert!(
-        !env.main_dir.join("feature.txt").exists(),
-        "feature.txt must NOT appear in main after a dirty abort"
+        porcelain.contains("base.txt"),
+        "git status in main should still show base.txt modified after the abort, got: {porcelain:?}"
     );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Dirty UNRELATED main file does NOT block landing
+//
+// New protocol: unrelated uncommitted work in main (other agents /
+// editors) must not cause false landing failures. The landing runs in
+// an isolated worktree and fast-forwards main; the unrelated dirty
+// tracked file is untouched by the merge commit, so the FF succeeds
+// and the dirty change remains present+uncommitted afterwards.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dirty_unrelated_main_still_lands() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    // unrelated.txt must be TRACKED in main (committed) before it can be
+    // dirtied. Commit it in main now (the ticket worktree is detached at
+    // the earlier HEAD, exactly like a main advance in the conflict test).
+    write_and_commit(
+        &env.main_dir,
+        "unrelated.txt",
+        "original unrelated\n",
+        "add unrelated",
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Dirty unrelated main work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    // Ticket adds feature.txt (does not touch unrelated.txt).
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    // Dirty main with an unrelated tracked file, uncommitted.
+    std::fs::write(env.main_dir.join("unrelated.txt"), "unrelated dirty change\n")
+        .expect("dirtying main unrelated.txt should succeed");
+    let head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        landed["landing_status"],
+        json!("landed"),
+        "unrelated-dirty landing should succeed, card: {landed}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "card should be in Done after landing despite unrelated dirty main"
+    );
+    let commit = landed["landing_commit"]
+        .as_str()
+        .unwrap_or_else(|| panic!("landed card should have a landing_commit string, got: {landed}"))
+        .to_owned();
+    assert!(
+        commit.len() >= 40,
+        "landing_commit should be a full hash (>=40 chars), got: {commit:?} (card: {landed})"
+    );
+    assert_ne!(
+        commit, head_before,
+        "landing should have advanced main HEAD past {head_before}"
+    );
+    assert_eq!(
+        commit,
+        git_head(&env.main_dir),
+        "landing_commit should be the new main HEAD"
+    );
+
+    // Main contains the ticket file, committed via the merge.
+    let feature = std::fs::read_to_string(env.main_dir.join("feature.txt"))
+        .expect("main repo should contain feature.txt after landing");
+    assert!(
+        feature.contains("hello"),
+        "main feature.txt should contain the worktree content, got: {feature:?}"
+    );
+    let id8 = card_id8(&card_id);
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    let subjects = git_ok(&env.main_dir, &["log", "--format=%s", "-n", "5"]);
+    assert!(
+        merges.contains(&format!("merge: land ticket {id8}"))
+            || subjects.contains(&format!("merge: land ticket {id8}")),
+        "git log in main should have the merge commit \"merge: land ticket {id8}\", merges: {merges:?} recent subjects: {subjects:?}"
+    );
+
+    // The unrelated dirty change is STILL present + uncommitted afterwards.
+    let unrelated = std::fs::read_to_string(env.main_dir.join("unrelated.txt"))
+        .expect("main unrelated.txt should still exist after landing");
+    assert_eq!(
+        unrelated, "unrelated dirty change\n",
+        "unrelated.txt dirty content should be preserved verbatim in main after landing"
+    );
+    let porcelain = git_ok(&env.main_dir, &["status", "--porcelain"]);
+    assert!(
+        porcelain.contains("unrelated.txt"),
+        "git status in main should still show unrelated.txt modified vs new HEAD after landing, got: {porcelain:?}"
+    );
+
+    assert_landing_dir_removed(&env.main_dir, &card_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,6 +1448,7 @@ async fn conflict_aborts_cleanly() {
         !env.main_dir.join(".git").join("MERGE_HEAD").exists(),
         "no merge state (.git/MERGE_HEAD) should remain after conflict abort"
     );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,6 +1505,7 @@ async fn test_failure_aborts() {
         !env.main_dir.join("feature.txt").exists(),
         "feature.txt must NOT appear in main after a test-failure abort"
     );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
 }
 
 // ---------------------------------------------------------------------------

@@ -5817,6 +5817,18 @@ async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &
     publish_board_changed(state, project_id, Some(card_id));
 }
 
+/// Best-effort removal of the isolated landing worktree: unregister it
+/// with git, fall back to deleting the directory, then prune stale
+/// worktree registrations.
+async fn cleanup_landing_worktree(main_dir: &str, landing_dir: &str) {
+    let _ = run_git(main_dir, &["worktree", "remove", "--force", landing_dir]).await;
+    let path = Path::new(landing_dir);
+    if path.exists() {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    let _ = run_git(main_dir, &["worktree", "prune"]).await;
+}
+
 async fn run_landing(state: AppState, card_id: String) {
     let _guard = state.landing_lock.lock().await;
 
@@ -5943,7 +5955,11 @@ async fn run_landing(state: AppState, card_id: String) {
         tracing::error!("landing: failed to store landing_branch for {card_id}: {err}");
     }
 
-    // Main checkout must be on a branch and clean.
+    // Main checkout must be on a branch (not detached). Its working
+    // tree may routinely be dirty with UNRELATED uncommitted work, so
+    // there is deliberately no blanket dirty check here: the merge and
+    // tests run in an isolated landing worktree, and git itself refuses
+    // the final fast-forward if dirty files in main would be overwritten.
     let (ok, out) = run_git(&main_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     if !ok {
         fail_landing(
@@ -5969,32 +5985,78 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    let (ok, out) = run_git(
-        &main_dir,
-        &["status", "--porcelain", "--untracked-files=no"],
-    )
-    .await;
+    let (ok, out) = run_git(&main_dir, &["rev-parse", "HEAD"]).await;
     if !ok {
         fail_landing(
             &state,
             &card_id,
             &project_id,
             &format!(
-                "Landing failed: could not check whether main checkout is dirty: {}",
+                "Landing failed: could not read main HEAD: {}",
                 out.trim()
             ),
         )
         .await;
         return;
     }
-    if !out.trim().is_empty() {
+    let main_head0 = out.trim().to_owned();
+    if main_head0.is_empty() {
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            "Landing failed: could not read main HEAD: empty",
+        )
+        .await;
+        return;
+    }
+
+    // Isolated landing worktree, sibling of the main checkout:
+    // `<parent_of_main>/.board-landings/<main_basename>-<cardid8>`.
+    let id8 = card_id8(&card_id);
+    let main_path = Path::new(&main_dir);
+    let (landing_parent, main_basename) = match (main_path.parent(), main_path.file_name()) {
+        (Some(parent), Some(basename)) => (
+            parent.to_path_buf(),
+            basename.to_string_lossy().into_owned(),
+        ),
+        _ => {
+            fail_landing(
+                &state,
+                &card_id,
+                &project_id,
+                "Landing failed: could not derive landing worktree path from main checkout",
+            )
+            .await;
+            return;
+        }
+    };
+    let landing_dir_path = landing_parent
+        .join(".board-landings")
+        .join(format!("{main_basename}-{id8}"));
+    let landing_dir = landing_dir_path.display().to_string();
+
+    // Clean up a stale landing worktree/dir from a previous attempt.
+    if landing_dir_path.exists() {
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
+    }
+    if let Some(parent) = landing_dir_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let (ok, out) = run_git(
+        &main_dir,
+        &["worktree", "add", "--detach", &landing_dir, &main_head0],
+    )
+    .await;
+    if !ok {
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
         fail_landing(
             &state,
             &card_id,
             &project_id,
             &format!(
-                "Landing failed: main checkout is dirty; refusing to land. \
-                 Uncommitted changes:\n{}",
+                "Landing failed: could not create isolated landing worktree: {}",
                 out.trim()
             ),
         )
@@ -6002,17 +6064,19 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    // Merge (no commit yet) so tests can gate completing it.
-    let (ok, out) = run_git(&main_dir, &["merge", "--no-ff", "--no-commit", &branch]).await;
+    // Merge (no commit yet) in the landing worktree so the landing test
+    // command can gate completing it, without touching main.
+    let (ok, out) = run_git(&landing_dir, &["merge", "--no-ff", "--no-commit", &branch]).await;
     if !ok {
-        let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+        let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
         fail_landing(
             &state,
             &card_id,
             &project_id,
             &format!(
                 "Landing failed: merge conflict while merging {branch} into the \
-                 main checkout; aborted. {}",
+                 isolated landing worktree; aborted. {}",
                 out.trim()
             ),
         )
@@ -6020,17 +6084,18 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    // Gate on the landing test command in the main checkout.
+    // Gate on the landing test command in the landing worktree.
     let test_output = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(&state.landing_test_command)
-        .current_dir(&main_dir)
+        .current_dir(&landing_dir)
         .output()
         .await;
     match test_output {
         Ok(output) if output.status.success() => {}
         Ok(output) => {
-            let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+            let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+            cleanup_landing_worktree(&main_dir, &landing_dir).await;
             let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
             combined.push_str(&String::from_utf8_lossy(&output.stderr));
             let snippet: String = combined.chars().take(2000).collect();
@@ -6048,7 +6113,8 @@ async fn run_landing(state: AppState, card_id: String) {
             return;
         }
         Err(err) => {
-            let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+            let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+            cleanup_landing_worktree(&main_dir, &landing_dir).await;
             fail_landing(
                 &state,
                 &card_id,
@@ -6060,11 +6126,12 @@ async fn run_landing(state: AppState, card_id: String) {
         }
     }
 
-    // Complete the merge.
-    let message = format!("merge: land ticket {} '{}'", card_id8(&card_id), title);
-    let (ok, out) = run_git(&main_dir, &["commit", "-m", &message]).await;
+    // Complete the merge in the landing worktree.
+    let message = format!("merge: land ticket {} '{}'", id8, title);
+    let (ok, out) = run_git(&landing_dir, &["commit", "-m", &message]).await;
     if !ok {
-        let _ = run_git(&main_dir, &["merge", "--abort"]).await;
+        let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
         fail_landing(
             &state,
             &card_id,
@@ -6078,8 +6145,9 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    let (ok, out) = run_git(&main_dir, &["rev-parse", "HEAD"]).await;
+    let (ok, out) = run_git(&landing_dir, &["rev-parse", "HEAD"]).await;
     if !ok {
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
         fail_landing(
             &state,
             &card_id,
@@ -6094,6 +6162,53 @@ async fn run_landing(state: AppState, card_id: String) {
     }
     let landing_commit = out.trim().to_owned();
     let short_hash: String = landing_commit.chars().take(7).collect();
+
+    // Fast-forward main, but only if it has not moved since landing
+    // started. Git itself protects dirty overlapping files here;
+    // unrelated dirty files in main are preserved untouched.
+    let (ok, out) = run_git(&main_dir, &["rev-parse", "HEAD"]).await;
+    let current_main_head = if ok { out.trim().to_owned() } else { String::new() };
+    if !ok || current_main_head != main_head0 {
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: main moved since landing started (main HEAD is {}, \
+                 expected {}); refusing to fast-forward. {}",
+                if current_main_head.is_empty() {
+                    out.trim()
+                } else {
+                    &current_main_head
+                },
+                main_head0,
+                if ok { "" } else { out.trim() }
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let (ok, out) = run_git(&main_dir, &["merge", "--ff-only", &landing_commit]).await;
+    if !ok {
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
+        fail_landing(
+            &state,
+            &card_id,
+            &project_id,
+            &format!(
+                "Landing failed: main checkout is dirty or files would be overwritten \
+                 by the landing fast-forward (dirty overlapping work); refusing to land. {}",
+                out.trim()
+            ),
+        )
+        .await;
+        return;
+    }
+
+    // Main now points at the merge commit; the landing worktree is done.
+    cleanup_landing_worktree(&main_dir, &landing_dir).await;
 
     let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
         Ok(Some(id)) => id,
