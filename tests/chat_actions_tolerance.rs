@@ -672,3 +672,166 @@ async fn plain_reply_with_braces_no_actions() {
         "actions_applied should be empty for a plain reply, got: {applied:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5. nested_fence_in_string_value_applies_actions (2026-12-13 recurrence)
+// ---------------------------------------------------------------------------
+
+/// RED: a string value inside the board-actions JSON itself contains a
+/// triple-backtick sequence. The naive first-``` fence search truncates
+/// the JSON mid-string ("EOF while parsing a string"), salvage finds no
+/// complete action, and EVERY action is dropped behind a parse_block
+/// chip. The parser must find the real closing fence (the nested ```
+/// is inside a JSON string) and apply the action.
+#[tokio::test]
+async fn nested_fence_in_string_value_applies_actions() {
+    let s = setup().await;
+
+    let block = json!({
+        "actions": [{
+            "op": "create_card",
+            "title": "Nested fence card",
+            "list_kind": "ready",
+            "description": "evidence:\n```\ninner fence\n```\nend of evidence",
+        }]
+    })
+    .to_string();
+    let reply = format!("Creating it.\n```board-actions\n{block}\n```");
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "create the nested fence card").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let applied = actions_applied(&body);
+    assert!(
+        !applied.iter().any(|a| a["op"] == json!("parse_block")),
+        "a nested fence inside a JSON string must not produce a parse_block error, got: {applied:?} body: {body}"
+    );
+    assert_eq!(
+        applied
+            .iter()
+            .filter(|a| a["op"] == json!("create_card") && a["status"] == json!("ok"))
+            .count(),
+        1,
+        "the action after the nested fence must be applied exactly once, got: {applied:?} body: {body}"
+    );
+
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let ready = cards_in_kind(&board, "ready");
+    let card = ready
+        .iter()
+        .find(|c| c["title"].as_str() == Some("Nested fence card"))
+        .unwrap_or_else(|| {
+            panic!("ready list should contain the nested fence card, got: {ready:?}")
+        });
+    let description = card["description"].as_str().unwrap_or_default();
+    assert!(
+        description.contains("```") && description.contains("inner fence"),
+        "the created card must keep the fence-bearing description verbatim, got: {description:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. truncated_block_surfaces_actionable_parse_error_and_next_turn_note
+// ---------------------------------------------------------------------------
+
+fn fake_user_prompts(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
+    fake.lock()
+        .expect("fake state lock")
+        .messages
+        .iter()
+        .filter(|(role, _)| role == "user")
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
+/// RED: a board-actions block truncated mid-string (no complete action
+/// to salvage) must not end the turn quietly. The parse_block chip must
+/// be actionable (say re-emit), and the NEXT coordinator turn's prompt
+/// must surface that the previous block failed so the coordinator can
+/// re-emit instead of assuming success.
+#[tokio::test]
+async fn truncated_block_surfaces_actionable_parse_error_and_next_turn_note() {
+    let s = setup().await;
+
+    let truncated = "Creating it.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Truncated card\",\"list_kind\":\"ready\",\"description\":\"cut off mid-string";
+    queue_replies(&s.fake, vec![truncated.to_owned()]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "create the truncated card").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    let parse = applied
+        .iter()
+        .find(|a| a["op"] == json!("parse_block") && a["status"] == json!("error"))
+        .unwrap_or_else(|| panic!("a truncated block must surface a parse_block error chip, got: {applied:?}"));
+    let error = parse["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("parse_block entry should carry an error string, got: {parse:?}"));
+    assert!(
+        error.to_ascii_lowercase().contains("re-emit") || error.contains("re-emit"),
+        "the parse_block error must be actionable (tell the coordinator to re-emit), got: {error:?}"
+    );
+
+    // Next turn: the prompt sent upstream must surface the failure.
+    queue_replies(
+        &s.fake,
+        vec!["Understood — the previous block failed. Re-emitting is noted.".to_owned()],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "please retry").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let prompts = fake_user_prompts(&s.fake);
+    let last_prompt = prompts.last().expect("a second prompt should have been sent upstream");
+    assert!(
+        last_prompt.contains("parse_block") || last_prompt.contains("failed to parse"),
+        "the next turn's prompt must surface the previous parse failure, got:\n{last_prompt}"
+    );
+    assert!(
+        last_prompt.contains("re-emit"),
+        "the next turn's prompt must tell the coordinator to re-emit, got:\n{last_prompt}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. priming_tells_coordinator_not_to_duplicate_via_cli_mid_turn
+// ---------------------------------------------------------------------------
+
+/// RED (3d secondary duplication): the priming prompt invited direct
+/// board-CLI card management mid-turn, so the coordinator created +
+/// commented via the CLI and then repeated the outcome in its final
+/// board-actions block (near-duplicate comments). Priming must steer
+/// mutations to the single end-of-turn board-actions block only.
+#[tokio::test]
+async fn priming_tells_coordinator_not_to_duplicate_via_cli_mid_turn() {
+    let s = setup().await;
+    queue_replies(&s.fake, vec!["Hello.".to_owned()]);
+
+    let (status, _body) = post_chat(&s, &s.project_id, "hello").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let prompts = fake_user_prompts(&s.fake);
+    let priming = prompts.first().expect("the priming prompt should be sent upstream");
+    assert!(
+        !priming.contains("You can also manage cards directly with the board CLI"),
+        "priming must not invite direct CLI card mutation mid-turn, got:\n{priming}"
+    );
+    assert!(
+        priming.contains("Do not use the board CLI") && priming.contains("mid-turn"),
+        "priming must forbid mid-turn board-CLI mutations, got:\n{priming}"
+    );
+    assert!(
+        priming.contains("exactly once") && priming.contains("board-actions"),
+        "priming must require each mutation exactly once via board-actions, got:\n{priming}"
+    );
+}
