@@ -48,6 +48,10 @@ const sessionDrafts = sessionChatDrafts;
 let pendingSessionAttachments = [];
 let sessionChatSendInFlight = false;
 let sessionChatRunning = false;
+// WebUI composer parity: messages sent while the agent is busy queue
+// here (visible + removable) and flush in order once idle.
+let sessionChatQueue = [];
+let sessionChatSendDepth = 0;
 let sessionModalReturnFocusEl = null;
 let lastSessionDraftCardId = null;
 
@@ -652,15 +656,370 @@ function bindChatFind(rootId, prefix) {
 
 // Enter sends, Shift+Enter inserts a newline (chat parity 5/6). Bound
 // once per textarea; `onSend` is invoked directly (no form submit race).
-function bindChatComposerKeys(inputEl, onSend) {
+// `onMenuKey` (slash/@-mention menus) gets first refusal of every key:
+// when it consumes the event (arrows/Enter/Escape on an open menu) the
+// send path never sees it.
+function bindChatComposerKeys(inputEl, onSend, onMenuKey) {
   if (!inputEl || inputEl.dataset.chatKeysBound) return;
   inputEl.dataset.chatKeysBound = "1";
   inputEl.addEventListener("keydown", (event) => {
+    if (onMenuKey && onMenuKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       onSend();
     }
   });
+}
+
+// ------------------------------------------------------------------
+// WebUI composer parity: slash-command menu, @-mention menu, file
+// drag-and-drop, visible send queue and edit/retry — shared by the
+// coordinator composer and the card-session composer.
+// ------------------------------------------------------------------
+
+// Built-ins the board executes itself (mirrors the upstream WebUI
+// palette actions); custom commands come from the server, which merges
+// them with upstream's `GET /api/command` list.
+const CHAT_BUILTIN_SLASH_COMMANDS = [
+  { name: "compact", description: "Summarize the session to reduce context size", builtin: true },
+  { name: "undo", description: "Undo the last message", builtin: true },
+  { name: "redo", description: "Redo the last undone message", builtin: true },
+  { name: "help", description: "Explain the available slash commands", builtin: true },
+];
+let chatSlashCommands = CHAT_BUILTIN_SLASH_COMMANDS.slice();
+let chatSlashCommandsLoaded = false;
+
+async function loadChatSlashCommands() {
+  if (chatSlashCommandsLoaded) return chatSlashCommands;
+  try {
+    const data = await fetchJson("/api/opencode/commands");
+    const list = asArray(data, ["commands"]);
+    if (list.length > 0) chatSlashCommands = list;
+  } catch (e) { /* built-ins still work offline */ }
+  chatSlashCommandsLoaded = true;
+  return chatSlashCommands;
+}
+
+function parseChatSlashCommand(text) {
+  const m = String(text || "").trim().match(/^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return null;
+  return { name: m[1], text: (m[2] || "").trim() };
+}
+
+const chatComposerMenus = {
+  coordinator: { items: [], index: 0, kind: null },
+  session: { items: [], index: 0, kind: null },
+};
+const chatMentionRequestSeq = { coordinator: 0, session: 0 };
+
+function chatComposerInputEl(surface) {
+  return surface === "session" ? $("session-chat-input") : $("coordinator-chat-input");
+}
+function chatComposerMenuEl(surface) {
+  return surface === "session"
+    ? $("session-chat-composer-menu")
+    : $("coordinator-chat-composer-menu");
+}
+
+function hideChatComposerMenu(surface) {
+  const menu = chatComposerMenus[surface];
+  if (menu) { menu.items = []; menu.index = 0; menu.kind = null; }
+  const el = chatComposerMenuEl(surface);
+  if (el) { el.hidden = true; el.innerHTML = ""; }
+}
+
+function renderChatComposerMenu(surface) {
+  const el = chatComposerMenuEl(surface);
+  const menu = chatComposerMenus[surface];
+  if (!el || !menu || menu.items.length === 0) { hideChatComposerMenu(surface); return; }
+  el.innerHTML = "";
+  el.hidden = false;
+  menu.items.forEach((item, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-composer-menu-item" + (i === menu.index ? " is-active" : "");
+    btn.setAttribute("role", "option");
+    const label = document.createElement("span");
+    label.className = "chat-composer-menu-label";
+    label.textContent = item.label;
+    btn.appendChild(label);
+    if (item.description) {
+      const desc = document.createElement("span");
+      desc.className = "chat-composer-menu-desc";
+      desc.textContent = item.description;
+      btn.appendChild(desc);
+    }
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("click", () => selectChatComposerMenuItem(surface, i));
+    el.appendChild(btn);
+  });
+}
+
+function selectChatComposerMenuItem(surface, index) {
+  const menu = chatComposerMenus[surface];
+  const input = chatComposerInputEl(surface);
+  if (!menu || !input) return;
+  const item = menu.items[index];
+  if (!item) return;
+  const value = input.value;
+  const caret = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+  const before = value.slice(0, caret);
+  let start = 0;
+  if (menu.kind === "mention") {
+    const m = before.match(/(^|[\s])@([^\s@]*)$/);
+    start = m ? before.length - m[2].length - 1 : caret;
+  }
+  // Slash items replace the whole `/query` typed so far (it starts the
+  // composer); mentions replace just the `@query` token.
+  input.value = value.slice(0, start) + item.value + value.slice(caret);
+  const pos = start + item.value.length;
+  hideChatComposerMenu(surface);
+  input.focus();
+  try { input.setSelectionRange(pos, pos); } catch (e) { /* noop */ }
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function handleChatComposerMenuKeydown(surface, event) {
+  const el = chatComposerMenuEl(surface);
+  const menu = chatComposerMenus[surface];
+  if (!el || el.hidden || !menu || menu.items.length === 0) return false;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    menu.index = (menu.index + delta + menu.items.length) % menu.items.length;
+    renderChatComposerMenu(surface);
+    return true;
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    selectChatComposerMenuItem(surface, menu.index);
+    return true;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    hideChatComposerMenu(surface);
+    return true;
+  }
+  return false;
+}
+
+async function chatMentionItems(surface, query) {
+  const items = [];
+  const q = String(query || "").toLowerCase();
+  // Agents first (built-in + this project's agents): `@slug` mentions.
+  const agentSeen = new Set();
+  const pushAgent = (slug, label) => {
+    const s = String(slug || "").trim();
+    if (!s || agentSeen.has(s)) return;
+    if (q && !s.toLowerCase().includes(q) && !String(label || "").toLowerCase().includes(q)) return;
+    agentSeen.add(s);
+    items.push({ label: "@" + s, value: "@" + s + " ", description: label || "agent", kind: "agent" });
+  };
+  for (const a of coordinatorChatOpencodeAgents || []) pushAgent(a.id || a.slug, a.name || a.description || "");
+  const pid = surface === "session"
+    ? (currentCard ? currentCard.project_id : currentProjectId)
+    : currentProjectId;
+  for (const a of (pid && agentsByProjectId[String(pid)]) || []) pushAgent(a.slug || a.id, a.name || "");
+  if (pid) {
+    try {
+      const data = await fetchJson(`/api/projects/${pid}/opencode/files?q=${encodeURIComponent(query || "")}`);
+      for (const f of asArray(data, ["data", "files"])) {
+        const path = f.path || f.name || "";
+        if (!path) continue;
+        items.push({ label: "@" + path, value: "@" + path + " ", description: f.type || "file", kind: "file" });
+      }
+    } catch (e) { /* agents still offered */ }
+  }
+  return items.slice(0, 12);
+}
+
+async function updateChatComposerMenu(surface) {
+  const input = chatComposerInputEl(surface);
+  if (!input) return;
+  const seq = ++chatMentionRequestSeq[surface];
+  const value = input.value;
+  const caret = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+  const before = value.slice(0, caret);
+  const slash = before.match(/^\/(\S*)$/);
+  if (slash) {
+    const commands = await loadChatSlashCommands();
+    if (seq !== chatMentionRequestSeq[surface]) return;
+    const q = slash[1].toLowerCase();
+    const menu = chatComposerMenus[surface];
+    menu.kind = "slash";
+    menu.items = commands
+      .filter((c) => String(c.name || "").toLowerCase().includes(q))
+      .map((c) => ({
+        label: "/" + c.name,
+        value: "/" + c.name + " ",
+        description: c.description || (c.builtin ? "built-in" : "custom command"),
+        kind: "slash",
+        name: c.name,
+      }));
+    menu.index = 0;
+    renderChatComposerMenu(surface);
+    return;
+  }
+  const mention = before.match(/(^|[\s])@([^\s@]*)$/);
+  if (mention) {
+    await updateChatMentionMenu(surface, mention[2], seq);
+    return;
+  }
+  hideChatComposerMenu(surface);
+}
+
+// @-mention menu: file suggestions (upstream /api/fs/find via the board
+// proxy) plus agent mentions for the composer's project.
+async function updateChatMentionMenu(surface, query, seq) {
+  const items = await chatMentionItems(surface, query);
+  if (seq !== chatMentionRequestSeq[surface]) return;
+  const menu = chatComposerMenus[surface];
+  menu.kind = "mention";
+  menu.items = items;
+  menu.index = 0;
+  renderChatComposerMenu(surface);
+}
+
+// Route a parsed slash command to its board endpoint. Unknown names are
+// explained locally and the composer text is kept; `/help` renders the
+// server's explanation. Returns true when the command was dispatched.
+async function submitChatSlashCommand(surface, slash, files) {
+  const commands = await loadChatSlashCommands();
+  const known = commands.some((c) => String(c.name || "").toLowerCase() === slash.name.toLowerCase());
+  if (!known) {
+    const available = commands.map((c) => "/" + c.name).join(", ");
+    setMessage(`Unknown slash command /${slash.name}. Available commands: ${available}. Try /help for details.`);
+    return false;
+  }
+  const input = chatComposerInputEl(surface);
+  const busy = surface === "session"
+    ? (sessionChatSendInFlight || sessionChatRunning)
+    : coordinatorChatSendInFlight;
+  const url = surface === "session"
+    ? `/api/cards/${currentCard.id}/session-command`
+    : `/api/projects/${currentProjectId}/coordinator-command`;
+  const payload = { name: slash.name, text: slash.text || "" };
+  if (files && files.length) payload.files = files;
+  if (busy) payload.delivery = "queue";
+  if (input) input.value = "";
+  hideChatComposerMenu(surface);
+  try {
+    const result = await fetchJson(url, jsonOptions("POST", payload));
+    if (result && result.help) {
+      setMessage(result.help);
+    } else if (surface === "coordinator") {
+      await loadCoordinatorChat(currentProjectId).catch(() => {});
+      await loadBoard(currentProjectId).catch(() => {});
+    } else {
+      await loadSessionMessages(currentCard.id).catch(() => {});
+    }
+    return true;
+  } catch (e) {
+    setMessage(`Slash command /${slash.name} failed: ${e.message}`);
+    if (input && !input.value) {
+      input.value = "/" + slash.name + (slash.text ? " " + slash.text : "");
+      input.focus();
+    }
+    return false;
+  }
+}
+
+// Drag-and-drop file attachment onto a composer form: dropped files go
+// through the same pick/paste path (chips + removable) as picker input.
+function bindChatComposerDrop(dropEl, onFiles) {
+  if (!dropEl || dropEl.dataset.chatDropBound) return;
+  dropEl.dataset.chatDropBound = "1";
+  for (const type of ["dragenter", "dragover"]) {
+    dropEl.addEventListener(type, (event) => {
+      event.preventDefault();
+      dropEl.classList.add("chat-composer-drop-ready");
+    });
+  }
+  dropEl.addEventListener("dragleave", () => dropEl.classList.remove("chat-composer-drop-ready"));
+  dropEl.addEventListener("drop", async (event) => {
+    event.preventDefault();
+    dropEl.classList.remove("chat-composer-drop-ready");
+    const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+    if (files.length > 0) await onFiles(files);
+  });
+}
+
+// Visible, removable queued-message lists (queue-while-busy).
+function renderChatQueuedList(containerId, entries, onRemove) {
+  const container = $(containerId);
+  if (!container) return;
+  container.innerHTML = "";
+  (entries || []).forEach((entry, i) => {
+    const chip = document.createElement("span");
+    chip.className = "chat-queued-chip";
+    const label = document.createElement("span");
+    label.className = "chat-queued-text";
+    label.textContent = entry.label;
+    chip.appendChild(label);
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.setAttribute("aria-label", "Remove queued message: " + entry.label);
+    rm.addEventListener("click", () => onRemove(i));
+    chip.appendChild(rm);
+    container.appendChild(chip);
+  });
+}
+
+function queuedEntryLabel(text, files) {
+  const t = String(text || "").trim();
+  const n = (files || []).length;
+  const base = t ? (t.length > 60 ? t.slice(0, 57) + "…" : t) : "(attachments only)";
+  return n ? `${base} (+${n} file${n === 1 ? "" : "s"})` : base;
+}
+
+function renderCoordinatorChatQueue() {
+  renderChatQueuedList(
+    "coordinator-chat-queue",
+    coordinatorChatQueue.map((q) => ({ label: queuedEntryLabel(q.message, q.files) })),
+    (i) => { coordinatorChatQueue.splice(i, 1); renderCoordinatorChatQueue(); }
+  );
+}
+
+function renderSessionChatQueue() {
+  const visible = sessionChatQueue
+    .map((q, i) => ({ q, i }))
+    .filter(({ q }) => !currentCard || !q.cardId || String(q.cardId) === String(currentCard.id));
+  renderChatQueuedList(
+    "session-chat-queue",
+    visible.map(({ q }) => ({ label: queuedEntryLabel(q.text, q.files) })),
+    (vi) => {
+      const entry = visible[vi];
+      if (entry) sessionChatQueue.splice(entry.i, 1);
+      renderSessionChatQueue();
+    }
+  );
+}
+
+function removeQueuedSessionMessage(index) {
+  sessionChatQueue.splice(index, 1);
+  renderSessionChatQueue();
+}
+
+// Edit: load a previous own user message back into its composer for
+// editing (the upstream WebUI edit affordance); Retry resends it.
+function editChatMessage(surface, text) {
+  const input = chatComposerInputEl(surface);
+  if (!input) return;
+  input.value = String(text || "");
+  hideChatComposerMenu(surface);
+  if (surface === "session") saveSessionDraft(); else saveCoordinatorDraft();
+  input.focus();
+}
+
+function retrySessionChatMessage(text) {
+  const t = String(text || "").trim();
+  if (!t || !currentCard) return Promise.resolve(false);
+  if (sessionChatSendInFlight || sessionChatRunning) {
+    queueSessionChatMessage(t, [], currentCard.id);
+    return Promise.resolve(true);
+  }
+  return sendSessionChatWith(t, [], currentCard.id);
 }
 
 // Strip internal ```board-actions``` blocks from transcript text so the
@@ -1313,9 +1672,17 @@ function renderCoordinatorChatMessage(message) {
   }
   el.appendChild(body);
   if (message.role === "user") {
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "coordinator-chat-edit-btn chat-message-edit-btn";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => {
+      editChatMessage("coordinator", message.body || "");
+    });
+    el.appendChild(editBtn);
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
-    retryBtn.className = "coordinator-chat-retry-btn";
+    retryBtn.className = "coordinator-chat-retry-btn chat-message-retry-btn";
     retryBtn.textContent = "Retry";
     retryBtn.addEventListener("click", () => {
       resendChatMessage(message.body || "");
@@ -1446,6 +1813,7 @@ function queueChatMessage(message, files, target) {
     projectId: captured.projectId,
     coordinatorSessionId: captured.coordinatorSessionId || null,
   });
+  renderCoordinatorChatQueue();
 }
 
 async function sendCoordinatorChatMessage(message, files, target) {
@@ -1509,6 +1877,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
   // to ITS captured target.
   if (coordinatorChatQueue.length > 0) {
     const next = coordinatorChatQueue.shift();
+    renderCoordinatorChatQueue();
     await sendCoordinatorChatMessage(next.message, next.files, next);
   }
   return ok;
@@ -1520,7 +1889,8 @@ function updateCoordinatorComposerState() {
   if (sendBtn) {
     const hasText = input && input.value.trim();
     sendBtn.disabled = !hasText && pendingChatAttachments.length === 0;
-    sendBtn.textContent = coordinatorChatSendInFlight ? "Sending…" : "Send";
+    // While busy the button queues instead of refusing to send.
+    sendBtn.textContent = coordinatorChatSendInFlight ? "Queue" : "Send";
   }
 }
 
@@ -1556,6 +1926,19 @@ async function submitCoordinatorChatForm() {
   const message = input ? input.value.trim() : "";
   if (!message) return;
   const files = pendingChatAttachments.slice();
+  // Slash commands route to the command endpoint (known names only);
+  // unknown ones are explained and the draft is kept.
+  const slash = parseChatSlashCommand(message);
+  if (slash) {
+    const dispatched = await submitChatSlashCommand("coordinator", slash, files);
+    if (dispatched) {
+      pendingChatAttachments = [];
+      renderChatAttachmentChips();
+      saveCoordinatorDraft();
+      updateCoordinatorComposerState();
+    }
+    return;
+  }
   if (input) input.value = "";
   pendingChatAttachments = [];
   renderChatAttachmentChips();
@@ -5770,6 +6153,31 @@ function sessionMessageElement(msg, effectiveCard) {
   if (!el) return null;
   el.dataset.chatKey = key;
   el.dataset.chatSig = chatSigOf(msg);
+  if (kind === "user") {
+    // Edit/retry of own user messages (both surfaces render user
+    // messages through here; the open surface decides the target).
+    const text = sessionTextOf(msg);
+    const inSession = !($("session-viewer") && $("session-viewer").hidden);
+    const surface = inSession ? "session" : "coordinator";
+    const actions = document.createElement("div");
+    actions.className = "sv-user-actions";
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = (surface === "session" ? "session-chat-edit-btn" : "coordinator-chat-edit-btn") + " chat-message-edit-btn";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => editChatMessage(surface, text));
+    actions.appendChild(editBtn);
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = (surface === "session" ? "session-chat-retry-btn" : "coordinator-chat-retry-btn") + " chat-message-retry-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", () => {
+      if (surface === "session") retrySessionChatMessage(text);
+      else resendChatMessage(text);
+    });
+    actions.appendChild(retryBtn);
+    el.appendChild(actions);
+  }
   const copyText = sessionTextOf(msg);
   if (copyText) el.appendChild(chatCopyButton(copyText));
   decorateCodeBlocks(el);
@@ -6106,13 +6514,15 @@ function updateSessionComposerState() {
   const stopBtn = $("session-chat-stop-btn");
   if (sendBtn) {
     const hasText = input && input.value.trim();
-    // While viewing a child session the composer (which posts to
-    // the card's own session) is disabled; go back first.
-    sendBtn.disabled =
-      !!viewedSessionId ||
-      sessionChatSendInFlight ||
-      (!hasText && pendingSessionAttachments.length === 0);
-    sendBtn.textContent = sessionChatSendInFlight ? "Sending…" : "Send";
+      // While viewing a child session the composer (which posts to
+      // the card's own session) is disabled; go back first. While
+      // merely busy the button queues the follow-up instead of
+      // hard-disabling.
+      sendBtn.disabled =
+        !!viewedSessionId ||
+        (!hasText && pendingSessionAttachments.length === 0);
+      sendBtn.textContent =
+        sessionChatSendInFlight || sessionChatRunning ? "Queue" : "Send";
   }
   if (stopBtn) {
     // Stop interrupts the card's own session, so it is hidden while
@@ -6169,6 +6579,8 @@ function updateSessionChatStatus(state) {
     typingEl.textContent = "Agent is working…";
   }
   updateSessionComposerState();
+  // The turn finished: deliver the oldest queued follow-up, in order.
+  if (!opts.running && !waiting) flushSessionChatQueue();
 }
 
 function appendOptimisticSessionMessage(text, files) {
@@ -6189,8 +6601,31 @@ function appendOptimisticSessionMessage(text, files) {
   return el;
 }
 
+function queueSessionChatMessage(text, files, cardId) {
+  sessionChatQueue.push({
+    text: String(text || ""),
+    files: (files || []).slice(),
+    cardId: cardId || (currentCard ? currentCard.id : null),
+  });
+  renderSessionChatQueue();
+}
+
+async function flushSessionChatQueue() {
+  // Depth guard: a status poll landing inside an in-flight send must not
+  // flush (that send's finally would clobber the flushed send's flag);
+  // the send itself flushes from its finally once depth reaches zero.
+  if (sessionChatSendDepth > 0 || sessionChatSendInFlight || sessionChatRunning || sessionChatQueue.length === 0) return;
+  const next = sessionChatQueue[0];
+  // Only flush the queue of the card currently open; another card's
+  // queued follow-ups wait until its session is opened again.
+  if (!currentCard || !next.cardId || String(next.cardId) !== String(currentCard.id)) return;
+  sessionChatQueue.shift();
+  renderSessionChatQueue();
+  await sendSessionChatWith(next.text, next.files, next.cardId);
+}
+
 async function sendSessionChat() {
-  if (!currentCard || sessionChatSendInFlight) return;
+  if (!currentCard) return;
   if (viewedSessionId) {
     setMessage("Go back to the card session before sending a message.");
     return;
@@ -6200,33 +6635,77 @@ async function sendSessionChat() {
   const files = pendingSessionAttachments.slice();
   if (!text && files.length === 0) return;
   const cardId = currentCard.id;
+  // Slash commands route to the command endpoint (known names only);
+  // unknown ones are explained and the draft is kept.
+  const slash = parseChatSlashCommand(text);
+  if (slash) {
+    const dispatched = await submitChatSlashCommand("session", slash, files);
+    if (dispatched) {
+      pendingSessionAttachments = [];
+      renderSessionAttachmentChips();
+      clearChatDraft(sessionDraftKey(cardId));
+      saveSessionDraft();
+      updateSessionComposerState();
+    }
+    return;
+  }
+  // Queue-while-busy: instead of refusing, queue visibly and deliver in
+  // order after the current turn (see flushSessionChatQueue).
+  if (sessionChatSendInFlight || sessionChatRunning) {
+    queueSessionChatMessage(text, files, cardId);
+    if (inputEl) inputEl.value = "";
+    pendingSessionAttachments = [];
+    renderSessionAttachmentChips();
+    saveSessionDraft();
+    hideChatComposerMenu("session");
+    updateSessionComposerState();
+    if (inputEl) inputEl.focus();
+    return;
+  }
+  await sendSessionChatWith(text, files, cardId, true);
+}
+
+async function sendSessionChatWith(text, files, cardId, clearComposer) {
+  if (!cardId || sessionChatSendInFlight || sessionChatSendDepth > 0) return false;
+  const inputEl = $("session-chat-input");
+  sessionChatSendDepth += 1;
   sessionChatSendInFlight = true;
   sessionChatRunning = true;
   updateSessionComposerState();
   appendOptimisticSessionMessage(text, files);
+  let ok = false;
   try {
     const payload = { text };
     if (files.length) payload.files = files;
     await fetchJson(`/api/cards/${cardId}/session-prompt`, jsonOptions("POST", payload));
-    if (inputEl) inputEl.value = "";
-    pendingSessionAttachments = [];
-    renderSessionAttachmentChips();
+    ok = true;
+    if (clearComposer && inputEl && String(cardId) === String(currentCard ? currentCard.id : "")) inputEl.value = "";
+    if (clearComposer && String(cardId) === String(currentCard ? currentCard.id : "")) {
+      pendingSessionAttachments = [];
+      renderSessionAttachmentChips();
+    }
     clearChatDraft(sessionDraftKey(cardId));
     await loadSessionMessages(cardId);
     const bodyEl = $("session-viewer-body");
     if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
   } catch (e) {
     // Failed sends restore the draft (text + attachments) and show the error.
-    if (inputEl && !inputEl.value) inputEl.value = text;
-    pendingSessionAttachments = files;
+    if (inputEl && !inputEl.value && String(cardId) === String(currentCard ? currentCard.id : "")) {
+      inputEl.value = text;
+    }
+    if (pendingSessionAttachments.length === 0) pendingSessionAttachments = files;
     renderSessionAttachmentChips();
     saveSessionDraft();
     setMessage("Failed to send session message: " + e.message);
     if (inputEl) inputEl.focus();
   } finally {
-    sessionChatSendInFlight = false;
+    sessionChatSendDepth = Math.max(0, sessionChatSendDepth - 1);
+    sessionChatSendInFlight = sessionChatSendDepth > 0;
     updateSessionComposerState();
   }
+  // Deliver the next queued follow-up once this turn is idle.
+  if (!sessionChatRunning) await flushSessionChatQueue();
+  return ok;
 }
 
 function renderSessionInlineQuestions(questions) {
@@ -7501,20 +7980,24 @@ function wireEvents() {
   }
   const coordinatorChatInputEl = $("coordinator-chat-input");
   if (coordinatorChatInputEl) {
-    bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); });
+    bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); }, (e) => handleChatComposerMenuKeydown("coordinator", e));
     const coordinatorChatHint = $("coordinator-chat-hint");
     if (coordinatorChatHint) coordinatorChatHint.textContent = "Enter to send · Shift+Enter for a new line";
     coordinatorChatInputEl.addEventListener("input", saveCoordinatorDraft);
+    coordinatorChatInputEl.addEventListener("input", () => { updateChatComposerMenu("coordinator"); });
+    coordinatorChatInputEl.addEventListener("blur", () => hideChatComposerMenu("coordinator"));
     coordinatorChatInputEl.addEventListener("paste", async (event) => {
       const items = (event.clipboardData && event.clipboardData.items) || [];
-      const imageFiles = Array.from(items)
-        .filter((item) => item.type && item.type.startsWith("image/"))
+      const pastedFiles = Array.from(items)
+        .filter((item) => item.kind === "file")
         .map((item) => item.getAsFile())
         .filter(Boolean);
-      if (imageFiles.length === 0) return;
+      if (pastedFiles.length === 0) return;
       event.preventDefault();
-      await handleChatAttachmentSelection(imageFiles);
+      await handleChatAttachmentSelection(pastedFiles);
     });
+    if (coordinatorChatForm) bindChatComposerDrop(coordinatorChatForm, handleChatAttachmentSelection);
+    renderCoordinatorChatQueue();
     updateCoordinatorComposerState();
   }
 
@@ -8323,20 +8806,24 @@ function wireEvents() {
   }
   const sessionChatInput = $("session-chat-input");
   if (sessionChatInput) {
-    bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); });
+    bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); }, (e) => handleChatComposerMenuKeydown("session", e));
     const sessionChatHint = $("session-chat-hint");
     if (sessionChatHint) sessionChatHint.textContent = "Enter to send · Shift+Enter for a new line";
     sessionChatInput.addEventListener("input", saveSessionDraft);
+    sessionChatInput.addEventListener("input", () => { updateChatComposerMenu("session"); });
+    sessionChatInput.addEventListener("blur", () => hideChatComposerMenu("session"));
     sessionChatInput.addEventListener("paste", async (event) => {
       const items = (event.clipboardData && event.clipboardData.items) || [];
-      const imageFiles = Array.from(items)
-        .filter((item) => item.type && item.type.startsWith("image/"))
+      const pastedFiles = Array.from(items)
+        .filter((item) => item.kind === "file")
         .map((item) => item.getAsFile())
         .filter(Boolean);
-      if (imageFiles.length === 0) return;
+      if (pastedFiles.length === 0) return;
       event.preventDefault();
-      await handleSessionAttachmentSelection(imageFiles);
+      await handleSessionAttachmentSelection(pastedFiles);
     });
+    if (sessionChatForm) bindChatComposerDrop(sessionChatForm, handleSessionAttachmentSelection);
+    renderSessionChatQueue();
     updateSessionComposerState();
   }
   const sessionChatAttachInput = $("session-chat-attach-input") || $("session-attach-input");
