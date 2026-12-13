@@ -553,18 +553,33 @@ can branch on it:
 | `124` | `--timeout` elapsed first |
 | `1` | error (including `401` expired/revoked token, `403`, network) |
 
-## OpenCode plugin (design)
+## OpenCode plugin (optional)
 
-An optional OpenCode V2 plugin will expose native `board_*` tools, a read-only
-`/board` command, and embedded agent instructions for cards dispatched by the
-board. It is a thin client for the existing HTTP API: it reuses the per-card
-token already in the dispatch prompt and does **not** launch or replace the
-board server.
+The optional OpenCode V2 plugin ships in [`plugin/`](plugin/) and exposes
+native `board_*` tools, a read-only `/board` command, and embedded agent
+instructions for cards dispatched by the board. It is a thin client for the
+existing HTTP API: it reuses the per-card token already in the dispatch prompt
+and does **not** launch or replace the board server. The board and `board` CLI
+work unchanged without it.
 
-Packaging, the exact GitHub install command, file layout, versioning, and scope
-are specified in [`docs/opencode-plugin.md`](docs/opencode-plugin.md).
-Implementation is a follow-up ticket; the board and `board` CLI work unchanged
-without the plugin.
+Install from GitHub (canary from `main`):
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'
+```
+
+Or pin a plugin release:
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
+```
+
+Packaging, the exact install/update commands, file layout, versioning, the
+maintainer release process, and scope are specified in
+[`docs/opencode-plugin.md`](docs/opencode-plugin.md); the package summary is in
+[`plugin/README.md`](plugin/README.md). Run the plugin tests with
+`bun test plugin` from the repository root, and typecheck with
+`cd plugin && bun install && bun run typecheck`.
 
 ## Security notes
 

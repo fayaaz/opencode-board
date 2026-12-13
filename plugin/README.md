@@ -7,19 +7,72 @@ skill. It reuses the per-card dispatch token; it does not launch, stop,
 or configure the board server, and the `board` CLI remains the fallback
 (and the only v1 path for attachments and `board wait`).
 
-Install (auto-updated canary from `main`):
+There is no build step — OpenCode transpiles the TypeScript at runtime —
+and nothing is published to npm.
+
+## Install
+
+Auto-updated canary from `main`:
 
 ```sh
 opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'
 ```
 
-Pinned release:
+Pinned release (recommended when reproducibility matters):
 
 ```sh
 opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
 ```
 
-Design, versioning (`plugin-vX.Y.Z` tags), and scope: see
+`opencode plugin list` should then show `opencode-board` with no errors.
+Pinned installs stay on their tag until `opencode plugin update` (or a new
+`opencode plugin add` with another tag); `main` installs re-check on startup
+and every 24 hours.
+
+Configuration is the optional `url` (default `http://127.0.0.1:8787`). The
+board token is **not** configurable: it comes only from the board dispatch
+prompt (`BOARD_TOKEN=... BOARD_URL=...`), so no credential can be left in
+OpenCode config. A session that was not dispatched by the board gets an
+actionable error and should use the `board` CLI fallback.
+
+## SDK compatibility
+
+The package targets the OpenCode **V2** plugin API only (V1 packages do not
+run in V2). It is pinned to `@opencode/plugin ^2.5.1` and verified against
+OpenCode **v2.4.5**. Bump the SDK line deliberately with a verification run
+against the new OpenCode release — never float on `latest`.
+
+## Tests
+
+From the repository root:
+
+```sh
+bun test plugin
+```
+
+Typecheck (installs the dev dependency and the SDK types first):
+
+```sh
+cd plugin && bun install && bun run typecheck   # tsc --noEmit
+```
+
+The Bun tests use a fake board HTTP server and need no running board.
+
+## Releases and rollback
+
+The plugin has its own semver (`plugin/package.json`) and `plugin-vX.Y.Z`
+git tags, independent of the Rust crate and `.github/workflows/release.yml`.
+The maintainer release process (bump, tag, SDK pin, verification) is in
+[`docs/opencode-plugin.md`](../docs/opencode-plugin.md), §9.
+
+To roll back a release, **re-pin** to the previous tag:
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#plugin-vPREVIOUS::path:plugin'
+```
+
+Published tags are immutable; cut a new patch release instead of moving a tag.
+
+Design, scope, and versioning: see
 [`docs/opencode-plugin.md`](../docs/opencode-plugin.md) in the repository
-root. There is no build step — OpenCode transpiles the TypeScript at
-runtime. Tests: `bun test plugin` from the repository root.
+root.
