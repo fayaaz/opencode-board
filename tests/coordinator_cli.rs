@@ -209,6 +209,21 @@ fn fake_last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
         .clone()
 }
 
+/// Parse the fenced ```board-context JSON block from a prompt.
+fn extract_board_context(prompt: &str) -> serde_json::Value {
+    let fence = "```board-context";
+    let start = prompt
+        .find(fence)
+        .unwrap_or_else(|| panic!("prompt should contain a board-context block, got:\n{prompt}"));
+    let rest = &prompt[start + fence.len()..];
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let end = rest
+        .find("```")
+        .unwrap_or_else(|| panic!("board-context block should be fenced closed, got:\n{prompt}"));
+    serde_json::from_str(rest[..end].trim())
+        .unwrap_or_else(|err| panic!("board-context block should be valid JSON ({err}), got:\n{prompt}"))
+}
+
 /// Extract the token after the first `BOARD_TOKEN=` in a prompt: split on
 /// the marker, then take the contiguous token characters that follow
 /// (stopping at whitespace or a quoting/punctuation delimiter). Works for
@@ -538,6 +553,19 @@ async fn chat_prompt_contains_board_token_and_url() {
         !token.is_empty(),
         "extracted BOARD_TOKEN should be non-empty, prompt:\n{prompt}"
     );
+
+    // The priming prompt also carries a fenced board-context JSON block
+    // with the same credentials and the project id (no card: the
+    // coordinator token is project-scoped).
+    let context = extract_board_context(&prompt);
+    assert_eq!(context["token"], json!(token), "board-context token: {context}");
+    assert_eq!(
+        context["url"],
+        json!("http://127.0.0.1:8787"),
+        "board-context url: {context}"
+    );
+    assert_eq!(context["project_id"], json!(s.project_id), "board-context project_id: {context}");
+    assert!(context.get("card_id").is_none(), "coordinator context should have no card_id: {context}");
 
     let _ = NAME;
 }

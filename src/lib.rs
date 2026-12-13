@@ -779,10 +779,36 @@ fn board_cli_prefix(state: &AppState, token: &str) -> String {
     )
 }
 
-fn board_cli_section(state: &AppState, token: &str, card_id: &str, _project_id: &str) -> String {
+/// Machine-readable board context as a fenced JSON block. The OpenCode
+/// Board plugin prefers this block when recovering credentials from a
+/// prompt; the BOARD_TOKEN=/BOARD_URL= prefix remains alongside it for
+/// the `board` CLI (and as the plugin's fallback for older sessions).
+/// It carries only what the prefix already disclosed (token + URL) plus
+/// the card/project ids, and is never logged.
+fn board_context_block(url: &str, token: &str, card_id: Option<&str>, project_id: &str) -> String {
+    let mut context = serde_json::Map::new();
+    context.insert("token".to_owned(), json!(token));
+    context.insert("url".to_owned(), json!(url.trim_end_matches('/')));
+    if let Some(card_id) = card_id.filter(|id| !id.is_empty()) {
+        context.insert("card_id".to_owned(), json!(card_id));
+    }
+    if !project_id.is_empty() {
+        context.insert("project_id".to_owned(), json!(project_id));
+    }
+    let payload = Value::Object(context).to_string();
+    format!("\n\n```board-context\n{payload}\n```\n")
+}
+
+fn board_cli_section(state: &AppState, token: &str, card_id: &str, project_id: &str) -> String {
     let prefix = board_cli_prefix(state, token);
+    let context_block = board_context_block(
+        state.board_url.trim_end_matches('/'),
+        token,
+        Some(card_id),
+        project_id,
+    );
     format!(
-        "\n\nYou can also manage this board yourself with the `board` CLI \
+        "{context_block}\nYou can also manage this board yourself with the `board` CLI \
          (installed at `~/.local/bin/board`). Your shell calls do not share \
          an environment, so prefix every invocation with the token and URL \
          below:\n\n\
@@ -12911,6 +12937,12 @@ async fn post_coordinator_chat(
         "Board URL: http://{host}/ — share this link with the user when they ask for a link to the board.\n"
     ));
     if let Some(cli_token) = &coordinator_cli_token {
+        prompt.push_str(&board_context_block(
+            "http://127.0.0.1:8787",
+            cli_token,
+            None,
+            &project_id,
+        ));
         prompt.push_str(&format!(
             "You can also manage cards directly with the board CLI: \
              BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \

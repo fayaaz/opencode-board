@@ -1,11 +1,14 @@
 // Prompt parsing and the per-session board credential cache.
 //
-// A board-dispatched session receives one prompt containing
-// `BOARD_TOKEN=<64-hex> BOARD_URL=<url>` (the same pair the `board` CLI
-// is invoked with). The prompt hook records that pair in memory, keyed by
-// sessionID; follow-up prompts from the board carry a rotated token and
-// replace the entry. Nothing is persisted and the token is never logged:
-// it exists only in this in-memory map and in Authorization headers.
+// A board-dispatched session receives one prompt containing a fenced
+// ```board-context JSON block ({"token": …, "url": …, …}) alongside the
+// `BOARD_TOKEN=<64-hex> BOARD_URL=<url>` pair the `board` CLI is invoked
+// with. The JSON block is preferred; the prefix remains the fallback for
+// older in-flight sessions. The prompt hook records the pair in memory,
+// keyed by sessionID; follow-up prompts from the board carry a rotated
+// token and replace the entry. Nothing is persisted and the token is
+// never logged: it exists only in this in-memory map and in
+// Authorization headers.
 
 export interface BoardCredentials {
   token: string;
@@ -25,13 +28,58 @@ export function normalizeBoardUrl(raw: string): string | undefined {
   }
 }
 
+const HEX_64 = /^[0-9a-fA-F]{64}$/;
+
+/** Validate a parsed board-context payload into credentials, if usable. */
+function credentialsFromContext(value: unknown, fallbackUrl?: string): BoardCredentials | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const token = typeof record.token === "string" && HEX_64.test(record.token) ? record.token : undefined;
+  if (!token) return undefined;
+  const url =
+    (typeof record.url === "string" ? normalizeBoardUrl(record.url) : undefined) ??
+    (fallbackUrl ? normalizeBoardUrl(fallbackUrl) : undefined);
+  if (!url) return undefined;
+  return { token, url };
+}
+
 /**
- * Extract the latest `BOARD_TOKEN=… BOARD_URL=…` pair from prompt text.
- * The last token in the text wins (token rotation appends fresh pairs);
- * the plugin `url` option is only a fallback when the text has no URL.
+ * Extract credentials from the last valid fenced ```board-context JSON
+ * block in the text. Tolerates the JSON-escaped form produced when a
+ * message is serialized (`\n`, `\"`) on the recent-message scan path.
+ * Returns undefined when no block parses to a valid token/url pair.
+ */
+function parseBoardContextBlock(text: string, fallbackUrl?: string): BoardCredentials | undefined {
+  const blockPattern = /```board-context[^\S\r\n]*(?:\r?\n|\\r\\n|\\n)?([\s\S]*?)```/g;
+  let found: BoardCredentials | undefined;
+  for (const match of text.matchAll(blockPattern)) {
+    const raw = match[1].trim();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      try {
+        parsed = JSON.parse(raw.replace(/\\"/g, '"').replace(/\\n/g, "\n").replace(/\\r/g, "\r"));
+      } catch {
+        continue;
+      }
+    }
+    found = credentialsFromContext(parsed, fallbackUrl) ?? found;
+  }
+  return found;
+}
+
+/**
+ * Extract board credentials from prompt text, preferring the fenced
+ * board-context JSON block (last valid block wins, so rotation works).
+ * Falls back to the latest `BOARD_TOKEN=… BOARD_URL=…` pair for prompts
+ * from older board versions; the plugin `url` option is only a fallback
+ * when the text has no URL.
  */
 export function parseBoardCredentials(text: string, fallbackUrl?: string): BoardCredentials | undefined {
   if (!text) return undefined;
+  const fromContext = parseBoardContextBlock(text, fallbackUrl);
+  if (fromContext) return fromContext;
   // Fresh global regexes per call: sharing them would leak lastIndex
   // between scans and silently miss credentials in later messages.
   const tokenPattern = /BOARD_TOKEN=([0-9a-fA-F]{64})(?![0-9a-fA-F])/g;
