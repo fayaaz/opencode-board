@@ -107,6 +107,7 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
 | `tests/` | Integration tests (one file per area, e.g. `board.rs`, `coordinator.rs`, `landing.rs`). |
 | `tools/board` | Python `board` CLI for agents. |
 | `Dockerfile`, `docker-compose.yml` | Container build and deployment. |
+| `Makefile` | Thin wrappers around the documented cargo/Docker commands (`make help` lists targets) for agents/devs; no installable-package packaging (the board runs via cargo/Docker). Guarded by `tests/makefile.rs`. |
 | `README.md` | Operator/user docs: quickstart, configuration, coordinator/agent/CLI details, troubleshooting. |
 
 ## 2. Backend notes (`src/lib.rs`)
@@ -183,6 +184,12 @@ BOARD_PROJECT_ROOTS="$HOME/Documents" \
 cargo run                         # local run (override the docker defaults)
 docker compose up --build -d      # containerised run (see README.md)
 ```
+
+`make` mirrors the same commands (`make test`, `make run`, `make build`,
+`make up`/`down`/`logs`/`ps`, `make lint`, `make clean` — run
+`make help`). Landing still gates on plain `cargo test`
+(`LANDING_TEST_COMMAND`), so the Makefile must never be required to run
+the tests.
 
 ## 7. Development workflow: follow TDD (mandatory)
 

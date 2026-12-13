@@ -358,13 +358,27 @@ can branch on it:
 
 ## Development
 
+The `Makefile` is a thin wrapper around the commands below — one
+spelling per workflow (`make help` lists every target). `make test`
+and `cargo test` are interchangeable, as are `make build` and
+`cargo build --release`. The board is run via cargo or Docker
+Compose; there is no installable-package build.
+
 ```sh
-cargo test            # full test suite (unit + integration)
-cargo run             # local run; override the docker-oriented defaults, e.g.:
+make test             # full test suite (unit + integration)
+make test ARGS="--test landing"   # narrow it (any cargo test args)
+cargo test            # same thing, without make
+make run              # local run with the docker-free defaults below
+# …or by hand, overriding the docker-oriented defaults:
 DATABASE_URL='sqlite:board.db?mode=rwc' \
 OPENCODE_URL='http://127.0.0.1:49374' \
 BOARD_PROJECT_ROOTS="$HOME/Documents" \
 cargo run
+make up               # docker compose up --build -d
+make down             # docker compose down (keeps the board-data volume)
+make build            # cargo build --release
+make lint             # clippy -D warnings on lib/bin (see Makefile NOTE)
+make clean            # cargo clean
 ```
 
 `static/` and `migrations/` are embedded at compile time (`rust-embed` /
