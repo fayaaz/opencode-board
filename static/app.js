@@ -27,6 +27,12 @@ let liveIntentionalClose = false;
 let coordinatorChatSendInFlight = false;
 let coordinatorChatReloadTimer = null;
 let coordinatorChatQueue = [];
+// Bumped on every coordinator-chat project switch and at the start of
+// every loadCoordinatorChat: a load whose captured generation is no
+// longer current must drop its late results instead of rendering one
+// project's transcript/globals into another project's chat.
+let coordinatorChatGeneration = 0;
+let providersModelsGeneration = 0;
 let coordinatorChatSessions = [];
 let activeCoordinatorSessionId = null;
 let pendingChatAttachments = [];
@@ -96,14 +102,18 @@ function sessionDraftKey(cardId) {
   return id ? "session:" + id : null;
 }
 
-function coordinatorDraftKey(projectId) {
+function coordinatorDraftKey(projectId, coordinatorSessionId) {
   const id = projectId || currentProjectId;
   if (!id) return null;
   // Drafts are per coordinator session so switching sessions neither
-  // leaks nor loses composer text.
-  return activeCoordinatorSessionId
-    ? "coordinator:" + id + ":" + activeCoordinatorSessionId
-    : "coordinator:" + id;
+  // leaks nor loses composer text. An explicitly captured session id
+  // (from submit/switch time) always wins; the live active session is
+  // only used for the currently selected project — never mixed with a
+  // different project's id (stale during a project switch).
+  const sid = coordinatorSessionId !== undefined
+    ? coordinatorSessionId
+    : (String(id) === String(currentProjectId || "") ? activeCoordinatorSessionId : null);
+  return sid ? "coordinator:" + id + ":" + sid : "coordinator:" + id;
 }
 
 loadChatDraftsFromStorage();
@@ -666,6 +676,9 @@ async function loadProjects() {
 }
 
 async function selectProject(projectId) {
+  // Stash + clear the OLD project's composer/transcript and invalidate
+  // in-flight coordinator-chat loads BEFORE currentProjectId moves.
+  beginCoordinatorChatProjectSwitch();
   isAllProjectsView = false;
   boardViewMode = "project";
   const notice = $("all-projects-notice");
@@ -675,6 +688,9 @@ async function selectProject(projectId) {
   currentProjectId = projectId;
   // Refresh active highlight.
   const raw = await fetchJson("/api/projects").catch(() => null);
+  // A newer project selection (or the All-projects view) superseded
+  // this call while it was awaiting: drop its remaining loads.
+  if (String(projectId) !== String(currentProjectId || "") || isAllProjectsView) return;
   const projects = asArray(raw, ["projects"]);
   if (projects.length) {
     allProjects = projects;
@@ -700,6 +716,7 @@ async function selectProject(projectId) {
   await loadBoard(projectId);
   await loadAgents(projectId);
   await loadProvidersAndModels(projectId);
+  if (!coordinatorChatIsCurrent(projectId)) return;
   await loadCoordinatorChat(projectId);
 }
 
@@ -963,6 +980,27 @@ function renderCoordinatorChatMessage(message) {
   return el;
 }
 
+// Is a coordinator-chat load/send for `projectId` (optionally captured
+// at `generation`) still the live one? False once the user switches
+// project (including to the All-projects view) or a newer load starts.
+function coordinatorChatIsCurrent(projectId, generation) {
+  if (!projectId || !currentProjectId || isAllProjectsView) return false;
+  if (String(projectId) !== String(currentProjectId)) return false;
+  if (generation !== undefined && generation !== null && generation !== coordinatorChatGeneration) return false;
+  return true;
+}
+
+// Capture where a coordinator-chat send belongs RIGHT NOW. Queued and
+// in-flight sends carry this snapshot so they post to the project/
+// session that was selected at submit time, never to whatever happens
+// to be selected when they flush or complete.
+function captureCoordinatorChatTarget() {
+  return {
+    projectId: currentProjectId || null,
+    coordinatorSessionId: activeCoordinatorSessionId || null,
+  };
+}
+
 function coordinatorChatMatchesCurrentProject(data) {
   return !!(
     data &&
@@ -1039,46 +1077,80 @@ function setCoordinatorChatInterruptVisible(visible) {
   if (btn) btn.hidden = !visible;
 }
 
-function queueChatMessage(message, files) {
-  coordinatorChatQueue.push({ message, files: files || [] });
+function queueChatMessage(message, files, target) {
+  // Capture project + coordinator session at submit time: a queued
+  // flush must never be retargeted to a project selected later.
+  const captured = target && target.projectId ? target : captureCoordinatorChatTarget();
+  coordinatorChatQueue.push({
+    message,
+    files: files || [],
+    projectId: captured.projectId,
+    coordinatorSessionId: captured.coordinatorSessionId || null,
+  });
 }
 
-async function sendCoordinatorChatMessage(message, files) {
+async function sendCoordinatorChatMessage(message, files, target) {
+  const captured = target && target.projectId ? target : captureCoordinatorChatTarget();
+  const pid = captured.projectId;
+  if (!pid) return false;
+  // UI side-effects (optimistic bubble, typing, status, reloads) only
+  // apply while the captured project is still the selected one. The
+  // POST itself always goes to the captured project — switching away
+  // and back must not retarget, drop, or resurrect UI for this send.
+  const isCurrentTarget = () =>
+    !!pid && !isAllProjectsView && String(pid) === String(currentProjectId || "");
   coordinatorChatSendInFlight = true;
-  setCoordinatorChatInterruptVisible(true);
-  setCoordinatorChatStatus(true);
-  appendOptimisticChatMessage(message);
+  if (isCurrentTarget()) {
+    setCoordinatorChatInterruptVisible(true);
+    setCoordinatorChatStatus(true);
+    appendOptimisticChatMessage(message);
+  }
   let ok = false;
   try {
     const payload = { message };
     if (files && files.length) payload.files = files;
     await fetchJson(
-      `/api/projects/${currentProjectId}/coordinator-chat`,
+      `/api/projects/${pid}/coordinator-chat`,
       jsonOptions("POST", payload)
     );
     ok = true;
-    clearChatDraft(coordinatorDraftKey());
-    // Both messages are persisted server-side now; drop the
-    // optimistic/provisional nodes and reload history to reconcile
-    // without duplicates.
-    clearCoordinatorChatProvisional();
-    await loadCoordinatorChat(currentProjectId).catch(() => {});
-    await loadBoard(currentProjectId);
-    await loadCoordinatorStatus();
+    // Clear only the captured target's draft (unless the user has
+    // typed a follow-up into the still-selected project's composer
+    // while this send was in flight).
+    const composerInput = $("coordinator-chat-input");
+    if (!isCurrentTarget() || !composerInput || !composerInput.value) {
+      clearChatDraft(coordinatorDraftKey(pid, captured.coordinatorSessionId));
+    }
+    if (isCurrentTarget()) {
+      // Both messages are persisted server-side now; drop the
+      // optimistic/provisional nodes and reload history to reconcile
+      // without duplicates.
+      clearCoordinatorChatProvisional();
+      await loadCoordinatorChat(pid).catch(() => {});
+      if (isCurrentTarget()) {
+        await loadBoard(pid);
+        await loadCoordinatorStatus();
+      }
+    }
   } catch (e) {
-    clearCoordinatorChatProvisional();
-    setMessage("Coordinator Chat failed: " + e.message);
-    await loadCoordinatorChat(currentProjectId).catch(() => {});
+    if (isCurrentTarget()) {
+      clearCoordinatorChatProvisional();
+      setMessage("Coordinator Chat failed: " + e.message);
+      await loadCoordinatorChat(pid).catch(() => {});
+    }
   } finally {
     coordinatorChatSendInFlight = false;
-    setCoordinatorChatInterruptVisible(false);
-    if (!coordinatorChatQueue.length) setCoordinatorChatStatus(false);
-    updateCoordinatorComposerState();
+    if (isCurrentTarget()) {
+      setCoordinatorChatInterruptVisible(false);
+      if (!coordinatorChatQueue.length) setCoordinatorChatStatus(false);
+      updateCoordinatorComposerState();
+    }
   }
-  // Flush the next queued message regardless of this send's outcome.
+  // Flush the next queued message regardless of this send's outcome,
+  // to ITS captured target.
   if (coordinatorChatQueue.length > 0) {
     const next = coordinatorChatQueue.shift();
-    await sendCoordinatorChatMessage(next.message, next.files);
+    await sendCoordinatorChatMessage(next.message, next.files, next);
   }
   return ok;
 }
@@ -1118,6 +1190,9 @@ async function submitCoordinatorChatForm() {
     setMessage("Select a project first (Coordinator Chat is per-project, not available in the All projects view).");
     return;
   }
+  // Snapshot the destination before touching the composer: everything
+  // below (queue, send, failure-restore) belongs to this project.
+  const target = captureCoordinatorChatTarget();
   const input = $("coordinator-chat-input");
   const message = input ? input.value.trim() : "";
   if (!message) return;
@@ -1131,28 +1206,32 @@ async function submitCoordinatorChatForm() {
   // While a send is in flight, queue instead of disabling the form;
   // queued messages flush sequentially on completion.
   if (coordinatorChatSendInFlight) {
-    queueChatMessage(message, files);
+    queueChatMessage(message, files, target);
     return;
   }
-  const ok = await sendCoordinatorChatMessage(message, files);
-  if (!ok) {
-    // Failed sends restore the draft so no text/attachments are lost.
+  const ok = await sendCoordinatorChatMessage(message, files, target);
+  if (!ok && String(target.projectId) === String(currentProjectId || "") && !isAllProjectsView) {
+    // Failed sends restore the draft so no text/attachments are lost —
+    // but only into the SAME project's composer. If the user switched
+    // projects while this was sending, resurrecting the text here
+    // would put project A's message in project B's composer.
     if (input && !input.value) input.value = message;
     pendingChatAttachments = files;
     renderChatAttachmentChips();
     saveCoordinatorDraft();
   }
-  if (input) input.focus();
+  if (input && String(target.projectId) === String(currentProjectId || "") && !isAllProjectsView) input.focus();
 }
 
 async function resendChatMessage(text) {
   const message = String(text || "").trim();
   if (!message || !currentProjectId || isAllProjectsView) return;
+  const target = captureCoordinatorChatTarget();
   if (coordinatorChatSendInFlight) {
-    queueChatMessage(message, []);
+    queueChatMessage(message, [], target);
     return;
   }
-  await sendCoordinatorChatMessage(message, []);
+  await sendCoordinatorChatMessage(message, [], target);
 }
 
 // Shared attachment-chip renderer (chat parity 2/6 + 5/6): used by both
@@ -1272,13 +1351,14 @@ function handleCoordinatorChatPartial(data) {
 function handleCoordinatorChatMessageEvent(data) {
   if (!coordinatorChatMatchesCurrentProject(data)) return;
   if (coordinatorChatReloadTimer) clearTimeout(coordinatorChatReloadTimer);
+  const pid = currentProjectId;
   coordinatorChatReloadTimer = setTimeout(async () => {
     coordinatorChatReloadTimer = null;
     // While our own send is in flight the POST completion handler
     // reconciles the list; reloading here would clobber the
     // provisional typing bubble.
     if (coordinatorChatSendInFlight) return;
-    await loadCoordinatorChat(currentProjectId).catch(() => {});
+    await loadCoordinatorChat(pid).catch(() => {});
   }, 250);
 }
 
@@ -1327,6 +1407,41 @@ function stashCoordinatorDraftAndClearComposer() {
   updateCoordinatorComposerState();
 }
 
+// Project-switch hygiene for coordinator chat. MUST run before
+// currentProjectId / isAllProjectsView are reassigned: it stashes the
+// composer draft + attachments under the OLD project+session, then
+// clears composer, attachments, transcript and session globals so
+// nothing typed for one project is visible — or sendable — in another.
+// It also bumps the generation so any in-flight loadCoordinatorChat
+// for the old project drops its late results instead of rendering
+// them over the new project. From the All-projects view there is no
+// project draft to stash (it was stashed on entry), but the composer
+// is still cleared so no text can leak into the next project.
+function beginCoordinatorChatProjectSwitch() {
+  coordinatorChatGeneration += 1;
+  if (coordinatorChatReloadTimer) {
+    clearTimeout(coordinatorChatReloadTimer);
+    coordinatorChatReloadTimer = null;
+  }
+  if (currentProjectId && !isAllProjectsView) {
+    stashCoordinatorDraftAndClearComposer();
+  } else {
+    const input = $("coordinator-chat-input");
+    if (input) input.value = "";
+    pendingChatAttachments = [];
+    renderChatAttachmentChips();
+    updateCoordinatorComposerState();
+  }
+  activeCoordinatorSessionId = null;
+  coordinatorChatSessions = [];
+  const select = $("coordinator-chat-session-select");
+  if (select) select.innerHTML = "";
+  const listEl = $("coordinator-chat-messages");
+  if (listEl) listEl.innerHTML = "";
+  setCoordinatorChatInterruptVisible(false);
+  setCoordinatorChatStatus(false);
+}
+
 async function activateCoordinatorChatSession(localId) {
   if (!currentProjectId || isAllProjectsView || !localId) return false;
   if (String(localId) === String(activeCoordinatorSessionId || "")) return false;
@@ -1338,18 +1453,22 @@ async function activateCoordinatorChatSession(localId) {
     );
     return false;
   }
+  const pid = currentProjectId;
   stashCoordinatorDraftAndClearComposer();
   try {
     await fetchJson(
-      `/api/projects/${currentProjectId}/coordinator-chat/sessions/${encodeURIComponent(localId)}/activate`,
+      `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(localId)}/activate`,
       jsonOptions("POST", {})
     );
-    await loadCoordinatorChat(currentProjectId);
-    setMessage("Switched coordinator chat session.");
+    if (!coordinatorChatIsCurrent(pid)) return false;
+    await loadCoordinatorChat(pid);
+    if (coordinatorChatIsCurrent(pid)) setMessage("Switched coordinator chat session.");
     return true;
   } catch (e) {
-    setMessage("Failed to switch coordinator chat session: " + e.message);
-    await loadCoordinatorChat(currentProjectId).catch(() => {});
+    if (coordinatorChatIsCurrent(pid)) {
+      setMessage("Failed to switch coordinator chat session: " + e.message);
+      await loadCoordinatorChat(pid).catch(() => {});
+    }
     return false;
   }
 }
@@ -1357,12 +1476,22 @@ async function activateCoordinatorChatSession(localId) {
 async function loadCoordinatorChat(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid) return;
+  // Never load into the All-projects view, and never for a project
+  // that is no longer selected (a stale caller from before a switch).
+  if (isAllProjectsView || String(pid) !== String(currentProjectId || "")) return;
+  // Capture a generation: starting this load (or a project switch)
+  // invalidates every older load. After EVERY await below, a stale
+  // load must drop its results — a late response for project A must
+  // never render into, or populate globals for, project B.
+  const generation = ++coordinatorChatGeneration;
+  const isCurrent = () => coordinatorChatIsCurrent(pid, generation);
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
   let chatSessionId = "";
   let storedMessages = [];
   try {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
+    if (!isCurrent()) return;
     chatSessionId = (data && data.session_id) || "";
     storedMessages = asArray(data, ["messages"]);
     coordinatorChatSessions =
@@ -1374,8 +1503,10 @@ async function loadCoordinatorChat(projectId) {
       activeCoordinatorSessionId
     );
   } catch (e) {
+    if (!isCurrent()) return;
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
+  if (!isCurrent()) return;
   // One shared conversation (chat parity 6/6): the full OpenCode session
   // transcript is the single surface, rendered through the same
   // incremental transcript renderer as card sessions — no duplicated
@@ -1385,6 +1516,7 @@ async function loadCoordinatorChat(projectId) {
   let renderedTranscript = false;
   try {
     const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
+    if (!isCurrent()) return;
     const transcriptMessages = Array.isArray(transcript)
       ? transcript
       : asArray(transcript, ["messages", "data"]);
@@ -1396,8 +1528,10 @@ async function loadCoordinatorChat(projectId) {
       renderedTranscript = true;
     }
   } catch (e) {
+    if (!isCurrent()) return;
     renderedTranscript = false;
   }
+  if (!isCurrent()) return;
   if (!renderedTranscript) {
     const nodes = storedMessages.map((message) => {
       const el = renderCoordinatorChatMessage(message);
@@ -1421,7 +1555,9 @@ async function loadCoordinatorChat(projectId) {
       });
     }
   }
-  await loadCoordinatorChatSettings(pid);
+  if (!isCurrent()) return;
+  await loadCoordinatorChatSettings(pid, generation);
+  if (!isCurrent()) return;
   restoreCoordinatorDraft();
 }
 
@@ -1543,18 +1679,21 @@ function populateChatAgentSelect(selected) {
   select.value = previous;
 }
 
-async function loadCoordinatorChatSettings(projectId) {
+async function loadCoordinatorChatSettings(projectId, generation) {
   const pid = projectId || currentProjectId;
-  if (!pid) return;
+  if (!pid || !coordinatorChatIsCurrent(pid, generation)) return;
   try {
     const settings = await fetchJson(`/api/projects/${pid}/coordinator-chat/settings`);
+    if (!coordinatorChatIsCurrent(pid, generation)) return;
     await loadProvidersAndModels(pid);
+    if (!coordinatorChatIsCurrent(pid, generation)) return;
     populateChatProviderSelect(settings.provider_id || "");
     populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
     populateChatAgentSelect(settings.agent_slug || "");
     const variantEl = $("chat-variant-input");
     if (variantEl) variantEl.value = settings.variant || "";
   } catch (e) {
+    if (!coordinatorChatIsCurrent(pid, generation)) return;
     setMessage("Failed to load Coordinator Chat model settings: " + e.message);
   }
 }
@@ -2061,6 +2200,10 @@ async function loadAllProjectsBoard() {
 }
 
 async function selectAllProjects() {
+  // Stash + clear the current project's composer/transcript and
+  // invalidate its in-flight chat loads BEFORE entering the
+  // All-projects view (coordinator chat is per-project there).
+  beginCoordinatorChatProjectSwitch();
   isAllProjectsView = true;
   boardViewMode = "all-projects";
   $("board-title").textContent = "All projects";
@@ -5231,18 +5374,27 @@ function startAgentClone(agent) {
 async function loadProvidersAndModels(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid) return;
+  // A newer call supersedes this one: a late providers/models response
+  // for a previous project must not clobber the globals or selects of
+  // the currently selected project.
+  const generation = ++providersModelsGeneration;
   try {
     const providersData = await fetchJson(`/api/projects/${pid}/opencode/providers`);
+    if (generation !== providersModelsGeneration) return;
     allProviders = asArray(providersData, ["providers"]);
   } catch (e) {
+    if (generation !== providersModelsGeneration) return;
     allProviders = [];
   }
   try {
     const modelsData = await fetchJson(`/api/projects/${pid}/opencode/models`);
+    if (generation !== providersModelsGeneration) return;
     allModels = asArray(modelsData, ["models"]);
   } catch (e) {
+    if (generation !== providersModelsGeneration) return;
     allModels = [];
   }
+  if (generation !== providersModelsGeneration) return;
   populateProviderSelect();
   populateModelSelect($("agent-provider-select").value || $("agent-provider").value || "");
 }
@@ -5711,14 +5863,17 @@ function wireEvents() {
   if (coordinatorChatInterruptBtn) {
     coordinatorChatInterruptBtn.addEventListener("click", async () => {
       if (!currentProjectId || isAllProjectsView) return;
+      const pid = currentProjectId;
       try {
         await fetchJson(
-          `/api/projects/${currentProjectId}/coordinator-chat/interrupt`,
+          `/api/projects/${pid}/coordinator-chat/interrupt`,
           jsonOptions("POST", {})
         );
-        setMessage("Coordinator Chat interrupted.");
+        if (coordinatorChatIsCurrent(pid)) setMessage("Coordinator Chat interrupted.");
       } catch (e) {
-        setMessage("Failed to interrupt Coordinator Chat: " + e.message);
+        if (coordinatorChatIsCurrent(pid)) {
+          setMessage("Failed to interrupt Coordinator Chat: " + e.message);
+        }
       }
     });
   }
@@ -5765,17 +5920,20 @@ function wireEvents() {
         return;
       }
       if (!confirm("Start a new coordinator session? The current conversation will be kept — switch back to it anytime from the Session selector above.")) return;
+      const pid = currentProjectId;
       stashCoordinatorDraftAndClearComposer();
       try {
         await fetchJson(
-          `/api/projects/${currentProjectId}/coordinator-chat/sessions`,
+          `/api/projects/${pid}/coordinator-chat/sessions`,
           jsonOptions("POST", {})
         );
-        await loadCoordinatorChat(currentProjectId);
-        setMessage("Started a new Coordinator Chat session.");
+        if (!coordinatorChatIsCurrent(pid)) return;
+        await loadCoordinatorChat(pid);
+        if (coordinatorChatIsCurrent(pid)) setMessage("Started a new Coordinator Chat session.");
       } catch (e) {
+        if (!coordinatorChatIsCurrent(pid)) return;
         setMessage("Failed to start a new Coordinator Chat session: " + e.message);
-        await loadCoordinatorChat(currentProjectId).catch(() => {});
+        await loadCoordinatorChat(pid).catch(() => {});
       }
     });
   }
@@ -5802,9 +5960,10 @@ function wireEvents() {
       const variant = variantEl ? variantEl.value.trim() : "";
       const agentEl = $("chat-agent-select");
       const agentSlug = agentEl ? agentEl.value.trim() : "";
+      const pid = currentProjectId;
       try {
         const settings = await fetchJson(
-          `/api/projects/${currentProjectId}/coordinator-chat/settings`,
+          `/api/projects/${pid}/coordinator-chat/settings`,
           jsonOptions("PUT", {
             provider_id: providerId || null,
             model_id: modelId || null,
@@ -5812,6 +5971,7 @@ function wireEvents() {
             agent_slug: agentSlug || null,
           })
         );
+        if (!coordinatorChatIsCurrent(pid)) return;
         if (settings && typeof settings === "object") {
           populateChatProviderSelect(settings.provider_id || "");
           populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
@@ -5820,7 +5980,9 @@ function wireEvents() {
         }
         setMessage("Coordinator Chat model saved.");
       } catch (e) {
-        setMessage("Failed to save Coordinator Chat model: " + e.message);
+        if (coordinatorChatIsCurrent(pid)) {
+          setMessage("Failed to save Coordinator Chat model: " + e.message);
+        }
       }
     });
   }
