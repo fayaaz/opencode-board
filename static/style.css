@@ -123,6 +123,9 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 .badge.kind { text-transform: uppercase; color: var(--faint); background: transparent; }
 .badge.label { color: var(--text-body); }
 .badge.warning { color: var(--warn); border-color: rgba(244, 180, 52, .45); }
+.permission-badge { color: var(--warn); border-color: rgba(244, 180, 52, .45); background: rgba(244, 180, 52, .12); }
+#session-permissions .session-permission { margin: 10px 12px 0; }
+.session-permission-resources, .session-permission-message { color: var(--muted); font-size: 12.5px; word-break: break-word; }
 .quick-add { display: flex; gap: 6px; margin-top: 10px; }
 .quick-add input { flex: 1; background: transparent; }
 .quick-add input:focus { background: var(--code-bg); }
@@ -261,8 +264,16 @@ input[type="checkbox"] { width: auto; }
 }
 .chat-enter { animation: chat-fade-in 160ms cubic-bezier(.23, 1, .32, 1) both; }
 
+/* Session-viewer messages fade in when new (app.js adds .msg-enter only
+   to ids not in seenMsgIds, so re-renders never re-animate history). */
+@keyframes msg-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.msg-enter { animation: msg-fade-in 180ms ease-out both; }
+
 @media (prefers-reduced-motion: reduce) {
-  .chat-enter, .drawer, .session-viewer { animation: none; }
+  .chat-enter, .msg-enter, .drawer, .session-viewer { animation: none; }
   button { transition: none; }
   button:active:not(:disabled) { transform: none; }
 }

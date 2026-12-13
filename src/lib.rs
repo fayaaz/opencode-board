@@ -9,7 +9,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path as AxumPath, State};
 use axum::http::header;
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -52,7 +52,10 @@ fn serve_asset(name: &str, content_type: &'static str) -> axum::response::Respon
     match Assets::get(name) {
         Some(file) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            ],
             file.data.into_owned(),
         )
             .into_response(),
@@ -956,6 +959,16 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "agent_model_id": Value::Null,
         "agent_variant": Value::Null,
         "session_id": row.get::<Option<String>, _>("session_id"),
+        "permission_pending": row
+            .try_get::<Option<i64>, _>("permission_pending")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            != 0,
+        "permission_request_id": row
+            .try_get::<Option<String>, _>("permission_request_id")
+            .ok()
+            .flatten(),
         "worktree_dir": row.get::<Option<String>, _>("worktree_dir"),
         "branch": row.get::<Option<String>, _>("branch"),
         "attempts": row.get::<i64, _>("attempts"),
@@ -2932,6 +2945,73 @@ async fn updated_card_json(
     card_json_with_agent(&state.pool, &row).await
 }
 
+/// Tolerate both real permission shapes: a bare array and
+/// `{"location":{},"data":[...]}` (also a plain `{"data":[...]}`).
+fn parse_permission_requests(value: &Value) -> Vec<Value> {
+    if let Some(items) = value.as_array() {
+        return items.clone();
+    }
+    if let Some(items) = value.get("data").and_then(Value::as_array) {
+        return items.clone();
+    }
+    Vec::new()
+}
+
+fn permission_session_id(item: &Value) -> Option<&str> {
+    item.get("sessionID")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("sessionId").and_then(Value::as_str))
+        .or_else(|| item.get("session_id").and_then(Value::as_str))
+}
+
+fn permission_request_id(item: &Value) -> Option<&str> {
+    item.get("id")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("requestID").and_then(Value::as_str))
+        .or_else(|| item.get("requestId").and_then(Value::as_str))
+        .or_else(|| item.get("request_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// Join a permission request's resources for display/comments: the real
+/// `resources: [string]` array, plus the singular `resource` string/array
+/// shape some fakes/upstreams use.
+fn permission_resources_text(item: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(resources) = item.get("resources") {
+        match resources {
+            Value::Array(values) => {
+                for value in values {
+                    if let Some(text) = value.as_str() {
+                        if !text.is_empty() {
+                            parts.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+            Value::String(text) if !text.is_empty() => parts.push(text.clone()),
+            _ => {}
+        }
+    }
+    if let Some(resource) = item.get("resource") {
+        match resource {
+            Value::Array(values) => {
+                for value in values {
+                    if let Some(text) = value.as_str() {
+                        if !text.is_empty() {
+                            parts.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+            Value::String(text) if !text.is_empty() => parts.push(text.clone()),
+            _ => {}
+        }
+    }
+    parts.join(", ")
+}
+
 fn parse_active_sessions(value: &Value) -> Option<HashSet<String>> {
     // Real v2 shape: {"data": {"ses_x": {...}, ...}} — ids are the object keys.
     if let Some(map) = value.get("data").and_then(Value::as_object) {
@@ -3161,6 +3241,7 @@ async fn coordinator_tick_inner(
     let mut completed: i64 = 0;
     let mut failed: i64 = 0;
     let mut accepted: i64 = 0;
+    let mut permission_changed = false;
     let mut affected_project_ids: HashSet<String> = HashSet::new();
 
     // Reconcile (fetch active sessions once; skip entirely on any failure).
@@ -3185,6 +3266,7 @@ async fn coordinator_tick_inner(
         .fetch_all(&state.pool)
         .await
         .map_err(internal_error)?;
+        let mut probe_accepted_card_ids: HashSet<String> = HashSet::new();
         for row in &pending_rows {
             let card_id: String = row.get("id");
             let session_id: String = row.get("session_id");
@@ -3222,18 +3304,112 @@ async fn coordinator_tick_inner(
                     affected_project_ids.insert(project_id.clone());
                     accepted += 1;
                 }
-            } else if let Some(dispatched_dt) = dispatched_at
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-            {
+            } else {
                 let timeout_secs = state.acceptance_timeout_secs.min(i64::MAX as u64) as i64;
-                if now_dt > dispatched_dt + Duration::seconds(timeout_secs) {
+                let timeout_exceeded = dispatched_at
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map(|dispatched_dt| now_dt > dispatched_dt + Duration::seconds(timeout_secs))
+                    .unwrap_or(false);
+                let mut resolved_by_probe = false;
+                if !timeout_exceeded {
+                    // Fast-finish race: the session may have started and
+                    // finished between ticks without ever being seen
+                    // active. Probe its transcript before waiting for the
+                    // never-started timeout.
+                    if let Ok(value) = state
+                        .oc_get_value(&format!("/api/session/{session_id}/message"))
+                        .await
+                    {
+                        let assistant_count = count_assistant_messages(&value);
+                        if assistant_count >= 1 {
+                            let texts = extract_assistant_texts(&value);
+                            if !texts.is_empty() {
+                                if let Some(in_progress_id) =
+                                    list_id_for_kind(&state.pool, &project_id, "in_progress")
+                                        .await?
+                                {
+                                    sqlx::query(
+                                        "UPDATE cards SET list_id = ?, session_seen_active = 1, \
+                                         updated_at = ? WHERE id = ?",
+                                    )
+                                    .bind(&in_progress_id)
+                                    .bind(&now)
+                                    .bind(&card_id)
+                                    .execute(&state.pool)
+                                    .await
+                                    .map_err(internal_error)?;
+                                    let agent_id: Option<String> = row.get("agent_id");
+                                    let agent_slug: Option<String> = row.get("agent_slug");
+                                    let attempts: i64 = row.get("attempts");
+                                    let label = agent_label(
+                                        &state.pool,
+                                        agent_id.as_deref(),
+                                        agent_slug.as_deref(),
+                                    )
+                                    .await;
+                                    post_outcome_comment(
+                                        &state.pool,
+                                        &card_id,
+                                        &format!(
+                                            "Agent {label} accepted the card and started working (session {session_id}, attempt {attempts})."
+                                        ),
+                                    )
+                                    .await;
+                                    affected_project_ids.insert(project_id.clone());
+                                    accepted += 1;
+                                    probe_accepted_card_ids.insert(card_id.clone());
+                                    resolved_by_probe = true;
+                                }
+                            } else if let Some(blocked_id) =
+                                list_id_for_kind(&state.pool, &project_id, "blocked").await?
+                            {
+                                let err_msg = "agent produced no output (session ended without any assistant response)";
+                                sqlx::query(
+                                    "UPDATE cards SET list_id = ?, last_error = ?, \
+                                     permission_pending = 0, permission_request_id = NULL, \
+                                     updated_at = ? WHERE id = ?",
+                                )
+                                .bind(&blocked_id)
+                                .bind(err_msg)
+                                .bind(&now)
+                                .bind(&card_id)
+                                .execute(&state.pool)
+                                .await
+                                .map_err(internal_error)?;
+                                revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+                                let agent_id: Option<String> = row.get("agent_id");
+                                let agent_slug: Option<String> = row.get("agent_slug");
+                                let attempts: i64 = row.get("attempts");
+                                let label = agent_label(
+                                    &state.pool,
+                                    agent_id.as_deref(),
+                                    agent_slug.as_deref(),
+                                )
+                                .await;
+                                post_outcome_comment(
+                                    &state.pool,
+                                    &card_id,
+                                    &format!(
+                                        "Agent {label} failed: {err_msg} (attempt {attempts})."
+                                    ),
+                                )
+                                .await;
+                                affected_project_ids.insert(project_id.clone());
+                                failed += 1;
+                                resolved_by_probe = true;
+                            }
+                        }
+                    }
+                }
+                if !resolved_by_probe && timeout_exceeded {
                     if let Some(blocked_id) =
                         list_id_for_kind(&state.pool, &project_id, "blocked").await?
                     {
                         sqlx::query(
                             "UPDATE cards SET list_id = ?, last_error = ?, \
+                             permission_pending = 0, permission_request_id = NULL, \
                              updated_at = ? WHERE id = ?",
                         )
                         .bind(&blocked_id)
@@ -3273,6 +3449,11 @@ async fn coordinator_tick_inner(
         .map_err(internal_error)?;
         for row in &rows {
             let card_id: String = row.get("id");
+            // Cards accepted via the transcript probe this tick finish on
+            // the next tick, not in this tick's finish loop.
+            if probe_accepted_card_ids.contains(&card_id) {
+                continue;
+            }
             let session_id: String = row.get("session_id");
             let seen: i64 = row
                 .get::<Option<i64>, _>("session_seen_active")
@@ -3311,6 +3492,7 @@ async fn coordinator_tick_inner(
                         let err_msg = "agent produced no output (session ended without any assistant response)";
                         sqlx::query(
                             "UPDATE cards SET list_id = ?, last_error = ?, \
+                             permission_pending = 0, permission_request_id = NULL, \
                              updated_at = ? WHERE id = ?",
                         )
                         .bind(&blocked_id)
@@ -3333,7 +3515,10 @@ async fn coordinator_tick_inner(
                 } else if let Some(review_id) =
                     list_id_for_kind(&state.pool, &project_id, "review").await?
                 {
-                    sqlx::query("UPDATE cards SET list_id = ?, updated_at = ? WHERE id = ?")
+                    sqlx::query(
+                        "UPDATE cards SET list_id = ?, permission_pending = 0, \
+                         permission_request_id = NULL, updated_at = ? WHERE id = ?",
+                    )
                         .bind(&review_id)
                         .bind(&now)
                         .bind(&card_id)
@@ -3365,6 +3550,108 @@ async fn coordinator_tick_inner(
                 .execute(&state.pool)
                 .await
                 .map_err(internal_error)?;
+            }
+        }
+
+        // Permission reconcile: fetch pending requests once; any failure
+        // skips this phase entirely (no set/clear, no comments).
+        if let Ok(permission_value) =
+            state.oc_get_value("/api/permission/request").await
+        {
+            let requests = parse_permission_requests(&permission_value);
+            let fetched_ids: HashSet<String> = requests
+                .iter()
+                .filter_map(|item| permission_request_id(item).map(str::to_owned))
+                .collect();
+            let permission_rows = sqlx::query(
+                "SELECT c.id AS id, c.session_id AS session_id, \
+                 c.project_id AS project_id, \
+                 c.permission_pending AS permission_pending, \
+                 c.permission_request_id AS permission_request_id \
+                 FROM cards c JOIN lists l ON l.id = c.list_id \
+                 WHERE c.session_id IS NOT NULL AND c.session_id != '' \
+                 AND (l.kind = 'in_progress' OR l.kind = 'ready') \
+                 ORDER BY c.created_at ASC, c.rowid ASC",
+            )
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            for row in &permission_rows {
+                let card_id: String = row.get("id");
+                let session_id: String = row.get("session_id");
+                let project_id: String = row.get("project_id");
+                let pending = row
+                    .get::<Option<i64>, _>("permission_pending")
+                    .unwrap_or(0)
+                    != 0;
+                let stored_id: Option<String> = row.get("permission_request_id");
+                let now = Utc::now().to_rfc3339();
+                let matching = requests.iter().find(|item| {
+                    permission_session_id(item) == Some(session_id.as_str())
+                        && permission_request_id(item).is_some()
+                });
+                if let Some(item) = matching {
+                    let request_id =
+                        permission_request_id(item).unwrap_or_default().to_owned();
+                    if !pending || stored_id.as_deref() != Some(request_id.as_str()) {
+                        sqlx::query(
+                            "UPDATE cards SET permission_pending = 1, \
+                             permission_request_id = ?, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&request_id)
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                        let action = item
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|action| !action.is_empty());
+                        let resources = permission_resources_text(item);
+                        let mut comment = format!(
+                            "Session {session_id} is waiting for permission (request {request_id})"
+                        );
+                        if let Some(action) = action {
+                            comment.push_str(&format!(": {action}"));
+                        }
+                        if !resources.is_empty() {
+                            comment.push_str(&format!(" for {resources}"));
+                        }
+                        comment.push('.');
+                        post_outcome_comment(&state.pool, &card_id, &comment).await;
+                        affected_project_ids.insert(project_id.clone());
+                        permission_changed = true;
+                    }
+                } else if pending {
+                    let still_present = stored_id
+                        .as_deref()
+                        .map(|id| fetched_ids.contains(id))
+                        .unwrap_or(false);
+                    if !still_present {
+                        sqlx::query(
+                            "UPDATE cards SET permission_pending = 0, \
+                             permission_request_id = NULL, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                        let comment = match &stored_id {
+                            Some(old) => format!(
+                                "Permission request {old} is no longer pending for session {session_id}."
+                            ),
+                            None => format!(
+                                "Permission for session {session_id} is no longer pending."
+                            ),
+                        };
+                        post_outcome_comment(&state.pool, &card_id, &comment).await;
+                        affected_project_ids.insert(project_id.clone());
+                        permission_changed = true;
+                    }
+                }
             }
         }
     }
@@ -3540,6 +3827,7 @@ async fn coordinator_tick_inner(
                 {
                     sqlx::query(
                         "UPDATE cards SET list_id = ?, last_error = ?, \
+                         permission_pending = 0, permission_request_id = NULL, \
                          dispatch_warning = NULL, updated_at = ? WHERE id = ?",
                     )
                     .bind(&blocked_id)
@@ -3564,6 +3852,7 @@ async fn coordinator_tick_inner(
                      agent_slug = ?, worktree_dir = COALESCE(?, worktree_dir), \
                      branch = COALESCE(?, branch), attempts = attempts + 1, \
                      dispatched_at = ?, dispatch_warning = ?, \
+                     permission_pending = 0, permission_request_id = NULL, \
                      session_seen_active = 0, last_error = NULL, updated_at = ? \
                      WHERE id = ?",
                 )
@@ -3593,7 +3882,7 @@ async fn coordinator_tick_inner(
         }
     }
 
-    if dispatched + completed + failed + accepted > 0 {
+    if dispatched + completed + failed + accepted > 0 || permission_changed {
         for affected_project_id in &affected_project_ids {
             publish_board_changed(state, affected_project_id, None);
         }
@@ -3774,23 +4063,47 @@ async fn list_opencode_permissions(
     Ok(Json(state.oc_get("/api/permission/request").await?))
 }
 
+async fn get_card_session_permissions(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("no session for card"));
+    };
+    let upstream = state.oc_get("/api/permission/request").await?;
+    let filtered: Vec<Value> = parse_permission_requests(&upstream)
+        .into_iter()
+        .filter(|item| permission_session_id(item) == Some(session_id.as_str()))
+        .collect();
+    Ok(Json(json!({ "data": filtered })))
+}
+
 async fn reply_opencode_permission(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath((session_id, request_id)): AxumPath<(String, String)>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let reply = payload
-        .get("reply")
+    let decision = payload
+        .get("decision")
+        .or_else(|| payload.get("reply"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !matches!(reply, "once" | "always" | "reject") {
+    if !matches!(decision, "once" | "always" | "reject") {
         return Err(bad_request("invalid reply"));
     }
     let upstream = state
         .oc_post(
             &format!("/api/session/{session_id}/permission/{request_id}/reply"),
-            &json!({ "reply": reply }),
+            &json!({ "decision": decision }),
         )
         .await
         .map_err(bad_gateway)?;
@@ -3821,7 +4134,10 @@ async fn approve_card(
         .await?
         .ok_or_else(|| internal_error("done list missing"))?;
     let now = Utc::now().to_rfc3339();
-    sqlx::query("UPDATE cards SET list_id = ?, updated_at = ? WHERE id = ?")
+    sqlx::query(
+        "UPDATE cards SET list_id = ?, permission_pending = 0, \
+         permission_request_id = NULL, updated_at = ? WHERE id = ?",
+    )
         .bind(&done_id)
         .bind(&now)
         .bind(&card_id)
@@ -4141,6 +4457,7 @@ async fn retry_card(
     sqlx::query(
         "UPDATE cards SET list_id = ?, last_error = NULL, session_seen_active = 0, \
          session_id = NULL, dispatched_at = NULL, dispatch_warning = NULL, \
+         permission_pending = 0, permission_request_id = NULL, \
          updated_at = ? WHERE id = ?",
     )
     .bind(&ready_id)
@@ -4192,7 +4509,8 @@ async fn interrupt_card(
     sqlx::query(
         "UPDATE cards SET list_id = ?, session_id = NULL, agent_id = NULL, \
          agent_slug = NULL, session_seen_active = 0, dispatched_at = NULL, \
-         dispatch_warning = NULL, updated_at = ? WHERE id = ?",
+         dispatch_warning = NULL, permission_pending = 0, \
+         permission_request_id = NULL, updated_at = ? WHERE id = ?",
     )
     .bind(&ready_id)
     .bind(&now)
@@ -4263,6 +4581,27 @@ fn assistant_text_from_item(item: &Value) -> Option<String> {
     None
 }
 
+fn count_assistant_messages(value: &Value) -> usize {
+    let items: &[Value] = if let Some(array) = value.as_array() {
+        array
+    } else if let Some(array) = value.get("data").and_then(Value::as_array) {
+        array
+    } else {
+        return 0;
+    };
+    let mut count = 0;
+    for item in items {
+        if let Some(role) = item.get("role").and_then(Value::as_str) {
+            if role == "assistant" {
+                count += 1;
+            }
+        } else if item.get("type").and_then(Value::as_str) == Some("assistant") {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn extract_assistant_texts(value: &Value) -> Vec<String> {
     let items: &[Value] = if let Some(array) = value.as_array() {
         array
@@ -4275,6 +4614,10 @@ fn extract_assistant_texts(value: &Value) -> Vec<String> {
     for item in items {
         if let Some(role) = item.get("role").and_then(Value::as_str) {
             if role != "assistant" {
+                continue;
+            }
+        } else if let Some(kind) = item.get("type").and_then(Value::as_str) {
+            if kind != "assistant" {
                 continue;
             }
         }
@@ -4990,6 +5333,8 @@ async fn put_coordinator_chat_settings(
 
 async fn post_coordinator_chat(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
     user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<Value>,
@@ -5156,6 +5501,21 @@ async fn post_coordinator_chat(
         .map(|r| r.get::<String, _>("slug"))
         .collect();
     prompt.push_str(&format!("Agents: {}\n", slugs.join(", ")));
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            uri.authority()
+                .map(|authority| authority.as_str().trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| "localhost:8787".to_owned());
+    prompt.push_str(&format!(
+        "Board URL: http://{host}/ — share this link with the user when they ask for a link to the board.\n"
+    ));
     prompt.push_str(&format!("\nUser message: {message}"));
 
     state
@@ -5419,6 +5779,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/coordinator/tick", post(coordinator_tick_handler))
         .route("/api/coordinator/status", get(coordinator_status))
         .route("/api/cards/{id}/messages", get(get_card_messages))
+        .route(
+            "/api/cards/{id}/session-permissions",
+            get(get_card_session_permissions),
+        )
         .route(
             "/api/cards/{id}/session-prompt",
             post(post_card_session_prompt),

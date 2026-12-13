@@ -39,6 +39,17 @@ function escapeHtml(value) {
 // The first render into a container just seeds the seen set.
 const seenChatMessages = new WeakMap();
 
+// Session-viewer messages: only NEW messages get .msg-enter (see
+// style.css @keyframes msg-fade-in). Coexists with the .chat-enter
+// system above used for coordinator chat / comments.
+const seenMsgIds = new Set();
+
+function msgEnter(key) {
+  if (seenMsgIds.has(key)) return "";
+  seenMsgIds.add(key);
+  return " msg-enter";
+}
+
 function chatMessageKey(el, index) {
   const cls = String(el.className || "").split(/\s+/)[0] || "";
   const text = String(el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
@@ -365,6 +376,8 @@ async function loadCoordinatorStatus() {
 
 // ---------------------------------------------------------------- Coordinator Chat
 
+function chatMessageHtml(text) { return markdownLite(String(text ?? "")); }
+
 function renderCoordinatorChatMessage(message) {
   const el = document.createElement("div");
   el.className = "coordinator-chat-message coordinator-chat-message-" + (message.role || "");
@@ -376,7 +389,7 @@ function renderCoordinatorChatMessage(message) {
   el.appendChild(meta);
   const body = document.createElement("div");
   body.className = "coordinator-chat-body";
-  body.textContent = message.body || "";
+  body.innerHTML = chatMessageHtml(message.body || "");
   el.appendChild(body);
   const actions = Array.isArray(message.actions) ? message.actions : [];
   if (actions.length) {
@@ -768,6 +781,15 @@ function renderCard(card) {
     badge.setAttribute("data-checklist-total", String(checklist.total));
     meta.appendChild(badge);
   }
+  if (card.permission_pending) {
+    const badge = document.createElement("span");
+    badge.className = "badge permission-badge";
+    badge.textContent = "Waiting for permission";
+    badge.title = card.permission_request_id
+      ? "Waiting for permission: " + card.permission_request_id
+      : "Waiting for permission";
+    meta.appendChild(badge);
+  }
   if (card.warning) {
     const badge = document.createElement("span");
     badge.className = "badge warning";
@@ -903,6 +925,15 @@ async function openDrawer(card) {
   setMetaRow("drawer-attempts-row", "drawer-attempts", card.attempts, card.attempts !== null && card.attempts !== undefined);
   setMetaRow("drawer-error-row", "drawer-last-error", card.last_error, !!card.last_error);
   setMetaRow("drawer-warning-row", "drawer-warning", card.warning, !!card.warning);
+  setMetaRow(
+    "drawer-permission-row",
+    "drawer-permission",
+    card.permission_pending
+      ? "Waiting for permission" +
+          (card.permission_request_id ? " (" + card.permission_request_id + ")" : "")
+      : "",
+    !!card.permission_pending
+  );
 
   // Conditional action buttons based on the card's list kind.
   $("drawer-approve-btn").hidden = currentCardKind !== "review";
@@ -915,6 +946,8 @@ async function openDrawer(card) {
   closeSessionViewer();
   const sessionMessagesEl = $("session-messages");
   if (sessionMessagesEl) sessionMessagesEl.textContent = "";
+  const sessionPermissionsEl = $("session-permissions");
+  if (sessionPermissionsEl) sessionPermissionsEl.innerHTML = "";
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
@@ -1425,7 +1458,7 @@ function renderSessionTranscript(messages, container, card) {
     const kind = String(msg.type || msg.role || "").toLowerCase();
     if (kind === "user") {
       const text = sessionTextOf(msg);
-      html += '<div class="sv-user"><div class="sv-user-bubble"><div class="sv-text">' +
+      html += '<div class="sv-user' + msgEnter("s:" + msg.id) + '"><div class="sv-user-bubble"><div class="sv-text">' +
         markdownLite(text) + "</div>";
       const files = Array.isArray(msg.files) ? msg.files : (Array.isArray(msg.attachments) ? msg.attachments : []);
       if (files.length > 0) {
@@ -1444,7 +1477,7 @@ function renderSessionTranscript(messages, container, card) {
       if (agent) metaParts.push(String(agent));
       if (modelRef) metaParts.push(String(modelRef));
       if (timeLabel) metaParts.push(String(timeLabel));
-      html += '<div class="sv-assistant">';
+      html += '<div class="sv-assistant' + msgEnter("s:" + msg.id) + '">';
       if (metaParts.length > 0) {
         html += '<div class="sv-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>";
       }
@@ -1477,12 +1510,91 @@ function renderSessionTranscript(messages, container, card) {
     } else {
       const label = kind || "message";
       const otherText = sessionTextOf(msg);
-      html += '<div class="sv-system">' + escapeHtml(label) +
+      html += '<div class="sv-system' + msgEnter("s:" + msg.id) + '">' + escapeHtml(label) +
         (otherText ? " — " + escapeHtml(otherText) : "") + "</div>";
     }
   }
   el.innerHTML = html;
   fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
+}
+
+function renderSessionPermissions(list, cardId) {
+  const container = $("session-permissions");
+  if (!container) return;
+  container.innerHTML = "";
+  const permissions = Array.isArray(list) ? list : asArray(list, ["permissions", "data"]);
+  if (!permissions || permissions.length === 0) return;
+  const effectiveCardId =
+    cardId || lastSessionCardId || (currentCard && currentCard.id);
+  for (const perm of permissions) {
+    if (!perm || typeof perm !== "object") continue;
+    const sessionID =
+      perm.sessionID || perm.sessionId || perm.session_id ||
+      (currentCard && currentCard.session_id) || "";
+    const requestId =
+      perm.id || perm.requestID || perm.requestId || perm.request_id || "";
+    const box = document.createElement("div");
+    box.className = "permission-request session-permission";
+
+    const heading = document.createElement("div");
+    heading.textContent = "Waiting for permission";
+    box.appendChild(heading);
+
+    const action = perm.action || perm.permission || perm.type || "";
+    if (action) {
+      const actionEl = document.createElement("div");
+      actionEl.className = "session-permission-action";
+      actionEl.textContent = String(action);
+      box.appendChild(actionEl);
+    }
+
+    let resourcesText = "";
+    if (Array.isArray(perm.resources)) {
+      resourcesText = perm.resources.join(", ");
+    } else if (typeof perm.resources === "string") {
+      resourcesText = perm.resources;
+    } else if (Array.isArray(perm.resource)) {
+      resourcesText = perm.resource.join(", ");
+    } else if (perm.resource) {
+      resourcesText = String(perm.resource);
+    }
+    if (resourcesText) {
+      const resourcesEl = document.createElement("div");
+      resourcesEl.className = "session-permission-resources";
+      resourcesEl.textContent = resourcesText;
+      box.appendChild(resourcesEl);
+    }
+
+    if (perm.message) {
+      const messageEl = document.createElement("div");
+      messageEl.className = "session-permission-message";
+      messageEl.textContent = String(perm.message);
+      box.appendChild(messageEl);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const replies = [["Allow once", "once"], ["Always", "always"], ["Reject", "reject"]];
+    for (const [label, reply] of replies) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = label;
+      btn.addEventListener("click", async () => {
+        try {
+          await fetchJson(
+            `/api/opencode/permissions/${encodeURIComponent(sessionID)}/${encodeURIComponent(requestId)}/reply`,
+            jsonOptions("POST", { reply: reply })
+          );
+          await loadSessionMessages(effectiveCardId);
+        } catch (e) {
+          setMessage("Failed to reply to permission: " + e.message);
+        }
+      });
+      actions.appendChild(btn);
+    }
+    box.appendChild(actions);
+    container.appendChild(box);
+  }
 }
 
 async function loadSessionMessages(cardId) {
@@ -1517,6 +1629,16 @@ async function loadSessionMessages(cardId) {
     }
     setMessage("Failed to load session messages: " + e.message);
   }
+  let sessionPermissions = [];
+  try {
+    const permissionData = await fetchJson(`/api/cards/${id}/session-permissions`);
+    sessionPermissions = Array.isArray(permissionData)
+      ? permissionData
+      : asArray(permissionData, ["permissions", "data"]);
+  } catch (e) {
+    sessionPermissions = [];
+  }
+  renderSessionPermissions(sessionPermissions, id);
 }
 
 function stopSessionViewerAutoRefresh() {
