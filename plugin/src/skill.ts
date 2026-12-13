@@ -13,10 +13,10 @@ export const BOARD_SKILL_CONTENT = `# OpenCode Board workflow
 
 You are working in a session dispatched from the OpenCode Board. Manage
 cards with the \`board_*\` tools first; they reuse the per-card dispatch
-token automatically. The \`board\` CLI (prefix every call with
-\`BOARD_TOKEN=... BOARD_URL=...\`) remains the fallback — and the only v1
-path for image attachments (\`board upload/attachments/download\`) and
-\`board wait\`.
+token automatically. Image attachments and waiting are native tools too.
+The \`board\` CLI (prefix every call with
+\`BOARD_TOKEN=... BOARD_URL=...\`) remains the fallback for every
+operation.
 
 ## Card lifecycle
 
@@ -29,7 +29,8 @@ plus \`blocked\`.
 - **in_progress**: do the work, then report. Tools: \`board_list_cards\`,
   \`board_get_card\`, \`board_create_card\`, \`board_update_card\`,
   \`board_move_card\`, \`board_comment_card\`, \`board_assign_card\`,
-  \`board_status\`.
+  \`board_list_attachments\`, \`board_upload_attachment\`,
+  \`board_download_attachment\`, \`board_wait\`, \`board_status\`.
 - **review** is a human gate: nothing merges or completes automatically.
   On approval the board's landing job merges and tests before Done; the
   human may instead request changes (feedback arrives as a new prompt in
@@ -58,14 +59,32 @@ so a comment written afterwards is impossible. Use
   Project resolution uses \`GET /api/projects\` and errors when zero or
   more than one project is visible.
 
+## Attachments and waiting
+
+- \`board_upload_attachment\` and \`board_download_attachment\` take a
+  local \`path\`. Relative paths resolve against **this session's working
+  directory** (the card worktree), never the OpenCode server process
+  cwd; absolute paths are used as-is. \`~\` is not expanded.
+- Only PNG, JPEG, GIF and WebP images are accepted, up to 10 MiB.
+  Uploads are sniffed by magic bytes before the board sees them; downloads
+  create parent directories as needed.
+- \`board_wait\` polls a card until it reaches \`review\`, \`done\` or
+  \`blocked\`, or the bounded timeout expires (default 600 s, max
+  3600 s). It respects cancellation and returns a structured result:
+  outcome plus the \`board wait\` exit code — review 0, done 2, blocked 3,
+  timeout 124. A 401 still means the token expired or was revoked.
+
 ## CLI fallback
 
-When a tool is unavailable or a capability is CLI-only, use:
+When a tool is unavailable, use:
 
     BOARD_TOKEN=... BOARD_URL=... board list
     BOARD_TOKEN=... BOARD_URL=... board get <card-id>
     BOARD_TOKEN=... BOARD_URL=... board comment <card-id> "Outcome: ..."
     BOARD_TOKEN=... BOARD_URL=... board move <card-id> review
+    BOARD_TOKEN=... BOARD_URL=... board upload <card-id> screenshot.png
+    BOARD_TOKEN=... BOARD_URL=... board attachments <card-id>
+    BOARD_TOKEN=... BOARD_URL=... board download <card-id> <attachment-id> screenshot.png
     BOARD_TOKEN=... BOARD_URL=... board wait <other-card-id> --timeout 600
 
 \`board wait\` exit codes: 0 = review, 2 = done, 3 = blocked,

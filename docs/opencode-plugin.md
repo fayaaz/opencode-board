@@ -1,8 +1,8 @@
 # OpenCode plugin: packaging and scope
 
-Status: **design agreed** (research ticket `OPENCO-26`). Implementation is a
-follow-up ticket; this note is the source of truth for packaging, install, and
-scope so that ticket does not need to re-litigate them.
+Status: **implemented** (design from research ticket `OPENCO-26`; attachments
+and wait added by the follow-up). This note is the source of truth for
+packaging, install, scope, and the attachment working-directory decision.
 
 Research baseline: OpenCode **v2.4.5** (V2 API), `@opencode/plugin` **2.5.1**
 (Dec 2026). Sources are listed at the end.
@@ -125,6 +125,13 @@ existing board API:
    - `board_comment_card` — post a comment.
    - `board_assign_card` — pin a custom agent by slug (falls back to the
      server's slug materialisation).
+   - `board_list_attachments` — a card's image attachment metadata.
+   - `board_upload_attachment` — upload a local PNG/JPEG/GIF/WebP image
+     (`POST /api/cards/{id}/attachments`, same JSON payload as the CLI).
+   - `board_download_attachment` — save one attachment
+     (`GET /api/cards/{id}/attachments/{attachmentId}`) to a local file.
+   - `board_wait` — poll until review/done/blocked or a bounded timeout,
+     returning the CLI exit-code semantics as structured data.
    - `board_status` — board URL, reachability (`GET /healthz`), token validity
      (`GET /api/projects`).
 2. **`/board` command (read-only).** Shows connection/project status and the
@@ -181,11 +188,36 @@ available for token-prefixed shell calls.
   breaking them.
 - It does not change the coordinator, landing job, worktrees, agent
   definitions, board schema, or web UI.
-- It does not replace the `board` CLI. The CLI remains the fallback and is
-  still the only documented path for image upload/download and `board wait` in
-  v1. Adding those as tools is deferred until path/cwd semantics are defined.
+- It does not replace the `board` CLI. The CLI remains the fallback for every
+  operation; image upload/download and wait are also native tools under the
+  working-directory decision below.
 - No TUI part (no "open board in browser" command) and no GUI part in v1.
 - No npm publish in v1.
+
+### Attachment paths and wait semantics (working-directory decision)
+
+This decides the question deferred by OPENCO-26; tools must not guess the
+working directory silently.
+
+- Relative `path` values in `board_upload_attachment` and
+  `board_download_attachment` resolve against the **session's working
+  directory**, read from `ctx.session.get({ sessionID })` →
+  `Session.Info.location.directory` (for dispatched card sessions, the card
+  worktree). They never resolve against the OpenCode server process cwd, and
+  there is deliberately no fallback to `process.cwd()`.
+- Absolute paths are used verbatim. `~` is not expanded: pass an absolute path
+  or a path relative to the session worktree.
+- The session lookup happens lazily, only for relative paths. If it fails, the
+  tool returns an actionable error instead of guessing.
+- File I/O uses the plugin process's OS permissions, exactly like the CLI;
+  paths are not sandboxed to the worktree. Downloads create parent directories
+  as needed. Uploads stay images-only (PNG/JPEG/GIF/WebP), are magic-byte
+  checked client-side, cap at 10 MiB, and use the CLI's JSON payload.
+- `board_wait` is bounded (default 600 s, maximum 3600 s), polls like
+  `board wait` (default 1 s), honours the tool `AbortSignal`, and returns
+  `review`/`done`/`blocked`/`timeout` with exit codes `0`/`2`/`3`/`124`.
+  Transport/auth errors (including a 401 expired or revoked token) surface as
+  tool errors, matching the CLI's exit code 1.
 
 ## 4. Implementation file layout
 
@@ -241,6 +273,12 @@ Behavioral contract for the implementation:
 - `board_assign_card` first looks up the card's project, then
   `GET /api/projects/{id}/agents`, and sends `pinned_agent_id` when found,
   otherwise `pinned_agent_slug`.
+- Attachment tools resolve relative paths against the session's working
+  directory (see §3), validate images before upload, and redact the token from
+  every file/HTTP error they surface.
+- `board_wait` returns `{ outcome, exit_code, timed_out, last_list_kind, card }`
+  so callers can branch exactly like the CLI exit codes, and throws for the
+  error cases that map to exit code 1.
 - No delete operations (the API token surface has none).
 
 ## 5. Versioning
@@ -267,7 +305,7 @@ Behavioral contract for the implementation:
 | --- | --- |
 | **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
-| **Identity mounts** | The plugin writes nothing under `PROJECTS_DIR` or the worktree directory and makes no path assumptions. v1 card tools operate on metadata only; attachments stay with the CLI. |
+| **Identity mounts** | Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
 | **Embedded static/migrations** | No changes to `static/`, `migrations/`, `src/lib.rs` routes, or the schema. The plugin only calls existing routes the card token is already allowed to use. |
 | **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
 | **Backward compatibility** | The board and `board` CLI work exactly as before when the plugin is absent. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
@@ -288,6 +326,10 @@ plugin parser must change together.
    - prompt parsing and per-session token cache, including rotation;
    - 401 clears the cache and reports revoked/expired;
    - each tool's method/path/payload against the fake server;
+   - attachment upload/list/download, including relative-path resolution against
+     the session working directory and rejection of non-images/oversized data;
+   - `board_wait` outcomes (review/done/blocked/timeout), bounding, AbortSignal
+     cancellation, and structured exit codes;
    - no token leakage in errors/logs.
    Keep them runnable with `bun test plugin` (document it; `cargo test`
    remains the landing gate).
@@ -302,9 +344,9 @@ plugin parser must change together.
 - **SDK compatibility window:** should the package support all OpenCode V2
   releases, or only the latest minor? Proposal: pin to the tested line, add a
   compatibility note to `plugin/README.md`, widen only with CI coverage.
-- **Attachments/wait as tools:** both need a well-defined working directory
-  (session/worktree vs OpenCode server cwd). Keep them CLI-only until that is
-  specified.
+- **Attachments/wait as tools (resolved 2026-12-13):** implemented as native
+  tools using the working-directory decision in §3. This is no longer an open
+  question; the CLI remains the fallback.
 - **Explicit machine-readable context:** the plugin parses the existing
   `BOARD_TOKEN=... BOARD_URL=...` prefix. A future board change could emit a
   fenced JSON context block instead; not needed for v1 because the current

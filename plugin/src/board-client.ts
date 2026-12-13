@@ -49,6 +49,101 @@ export function normalizeListKind(raw: string): string {
   return joined;
 }
 
+/** Same ceiling and allowlist as the server (`src/lib.rs`) and `board` CLI. */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const IMAGE_CONTENT_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
+
+const IMAGE_CONTENT_TYPE_BY_EXTENSION: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+};
+
+/** Map an image file extension to the content type the CLI would declare. */
+export function imageContentTypeForPath(path: string): string | undefined {
+  const lower = String(path ?? "").toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  return dot >= 0 ? IMAGE_CONTENT_TYPE_BY_EXTENSION[lower.slice(dot)] : undefined;
+}
+
+/** Identify an image by magic bytes, matching the server's sniffing. */
+export function sniffImageContentType(data: Uint8Array): string | undefined {
+  const starts = (...prefix: number[]) => prefix.every((byte, index) => data[index] === byte);
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
+  if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (starts(0x47, 0x49, 0x46, 0x38, 0x37, 0x61) || starts(0x47, 0x49, 0x46, 0x38, 0x39, 0x61)) {
+    return "image/gif";
+  }
+  if (data.length >= 12 && starts(0x52, 0x49, 0x46, 0x46) && data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50) {
+    return "image/webp";
+  }
+  return undefined;
+}
+
+/** Base64 for a JSON upload payload, without relying on Node-specific globals. */
+export function encodeBase64(data: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < data.length; offset += chunkSize) {
+    binary += String.fromCharCode(...data.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
+const DEFAULT_WAIT_TIMEOUT_SECONDS = 600;
+export const MAX_WAIT_TIMEOUT_SECONDS = 3600;
+const DEFAULT_WAIT_INTERVAL_SECONDS = 1;
+const MIN_WAIT_INTERVAL_SECONDS = 0.05;
+
+export type WaitOutcome = "review" | "done" | "blocked" | "timeout";
+
+export interface WaitForCardOptions {
+  /** Bounded by default (600 s) and capped at 3600 s; 0 polls once then times out. */
+  timeoutSeconds?: number;
+  /** Default 1 s; floors at 0.05 s so a caller cannot spin. */
+  intervalSeconds?: number;
+  signal?: AbortSignal;
+}
+
+export interface WaitForCardResult {
+  outcome: WaitOutcome;
+  /** The `board wait` shell exit code this outcome maps to. */
+  exitCode: 0 | 2 | 3 | 124;
+  card: Record<string, unknown> | null;
+  lastListKind: string | null;
+}
+
+const WAIT_EXIT_CODES: Record<Exclude<WaitOutcome, "timeout">, 0 | 2 | 3> = {
+  review: 0,
+  done: 2,
+  blocked: 3,
+};
+
+function abortError(): BoardError {
+  return new BoardError("board_wait aborted");
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    if (!signal) {
+      setTimeout(resolve, ms);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function parseLabels(labels: string | string[] | undefined): string[] | undefined {
   if (labels === undefined) return undefined;
   const list = Array.isArray(labels) ? labels : [labels];
@@ -99,31 +194,27 @@ export class BoardClient {
     this.#onAuthError = options.onAuthError;
   }
 
-  async #request(method: string, path: string, payload?: unknown, auth = true): Promise<unknown> {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (auth && this.#token) headers.Authorization = `Bearer ${this.#token}`;
+  async #fetch(
+    method: string,
+    path: string,
+    options: { payload?: unknown; auth?: boolean; accept?: string; signal?: AbortSignal } = {},
+  ): Promise<Response> {
+    const headers: Record<string, string> = { Accept: options.accept ?? "application/json" };
+    if (options.auth !== false && this.#token) headers.Authorization = `Bearer ${this.#token}`;
     const init: RequestInit = { method, headers };
-    if (payload !== undefined) {
+    if (options.signal) init.signal = options.signal;
+    if (options.payload !== undefined) {
       headers["Content-Type"] = "application/json";
-      init.body = JSON.stringify(payload);
+      init.body = JSON.stringify(options.payload);
     }
 
     let response: Response;
     try {
       response = await this.#fetchFn(`${this.url}${path}`, init);
     } catch (err) {
+      if (options.signal?.aborted) throw new BoardError("board request aborted");
       const reason = err instanceof Error ? err.message : String(err);
       throw new BoardError(redactToken(`could not reach board at ${this.url}: ${reason}`, this.#token));
-    }
-
-    const raw = await response.text().catch(() => "");
-    let body: unknown;
-    if (raw) {
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        body = raw;
-      }
     }
 
     if (response.status === 401) {
@@ -131,6 +222,15 @@ export class BoardClient {
       throw new BoardAuthError();
     }
     if (response.status < 200 || response.status >= 300) {
+      const raw = await response.text().catch(() => "");
+      let body: unknown;
+      if (raw) {
+        try {
+          body = JSON.parse(raw);
+        } catch {
+          body = raw;
+        }
+      }
       let message: string | undefined;
       if (typeof body === "object" && body !== null) {
         const record = body as Record<string, unknown>;
@@ -144,7 +244,18 @@ export class BoardClient {
         response.status,
       );
     }
-    return body;
+    return response;
+  }
+
+  async #request(method: string, path: string, payload?: unknown, auth = true, signal?: AbortSignal): Promise<unknown> {
+    const response = await this.#fetch(method, path, { payload, auth, signal });
+    const raw = await response.text().catch(() => "");
+    if (!raw) return undefined;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw;
+    }
   }
 
   /** The token's single project (tokens are project-scoped); errors when 0 or >1 are visible. */
@@ -163,9 +274,15 @@ export class BoardClient {
     return id;
   }
 
-  async listCards(options: { listKind?: string; projectId?: string } = {}): Promise<Record<string, unknown>[]> {
+  async listCards(options: { listKind?: string; projectId?: string; signal?: AbortSignal } = {}): Promise<Record<string, unknown>[]> {
     const projectId = await this.resolveProjectId(options.projectId);
-    const board = (await this.#request("GET", `/api/projects/${encodeURIComponent(projectId)}/board`)) as {
+    const board = (await this.#request(
+      "GET",
+      `/api/projects/${encodeURIComponent(projectId)}/board`,
+      undefined,
+      true,
+      options.signal,
+    )) as {
       lists?: { kind?: string; cards?: Record<string, unknown>[] }[];
     };
     const cards: Record<string, unknown>[] = [];
@@ -183,8 +300,8 @@ export class BoardClient {
     return cards.filter((c) => normalizeListKind(String(c.list_kind ?? "")) === wanted);
   }
 
-  async getCard(cardId: string): Promise<unknown> {
-    return this.#request("GET", `/api/cards/${encodeURIComponent(cardId)}`);
+  async getCard(cardId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.#request("GET", `/api/cards/${encodeURIComponent(cardId)}`, undefined, true, signal);
   }
 
   async createCard(input: {
@@ -251,6 +368,99 @@ export class BoardClient {
     }
     const payload = pinned ? { pinned_agent_id: pinned } : { pinned_agent_slug: agentSlug };
     return this.#request("PATCH", `/api/cards/${encodeURIComponent(cardId)}`, payload);
+  }
+
+  /** List a card's image attachment metadata (no bytes). */
+  async listAttachments(cardId: string): Promise<unknown[]> {
+    const body = await this.#request("GET", `/api/cards/${encodeURIComponent(cardId)}/attachments`);
+    return Array.isArray(body) ? body : [];
+  }
+
+  /** Upload one image with the same JSON payload as `board upload`. */
+  async uploadAttachment(
+    cardId: string,
+    input: { filename: string; contentType: string; data: Uint8Array },
+  ): Promise<unknown> {
+    const filename = String(input.filename ?? "").trim();
+    if (!filename) throw new BoardError("filename is required");
+    const contentType = String(input.contentType ?? "").trim().toLowerCase();
+    if (!IMAGE_CONTENT_TYPES.includes(contentType as (typeof IMAGE_CONTENT_TYPES)[number])) {
+      throw new BoardError("unsupported attachment type: only PNG, JPEG, GIF and WebP images are allowed");
+    }
+    if (input.data.byteLength === 0) throw new BoardError("attachment data must not be empty");
+    if (input.data.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new BoardError(`attachment exceeds the ${MAX_ATTACHMENT_BYTES}-byte limit`);
+    }
+    if (sniffImageContentType(input.data) !== contentType) {
+      throw new BoardError("attachment content does not match its declared image type");
+    }
+    return this.#request("POST", `/api/cards/${encodeURIComponent(cardId)}/attachments`, {
+      filename,
+      content_type: contentType,
+      data_base64: encodeBase64(input.data),
+    });
+  }
+
+  /** Download one attachment's raw bytes (the route returns an image, not JSON). */
+  async downloadAttachment(
+    cardId: string,
+    attachmentId: string,
+    signal?: AbortSignal,
+  ): Promise<{ data: Uint8Array; contentType: string | null; filename: string | null }> {
+    const response = await this.#fetch(
+      "GET",
+      `/api/cards/${encodeURIComponent(cardId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      { accept: "*/*", signal },
+    );
+    const data = new Uint8Array(await response.arrayBuffer());
+    const disposition = response.headers.get("content-disposition") ?? "";
+    const filename = /\bfilename="?([^";]+)"?/i.exec(disposition)?.[1] ?? null;
+    return { data, contentType: response.headers.get("content-type"), filename };
+  }
+
+  /**
+   * The native equivalent of `board wait <card-id>`: poll until the card
+   * reaches review/done/blocked, or return a `timeout` result at the
+   * bounded deadline. The result carries the CLI's exit code.
+   */
+  async waitForCard(cardId: string, options: WaitForCardOptions = {}): Promise<WaitForCardResult> {
+    const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS;
+    const intervalSeconds = options.intervalSeconds ?? DEFAULT_WAIT_INTERVAL_SECONDS;
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0) {
+      throw new BoardError("timeout_seconds must be a non-negative number");
+    }
+    if (timeoutSeconds > MAX_WAIT_TIMEOUT_SECONDS) {
+      throw new BoardError(`timeout_seconds must be at most ${MAX_WAIT_TIMEOUT_SECONDS}`);
+    }
+    if (!Number.isFinite(intervalSeconds) || intervalSeconds < 0) {
+      throw new BoardError("interval_seconds must be a non-negative number");
+    }
+    const intervalMs = Math.max(MIN_WAIT_INTERVAL_SECONDS, intervalSeconds) * 1000;
+    const deadline = Date.now() + timeoutSeconds * 1000;
+    let lastCard: Record<string, unknown> | null = null;
+    let lastListKind: string | null = null;
+
+    for (;;) {
+      if (options.signal?.aborted) throw abortError();
+      const card = (await this.getCard(cardId, options.signal)) as Record<string, unknown> | null;
+      lastCard = card && typeof card === "object" ? card : null;
+      let rawKind = lastCard?.list_kind;
+      if (!rawKind && lastCard?.project_id) {
+        const cards = await this.listCards({ projectId: String(lastCard.project_id), signal: options.signal });
+        rawKind = cards.find((c) => String(c.id ?? "") === cardId)?.list_kind;
+        if (rawKind && lastCard) lastCard.list_kind = rawKind;
+      }
+      lastListKind = normalizeListKind(String(rawKind ?? "")) || null;
+      if (lastListKind === "review" || lastListKind === "done" || lastListKind === "blocked") {
+        return { outcome: lastListKind, exitCode: WAIT_EXIT_CODES[lastListKind], card: lastCard, lastListKind };
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { outcome: "timeout", exitCode: 124, card: lastCard, lastListKind };
+      }
+      await sleep(Math.min(intervalMs, remaining), options.signal);
+    }
   }
 
   /**

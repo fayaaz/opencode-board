@@ -13,24 +13,45 @@ export interface RecordedRequest {
   body: unknown;
 }
 
+export interface FakeAttachment {
+  id: string;
+  card_id: string;
+  filename: string;
+  content_type: string;
+  data: Uint8Array;
+}
+
 export interface FakeBoard {
   url: string;
   requests: RecordedRequest[];
   setValidToken(token: string): void;
   setProjects(projects: { id: string }[]): void;
+  setCardKind(cardId: string, kind: string | undefined): void;
+  /** Fires on every `GET /api/cards/{id}` (before the response is built). */
+  setOnCardGet(hook: ((cardId: string, count: number) => void) | undefined): void;
+  addAttachment(cardId: string, attachment: Omit<FakeAttachment, "card_id">): void;
   stop(): void;
 }
 
 const CARDS: Record<string, Record<string, unknown>> = {
-  "card-1": { id: "card-1", title: "In flight card", project_id: "proj-1" },
-  "card-2": { id: "card-2", title: "Ready card", project_id: "proj-1" },
-  "card-3": { id: "card-3", title: "Review card", project_id: "proj-1" },
+  "card-1": { id: "card-1", title: "In flight card", project_id: "proj-1", list_kind: "in_progress" },
+  "card-2": { id: "card-2", title: "Ready card", project_id: "proj-1", list_kind: "ready" },
+  "card-3": { id: "card-3", title: "Review card", project_id: "proj-1", list_kind: "review" },
+  "card-4": { id: "card-4", title: "Done card", project_id: "proj-1", list_kind: "done" },
+  "card-5": { id: "card-5", title: "Blocked card", project_id: "proj-1", list_kind: "blocked" },
 };
 
 export function startFakeBoard(opts?: { validToken?: string; projects?: { id: string }[] }): FakeBoard {
   let validToken = opts?.validToken ?? VALID_TOKEN;
   let projects = opts?.projects ?? [{ id: "proj-1" }];
   const requests: RecordedRequest[] = [];
+  const cards: Record<string, Record<string, unknown>> = Object.fromEntries(
+    Object.entries(CARDS).map(([id, card]) => [id, { ...card }]),
+  );
+  const attachments = new Map<string, FakeAttachment[]>();
+  const cardGetCounts = new Map<string, number>();
+  let onCardGet: ((cardId: string, count: number) => void) | undefined;
+  let nextAttachmentId = 1;
 
   const server = Bun.serve({
     port: 0,
@@ -56,9 +77,9 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
       if (boardMatch && req.method === "GET") {
         return json({
           lists: [
-            { kind: "in_progress", cards: [CARDS["card-1"]] },
-            { kind: "ready", cards: [CARDS["card-2"]] },
-            { kind: "review", cards: [CARDS["card-3"]] },
+            { kind: "in_progress", cards: [cards["card-1"]] },
+            { kind: "ready", cards: [cards["card-2"]] },
+            { kind: "review", cards: [cards["card-3"]] },
           ],
         });
       }
@@ -77,6 +98,73 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
         return json({ id: "card-new", ...(typeof body === "object" && body ? body : {}) }, 201);
       }
 
+      const attachmentsMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/attachments$/);
+      if (attachmentsMatch) {
+        const cardId = decodeURIComponent(attachmentsMatch[1]);
+        if (cardId === "leaky-card") {
+          // Deliberately echo the caller's token in the error body: the
+          // client must redact it from any message it surfaces.
+          return json({ error: `boom ${validToken}` }, 500);
+        }
+        const card = cards[cardId];
+        if (!card) return json({ error: "not found" }, 404);
+
+        if (req.method === "GET") {
+          return json((attachments.get(cardId) ?? []).map(({ data: _data, ...meta }) => meta));
+        }
+        if (req.method === "POST") {
+          const payload = (body ?? {}) as {
+            filename?: string;
+            content_type?: string;
+            data_base64?: string;
+          };
+          const data = Uint8Array.from(Buffer.from(String(payload.data_base64 ?? ""), "base64"));
+          const id = `att-${nextAttachmentId++}`;
+          const attachment: FakeAttachment = {
+            id,
+            card_id: cardId,
+            filename: String(payload.filename ?? "image"),
+            content_type: String(payload.content_type ?? "application/octet-stream"),
+            data,
+          };
+          const list = attachments.get(cardId) ?? [];
+          list.push(attachment);
+          attachments.set(cardId, list);
+          const { data: _data, ...meta } = attachment;
+          return json(
+            {
+              ...meta,
+              size_bytes: data.byteLength,
+              uploaded_by: null,
+              uploader_name: "agent",
+              sent_to_agent: true,
+              sent_at: "2026-12-13T00:00:00Z",
+              created_at: "2026-12-13T00:00:00Z",
+              url: `/api/cards/${cardId}/attachments/${id}`,
+            },
+            201,
+          );
+        }
+      }
+
+      const attachmentMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/attachments\/([^/]+)$/);
+      if (attachmentMatch && req.method === "GET") {
+        const cardId = decodeURIComponent(attachmentMatch[1]);
+        const attachmentId = decodeURIComponent(attachmentMatch[2]);
+        if (attachmentId === "leaky-att") {
+          return json({ error: `boom ${validToken}` }, 500);
+        }
+        const attachment = (attachments.get(cardId) ?? []).find((a) => a.id === attachmentId);
+        if (!attachment) return json({ error: "not found" }, 404);
+        return new Response(attachment.data, {
+          status: 200,
+          headers: {
+            "Content-Type": attachment.content_type,
+            "Content-Disposition": `attachment; filename="${attachment.filename}"`,
+          },
+        });
+      }
+
       const cardMatch = url.pathname.match(/^\/api\/cards\/([^/]+)$/);
       if (cardMatch) {
         const id = decodeURIComponent(cardMatch[1]);
@@ -85,9 +173,14 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
           // client must redact it from any message it surfaces.
           return json({ error: `boom ${validToken}` }, 500);
         }
-        const card = CARDS[id];
+        const card = cards[id];
         if (!card) return json({ error: "not found" }, 404);
-        if (req.method === "GET") return json(card);
+        if (req.method === "GET") {
+          const count = (cardGetCounts.get(id) ?? 0) + 1;
+          cardGetCounts.set(id, count);
+          onCardGet?.(id, count);
+          return json(card);
+        }
         if (req.method === "PATCH") return json({ ...card, ...(typeof body === "object" && body ? body : {}) });
       }
 
@@ -108,6 +201,20 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
     },
     setProjects(next) {
       projects = next;
+    },
+    setCardKind(cardId, kind) {
+      const card = cards[cardId];
+      if (!card) return;
+      if (kind === undefined) delete card.list_kind;
+      else card.list_kind = kind;
+    },
+    setOnCardGet(hook) {
+      onCardGet = hook;
+    },
+    addAttachment(cardId, attachment) {
+      const list = attachments.get(cardId) ?? [];
+      list.push({ ...attachment, card_id: cardId });
+      attachments.set(cardId, list);
     },
     stop() {
       server.stop(true);

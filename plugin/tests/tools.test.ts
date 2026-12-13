@@ -39,11 +39,15 @@ describe("createBoardTools", () => {
         "board_assign_card",
         "board_comment_card",
         "board_create_card",
+        "board_download_attachment",
         "board_get_card",
+        "board_list_attachments",
         "board_list_cards",
         "board_move_card",
         "board_status",
         "board_update_card",
+        "board_upload_attachment",
+        "board_wait",
       ].sort(),
     );
     for (const tool of tools) {
