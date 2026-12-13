@@ -200,6 +200,30 @@ options plus a free-text answer. While one is pending, the session header and
 composer say so (e.g. “Waiting for permission”). The sidebar inboxes remain
 available for board-wide monitoring.
 
+### Coordinator chat sessions
+
+Each board (project) can have several coordinator chat sessions. The
+**Session** selector in the Coordinator Chat header switches between
+them: messages, the OpenCode transcript and new prompts all follow the
+active session, and posting after switching back continues in that
+session's upstream OpenCode session. The former **Clear chat** button is
+now **New session**: it archives the current conversation (nothing is
+deleted — it stays in the selector) and starts a fresh, empty one.
+
+Under the hood (`/api/projects/{id}/coordinator-chat/...`): `GET
+…/sessions` lists a project's sessions (newest activity first, with
+title/label and message counts); `POST …/sessions` starts a new session
+(a no-op while the active session is still empty); `POST
+…/sessions/{sessionId}/activate` switches the active session; and
+`DELETE …/coordinator-chat` is kept as an alias for starting a new
+session. `GET …/messages` and `GET …/transcript` accept an optional
+`?coordinator_session_id=` to read a non-active session, and `POST
+…/coordinator-chat` accepts an optional `coordinator_session_id` in the
+body to post into (activating) that session. Model/agent settings remain
+project-wide across sessions. Existing single-session histories are
+migrated automatically on startup — the old conversation becomes the
+first session in the selector.
+
 ### Picking a model for a ticket
 
 As well as pinning an agent, a ticket can pick its own model. In the card

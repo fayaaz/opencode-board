@@ -1,23 +1,29 @@
-//! RED-phase tests for clearing the project coordinator chat.
+//! Tests for clearing the project coordinator chat.
 //!
-//! Contract under test (future implementation):
+//! UPDATED CONTRACT (multiple coordinator sessions): "Clear chat" no
+//! longer deletes history — it starts a NEW coordinator session.
 //! - `DELETE /api/projects/{id}/coordinator-chat` (auth): unknown project
-//!   404; unauth 401. Deletes all `chat_messages` for the project and
-//!   clears stored `coordinator_sessions.session_id` to NULL
-//!   (provider/model/variant PRESERVED). Must NOT delete the upstream
-//!   OpenCode session — it stays in OpenCode untouched (no
+//!   404; unauth 401. Archives the current session (messages preserved,
+//!   switchable via `.../coordinator-chat/sessions`) and activates a new
+//!   empty one (provider/model/variant PRESERVED). Must NOT delete the
+//!   upstream OpenCode session — it stays in OpenCode untouched (no
 //!   `DELETE /api/session/{id}` call). The next chat creates a fresh
-//!   session because the stored reference is gone.
-//!   200 `{"status":"cleared","messages_deleted":n}`. Idempotent:
-//!   clearing with no history -> 200 `messages_deleted:0`. Publishes WS
-//!   `chat_message`/`board_changed` (existing publish helpers).
-//! - `GET .../coordinator-chat/messages` after clear:
-//!   `{"session_id":null,"messages":[]}`.
+//!   upstream session in the new local session.
+//!   200 `{"status":"new_session","messages_deleted":0,...}`. Idempotent
+//!   on an already-empty session: clearing with no history (or a second
+//!   consecutive clear) -> 200 `messages_deleted:0` reusing the empty
+//!   session. Publishes WS `chat_message`/`board_changed`.
+//! - `GET .../coordinator-chat/messages` after clear (active = new):
+//!   `{"session_id":null,"messages":[]}` with the archived session still
+//!   present in the `sessions` list.
 //! - Next `POST .../coordinator-chat` creates a FRESH upstream session.
 //! - Frontend: `index.html` has button
-//!   `id="coordinator-chat-clear-btn"`; `app.js` contains
-//!   `"coordinator-chat-clear-btn"` and calls DELETE
-//!   `.../coordinator-chat` then reloads chat history.
+//!   `id="coordinator-chat-clear-btn"` relabelled "New session" plus the
+//!   `#coordinator-chat-session-select` switcher; `app.js` contains
+//!   `"coordinator-chat-clear-btn"` and calls the sessions endpoints
+//!   then reloads chat history.
+//!   (Session listing/switching itself is covered in
+//!   `tests/coordinator_chat_sessions.rs`.)
 //!
 //! Fake OpenCode (extended from `tests/coordinator_chat.rs`):
 //! - `POST /api/session` -> `{"data":{"id":"chat_ses_N"}}` (counter).
@@ -500,8 +506,8 @@ async fn clear_chat_ok(s: &Setup, project_id: &str) -> Value {
     );
     assert_eq!(
         body["status"],
-        json!("cleared"),
-        "clear response should carry status \"cleared\", got: {body}"
+        json!("new_session"),
+        "clear response should carry status \"new_session\" (clear now starts a new session), got: {body}"
     );
     body
 }
@@ -560,21 +566,43 @@ async fn clear_empties_history_and_keeps_upstream_session() {
     let deleted = cleared["messages_deleted"]
         .as_i64()
         .unwrap_or_else(|| panic!("clear response should have integer messages_deleted, got: {cleared}"));
-    assert!(
-        deleted >= 2,
-        "clear should report messages_deleted >= 2 (user + coordinator), got: {cleared}"
+    assert_eq!(
+        deleted, 0,
+        "clear-as-new-session must not delete any messages, got: {cleared}"
+    );
+    assert_eq!(
+        cleared["previous_session_id"],
+        json!(chat_session_id),
+        "clear response should identify the archived upstream session, got: {cleared}"
     );
 
     let history = get_chat_messages_ok(&s, &s.project_id).await;
     assert_eq!(
         history["messages"],
         json!([]),
-        "messages should be empty after clear, got: {history}"
+        "active (new) session messages should be empty after clear, got: {history}"
     );
     assert_eq!(
         history["session_id"],
         Value::Null,
-        "session_id should be null after clear, got: {history}"
+        "session_id should be null after clear (new session has no upstream yet), got: {history}"
+    );
+    // ...but the archived session and its history are preserved.
+    let archived = history["sessions"]
+        .as_array()
+        .expect("messages response should carry a sessions array")
+        .iter()
+        .find(|session| session["session_id"] == json!(chat_session_id))
+        .unwrap_or_else(|| panic!("archived session {chat_session_id} should be listed after clear, got: {history}"));
+    assert_eq!(
+        archived["message_count"],
+        json!(2),
+        "archived session should keep its 2 messages, got: {archived}"
+    );
+    assert_eq!(
+        archived["is_active"],
+        json!(false),
+        "archived session should no longer be active, got: {archived}"
     );
 
     // Amended contract: clear must NOT delete the upstream OpenCode
@@ -745,8 +773,16 @@ async fn frontend_hooks() {
         "app.js should contain \"coordinator-chat-clear-btn\""
     );
     assert!(
-        js.contains("DELETE") && js.contains("/coordinator-chat"),
-        "app.js should call DELETE .../coordinator-chat"
+        html.contains("id=\"coordinator-chat-session-select\""),
+        "index.html should contain the session switcher #coordinator-chat-session-select"
+    );
+    assert!(
+        html.contains(">New session<"),
+        "the former Clear chat button should be relabelled \"New session\""
+    );
+    assert!(
+        js.contains("/coordinator-chat/sessions"),
+        "app.js should call the coordinator-chat sessions endpoints to start/switch sessions"
     );
     let _ = (&s.root, &s.dir);
 }
