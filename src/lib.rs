@@ -2403,9 +2403,20 @@ async fn agent_label_for_card(
     agent_label(pool, agent_id, agent_slug).await
 }
 
+fn agent_row_source(row: &sqlx::sqlite::SqliteRow) -> String {
+    row.try_get::<String, _>("source")
+        .unwrap_or_else(|_| "board".to_owned())
+}
+
 fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let tags_text: String = row.get::<String, _>("tags");
     let tags: Value = serde_json::from_str(&tags_text).unwrap_or_else(|_| json!([]));
+    let source = agent_row_source(row);
+    let orphaned = source == "file"
+        && match row.try_get::<Option<String>, _>("file_path") {
+            Ok(Some(path)) => !Path::new(&path).exists(),
+            _ => true,
+        };
     json!({
         "id": row.get::<String, _>("id"),
         "project_id": row.get::<String, _>("project_id"),
@@ -2423,6 +2434,8 @@ fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "tags": tags,
         "max_concurrent": row.get::<i64, _>("max_concurrent"),
         "enabled": row.get::<i64, _>("enabled") != 0,
+        "source": source,
+        "orphaned": orphaned,
         "file_path": row.get::<Option<String>, _>("file_path"),
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
@@ -4907,6 +4920,358 @@ async fn clone_agent(
     Ok((StatusCode::CREATED, Json(agent_json(&row))))
 }
 
+/// A parsed `.opencode/agents/<slug>.md` definition (PR: file-defined agents).
+struct ParsedAgentFile {
+    description: String,
+    mode: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    color: Option<String>,
+    steps: Option<i64>,
+    permission_preset: String,
+    system: String,
+}
+
+fn strip_yaml_scalar(raw: &str) -> String {
+    let value = raw.trim();
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value[1..value.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Parse the simple YAML-frontmatter subset OpenCode agent files use:
+/// top-level scalar keys plus a `permissions:` list of action/resource/effect
+/// maps. Anything else is ignored, mirroring the tolerant upstream parsing.
+fn parse_agent_markdown(content: &str) -> Result<ParsedAgentFile, String> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.first().map(|line| line.trim()) != Some("---") {
+        return Err("missing frontmatter opening ---".to_owned());
+    }
+    let close = lines[1..]
+        .iter()
+        .position(|line| line.trim() == "---")
+        .map(|index| index + 1)
+        .ok_or_else(|| "unterminated frontmatter: missing closing ---".to_owned())?;
+
+    let mut description = String::new();
+    let mut mode: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut color: Option<String> = None;
+    let mut steps: Option<i64> = None;
+    let mut permissions: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
+    let mut current: Option<(Option<String>, Option<String>, Option<String>)> = None;
+    let mut in_permissions = false;
+
+    for line in &lines[1..close] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_item = trimmed == "-" || trimmed.starts_with("- ");
+        if in_permissions && (is_item || line.starts_with(|c: char| c.is_whitespace())) {
+            let body = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
+            if is_item {
+                if let Some(item) = current.take() {
+                    permissions.push(item);
+                }
+                current = Some((None, None, None));
+            }
+            if let Some((key, value)) = body.split_once(':') {
+                let slot = current.get_or_insert((None, None, None));
+                match key.trim() {
+                    "action" => slot.0 = Some(strip_yaml_scalar(value)),
+                    "resource" => slot.1 = Some(strip_yaml_scalar(value)),
+                    "effect" => slot.2 = Some(strip_yaml_scalar(value)),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some(item) = current.take() {
+            permissions.push(item);
+        }
+        in_permissions = false;
+        if let Some((key, value)) = trimmed.split_once(':') {
+            match key.trim() {
+                "description" => description = strip_yaml_scalar(value),
+                "mode" => {
+                    let parsed = strip_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        mode = Some(parsed);
+                    }
+                }
+                "model" => {
+                    let parsed = strip_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        model = Some(parsed);
+                    }
+                }
+                "color" => {
+                    let parsed = strip_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        color = Some(parsed);
+                    }
+                }
+                "steps" => steps = value.trim().parse::<i64>().ok(),
+                "permissions" => in_permissions = true,
+                _ => {}
+            }
+        }
+    }
+    if let Some(item) = current.take() {
+        permissions.push(item);
+    }
+
+    let permission_preset = if permissions
+        .iter()
+        .any(|(a, r, e)| a.as_deref() == Some("*") && r.as_deref() == Some("*") && e.as_deref() == Some("allow"))
+    {
+        "full".to_owned()
+    } else if !permissions.is_empty()
+        && permissions.iter().all(|(a, _r, e)| {
+            e.as_deref() != Some("allow")
+                || matches!(a.as_deref(), Some("read") | Some("grep") | Some("glob") | Some("*"))
+        })
+    {
+        "readonly".to_owned()
+    } else {
+        "edit".to_owned()
+    };
+
+    let (provider_id, model_id, variant) = match &model {
+        Some(text) => parse_agent_model(&json!({ "model": text })),
+        None => (None, None, None),
+    };
+    let system = lines[close + 1..]
+        .join("\n")
+        .trim_matches(['\n', '\r'])
+        .to_owned();
+
+    Ok(ParsedAgentFile {
+        description,
+        mode: mode.unwrap_or_else(|| "all".to_owned()),
+        provider_id,
+        model_id,
+        variant,
+        color,
+        steps,
+        permission_preset,
+        system,
+    })
+}
+
+#[derive(Default)]
+struct AgentSyncReport {
+    created: i64,
+    updated: i64,
+    errors: Vec<Value>,
+    orphaned: Vec<Value>,
+    agent_files: Vec<Value>,
+}
+
+/// Scan `<project>/.opencode/agents/*.md` and upsert file-sourced agent rows.
+///
+/// Precedence: a board-sourced row is never overwritten by a rescan (the
+/// board writes that file itself via `render_agent_file` with only preset
+/// permissions, so file content must not clobber the board profile); a
+/// file-sourced row always tracks its file, keeping its DB id stable across
+/// edits. Deleted files keep their row and surface as orphaned, never a
+/// silent delete. Malformed files are reported per-file, never fatal.
+async fn sync_project_agent_files(
+    state: &AppState,
+    project_id: &str,
+    directory: &str,
+) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
+    let mut report = AgentSyncReport::default();
+    let agents_dir = Path::new(directory).join(".opencode").join("agents");
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().map(|ext| ext == "md").unwrap_or(false) {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+
+    let mut present_slugs: HashSet<String> = HashSet::new();
+    for path in &paths {
+        let slug = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        present_slugs.insert(slug.clone());
+        let file_path = path.display().to_string();
+        let error_entry = |message: String| {
+            json!({
+                "slug": slug,
+                "file_path": file_path,
+                "status": "error",
+                "error": message,
+            })
+        };
+        if !valid_slug(&slug) {
+            let entry = error_entry(format!("invalid agent slug: {slug}"));
+            report.errors.push(entry.clone());
+            report.agent_files.push(entry);
+            continue;
+        }
+        let parsed = match std::fs::read_to_string(path)
+            .map_err(|err| err.to_string())
+            .and_then(|content| parse_agent_markdown(&content))
+        {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                let entry = error_entry(message);
+                report.errors.push(entry.clone());
+                report.agent_files.push(entry);
+                continue;
+            }
+        };
+
+        let existing = sqlx::query(
+            "SELECT * FROM agents WHERE project_id = ? AND slug = ?",
+        )
+        .bind(project_id)
+        .bind(&slug)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+        let Some(row) = existing else {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "INSERT INTO agents \
+                 (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
+                  system, permission_preset, color, steps, tags, max_concurrent, enabled, source, file_path, \
+                  created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 3, 1, 'file', ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(project_id)
+            .bind(&slug)
+            .bind(&slug)
+            .bind(&parsed.description)
+            .bind(&parsed.mode)
+            .bind(&parsed.provider_id)
+            .bind(&parsed.model_id)
+            .bind(&parsed.variant)
+            .bind(&parsed.system)
+            .bind(&parsed.permission_preset)
+            .bind(&parsed.color)
+            .bind(parsed.steps)
+            .bind(&file_path)
+            .bind(&now)
+            .bind(&now)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            report.created += 1;
+            report.agent_files.push(json!({
+                "slug": slug,
+                "file_path": file_path,
+                "status": "synced",
+                "error": Value::Null,
+            }));
+            continue;
+        };
+
+        if agent_row_source(&row) == "board" {
+            report.agent_files.push(json!({
+                "slug": slug,
+                "file_path": file_path,
+                "status": "board_sourced",
+                "error": Value::Null,
+            }));
+            continue;
+        }
+
+        let unchanged = row.get::<String, _>("description") == parsed.description
+            && row.get::<String, _>("mode") == parsed.mode
+            && row.get::<Option<String>, _>("provider_id") == parsed.provider_id
+            && row.get::<Option<String>, _>("model_id") == parsed.model_id
+            && row.get::<Option<String>, _>("variant") == parsed.variant
+            && row.get::<String, _>("system") == parsed.system
+            && row.get::<String, _>("permission_preset") == parsed.permission_preset
+            && row.get::<Option<String>, _>("color") == parsed.color
+            && row.get::<Option<i64>, _>("steps") == parsed.steps
+            && row.get::<Option<String>, _>("file_path").as_deref() == Some(file_path.as_str());
+        if !unchanged {
+            let now = Utc::now().to_rfc3339();
+            let row_id: String = row.get("id");
+            sqlx::query(
+                "UPDATE agents SET description = ?, mode = ?, provider_id = ?, model_id = ?, \
+                 variant = ?, system = ?, permission_preset = ?, color = ?, steps = ?, \
+                 file_path = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&parsed.description)
+            .bind(&parsed.mode)
+            .bind(&parsed.provider_id)
+            .bind(&parsed.model_id)
+            .bind(&parsed.variant)
+            .bind(&parsed.system)
+            .bind(&parsed.permission_preset)
+            .bind(&parsed.color)
+            .bind(parsed.steps)
+            .bind(&file_path)
+            .bind(&now)
+            .bind(&row_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            report.updated += 1;
+        }
+        report.agent_files.push(json!({
+            "slug": slug,
+            "file_path": file_path,
+            "status": "synced",
+            "error": Value::Null,
+        }));
+    }
+
+    let file_rows =
+        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND source = 'file'")
+            .bind(project_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    for row in &file_rows {
+        let slug: String = row.get("slug");
+        if !present_slugs.contains(&slug) {
+            report.orphaned.push(json!(slug));
+        }
+    }
+    Ok(report)
+}
+
+async fn sync_agent_files(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
+    let Some(directory) = state.project_directory(&project_id).await? else {
+        return Err(not_found());
+    };
+    let report = sync_project_agent_files(&state, &project_id, &directory).await?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(json!({
+        "created": report.created,
+        "updated": report.updated,
+        "errors": report.errors,
+        "orphaned": report.orphaned,
+        "agent_files": report.agent_files,
+    })))
+}
+
 async fn list_agents(
     State(state): State<AppState>,
     user: AuthUser,
@@ -4916,6 +5281,10 @@ async fn list_agents(
     let Some(directory) = state.project_directory(&project_id).await? else {
         return Err(not_found());
     };
+    // File-defined agents appear instantly: sync .opencode/agents/*.md into
+    // board rows before listing (best-effort per file; malformed files are
+    // reported in agent_files rather than failing the list).
+    let sync_report = sync_project_agent_files(&state, &project_id, &directory).await?;
     let rows =
         sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
             .bind(&project_id)
@@ -4940,6 +5309,7 @@ async fn list_agents(
         .collect::<Vec<Value>>();
     Ok(Json(json!({
         "agents": rows.iter().map(agent_json).collect::<Vec<Value>>(),
+        "agent_files": sync_report.agent_files,
         "opencode_agents": opencode_agents,
         "builtins": [
             { "id": "build", "name": "Build", "mode": "primary" },
@@ -15691,6 +16061,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/agents",
             get(list_agents).post(create_agent),
+        )
+        .route(
+            "/api/projects/{id}/agents/sync",
+            post(sync_agent_files),
         )
         .route(
             "/api/projects/{id}/agents/from-opencode",
