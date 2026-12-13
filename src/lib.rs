@@ -7,7 +7,7 @@ use std::sync::Arc;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, State};
 use axum::http::header;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
@@ -484,6 +484,9 @@ fn api_token_route_allowed(method: &axum::http::Method, path: &str) -> bool {
             | ("POST", ["api", "cards", _, "toggle-checklist-item"])
             | ("GET", ["api", "cards", _, "comments"])
             | ("POST", ["api", "cards", _, "comments"])
+            | ("GET", ["api", "cards", _, "attachments"])
+            | ("POST", ["api", "cards", _, "attachments"])
+            | ("GET", ["api", "cards", _, "attachments", _])
     )
 }
 
@@ -763,11 +766,15 @@ fn normalize_list_kind(raw: &str) -> String {
 /// The token is embedded in the prompt text (never in the session
 /// environment, whose endpoint replaces the whole shell env), so every
 /// example prefixes the invocation with BOARD_TOKEN=/BOARD_URL=.
-fn board_cli_section(state: &AppState, token: &str, card_id: &str, _project_id: &str) -> String {
-    let prefix = format!(
+fn board_cli_prefix(state: &AppState, token: &str) -> String {
+    format!(
         "BOARD_TOKEN={token} BOARD_URL={}",
         state.board_url.trim_end_matches('/')
-    );
+    )
+}
+
+fn board_cli_section(state: &AppState, token: &str, card_id: &str, _project_id: &str) -> String {
+    let prefix = board_cli_prefix(state, token);
     format!(
         "\n\nYou can also manage this board yourself with the `board` CLI \
          (installed at `~/.local/bin/board`). Your shell calls do not share \
@@ -780,11 +787,19 @@ fn board_cli_section(state: &AppState, token: &str, card_id: &str, _project_id: 
          {prefix} board update {card_id} --priority high\n\
          {prefix} board assign {card_id} <agent-slug>\n\
          {prefix} board comment {card_id} \"Outcome: ...\"\n\
+         {prefix} board upload {card_id} screenshot.png\n\
+         {prefix} board attachments {card_id}\n\
+         {prefix} board download {card_id} <attachment-id> screenshot.png\n\
          {prefix} board move {card_id} review\n\
          {prefix} board wait <other-card-id> --timeout 600\n\n\
          List kinds for move/create/list are: backlog, ready, in_progress, \
          review, done, blocked. Comment your outcome before moving this card \
          to done or blocked, because its token is revoked once it gets there. \
+         Attach images to a card with `board upload <card-id> <path>` \
+         (PNG/JPEG/GIF/WebP, up to 10 MiB), list them with \
+         `board attachments <card-id>`, and save an image a user attached \
+         into your worktree with \
+         `board download <card-id> <attachment-id> <output-path>`. \
          `board wait` exit codes encode the outcome: 0 = review, 2 = done, \
          3 = blocked, 124 = timeout, 1 = error (including an expired or \
          revoked token).\n"
@@ -1100,6 +1115,8 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             "done": checklist_done,
             "total": checklist_total,
         },
+        "attachments": json!([]),
+        "attachment_count": 0,
         "priority": row.get::<String, _>("priority"),
         "labels": labels,
         "position": row.get::<f64, _>("position"),
@@ -1170,6 +1187,18 @@ async fn card_json_with_agent(
         if let Some(obj) = value.as_object_mut() {
             obj.insert("list_kind".to_owned(), Value::String(kind));
         }
+    }
+    // Attachment metadata (no bytes) so the board face can badge counts and
+    // the drawer can render thumbnails without a second fetch.
+    let card_id_for_attachments: String = row.get("id");
+    let attachments = list_card_attachments_in_db(pool, &card_id_for_attachments).await?;
+    let attachment_count = attachments.len();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "attachments".to_owned(),
+            Value::Array(attachments.iter().map(|a| a.to_json()).collect()),
+        );
+        obj.insert("attachment_count".to_owned(), json!(attachment_count));
     }
     let agent_id: Option<String> = row.get::<Option<String>, _>("agent_id");
     let pinned_agent_id: Option<String> = row.get::<Option<String>, _>("pinned_agent_id");
@@ -1336,6 +1365,242 @@ fn comments_prompt_section(comments: &[CardComment]) -> String {
     }
     section.push('\n');
     section
+}
+
+/// Maximum stored size of one card attachment (10 MiB of image bytes).
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Request-body ceiling for uploads (base64 expands 10 MiB to ~13.4 MiB).
+const ATTACHMENT_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Image content types attachments may carry.
+const ATTACHMENT_CONTENT_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Reduce an uploaded filename to a safe basename: strip any directory
+/// components, drop control characters, and cap the length. `None` when
+/// nothing usable remains.
+fn sanitize_attachment_filename(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(255).collect())
+    }
+}
+
+/// Identify an image by its magic bytes (the declared content type alone is
+/// not trusted). Returns the sniffed content type, if recognised.
+fn sniff_image_content_type(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Minimal strict-ish base64 decoder (std-alphabet, `=` padding; missing
+/// padding is tolerated, whitespace is ignored), so uploads need no extra
+/// dependency. Invalid input is an `Err(())`.
+#[allow(clippy::manual_is_multiple_of)]
+fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err(());
+    }
+    let padding = cleaned.bytes().rev().take_while(|&b| b == b'=').count();
+    if padding > 2 {
+        return Err(());
+    }
+    let core = &cleaned[..cleaned.len() - padding];
+    if core.contains('=') || core.len() % 4 == 1 {
+        return Err(());
+    }
+    if padding > 0 && cleaned.len() % 4 != 0 {
+        return Err(());
+    }
+    let value_of = |c: char| -> Result<u32, ()> {
+        match c {
+            'A'..='Z' => Ok(c as u32 - 'A' as u32),
+            'a'..='z' => Ok(c as u32 - 'a' as u32 + 26),
+            '0'..='9' => Ok(c as u32 - '0' as u32 + 52),
+            '+' => Ok(62),
+            '/' => Ok(63),
+            _ => Err(()),
+        }
+    };
+    let values: Vec<u32> = core.chars().map(value_of).collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(values.len() * 3 / 4 + 3);
+    for chunk in values.chunks(4) {
+        let mut v = [0u32; 4];
+        v[..chunk.len()].copy_from_slice(chunk);
+        out.push(((v[0] << 2) | (v[1] >> 4)) as u8);
+        if chunk.len() > 2 {
+            out.push((((v[1] & 0x0f) << 4) | (v[2] >> 2)) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push((((v[2] & 0x03) << 6) | v[3]) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Attachment metadata (never carries the stored bytes).
+#[derive(Clone)]
+struct CardAttachment {
+    id: String,
+    card_id: String,
+    filename: String,
+    content_type: String,
+    size_bytes: i64,
+    uploaded_by: Option<String>,
+    uploader_name: String,
+    sent_to_agent: bool,
+    sent_at: Option<String>,
+    created_at: String,
+}
+
+impl CardAttachment {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "card_id": self.card_id,
+            "filename": self.filename,
+            "content_type": self.content_type,
+            "size_bytes": self.size_bytes,
+            "uploaded_by": self.uploaded_by,
+            "uploader_name": self.uploader_name,
+            "sent_to_agent": self.sent_to_agent,
+            "sent_at": self.sent_at,
+            "created_at": self.created_at,
+            "url": format!("/api/cards/{}/attachments/{}", self.card_id, self.id),
+        })
+    }
+}
+
+fn card_attachment_from_row(row: &sqlx::sqlite::SqliteRow) -> CardAttachment {
+    CardAttachment {
+        id: row.get("id"),
+        card_id: row.get("card_id"),
+        filename: row.get("filename"),
+        content_type: row.get("content_type"),
+        size_bytes: row.get("size_bytes"),
+        uploaded_by: row.get("uploaded_by"),
+        uploader_name: row.get("uploader_name"),
+        sent_to_agent: row.get::<i64, _>("sent_to_agent") != 0,
+        sent_at: row.get("sent_at"),
+        created_at: row.get("created_at"),
+    }
+}
+
+const ATTACHMENT_METADATA_COLUMNS: &str =
+    "id, card_id, filename, content_type, size_bytes, uploaded_by, uploader_name, \
+     sent_to_agent, sent_at, created_at";
+
+async fn list_card_attachments_in_db(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<Vec<CardAttachment>, (StatusCode, Json<Value>)> {
+    let sql = format!(
+        "SELECT {ATTACHMENT_METADATA_COLUMNS} FROM card_attachments \
+         WHERE card_id = ? ORDER BY created_at ASC, rowid ASC"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(card_id)
+        .fetch_all(pool)
+        .await
+        .map_err(internal_error)?;
+    Ok(rows.iter().map(card_attachment_from_row).collect())
+}
+
+/// Attachments a board user uploaded that no agent prompt has carried yet.
+async fn unsent_attachments(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<Vec<CardAttachment>, (StatusCode, Json<Value>)> {
+    let sql = format!(
+        "SELECT {ATTACHMENT_METADATA_COLUMNS} FROM card_attachments \
+         WHERE card_id = ? AND sent_to_agent = 0 ORDER BY created_at ASC, rowid ASC"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(card_id)
+        .fetch_all(pool)
+        .await
+        .map_err(internal_error)?;
+    Ok(rows.iter().map(card_attachment_from_row).collect())
+}
+
+async fn mark_attachments_sent(
+    pool: &SqlitePool,
+    ids: &[String],
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    for id in ids {
+        sqlx::query(
+            "UPDATE card_attachments SET sent_to_agent = 1, sent_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(internal_error)?;
+    }
+    Ok(())
+}
+
+/// Prompt section listing user attachments the agent has not been told
+/// about yet, with the `board download` command to fetch each into its
+/// worktree. Returns the section plus the attachment ids it mentions
+/// (callers mark those sent only after the prompt actually goes out).
+fn attachments_prompt_section(
+    state: &AppState,
+    token: &str,
+    card_id: &str,
+    attachments: &[CardAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let prefix = board_cli_prefix(state, token);
+    let mut section = String::from("\n\nAttachments from the board team (images):");
+    for attachment in attachments {
+        section.push_str(&format!(
+            "\n- {} ({}, {} bytes) — attachment {}. Download it into your \
+             worktree with `{prefix} board download {card_id} {} ./{}` and \
+             then read/view the saved file.",
+            attachment.filename,
+            attachment.content_type,
+            attachment.size_bytes,
+            attachment.id,
+            attachment.id,
+            attachment.filename,
+        ));
+    }
+    section.push('\n');
+    section
+}
+
+/// `(section, mentioned attachment ids)` for a card's unsent attachments.
+async fn pending_attachments_prompt(
+    state: &AppState,
+    token: &str,
+    card_id: &str,
+) -> Result<(String, Vec<String>), (StatusCode, Json<Value>)> {
+    let pending = unsent_attachments(&state.pool, card_id).await?;
+    let ids: Vec<String> = pending.iter().map(|a| a.id.clone()).collect();
+    Ok((
+        attachments_prompt_section(state, token, card_id, &pending),
+        ids,
+    ))
 }
 
 /// Post a system "outcome" comment authored by the Coordinator. Best-effort:
@@ -4984,6 +5249,11 @@ async fn coordinator_tick_inner(
         )
         .await
         .map_err(internal_error)?;
+        // Images the board user attached to this task, with download
+        // instructions; marked sent only once dispatch succeeds below.
+        let (attachments_section, unsent_attachment_ids) =
+            pending_attachments_prompt(state, &board_token, card_id).await?;
+        prompt.push_str(&attachments_section);
         prompt.push_str(&board_cli_section(state, &board_token, card_id, &project_id));
 
         let attempt = dispatch_to_opencode(
@@ -5054,6 +5324,7 @@ async fn coordinator_tick_inner(
                     );
                 }
                 mark_comments_sent(&state.pool, &unsent_ids).await?;
+                mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
                 affected_project_ids.insert(project_id.clone());
                 dispatched += 1;
             }
@@ -5205,8 +5476,12 @@ async fn post_card_session_prompt(
     )
     .await
     .map_err(internal_error)?;
+    // Images the user attached since the last prompt go along with this
+    // one; they are marked sent only after the prompt is delivered.
+    let (attachments_section, unsent_attachment_ids) =
+        pending_attachments_prompt(&state, &fresh_token, &card_id).await?;
     let text = format!(
-        "{text}{}",
+        "{text}{attachments_section}{}",
         board_cli_section(&state, &fresh_token, &card_id, &project_id)
     );
     state
@@ -5216,6 +5491,7 @@ async fn post_card_session_prompt(
         )
         .await
         .map_err(bad_gateway)?;
+    mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
     if kind.as_deref() == Some("review") {
         let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
             .await?
@@ -6706,6 +6982,322 @@ async fn delete_card_comment(
     Ok(Json(json!({ "status": "ok" })))
 }
 
+#[derive(Deserialize, Default)]
+struct AttachmentUploadQuery {
+    filename: Option<String>,
+}
+
+fn attachment_content_disposition(filename: &str) -> String {
+    let ascii: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::new();
+    for byte in filename.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
+                encoded.push(byte as char)
+            }
+            _ => {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Load a card (404) and enforce API-token project scope (403).
+async fn attachment_card_row(
+    state: &AppState,
+    user: &AuthUser,
+    card_id: &str,
+) -> Result<sqlx::sqlite::SqliteRow, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, card_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
+    Ok(row)
+}
+
+/// Upload an image to a card (cookie user or project-scoped Bearer token).
+///
+/// Two body shapes are accepted: JSON
+/// `{filename, content_type, data_base64}` (a `data:` URL in `data_base64`
+/// also works), and a raw image body with `?filename=` (or `X-Filename`)
+/// plus an image `Content-Type` header. Only magic-verified PNG/JPEG/GIF/
+/// WebP up to [`MAX_ATTACHMENT_BYTES`] is stored; agent-token uploads are
+/// marked sent immediately — the agent already has the bytes — while user
+/// uploads stay unsent until a dispatch/follow-up prompt mentions them.
+async fn upload_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Query(query): Query<AttachmentUploadQuery>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let card_row = attachment_card_row(&state, &user, &card_id).await?;
+
+    let header_content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_json = header_content_type.contains("application/json")
+        || body
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| *b == b'{');
+
+    let (raw_filename, declared_type, data): (Option<String>, String, Vec<u8>) = if is_json {
+        let payload: Value = serde_json::from_slice(&body)
+            .map_err(|_| bad_request("invalid JSON body"))?;
+        let filename = payload_string_field(
+            &payload,
+            &["filename", "file_name", "name"],
+        );
+        let mut content_type = payload_string_field(
+            &payload,
+            &["content_type", "contentType", "mime_type", "mimeType"],
+        )
+        .unwrap_or_default();
+        let data_field = payload
+            .get("data_base64")
+            .or_else(|| payload.get("dataBase64"))
+            .or_else(|| payload.get("base64"))
+            .or_else(|| payload.get("data"))
+            .or_else(|| payload.get("content"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad_request("data_base64 is required"))?;
+        let decoded = if let Some(rest) = data_field.trim().strip_prefix("data:") {
+            let (meta, encoded) = rest
+                .split_once(',')
+                .ok_or_else(|| bad_request("invalid data URL"))?;
+            if !meta.contains(";base64") {
+                return Err(bad_request("data URL must be base64-encoded"));
+            }
+            if content_type.is_empty() {
+                content_type = meta
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            decode_base64(encoded)
+        } else {
+            decode_base64(data_field)
+        }
+        .map_err(|_| bad_request("invalid base64 data"))?;
+        (filename, content_type, decoded)
+    } else {
+        let filename = query
+            .filename
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                headers
+                    .get("x-filename")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            });
+        (filename, header_content_type.clone(), body.to_vec())
+    };
+
+    let Some(filename) = raw_filename
+        .as_deref()
+        .and_then(sanitize_attachment_filename)
+    else {
+        return Err(bad_request("filename is required"));
+    };
+    if data.is_empty() {
+        return Err(bad_request("attachment data must not be empty"));
+    }
+    if data.len() > MAX_ATTACHMENT_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": format!(
+                    "attachment exceeds the {MAX_ATTACHMENT_BYTES}-byte limit"
+                )
+            })),
+        ));
+    }
+    let content_type = declared_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !ATTACHMENT_CONTENT_TYPES.contains(&content_type.as_str()) {
+        return Err(bad_request(
+            "unsupported attachment type: only PNG, JPEG, GIF and WebP images are allowed",
+        ));
+    }
+    if sniff_image_content_type(&data) != Some(content_type.as_str()) {
+        return Err(bad_request(
+            "attachment content does not match its declared image type",
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let (uploaded_by, uploader_name, sent_to_agent, sent_at): (
+        Option<String>,
+        String,
+        i64,
+        Option<String>,
+    ) = if let Some(scope) = &user.api_token {
+        let card_agent_slug: Option<String> = card_row.get("agent_slug");
+        let name = scope
+            .agent_slug
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| card_agent_slug.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "agent".to_owned());
+        (None, name, 1, Some(now.clone()))
+    } else {
+        (Some(user.id.clone()), user.name.clone(), 0, None)
+    };
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let size_bytes = data.len() as i64;
+    sqlx::query(
+        "INSERT INTO card_attachments \
+         (id, card_id, filename, content_type, size_bytes, data, uploaded_by, \
+          uploader_name, sent_to_agent, sent_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&card_id)
+    .bind(&filename)
+    .bind(&content_type)
+    .bind(size_bytes)
+    .bind(&data)
+    .bind(&uploaded_by)
+    .bind(&uploader_name)
+    .bind(sent_to_agent)
+    .bind(&sent_at)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let attachment = CardAttachment {
+        id,
+        card_id: card_id.clone(),
+        filename,
+        content_type,
+        size_bytes,
+        uploaded_by,
+        uploader_name,
+        sent_to_agent: sent_to_agent != 0,
+        sent_at,
+        created_at: now,
+    };
+    let project_id: String = card_row.get("project_id");
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok((StatusCode::CREATED, Json(attachment.to_json())))
+}
+
+async fn list_card_attachments(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    attachment_card_row(&state, &user, &card_id).await?;
+    let attachments = list_card_attachments_in_db(&state.pool, &card_id).await?;
+    Ok(Json(Value::Array(
+        attachments.iter().map(|a| a.to_json()).collect(),
+    )))
+}
+
+/// Download one attachment's bytes. Authenticated like every other card
+/// surface (Bearer tokens stay project-scoped), and served as a download
+/// with a sandboxing CSP + nosniff so stored bytes can never execute in
+/// the board origin.
+async fn get_card_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath((card_id, attachment_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    attachment_card_row(&state, &user, &card_id).await?;
+    let row = sqlx::query(
+        &format!(
+            "SELECT {ATTACHMENT_METADATA_COLUMNS}, data FROM card_attachments \
+             WHERE id = ? AND card_id = ?"
+        ),
+    )
+    .bind(&attachment_id)
+    .bind(&card_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?
+    .ok_or_else(not_found)?;
+    let attachment = card_attachment_from_row(&row);
+    let data: Vec<u8> = row.get("data");
+    let content_type = HeaderValue::from_str(&attachment.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let disposition = HeaderValue::from_str(&attachment_content_disposition(&attachment.filename))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disposition),
+            (
+                header::HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            ),
+        ],
+        axum::body::Bytes::from(data),
+    ))
+}
+
+/// Delete an attachment. Cookie users only: Bearer tokens are refused by
+/// the route allowlist (403) and again here, mirroring "no delete for
+/// tokens" for cards/comments.
+async fn delete_card_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath((card_id, attachment_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let card_row = attachment_card_row(&state, &user, &card_id).await?;
+    if user.is_api_token() {
+        return Err(forbidden());
+    }
+    let result = sqlx::query("DELETE FROM card_attachments WHERE id = ? AND card_id = ?")
+        .bind(&attachment_id)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    if result.rows_affected() == 0 {
+        return Err(not_found());
+    }
+    let project_id: String = card_row.get("project_id");
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(json!({ "status": "ok" })))
+}
+
 async fn send_card_comment_to_agent(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -6749,10 +7341,13 @@ async fn send_card_comment_to_agent(
     )
     .await
     .map_err(internal_error)?;
+    let (attachments_section, unsent_attachment_ids) =
+        pending_attachments_prompt(&state, &fresh_token, &card_id).await?;
     let prompt_text = format!(
-        "Card comment from {}:\n{}\n\nPlease take this into account.{}",
+        "Card comment from {}:\n{}\n\nPlease take this into account.{}{}",
         comment.author_name,
         comment.body,
+        attachments_section,
         board_cli_section(&state, &fresh_token, &card_id, &project_id)
     );
     state
@@ -6763,6 +7358,7 @@ async fn send_card_comment_to_agent(
         .await
         .map_err(bad_gateway)?;
     mark_comments_sent(&state.pool, std::slice::from_ref(&comment_id)).await?;
+    mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
     if kind.as_deref() == Some("review") {
         let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
             .await?
@@ -6846,8 +7442,11 @@ async fn request_changes_card(
     )
     .await
     .map_err(internal_error)?;
+    // Images attached since the last prompt travel with the feedback.
+    let (attachments_section, unsent_attachment_ids) =
+        pending_attachments_prompt(&state, &fresh_token, &card_id).await?;
     let prompt_text = format!(
-        "{prompt_text}{}",
+        "{prompt_text}{attachments_section}{}",
         board_cli_section(&state, &fresh_token, &card_id, &project_id)
     );
     state
@@ -6858,6 +7457,7 @@ async fn request_changes_card(
         .await
         .map_err(bad_gateway)?;
     mark_comments_sent(&state.pool, &unsent_ids).await?;
+    mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
     let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
         .await?
         .ok_or_else(|| internal_error("in_progress list missing"))?;
@@ -8609,6 +9209,14 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             post(send_card_comment_to_agent),
         )
         .route(
+            "/api/cards/{id}/attachments",
+            get(list_card_attachments).post(upload_attachment),
+        )
+        .route(
+            "/api/cards/{id}/attachments/{attachmentId}",
+            get(get_card_attachment).delete(delete_card_attachment),
+        )
+        .route(
             "/api/cards/{id}/request-changes",
             post(request_changes_card),
         )
@@ -8682,6 +9290,9 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             "/api/opencode/forms/{sessionID}/{requestID}/reply",
             post(reply_opencode_question),
         )
+        // Image uploads (base64) can exceed axum's 2 MiB default body limit;
+        // the attachment handler itself enforces the tighter 10 MiB cap.
+        .layer(DefaultBodyLimit::max(ATTACHMENT_BODY_LIMIT_BYTES))
         .with_state(state))
 }
 

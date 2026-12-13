@@ -241,11 +241,23 @@
       <button id="drawer-view-diff-btn" type="button">View Diff</button>
     </div>
 
+    <section id="drawer-attachments" class="drawer-attachments">
+      <h3>Attachments</h3>
+      <div id="drawer-attachments-list" class="drawer-attachments-list attachments-list"></div>
+      <form id="drawer-attachment-form" class="drawer-attachment-form">
+        <label>Attach image
+          <input id="drawer-attachment-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
+        </label>
+        <button id="drawer-attachment-upload-btn" type="submit">Upload image</button>
+      </form>
+      <p class="muted attachment-hint">PNG, JPEG, GIF or WebP, up to 10 MiB. You can also drag &amp; drop images onto this section or paste an image into the comment box. Unsent attachments are passed to the agent when the card is dispatched or you message its session; agents can upload their own images with <code>board upload</code>.</p>
+    </section>
+
     <section id="drawer-comments">
       <h3>Comments</h3>
       <div id="drawer-comments-list"></div>
       <form id="drawer-comment-form">
-        <label>Comment <textarea id="drawer-comment-body" rows="3" placeholder="Add a comment…"></textarea></label>
+        <label>Comment <textarea id="drawer-comment-body" rows="3" placeholder="Add a comment… (paste an image to attach it)"></textarea></label>
         <button id="drawer-comment-add-btn" type="submit">Add comment</button>
       </form>
     </section>

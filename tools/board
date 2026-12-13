@@ -18,6 +18,9 @@ Commands:
     board move <id> <kind>
     board assign <id> <agent-slug>
     board comment <id> <text...>
+    board upload <id> <image-path> [--filename NAME] [--content-type TYPE]
+    board attachments <id>
+    board download <id> <attachment-id> <output-path>
     board wait <id> [--timeout SECONDS]
 
 `board wait` exit codes: 0 = review, 2 = done, 3 = blocked,
@@ -25,7 +28,9 @@ Commands:
 """
 
 import argparse
+import base64
 import json
+import mimetypes
 import os
 import sys
 import time
@@ -82,6 +87,21 @@ def api(method, path, payload=None):
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8", "replace")
         return err.code, parse_body(raw)
+
+
+def api_bytes(method, path):
+    """Like `api`, but returns the raw response bytes (for downloads)."""
+    url = base_url() + path
+    headers = {"Accept": "*/*"}
+    tok = token()
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+    request = urllib.request.Request(url, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
 
 
 def parse_body(raw):
@@ -323,6 +343,86 @@ def cmd_comment(args):
     return 0
 
 
+IMAGE_CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def guess_content_type(path, explicit=None):
+    if explicit:
+        return explicit
+    ext = os.path.splitext(path)[1].lower()
+    if ext in IMAGE_CONTENT_TYPES:
+        return IMAGE_CONTENT_TYPES[ext]
+    guessed, _encoding = mimetypes.guess_type(path)
+    return guessed or "application/octet-stream"
+
+
+def cmd_upload(args):
+    try:
+        with open(args.path, "rb") as handle:
+            data = handle.read()
+    except OSError as err:
+        print(f"error: could not read {args.path}: {err.strerror or err}", file=sys.stderr)
+        return 1
+    if not data:
+        print(f"error: {args.path} is empty", file=sys.stderr)
+        return 1
+    filename = args.filename or os.path.basename(args.path)
+    payload = {
+        "filename": filename,
+        "content_type": guess_content_type(args.path, args.content_type),
+        "data_base64": base64.b64encode(data).decode("ascii"),
+    }
+    code, attachment = call("POST", f"/api/cards/{args.id}/attachments", payload)
+    if code is not None:
+        return code
+    print_json(attachment)
+    return 0
+
+
+def cmd_attachments(args):
+    code, attachments = call("GET", f"/api/cards/{args.id}/attachments")
+    if code is not None:
+        return code
+    print_json(attachments)
+    return 0
+
+
+def cmd_download(args):
+    try:
+        status, raw = api_bytes(
+            "GET", f"/api/cards/{args.id}/attachments/{args.attachment_id}"
+        )
+    except urllib.error.URLError as err:
+        print(f"error: could not reach board at {base_url()}: {err.reason}", file=sys.stderr)
+        return 1
+    except Exception as err:  # defensive: never dump a traceback on agents
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    if status < 200 or status >= 300:
+        return error_exit(status, parse_body(raw.decode("utf-8", "replace")))
+    try:
+        with open(args.output, "wb") as handle:
+            handle.write(raw)
+    except OSError as err:
+        print(f"error: could not write {args.output}: {err.strerror or err}", file=sys.stderr)
+        return 1
+    print_json(
+        {
+            "card_id": args.id,
+            "attachment_id": args.attachment_id,
+            "path": args.output,
+            "size_bytes": len(raw),
+        }
+    )
+    return 0
+
+
 def cmd_wait(args):
     timeout = args.timeout
     interval = max(0.05, float(args.interval))
@@ -456,6 +556,36 @@ def build_parser():
     p_comment.add_argument("id")
     p_comment.add_argument("text", nargs="+")
     p_comment.set_defaults(func=cmd_comment)
+
+    p_upload = sub.add_parser(
+        "upload",
+        aliases=["attach"],
+        help="upload an image (PNG/JPEG/GIF/WebP) to a card",
+    )
+    p_upload.add_argument("id")
+    p_upload.add_argument("path", help="local image file to upload")
+    p_upload.add_argument("--filename", default=None,
+                          help="stored filename (default: the path's basename)")
+    p_upload.add_argument("--content-type", default=None,
+                          help="image content type (default: guessed from the path)")
+    p_upload.set_defaults(func=cmd_upload)
+
+    p_attachments = sub.add_parser(
+        "attachments",
+        aliases=["list-attachments"],
+        help="list a card's image attachments (metadata only)",
+    )
+    p_attachments.add_argument("id")
+    p_attachments.set_defaults(func=cmd_attachments)
+
+    p_download = sub.add_parser(
+        "download",
+        help="download a card attachment to a local file",
+    )
+    p_download.add_argument("id")
+    p_download.add_argument("attachment_id")
+    p_download.add_argument("output", help="local path to write the image to")
+    p_download.set_defaults(func=cmd_download)
 
     p_wait = sub.add_parser(
         "wait",

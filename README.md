@@ -205,6 +205,46 @@ ignored):
   agent's environment, otherwise by reporting completed items in a
   session prompt follow-up so they can be ticked off on the board.
 
+### Attachments (image uploads)
+
+Cards can carry image attachments, in both directions:
+
+- **Board user → agent.** In the card drawer, the **Attachments** section
+  accepts images via the file picker, by dragging & dropping files onto
+  the section, or by pasting an image into the comment box. Attach an
+  image to a Backlog/Ready card and, when the card is dispatched, the
+  prompt lists each unsent attachment (filename, content type, size, id)
+  with a `board download <card-id> <attachment-id> <output-path>`
+  instruction so the agent can save it into its worktree and read/view
+  it. Attachments added later ride along with the next follow-up prompt
+  (Request changes, "Send to agent" on a comment, or a session-chat
+  message) and are marked sent only once that prompt is delivered — a
+  failed dispatch leaves them unsent for the retry. Cards with
+  attachments show a 🖼 count badge on the board face.
+- **Agent → board.** Agents upload screenshots/results with
+  `board upload <card-id> <path>` (see the
+  [Agent `board` CLI](#agent-board-cli)); thumbnails then appear in the
+  drawer's Attachments section for the human reviewer.
+
+Rules (enforced server-side): PNG, JPEG, GIF and WebP only — the content
+type is verified against the file's magic bytes, so a renamed executable
+or an SVG is rejected (400) — up to 10 MiB per image (413 beyond that).
+Images are stored as BLOBs in the `card_attachments` table (migration
+`0015`), keyed to the card (deleted with it). Downloads are served as
+attachments with `X-Content-Type-Options: nosniff` and a sandboxing
+`Content-Security-Policy`, so stored bytes cannot execute in the board
+origin. Agent (`board` CLI) tokens may upload/list/download within
+their own project (cross-project is 403) but may not delete attachments.
+
+API: `POST /api/cards/{id}/attachments` (JSON
+`{filename, content_type, data_base64}` — a `data:` URL also works — or
+a raw image body with `?filename=`), `GET
+/api/cards/{id}/attachments` (metadata list),
+`GET /api/cards/{id}/attachments/{attachmentId}` (bytes), and
+`DELETE /api/cards/{id}/attachments/{attachmentId}` (cookie users).
+Card JSON additionally carries `attachments` (metadata, no bytes) and
+`attachment_count`.
+
 ## Agents
 
 Creating an agent for a project writes a Markdown agent definition to
@@ -294,6 +334,9 @@ board update <card-id> --title "..." --description "..." \
 board move <card-id> review       # backlog|ready|in_progress|review|done|blocked
 board assign <card-id> <agent-slug>
 board comment <card-id> "Outcome: ..."
+board upload <card-id> screenshot.png   # image attachments (alias: attach)
+board attachments <card-id>             # list a card's attachments
+board download <card-id> <attachment-id> screenshot.png
 board wait <other-card-id> --timeout 600
 ```
 
