@@ -224,6 +224,7 @@
       <form id="create-agent-form">
         <h3 id="agent-form-title">Create agent</h3>
         <p id="agent-clone-source" class="agent-clone-source" hidden></p>
+        <p id="agent-edit-source" class="agent-edit-source" hidden></p>
         <label>Slug <input id="agent-slug" name="slug" type="text" required placeholder="my-agent"></label>
         <label>Description <input id="agent-description" name="description" type="text"></label>
         <label>Provider
@@ -247,8 +248,10 @@
         <label>Color <input id="agent-color" name="color" type="text" placeholder="#888888"></label>
         <label>Max concurrent <input id="agent-max-concurrent" name="max_concurrent" type="number" min="1" value="3"></label>
         <label>Tags (comma-separated) <input id="agent-tags" name="tags" type="text" placeholder="backend, review"></label>
+        <label style="flex-direction: row; align-items: center;">Enabled <input id="agent-enabled" name="enabled" type="checkbox" checked></label>
         <button id="agent-form-submit-btn" type="submit">Create agent</button>
         <button id="agent-clone-cancel-btn" type="button" hidden>Cancel clone</button>
+        <button id="agent-edit-cancel-btn" type="button" hidden>Cancel edit</button>
       </form>
     </aside>
   </div>

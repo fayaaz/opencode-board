@@ -143,6 +143,12 @@ let agentsByProjectId = {};
 // overrides) instead of creating a brand-new agent from scratch.
 let cloningAgentId = null;
 let cloningAgentSlug = null;
+// Agent-edit mode for the same form: while set, submitting the form
+// saves in place via PATCH on this agent (keeping its id), instead of
+// creating a new agent. Slug is immutable in edit mode (see
+// startAgentEdit), so it is shown disabled.
+let editingAgentId = null;
+let editingAgentSlug = null;
 let boardFilterText = "";
 let boardFilterLabels = new Set();
 let boardFilterAgentId = "";
@@ -5264,6 +5270,13 @@ function renderAgent(agent, projectId) {
   enabledToggle.addEventListener("change", () => applyEnabled(enabledToggle.checked));
   toggleBtn.addEventListener("click", () => applyEnabled(!agent.enabled));
 
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "agent-edit-btn";
+  editBtn.textContent = "Edit";
+  editBtn.title = "Edit this agent in place, pre-filling the form below with its current settings";
+  editBtn.addEventListener("click", () => startAgentEdit(agent));
+
   const cloneBtn = document.createElement("button");
   cloneBtn.type = "button";
   cloneBtn.className = "agent-clone-btn";
@@ -5285,7 +5298,7 @@ function renderAgent(agent, projectId) {
     }
   });
 
-  actions.append(enabledLabel, toggleBtn, cloneBtn, deleteBtn);
+  actions.append(enabledLabel, toggleBtn, editBtn, cloneBtn, deleteBtn);
   box.appendChild(actions);
   return box;
 }
@@ -5312,23 +5325,85 @@ function clearAgentCloneMode() {
   if (cancelBtn) cancelBtn.hidden = true;
 }
 
-// Prepare a clone of `agent`: copy all of its settings into the
-// create-agent form (with a suggested `<slug>-copy` slug) so the user can
-// review and change them — e.g. pick a different model — before submitting.
-function startAgentClone(agent) {
-  if (!agent || !agent.id) return;
-  cloningAgentId = agent.id;
-  cloningAgentSlug = agent.slug || agent.name || agent.id;
+// Leave edit mode: back to plain "Create agent" submission. The slug
+// input is re-enabled (edit mode disables it: the slug is immutable
+// when editing, unlike clone mode where a new `<slug>-copy` is named).
+function clearAgentEditMode() {
+  editingAgentId = null;
+  editingAgentSlug = null;
+  const titleEl = $("agent-form-title");
+  if (titleEl) titleEl.textContent = "Create agent";
+  const submitBtn = $("agent-form-submit-btn");
+  if (submitBtn) submitBtn.textContent = "Create agent";
+  const sourceEl = $("agent-edit-source");
+  if (sourceEl) {
+    sourceEl.hidden = true;
+    sourceEl.textContent = "";
+  }
+  const cancelBtn = $("agent-edit-cancel-btn");
+  if (cancelBtn) cancelBtn.hidden = true;
+  const slugEl = $("agent-slug");
+  if (slugEl) {
+    slugEl.disabled = false;
+    slugEl.removeAttribute("title");
+  }
+}
 
+// Prepare an in-place edit of `agent`: copy all of its current settings
+// into the create-agent form so the user can review and change them —
+// e.g. pick a different model — before submitting, which PATCHes the
+// same agent (keeping its id). The slug is immutable in edit mode: it
+// names the agent file/OpenCode agent, so the input is disabled here
+// (renaming stays clone-plus-delete).
+function startAgentEdit(agent) {
+  if (!agent || !agent.id) return;
+  clearAgentCloneMode();
+  editingAgentId = agent.id;
+  editingAgentSlug = agent.slug || agent.name || agent.id;
+
+  fillAgentForm(agent, agent.slug || agent.name || "");
+
+  const slugEl = $("agent-slug");
+  if (slugEl) {
+    slugEl.disabled = true;
+    slugEl.title = "Slug is immutable when editing an agent";
+  }
+  const titleEl = $("agent-form-title");
+  if (titleEl) titleEl.textContent = "Edit agent";
+  const submitBtn = $("agent-form-submit-btn");
+  if (submitBtn) submitBtn.textContent = "Save changes";
+  const sourceEl = $("agent-edit-source");
+  if (sourceEl) {
+    sourceEl.hidden = false;
+    sourceEl.textContent =
+      "Editing " + editingAgentSlug + " — change any settings (e.g. the model) and save to update this agent in place. The slug cannot be changed.";
+  }
+  const cancelBtn = $("agent-edit-cancel-btn");
+  if (cancelBtn) cancelBtn.hidden = false;
+
+  const form = $("create-agent-form");
+  if (form && typeof form.scrollIntoView === "function") {
+    form.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  const descriptionEl = $("agent-description");
+  if (descriptionEl) descriptionEl.focus();
+  setMessage("Editing agent " + editingAgentSlug + ": review or change its settings below, then save.");
+}
+
+// Copy `agent`'s settings into the create-agent form (used by both
+// clone mode, with a suggested `<slug>-copy` slug, and edit mode, with
+// the agent's own slug) so the user can review and change them — e.g.
+// pick a different model — before submitting.
+function fillAgentForm(agent, slugValue) {
   const providerId = agent.provider_id || "";
   const modelId = agent.model_id || "";
   const tags = parseCommaList(labelsToText(agent.tags));
 
-  $("agent-slug").value = suggestedCloneSlug(agent.slug || agent.name);
+  $("agent-slug").value = slugValue;
   $("agent-description").value = agent.description || "";
   $("agent-provider").value = providerId;
   $("agent-model").value = modelId;
-  // Populate the model select for the cloned provider, then re-apply the
+  // Populate the model select for the agent's provider, then re-apply the
   // provider/model selections (populate* preserves the manual inputs too).
   populateModelSelect(providerId);
   if ($("agent-provider-select")) $("agent-provider-select").value = providerId;
@@ -5344,7 +5419,24 @@ function startAgentClone(agent) {
       ? String(agent.max_concurrent)
       : "3";
   $("agent-tags").value = tags.join(", ");
+  const enabledEl = $("agent-enabled");
+  if (enabledEl) {
+    enabledEl.checked =
+      agent.enabled === undefined || agent.enabled === null ? true : !!agent.enabled;
+  }
   updateAgentModelPreview();
+}
+
+// Prepare a clone of `agent`: copy all of its settings into the
+// create-agent form (with a suggested `<slug>-copy` slug) so the user can
+// review and change them — e.g. pick a different model — before submitting.
+function startAgentClone(agent) {
+  if (!agent || !agent.id) return;
+  clearAgentEditMode();
+  cloningAgentId = agent.id;
+  cloningAgentSlug = agent.slug || agent.name || agent.id;
+
+  fillAgentForm(agent, suggestedCloneSlug(agent.slug || agent.name));
 
   const titleEl = $("agent-form-title");
   if (titleEl) titleEl.textContent = "Clone agent";
@@ -6148,6 +6240,18 @@ function wireEvents() {
     });
   }
 
+  const editCancelBtn = $("agent-edit-cancel-btn");
+  if (editCancelBtn) {
+    editCancelBtn.addEventListener("click", () => {
+      $("create-agent-form").reset();
+      $("agent-max-concurrent").value = "3";
+      clearAgentEditMode();
+      populateModelSelect("");
+      updateAgentModelPreview();
+      setMessage("Edit cancelled.");
+    });
+  }
+
   $("create-agent-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!currentProjectId || isAllProjectsView) {
@@ -6170,27 +6274,43 @@ function wireEvents() {
       color: $("agent-color").value.trim() || null,
       max_concurrent: Number.isFinite(maxConcurrent) ? maxConcurrent : 3,
       tags: parseCommaList($("agent-tags").value),
+      enabled: $("agent-enabled") ? $("agent-enabled").checked : true,
     };
     const isClone = !!cloningAgentId;
+    const isEdit = !!editingAgentId;
     const cloneSourceSlug = cloningAgentSlug;
+    const editSourceSlug = editingAgentSlug;
     try {
-      if (isClone) {
+      if (isEdit) {
+        await fetchJson(
+          `/api/projects/${currentProjectId}/agents/${editingAgentId}`,
+          jsonOptions("PATCH", payload));
+      } else if (isClone) {
         await fetchJson(
           `/api/projects/${currentProjectId}/agents/${cloningAgentId}/clone`,
           jsonOptions("POST", payload));
       } else {
         await fetchJson(`/api/projects/${currentProjectId}/agents`, jsonOptions("POST", payload));
       }
+      // On failure the catch below leaves the form (and edit/clone
+      // mode) untouched, so the entered settings are not lost; only a
+      // successful submit resets the form.
       event.target.reset();
       $("agent-max-concurrent").value = "3";
       clearAgentCloneMode();
+      clearAgentEditMode();
       updateAgentModelPreview();
       await loadAgents(currentProjectId);
-      if (isClone) {
+      if (isEdit) {
+        setMessage("Updated agent " + (editSourceSlug || payload.slug) + ".");
+      } else if (isClone) {
         setMessage("Cloned agent " + (cloneSourceSlug || "") + " as " + payload.slug + ".");
       }
     } catch (e) {
-      setMessage((isClone ? "Failed to clone agent: " : "Failed to create agent: ") + e.message);
+      setMessage(
+        (isEdit ? "Failed to update agent: "
+          : isClone ? "Failed to clone agent: "
+          : "Failed to create agent: ") + e.message);
     }
   });
 

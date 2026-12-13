@@ -456,6 +456,140 @@ async fn patch_agent_updates_fields_and_unknown_agent_404() {
 }
 
 // ---------------------------------------------------------------------------
+// 6b. PATCH agent: in-place profile edit (the sidebar Edit action)
+// ---------------------------------------------------------------------------
+
+/// Decision documented here and in `patch_agent`: the slug is immutable
+/// through PATCH (it names the agent file / OpenCode agent, so renaming
+/// stays clone+delete). A differing slug in the payload is ignored; all
+/// other profile fields update in place on the same agent id, and the
+/// agent file is rewritten to match.
+#[tokio::test]
+async fn patch_agent_updates_profile_fields_in_place() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+    let created = create_agent_ok(app.clone(), &cookie, &project_id, &fast_coder_payload()).await;
+    let agent_id = created["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("agent should have a string id, got: {created}"))
+        .to_owned();
+
+    let (status, _h, body) = patch_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents/{agent_id}"),
+        &json!({
+            "slug": "renamed-coder",
+            "description": "Updated coder",
+            "provider_id": "other-provider",
+            "model_id": "other-model",
+            "variant": "low",
+            "system": "Be careful, run the tests.",
+            "permission_preset": "readonly",
+            "color": "#00ff00",
+            "max_concurrent": 4,
+            "enabled": false,
+            "tags": ["go", "review"]
+        }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    // Same agent, not a copy; slug immutable.
+    assert_eq!(body["id"], json!(agent_id), "edit must keep the agent id: {body}");
+    assert_eq!(body["slug"], "fast-coder", "slug must be immutable via PATCH: {body}");
+    assert_eq!(body["description"], "Updated coder", "body: {body}");
+    assert_eq!(body["provider_id"], "other-provider", "body: {body}");
+    assert_eq!(body["model_id"], "other-model", "body: {body}");
+    assert_eq!(body["variant"], "low", "body: {body}");
+    assert_eq!(body["system"], "Be careful, run the tests.", "body: {body}");
+    assert_eq!(body["permission_preset"], "readonly", "body: {body}");
+    assert_eq!(body["color"], "#00ff00", "body: {body}");
+    assert_eq!(body["max_concurrent"], json!(4), "body: {body}");
+    assert_eq!(body["enabled"], json!(false), "body: {body}");
+    assert_eq!(body["tags"], json!(["go", "review"]), "body: {body}");
+
+    // The agent file (named by the unchanged slug) is rewritten to match.
+    let content =
+        std::fs::read_to_string(agent_path(&dir, "fast-coder")).expect("agent file readable");
+    assert!(
+        content.contains("model: other-provider/other-model#low"),
+        "agent file should contain the edited model, got:\n{content}"
+    );
+    assert!(
+        content.contains("deny"),
+        "agent file should contain the readonly permissions, got:\n{content}"
+    );
+    assert!(
+        content.contains("Be careful, run the tests."),
+        "agent file body should contain the edited system prompt, got:\n{content}"
+    );
+    assert!(
+        content.contains("#00ff00"),
+        "agent file should contain the edited color, got:\n{content}"
+    );
+    assert!(
+        !agent_path(&dir, "renamed-coder").exists(),
+        "no file should be created for the ignored slug"
+    );
+
+    // Reloading the list shows the same single agent (no copy was created).
+    let (status, _h, list) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {list}");
+    let agents = list["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.agents should be an array, got: {list}"));
+    let matching: Vec<&Value> = agents.iter().filter(|a| a["id"] == agent_id).collect();
+    assert_eq!(matching.len(), 1, "exactly one agent with the edited id: {list}");
+    assert_eq!(matching[0]["model_id"], "other-model", "reloaded agent: {list}");
+    assert_eq!(matching[0]["enabled"], json!(false), "reloaded agent: {list}");
+
+    // Clearing optional settings via explicit nulls works like clone.
+    let (status, _h, body) = patch_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents/{agent_id}"),
+        &json!({ "provider_id": null, "model_id": null, "variant": null, "color": null }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body["provider_id"].is_null(), "provider should be cleared: {body}");
+    assert!(body["model_id"].is_null(), "model should be cleared: {body}");
+    assert!(body["variant"].is_null(), "variant should be cleared: {body}");
+    assert!(body["color"].is_null(), "color should be cleared: {body}");
+
+    // A bogus permission preset is rejected and leaves the agent unchanged.
+    let (status, _h, _body) = patch_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents/{agent_id}"),
+        &json!({ "permission_preset": "bogus", "model_id": "should-not-stick" }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "bogus permission_preset should be 400");
+
+    let (status, _h, list) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {list}");
+    let agents = list["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.agents should be an array, got: {list}"));
+    let agent = agents
+        .iter()
+        .find(|a| a["id"] == agent_id)
+        .unwrap_or_else(|| panic!("edited agent should still be listed: {list}"));
+    assert_eq!(agent["permission_preset"], "readonly", "rejected patch must not change preset: {list}");
+    assert!(agent["model_id"].is_null(), "rejected patch must not change model: {list}");
+}
+
+// ---------------------------------------------------------------------------
 // 7. DELETE agent removes file
 // ---------------------------------------------------------------------------
 

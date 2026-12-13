@@ -512,6 +512,21 @@ profile, applies any settings present in the request body as overrides
 (explicit `null` clears an optional setting such as the model), writes the
 new `<slug>.md` file, and returns the new profile (`201`).
 
+Each custom agent also has an **Edit** button: it pre-fills the same form
+with the agent's current settings (description, provider/model/variant,
+system prompt, permission preset, color, max concurrent, tags and enabled
+state) and switches the form to *Edit agent* / *Save changes* (with a
+*Cancel edit* that exits without changes, like clone's cancel). Saving
+updates that agent in place via `PATCH /api/projects/{id}/agents/{agentId}`
+— the agent keeps its id and slug, and its `<slug>.md` file is rewritten —
+then reloads the panel; a failed save shows the error inline and keeps the
+form contents. The **slug is immutable in edit mode** (the input is
+disabled; it names the agent file and the OpenCode agent, so renaming
+remains clone-plus-delete), and `PATCH` likewise ignores a differing slug
+while applying the other fields. Built-in and global/OpenCode agents stay
+read-only in the panel (global agents can still be imported, after which
+they are custom agents and editable like any other).
+
 ## Agent `board` CLI
 
 Agents working on a card can manage the board themselves with a small,
