@@ -38,7 +38,17 @@ export default Plugin.define({
 
     await ctx.session.hook("prompt", createPromptHook(cache, optionUrl) as any);
 
-    const tools = createBoardTools(resolveClient);
+    const tools = createBoardTools(resolveClient, {
+      // Relative attachment paths belong to the session's working
+      // directory (the dispatched card's worktree), not the OpenCode
+      // server process cwd.
+      resolveSessionDirectory: async (sessionID) => {
+        const info = (await ctx.session.get({ sessionID: sessionID as any })) as {
+          location?: { directory?: string };
+        };
+        return info?.location?.directory;
+      },
+    });
     await ctx.tool.transform((editor) => {
       for (const tool of tools) (editor as any).add(tool);
     });

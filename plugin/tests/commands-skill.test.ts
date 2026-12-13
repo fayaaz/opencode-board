@@ -99,6 +99,10 @@ describe("embedded skill", () => {
     expect(content).toContain("backlog");
     expect(content).toContain("ready");
     expect(content).toContain("in_progress");
+    expect(content).toContain("board_upload_attachment");
+    expect(content).toContain("board_download_attachment");
+    expect(content).toContain("board_wait");
+    expect(content).toContain("session's working");
   });
 
   test("addBoardSkill registers via the skill editor", () => {
