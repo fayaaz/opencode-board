@@ -95,6 +95,19 @@ Then:
    **Request changes** with feedback (sent back to the same session, card
    returns to In Progress).
 
+**Optional — agent plugin:** agents can also use native `board_*` tools via
+the optional OpenCode V2 plugin instead of only the `board` CLI. Install it
+on the host where OpenCode runs (the board server above must already be
+running separately — the plugin does not launch it):
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'
+```
+
+then restart OpenCode and verify with `opencode plugin list`. Full
+prerequisites, global-vs-project config, verification, update/uninstall, and
+troubleshooting: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md).
+
 To stop: `docker compose down` (keeps the `board-data` volume). To wipe all
 board state (users, projects, cards): `docker compose down -v`.
 
@@ -553,18 +566,48 @@ can branch on it:
 | `124` | `--timeout` elapsed first |
 | `1` | error (including `401` expired/revoked token, `403`, network) |
 
-## OpenCode plugin (design)
+## OpenCode plugin
 
-An optional OpenCode V2 plugin will expose native `board_*` tools, a read-only
-`/board` command, and embedded agent instructions for cards dispatched by the
-board. It is a thin client for the existing HTTP API: it reuses the per-card
-token already in the dispatch prompt and does **not** launch or replace the
-board server.
+An optional OpenCode V2 plugin exposes native `board_*` tools
+(`board_list_cards`, `board_get_card`, `board_create_card`,
+`board_update_card`, `board_move_card`, `board_comment_card`,
+`board_assign_card`, `board_status`), a read-only `/board` command, and an
+embedded `opencode-board` skill for cards dispatched by the board. It is a
+thin client for the existing HTTP API (source in `plugin/`): it reuses the
+per-card token already in the dispatch prompt — there is deliberately no
+token/password config option — and it does **not** launch, stop, or manage
+the board server. The board and `board` CLI work unchanged without the
+plugin, and the CLI remains the fallback (and the only v1 path for image
+attachments and `board wait`).
 
-Packaging, the exact GitHub install command, file layout, versioning, and scope
-are specified in [`docs/opencode-plugin.md`](docs/opencode-plugin.md).
-Implementation is a follow-up ticket; the board and `board` CLI work unchanged
-without the plugin.
+Two modes: **plugin + a separately running board server** (required — the
+server stays a Docker Compose / `cargo run` task, and native tools work in
+board-dispatched sessions), versus **plugin alone** (tools return an
+actionable “no board credentials” error and `/board` explains why, until a
+board-dispatch token exists in that session).
+
+Install (default, auto-updating canary from `main`; restart OpenCode after
+installing, then confirm with `opencode plugin list`):
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'
+```
+
+Pinned release (`plugin-vX.Y.Z` tags; stays pinned until
+`opencode plugin update`):
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
+```
+
+Full procedure — prerequisites (OpenCode V2 only, board server already
+running), global vs project config, restart step, verification
+(`opencode plugin list` shows `opencode-board`; `/board` and one `board_*`
+tool in a dispatched session), update/uninstall, troubleshooting, and a
+copy-paste AGENTS.md/prompt snippet for agents:
+[`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md).
+Packaging, file layout, versioning, and scope are specified in
+[`docs/opencode-plugin.md`](docs/opencode-plugin.md).
 
 ## Security notes
 

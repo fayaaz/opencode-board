@@ -21,5 +21,9 @@ opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
 
 Design, versioning (`plugin-vX.Y.Z` tags), and scope: see
 [`docs/opencode-plugin.md`](../docs/opencode-plugin.md) in the repository
-root. There is no build step — OpenCode transpiles the TypeScript at
-runtime. Tests: `bun test plugin` from the repository root.
+root. Agent/human install, verify, update, uninstall, and troubleshooting
+instructions (prerequisites, global vs project config, restart, the two
+modes, and a copy-paste AGENTS.md snippet): see
+[`docs/opencode-plugin-install.md`](../docs/opencode-plugin-install.md).
+There is no build step — OpenCode transpiles the TypeScript at runtime.
+Tests: `bun test plugin` from the repository root.
