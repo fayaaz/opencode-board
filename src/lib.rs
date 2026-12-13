@@ -8739,52 +8739,143 @@ fn assistant_step_has_progress_signals(item: &Value) -> bool {
         .any(|part| matches!(part.get("type").and_then(Value::as_str), Some("tool" | "reasoning")))
 }
 
-fn extract_assistant_texts(value: &Value) -> Vec<String> {
-    let items: &[Value] = if let Some(array) = value.as_array() {
-        array
-    } else if let Some(array) = value.get("data").and_then(Value::as_array) {
-        array
-    } else {
-        return Vec::new();
-    };
-    // Real OpenCode lists messages newest-first (descending
-    // `time.created`); process oldest-first when timestamps are
-    // present so `texts[baseline..]` / `texts.last()` yield the newest
-    // assistant text. Legacy fakes without timestamps keep the
-    // original order; the sort is stable, so equal timestamps also
-    // keep their original relative order.
-    let created = |item: &Value| {
-        item.get("time")
-            .and_then(|time| time.get("created"))
-            .and_then(Value::as_f64)
-    };
-    let mut ordered: Vec<&Value> = items.iter().collect();
-    if ordered.iter().any(|item| created(item).is_some()) {
-        ordered.sort_by(|a, b| match (created(a), created(b)) {
+fn item_created(item: &Value) -> Option<f64> {
+    item.get("time")
+        .and_then(|time| time.get("created"))
+        .and_then(Value::as_f64)
+}
+
+/// Messages in oldest-first order when the upstream carries
+/// `time.created`. Real OpenCode lists newest-first; legacy fakes
+/// without timestamps keep their original order. The sort is stable,
+/// so equal timestamps keep their original relative order.
+fn sorted_message_items(value: &Value) -> Vec<&Value> {
+    let mut ordered = message_items(value);
+    if ordered.iter().any(|item| item_created(item).is_some()) {
+        ordered.sort_by(|a, b| match (item_created(a), item_created(b)) {
             (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
             (None, Some(_)) => std::cmp::Ordering::Less,
             (Some(_), None) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         });
     }
-    let mut texts = Vec::new();
-    for item in ordered {
-        if let Some(role) = item.get("role").and_then(Value::as_str) {
-            if role != "assistant" {
-                continue;
-            }
-        } else if let Some(kind) = item.get("type").and_then(Value::as_str) {
-            if kind != "assistant" {
-                continue;
-            }
+    ordered
+}
+
+/// Whether an item is an assistant step (role/type when present;
+/// untyped legacy items are treated as assistant, matching the
+/// pre-existing extractor semantics).
+fn item_is_assistant(item: &Value) -> bool {
+    if let Some(role) = item.get("role").and_then(Value::as_str) {
+        role == "assistant"
+    } else if let Some(kind) = item.get("type").and_then(Value::as_str) {
+        kind == "assistant"
+    } else {
+        true
+    }
+}
+
+/// Assistant text entries (item + text) in oldest-first order.
+fn assistant_text_entries(value: &Value) -> Vec<(&Value, String)> {
+    let mut entries = Vec::new();
+    for item in sorted_message_items(value) {
+        if !item_is_assistant(item) {
+            continue;
         }
         if let Some(text) = assistant_text_from_item(item) {
             if !text.trim().is_empty() {
-                texts.push(text);
+                entries.push((item, text));
             }
         }
     }
-    texts
+    entries
+}
+
+fn extract_assistant_texts(value: &Value) -> Vec<String> {
+    assistant_text_entries(value)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+/// Snapshot of the reply baseline taken before prompting. The upstream
+/// `/message` endpoint is windowed (newest 50 items, cursor-paginated),
+/// so a plain assistant-text COUNT is not stable: the window slides as
+/// a multi-step turn streams, dropping old texts and invalidating the
+/// count. When message ids/timestamps are available, anchor the
+/// baseline to them instead; legacy timestamp-less fakes fall back to
+/// the old count-based slice.
+#[derive(Default)]
+struct ReplyBaseline {
+    ids: HashSet<String>,
+    newest_created: Option<f64>,
+    assistant_texts: usize,
+    idle_items: usize,
+}
+
+impl ReplyBaseline {
+    fn from_value(value: &Value) -> Self {
+        let mut ids = HashSet::new();
+        let mut newest_created: Option<f64> = None;
+        for item in message_items(value) {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                ids.insert(id.to_owned());
+            }
+            if let Some(created) = item_created(item) {
+                newest_created = Some(newest_created.map_or(created, |newest| newest.max(created)));
+            }
+        }
+        Self {
+            ids,
+            newest_created,
+            assistant_texts: extract_assistant_texts(value).len(),
+            idle_items: count_idle_items(value),
+        }
+    }
+
+    fn anchored(&self) -> bool {
+        !self.ids.is_empty() || self.newest_created.is_some()
+    }
+}
+
+fn item_is_new(item: &Value, baseline: &ReplyBaseline) -> bool {
+    if let Some(id) = item.get("id").and_then(Value::as_str) {
+        return !baseline.ids.contains(id);
+    }
+    match item_created(item) {
+        Some(created) => baseline.newest_created.is_none_or(|newest| created > newest),
+        None => false,
+    }
+}
+
+/// Assistant texts belonging to the current turn, independent of the
+/// upstream window sliding underneath them.
+fn assistant_texts_since(value: &Value, baseline: &ReplyBaseline) -> Vec<String> {
+    let entries = assistant_text_entries(value);
+    if baseline.anchored() {
+        entries
+            .into_iter()
+            .filter(|(item, _)| item_is_new(item, baseline))
+            .map(|(_, text)| text)
+            .collect()
+    } else {
+        entries
+            .into_iter()
+            .skip(baseline.assistant_texts)
+            .map(|(_, text)| text)
+            .collect()
+    }
+}
+
+fn has_new_idle_item(value: &Value, baseline: &ReplyBaseline) -> bool {
+    if baseline.anchored() {
+        message_items(value).into_iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("idle")
+                && item_is_new(item, baseline)
+        })
+    } else {
+        count_idle_items(value) > baseline.idle_items
+    }
 }
 
 fn find_fenced_block(text: &str, label: &str) -> Option<(usize, usize, String)> {
@@ -10901,12 +10992,14 @@ async fn post_coordinator_chat(
             .map_err(bad_gateway)?;
     }
 
-    // Baseline assistant-text count before prompting.
+    // Baseline snapshot before prompting. Anchor to message ids/timestamps
+    // (not a text count): the upstream `/message` endpoint is a sliding
+    // newest-window, so old assistant texts drop out mid-turn.
     let baseline_value = state
         .oc_get_value(&format!("/api/session/{session_id}/message"))
         .await
         .map_err(bad_gateway)?;
-    let baseline = extract_assistant_texts(&baseline_value).len();
+    let baseline = ReplyBaseline::from_value(&baseline_value);
 
     // Rotate the coordinator session's board-CLI token: revoke any prior
     // unrevoked tokens for this session, then mint a fresh project-scoped
@@ -11145,7 +11238,6 @@ async fn post_coordinator_chat(
     // signals, extended to >= 40 polls for real-shaped steps still
     // listed active. The final reply is ALL new assistant texts since
     // the baseline joined with "\n".
-    let baseline_idle = count_idle_items(&baseline_value);
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
     let mut reply_raw: Option<String> = None;
@@ -11162,11 +11254,13 @@ async fn post_coordinator_chat(
         )
         .await;
         if let Ok(Ok(value)) = fetched {
-            let texts = extract_assistant_texts(&value);
-            if texts.len() > baseline {
-                let new_texts: Vec<String> = texts[baseline..].to_vec();
+            // Identify this turn's texts by message identity, not by a
+            // count: the upstream window drops old items while a long
+            // multi-step reply streams (see `ReplyBaseline`).
+            let new_texts = assistant_texts_since(&value, &baseline);
+            if !new_texts.is_empty() {
                 let joined = new_texts.join("\n");
-                if !new_texts.is_empty() && joined != last_partial {
+                if joined != last_partial {
                     publish_json(
                         &state,
                         json!({
@@ -11194,7 +11288,7 @@ async fn post_coordinator_chat(
                     // fetch so a slow/hung active call can never delay
                     // recognising a finished turn.
                     let newest_step = sorted_assistant_items(&value).last().copied();
-                    let terminal = count_idle_items(&value) > baseline_idle
+                    let terminal = has_new_idle_item(&value, &baseline)
                         || newest_step
                             .and_then(|item| item.get("finish"))
                             .and_then(Value::as_str)
@@ -11237,7 +11331,7 @@ async fn post_coordinator_chat(
     let Some(reply_raw) = reply_raw else {
         tracing::warn!(
             session_id = %session_id,
-            baseline_texts = baseline,
+            baseline_texts = baseline.assistant_texts,
             timeout_secs = state.chat_reply_timeout_secs,
             "coordinator chat reply timed out; upstream turn may still exist in the session transcript"
         );

@@ -86,8 +86,15 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
 struct FakeState {
     /// Queued assistant replies, popped front on each successful prompt.
     replies: VecDeque<String>,
+    /// Multi-message assistant turns, popped front on each successful
+    /// prompt (used to model a real multi-step turn whose messages make
+    /// the upstream newest-window slide during the reply).
+    multistep_replies: VecDeque<Vec<String>>,
     /// (role, text) messages in the fake session, in order.
     messages: Vec<(String, String)>,
+    /// When set, `/message` returns only the newest N items (the real
+    /// OpenCode endpoint paginates with a 50-item default window).
+    message_limit: Option<usize>,
     fail_prompt: bool,
     /// When true, prompt appends only the user msg (no reply), even if a
     /// reply were queued.
@@ -184,7 +191,11 @@ async fn fake_session_prompt(
     st.prompt_texts.push(text.clone());
     st.messages.push(("user".to_owned(), text));
     if !st.no_reply {
-        if let Some(reply) = st.replies.pop_front() {
+        if let Some(batch) = st.multistep_replies.pop_front() {
+            for reply in batch {
+                st.messages.push(("assistant".to_owned(), reply));
+            }
+        } else if let Some(reply) = st.replies.pop_front() {
             st.messages.push(("assistant".to_owned(), reply));
         }
     }
@@ -198,14 +209,30 @@ async fn fake_session_messages(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     let st = state.lock().expect("fake state lock");
+    // Mirror the real endpoint: newest-first, newest `limit` items only.
+    let total = st.messages.len();
+    let start = total.saturating_sub(st.message_limit.unwrap_or(total));
     let data: Vec<Value> = st
         .messages
         .iter()
-        .map(|(role, text)| {
-            json!({
+        .enumerate()
+        .skip(start)
+        .rev()
+        .map(|(index, (role, text))| {
+            let mut item = json!({
+                "id": format!("msg_{index}"),
                 "role": role,
                 "content": [{ "type": "text", "text": text }],
-            })
+                "time": { "created": 1000.0 + index as f64 },
+            });
+            if role == "assistant" {
+                item["finish"] = json!(if index + 1 == total {
+                    "stop"
+                } else {
+                    "tool-calls"
+                });
+            }
+            item
         })
         .collect();
     Ok(Json(json!({ "data": data })))
@@ -214,7 +241,9 @@ async fn fake_session_messages(
 async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         replies: VecDeque::new(),
+        multistep_replies: VecDeque::new(),
         messages: Vec::new(),
+        message_limit: None,
         fail_prompt: false,
         no_reply: false,
         session_create_count: 0,
@@ -1056,6 +1085,149 @@ async fn actions_block_truncated_mid_action_salvages_complete() {
     );
     let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
     assert_eq!(total_card_count(&board), 1, "only the complete card should exist, board: {board}");
+}
+
+// ---------------------------------------------------------------------------
+// 5c. paginated message window (live OPENCO-31 failures, 2026-12-13):
+// `/api/session/{id}/message` returns only the newest 50 items. Once a
+// session is longer than that, the window slides while a multi-step reply
+// streams, so a baseline assistant-text COUNT no longer identifies the new
+// turn — the final board-actions block must still be captured and applied.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn chat_actions_apply_through_paginated_message_window() {
+    let s = setup_with_chat_timeout(3).await;
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Window card",
+        "must move to ready",
+    )
+    .await;
+    let card_id = id_of(&card, "window card");
+    let final_reply = format!(
+        "Done — moved it.\n```board-actions\n{{\"actions\":[{{\"op\":\"move_card\",\"card_id\":\"{card_id}\",\"to\":\"ready\"}}]}}\n```"
+    );
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.message_limit = Some(50);
+        // A full pre-prompt window whose oldest items are assistant texts.
+        for i in 0..30 {
+            st.messages
+                .push(("assistant".to_owned(), format!("old assistant {i}")));
+        }
+        for i in 0..20 {
+            st.messages
+                .push(("user".to_owned(), format!("old user {i}")));
+        }
+        // This turn adds 10 assistant texts: the 11 new items slide out
+        // 11 old assistant texts, so the final window has FEWER assistant
+        // texts than the baseline (29 vs 30) even though the turn is new.
+        let mut batch: Vec<String> = (0..9).map(|i| format!("step {i}")).collect();
+        batch.push(final_reply);
+        st.multistep_replies.push_back(batch);
+    }
+
+    let (status, body) = post_chat(&s, &s.project_id, "move the window card").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "chat should succeed even when the message window slides, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert!(
+        applied
+            .iter()
+            .any(|a| a["op"] == json!("move_card") && a["status"] == json!("ok")),
+        "the final board-actions block must be applied, got: {applied:?} body: {body}"
+    );
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert!(
+        find_card_in_kind(&board, "ready", &card_id).is_some(),
+        "card should have moved to ready, board: {board}"
+    );
+}
+
+/// Seed a fake session whose newest-50 window is already full before the
+/// prompt, then queue a 10-assistant-text turn ending in `final_reply`.
+/// The 11 new items slide out 11 old assistant texts, so the final window
+/// holds fewer assistant texts than the baseline even though the turn is
+/// new (the live OPENCO-31 failure shape).
+fn queue_paginated_turn(fake: &Arc<Mutex<FakeState>>, final_reply: String) {
+    let mut st = fake.lock().expect("fake state lock");
+    st.message_limit = Some(50);
+    for i in 0..30 {
+        st.messages
+            .push(("assistant".to_owned(), format!("old assistant {i}")));
+    }
+    for i in 0..20 {
+        st.messages
+            .push(("user".to_owned(), format!("old user {i}")));
+    }
+    let mut batch: Vec<String> = (0..9).map(|i| format!("step {i}")).collect();
+    batch.push(final_reply);
+    st.multistep_replies.push_back(batch);
+}
+
+#[tokio::test]
+async fn chat_mark_landed_actions_apply_through_paginated_window() {
+    let s = setup_with_chat_timeout(3).await;
+    let mut card_ids = Vec::new();
+    for i in 0..5 {
+        let card = create_card_ok(
+            s.app.clone(),
+            &s.cookie,
+            &s.project_id,
+            &format!("Merged ticket {i}"),
+            "landed in another commit",
+        )
+        .await;
+        card_ids.push(id_of(&card, &format!("merged ticket {i}")));
+    }
+    let actions: Vec<Value> = card_ids
+        .iter()
+        .enumerate()
+        .map(|(i, card_id)| {
+            json!({
+                "op": "mark_landed",
+                "card_id": card_id,
+                "landing_commit": format!("{:040x}", i + 1),
+                "landing_branch": "master",
+                "reason": "merged by hand",
+            })
+        })
+        .collect();
+    let final_reply = reply_with_actions(
+        "Marking the five cards landed/done with their merge commits:",
+        Value::Array(actions),
+    );
+    queue_paginated_turn(&s.fake, final_reply);
+
+    let (status, body) = post_chat(&s, &s.project_id, "mark the five merged tickets landed").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "chat should succeed even when the message window slides, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 5, "all five actions must be applied: {applied:?}");
+    for (i, entry) in applied.iter().enumerate() {
+        assert_eq!(entry["op"], json!("mark_landed"), "entry: {entry}");
+        assert_eq!(entry["status"], json!("ok"), "entry: {entry} body: {body}");
+        let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_ids[i]).await;
+        assert_eq!(
+            card["list_kind"],
+            json!("done"),
+            "card {i} should be Done: {card}"
+        );
+        assert_eq!(
+            card["landing_commit"],
+            json!(format!("{:040x}", i + 1)),
+            "card {i} should record its merge commit: {card}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
