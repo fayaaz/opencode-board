@@ -1,0 +1,37 @@
+services:
+  board:
+    build:
+      context: .
+      args:
+        APP_UID: "${APP_UID:-1002}"
+        APP_GID: "${APP_GID:-1002}"
+    container_name: opencode-board
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      DATABASE_URL: "sqlite:/data/board.db?mode=rwc"
+      PORT: "${BOARD_PORT:-8787}"
+      OPENCODE_URL: "${OPENCODE_URL:-http://127.0.0.1:49374}"
+      OPENCODE_PASSWORD_FILE: "/run/opencode/service.json"
+      BOARD_PROJECT_ROOTS: "${BOARD_PROJECT_ROOTS:-/home/fayaaz/Documents}"
+      COORDINATOR_ENABLED: "${COORDINATOR_ENABLED:-true}"
+      COORDINATOR_INTERVAL_SECS: "${COORDINATOR_INTERVAL_SECS:-30}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      # Board database (SQLite + WAL) and migrations state.
+      - "board-data:/data"
+      # OpenCode service password ({"password": ...}), read-only. The board
+      # uses it for HTTP basic auth against the host OpenCode service.
+      - "${OPENCODE_SERVICE_JSON:-/home/fayaaz/.config/opencode/service.json}:/run/opencode/service.json:ro"
+      # Host project trees. Identity mount (same path inside and outside the
+      # container) is required: BOARD_PROJECT_ROOTS and the OpenCode project
+      # directories are host absolute paths, and creating an agent writes
+      # <project>/.opencode/agents/<slug>.md on the host.
+      - "${PROJECTS_DIR:-/home/fayaaz/Documents}:${PROJECTS_DIR:-/home/fayaaz/Documents}:rw"
+      # OpenCode worktrees live outside the project trees on the host. Mount
+      # them identity-rw so the container can copy project agent files into
+      # host-created worktrees at dispatch.
+      - "${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw"
+
+volumes:
+  board-data:

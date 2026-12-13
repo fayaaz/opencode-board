@@ -1,0 +1,268 @@
+# OpenCode Board
+
+A small Kanban board (Rust / Axum / SQLite, embedded static UI) that acts as a
+front-end and coordinator for a host-local
+[OpenCode](https://opencode.ai) service. You create cards on the board; the
+coordinator picks cards in **Ready**, creates a git worktree and an OpenCode
+session for each one, assigns an agent, and sends it the task as a prompt.
+When the session finishes, the card moves to **Review** and waits for a human
+to approve it (→ **Done**) or request changes.
+
+## Architecture
+
+```
+                                  LAN browser
+                                       |
+                                       v  http://<host-lan-ip>:8787
++--------------------------------------------------------------------------+
+| Host                                                                     |
+|                                                                          |
+|  docker container: opencode-board                                        |
+|  +------------------------------+       +----------------------------+   |
+|  | opencode-board (Axum, :8787) |       | volume board-data:/data    |   |
+|  |  - embedded static UI        |------>|  board.db (SQLite + WAL)   |   |
+|  |  - coordinator loop          |       +----------------------------+   |
+|  |  - reads OPENCODE_PASSWORD_FILE                                      |
+|  +---------------+--------------+                                        |
+|                  | HTTP + basic auth (password from /run/opencode/        |
+|                  | service.json, mounted read-only)                       |
+|                  v                                                        |
+|        127.0.0.1:<port>  (loopback on host, via host networking)          |
+|  +---------------+--------------+                                        |
+|  | OpenCode service (host)    |  e.g. http://127.0.0.1:49374              |
+|  |  /api/worktree /api/session|                                          |
+|  +---------------+--------------+                                        |
+|                  | creates worktrees/sessions in project dirs             |
+|                  v                                                        |
+|  bind mount (rw, identity path):  ~/Documents  == container ~/Documents  |
+|    <project>/.opencode/agents/<slug>.md   (written by the board)         |
++--------------------------------------------------------------------------+
+```
+
+The board never talks to OpenCode models/providers itself — it proxies the
+host OpenCode service (`OPENCODE_URL`) for project sync, agent/model/provider
+lists, sessions, diffs and permission replies, and authenticates with the
+password from the host's `service.json`.
+
+The board container uses **host networking** (`network_mode: host` in
+`docker-compose.yml`) so it can reach the host OpenCode service, which binds
+to loopback (`127.0.0.1`) only and is therefore unreachable from a container
+on a separate network namespace (connections are refused). With host
+networking there is no port mapping: the board binds the host port directly
+via its `PORT` environment variable (set from `BOARD_PORT`, default `8787`),
+and reaches OpenCode at `http://127.0.0.1:<port>`.
+
+## Quickstart
+
+Prerequisites: Docker with Compose v2, and the OpenCode host service running
+(`opencode service status` prints its URL, e.g. `http://127.0.0.1:49374` — the
+port is dynamic and may change when the service restarts).
+
+```sh
+# If the OpenCode port is not the compose default (49374), set it first:
+export OPENCODE_URL=http://127.0.0.1:$(opencode service status | sed 's/.*://;s|/||')
+
+docker compose up --build -d
+docker compose ps            # wait until the container is healthy
+docker compose logs -f board # optional
+```
+
+Then:
+
+1. Open `http://<host-lan-ip>:8787` in a browser (use the host's LAN IP from
+   another device, or `http://localhost:8787` on the host itself).
+   The listen port is controlled by the `PORT` env var (compose sets it from
+   `BOARD_PORT`, default `8787`); set `BOARD_PORT` to change it, as there is
+   no separate port mapping with host networking.
+2. **First-run bootstrap:** with no users in the database, the setup form
+   creates the first admin account (name, email, password ≥ 8 characters).
+   Do this promptly — anyone who can reach the board on the LAN could do it
+   instead.
+3. Click **Sync Projects**. This imports the projects OpenCode knows about
+   whose directories are under `BOARD_PROJECT_ROOTS`, and seeds each board with
+   the lists Backlog → Ready → In Progress → Review → Done (+ Blocked).
+   (Projects can also be created manually if their directory is under a root.)
+4. **Create an agent** for the project (Agents panel): pick a slug, model and
+   permission preset. This writes `.opencode/agents/<slug>.md` into the
+   project directory on the host (see [Agents](#agents)).
+5. **Create a card** and drag it into **Ready** (optionally pin an agent on
+   the card). The coordinator dispatches it within one interval — see
+   [How the coordinator works](#how-the-coordinator-works).
+6. When the agent finishes, the card lands in **Review**. Open the card to
+   read the session messages/diff, then **Approve** (→ Done) or
+   **Request changes** with feedback (sent back to the same session, card
+   returns to In Progress).
+
+To stop: `docker compose down` (keeps the `board-data` volume). To wipe all
+board state (users, projects, cards): `docker compose down -v`.
+
+## Configuration
+
+`docker-compose.yml` interpolates these variables; set them in your shell or
+in a `.env` file next to `docker-compose.yml`. The defaults shown are for the
+original author's host (uid/gid 1002, projects under `/home/fayaaz/Documents`,
+OpenCode on port 49374) — override them on any other host.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BOARD_PORT` | `8787` | Host port the board listens on. With host networking there is no port mapping: compose passes it to the app as `PORT=${BOARD_PORT:-8787}` and the app binds that host port directly. |
+| `OPENCODE_URL` | `http://127.0.0.1:49374` | URL of the host OpenCode service. The port is dynamic: run `opencode service status` on the host (it prints e.g. `http://127.0.0.1:49374`), take that port, and set `OPENCODE_URL=http://127.0.0.1:<port>`. After an OpenCode restart changes the port, update this and recreate the container (`docker compose up -d`). Host networking is required here: OpenCode binds loopback only, so the board must share the host network namespace to reach `127.0.0.1`. |
+| `OPENCODE_SERVICE_JSON` | `/home/fayaaz/.config/opencode/service.json` | Host path of the OpenCode service password file (`{"password": "..."}`). Mounted read-only into the container at `/run/opencode/service.json`; the board reads it via `OPENCODE_PASSWORD_FILE` (fixed in compose) at startup for HTTP basic auth. Restart/recreate the container after rotating it. |
+| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host directories the board may sync/create projects under. Projects whose canonical directory is outside every root are skipped/rejected. |
+| `PROJECTS_DIR` | `/home/fayaaz/Documents` | Host directory bind-mounted read-write into the container. **Identity-mount requirement:** the compose volume is `"${PROJECTS_DIR}:${PROJECTS_DIR}:rw"` — source and target must be the same absolute path, and `BOARD_PROJECT_ROOTS` must use that same host path. Project directories are stored and passed to OpenCode as host absolute paths, so a remapped container path would break sync, agent-file writes and worktree sessions. |
+| `OPENCODE_WORKTREE_DIR` | `/home/fayaaz/.local/share/opencode/worktree` | Host directory where OpenCode creates git worktrees, bind-mounted identity read-write (`"${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw"`) so the container can copy project agent files (`.opencode/agents/*.md`) into host-created worktrees at dispatch. |
+| `COORDINATOR_ENABLED` | `true` | Enables the background coordinator loop that dispatches Ready cards and reconciles In Progress ones. Set `false` to disable (cards can still be triggered manually with "Tick now"). |
+| `COORDINATOR_INTERVAL_SECS` | `30` | Coordinator poll interval in seconds (minimum 1). |
+| `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (agent definitions, worktrees) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
+| `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
+| `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
+
+## How the coordinator works
+
+Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
+`POST /api/coordinator/tick`) one tick does two things:
+
+1. **Reconcile In Progress.** It fetches OpenCode's active sessions
+   (`GET /api/session/active`). A card whose session has been seen active and
+   is now gone is considered finished and moves to **Review**. (If the active
+   list cannot be fetched, reconciliation is skipped for that tick.)
+2. **Dispatch Ready cards**, in creation order. For each card it picks an
+   agent: the card's pinned agent first, otherwise the enabled custom agent
+   with the fewest In Progress cards that is under its `max_concurrent` cap.
+   If a project has custom agents but all are at cap, the card stays in Ready.
+   If a project has no custom agents, the built-in `build` agent is used.
+
+Dispatch (`dispatch_to_opencode`) then:
+
+- `POST /api/worktree` — creates a worktree named `task-<card-id-prefix>`
+  (skipped, falling back to the project directory, if the project has no
+  OpenCode project id);
+- `POST /api/session` in that worktree/project directory;
+- `POST /api/session/{id}/agent` (and `/model` for custom agents with a
+  provider/model set);
+- `POST /api/session/{id}/prompt` with the card title, description, priority
+  and labels.
+
+The card moves to **In Progress** with its session id, agent, worktree and
+branch recorded. A dispatch error moves it to **Blocked** with `last_error`
+set (Retry sends it back to Ready). **Review is a human gate:** nothing is
+merged or marked done automatically — Approve moves the card to Done,
+Request changes sends your feedback as a new prompt to the same session and
+returns the card to In Progress. Interrupt stops the session and returns the
+card to Ready.
+
+## Agents
+
+Creating an agent for a project writes a Markdown agent definition to
+
+```
+<project-directory>/.opencode/agents/<slug>.md
+```
+
+on the host (the project tree is bind-mounted read-write), with front matter
+for `description`, `mode`, `model` (`provider/model#variant`), `color`,
+`steps` and `permissions`, followed by the system prompt as the body.
+Permission presets: `readonly` (deny everything except read/grep/glob),
+`edit` (allow all, but `git push *` asks), `full` (allow all). The board
+also stores the agent record (enabled flag, `max_concurrent`, tags) in its
+database; enabled state and concurrency caps are honoured by the coordinator
+as described above. Slugs must be lowercase `[a-z0-9_-]` starting with a
+letter or digit, and unique per project. OpenCode's built-in agents
+(`build`, `plan`, `general`, `explore`) are listed alongside custom ones.
+
+## Security notes
+
+- **LAN only, plain HTTP.** The board is served over unencrypted HTTP and
+  binds on all host interfaces on its listen port (`PORT`, from
+  `BOARD_PORT`, default 8787). Anyone on the LAN can
+  reach the login/bootstrap page. Do not expose it to the internet; put it
+  behind a TLS-terminating proxy/reverse proxy if you need remote access.
+  Session cookies are `HttpOnly; SameSite=Lax` (30-day `Max-Age`, tokens
+  stored hashed), but are not `Secure` unless the app is run with
+  `COOKIE_SECURE=true` (not set by the default compose file).
+- **First-user bootstrap is first-come-first-served.** Until an admin exists,
+  any unauthenticated visitor can claim the board. Bootstrap right after
+  `docker compose up`.
+- **Password file is mounted read-only** (`:ro`) and never copied into the
+  image (it is not even part of the build context; `.dockerignore` keeps
+  local artifacts out). Keep `OPENCODE_SERVICE_JSON` pointing at the real
+  host file and file permissions tight on the host.
+- **Project roots allowlist.** Sync and manual project creation are limited
+  to canonical directories under `BOARD_PROJECT_ROOTS`; keep this as narrow
+  as practical. Note the trade-off: the container has **read-write** access
+  to the whole `PROJECTS_DIR` tree, because agent files and worktrees are
+  written there.
+- **Host networking trade-off.** The container uses `network_mode: host`, so
+  it shares the host network namespace (required to reach the loopback-bound
+  OpenCode service at `127.0.0.1`): there is no network isolation between
+  container and host, and the board binds its `PORT` directly on the host.
+  This is mitigated by the other controls: the container still runs as a
+  non-root user, the OpenCode password file is mounted read-only, and
+  project access remains limited by the `BOARD_PROJECT_ROOTS` allowlist.
+- **Non-root container user.** The image runs the board as `appuser`
+  (uid/gid from `APP_UID`/`APP_GID`, default 1002) via a `gosu` entrypoint —
+  root is used only briefly to `chown /data`. This keeps host files created
+  through the bind mount owned by your host user instead of root. Make sure
+  `APP_UID`/`APP_GID` match the owner of `PROJECTS_DIR`.
+
+## Development
+
+```sh
+cargo test            # full test suite (unit + integration)
+cargo run             # local run; override the docker-oriented defaults, e.g.:
+DATABASE_URL='sqlite:board.db?mode=rwc' \
+OPENCODE_URL='http://127.0.0.1:49374' \
+BOARD_PROJECT_ROOTS="$HOME/Documents" \
+cargo run
+```
+
+`static/` and `migrations/` are embedded at compile time (`rust-embed` /
+`sqlx::migrate!`), which is why the Dockerfile copies them before
+`cargo build`. Migrations run automatically on startup.
+
+## Troubleshooting
+
+- **Board looks healthy but OpenCode calls fail (502s).** `/healthz` only
+  checks the board itself, not OpenCode. A `502 Bad Gateway` from
+  `/api/opencode/health`, **Sync Projects**, or the OpenCode health indicator
+  means the board could not reach or authenticate to OpenCode. Check, in
+  order:
+  1. `opencode service status` on the host — is the service up, and on which
+     port? If the port changed (it is dynamic and changes across restarts),
+     set `OPENCODE_URL=http://127.0.0.1:<port>` (the port from
+     `opencode service status`) and recreate:
+     `docker compose up -d`.
+  2. `docker compose exec board curl -s http://127.0.0.1:<port>/api/info`
+     — a `401`/auth response means OpenCode is reachable but the password is
+     wrong/missing; no response means `OPENCODE_URL` is wrong (with host
+     networking the board shares the host loopback, so `127.0.0.1` must reach
+     the loopback-bound OpenCode service).
+  3. `OPENCODE_SERVICE_JSON` exists on the host and is the current file
+     (`{"password": ...}`). The board reads it once at startup — recreate the
+     container after fixing/rotating it.
+  4. `docker compose logs board` for the upstream error text.
+- **Container unhealthy / board unreachable.** `docker compose ps` (health
+  status), `docker compose logs board`, and from inside:
+  `docker compose exec board curl -fs http://127.0.0.1:8787/healthz`
+  (use your `BOARD_PORT`/`PORT` value if you changed it from the default 8787).
+  If the host port is taken, start with e.g. `BOARD_PORT=8788 docker compose up -d`.
+- **Sync Projects imports nothing.** The OpenCode project directories must be
+  under `BOARD_PROJECT_ROOTS` *and* mounted with the identity path
+  (`PROJECTS_DIR` source == target == the path in `BOARD_PROJECT_ROOTS`).
+- **Creating an agent fails (500 / permission).** The project directory must
+  be writable by the container user: check ownership on the host
+  (`ls -ld <project>`) against `APP_UID`/`APP_GID` (default 1002/1002); if it
+  differs, rebuild with the host owner's ids: `docker compose up --build -d`.
+- **Card stuck in Ready.** Coordinator disabled (`COORDINATOR_ENABLED`),
+  all custom agents at their `max_concurrent` cap (or the pinned agent
+  disabled), or OpenCode unreachable at dispatch time — dispatch failures go
+  to Blocked, so a card remaining in Ready usually means the coordinator
+  never attempted it. Check `GET /api/coordinator/status`, the logs, and try
+  **Tick now**.
+- **Card stuck in In Progress.** Its OpenCode session may still be active, or
+  reconciliation was skipped because `/api/session/active` was unreachable.
+  Check the session in OpenCode, or Interrupt the card to send it back to Ready.
+- **Reset everything.** `docker compose down -v` deletes the `board-data`
+  volume (all users/projects/cards). This is destructive; the next bootstrap
+  will create a fresh admin. (Host project files and agent `.md` files are
+  not touched.)

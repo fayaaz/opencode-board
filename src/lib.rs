@@ -1,0 +1,4645 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Path as AxumPath, State};
+use axum::http::header;
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use rand::RngCore;
+use rust_embed::RustEmbed;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{Row, SqlitePool};
+use tokio::sync::broadcast;
+
+/// Parse an opencode password file: a JSON object with a non-empty
+/// `"password"` string, or a raw (trimmed) password. JSON objects
+/// without a usable password yield `None` (no raw fallback).
+pub fn parse_opencode_password(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        let value: Value = serde_json::from_str(trimmed).ok()?;
+        let password = value.get("password")?.as_str()?;
+        if password.is_empty() {
+            None
+        } else {
+            Some(password.to_owned())
+        }
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[derive(RustEmbed)]
+#[folder = "static"]
+struct Assets;
+
+fn serve_asset(name: &str, content_type: &'static str) -> axum::response::Response {
+    use axum::http::header;
+    match Assets::get(name) {
+        Some(file) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+            file.data.into_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve_index() -> axum::response::Response {
+    serve_asset("index.html", "text/html; charset=utf-8")
+}
+
+async fn serve_app_js() -> axum::response::Response {
+    serve_asset("app.js", "text/javascript; charset=utf-8")
+}
+
+async fn serve_style_css() -> axum::response::Response {
+    serve_asset("style.css", "text/css; charset=utf-8")
+}
+
+pub struct Config {
+    pub database_url: String,
+    pub opencode_url: String,
+    pub opencode_password: Option<String>,
+    pub project_roots: Vec<PathBuf>,
+    pub cookie_secure: bool,
+    pub coordinator_enabled: bool,
+    pub coordinator_interval_secs: u64,
+    pub acceptance_timeout_secs: u64,
+    pub chat_reply_timeout_secs: u64,
+}
+
+impl Config {
+    pub fn for_test(database_url: &str) -> Self {
+        Self {
+            database_url: database_url.to_owned(),
+            opencode_url: "http://127.0.0.1:49374".to_owned(),
+            opencode_password: None,
+            project_roots: Vec::new(),
+            cookie_secure: false,
+            coordinator_enabled: false,
+            coordinator_interval_secs: 30,
+            acceptance_timeout_secs: 900,
+            chat_reply_timeout_secs: 60,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    pool: SqlitePool,
+    cookie_secure: bool,
+    project_roots: Vec<PathBuf>,
+    oc_client: reqwest::Client,
+    opencode_url: String,
+    opencode_password: Option<String>,
+    coordinator_enabled: bool,
+    coordinator_interval_secs: u64,
+    acceptance_timeout_secs: u64,
+    chat_reply_timeout_secs: u64,
+    tx: broadcast::Sender<String>,
+}
+
+fn publish_board_changed(state: &AppState, project_id: &str, card_id: Option<&str>) {
+    let payload = json!({
+        "type": "board_changed",
+        "project_id": project_id,
+        "card_id": card_id,
+    })
+    .to_string();
+    let _ = state.tx.send(payload);
+}
+
+async fn handle_ws_socket(mut socket: WebSocket, mut rx: broadcast::Receiver<String>) {
+    loop {
+        tokio::select! {
+            recv = rx.recv() => {
+                match recv {
+                    Ok(message) => {
+                        if socket.send(WsMessage::Text(message.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(WsMessage::Ping(data))) => {
+                        if socket.send(WsMessage::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn ws_handler(
+    _user: AuthUser,
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let rx = state.tx.subscribe();
+    ws.on_upgrade(move |socket| handle_ws_socket(socket, rx))
+}
+
+fn bad_gateway(message: String) -> (StatusCode, Json<Value>) {
+    (StatusCode::BAD_GATEWAY, Json(json!({ "error": message })))
+}
+
+impl AppState {
+    async fn oc_get_value(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{}", self.opencode_url, path);
+        let mut request = self.oc_client.get(&url);
+        if let Some(password) = &self.opencode_password {
+            request = request.basic_auth("opencode", Some(password.as_str()));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+    }
+
+    async fn oc_post(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let url = format!("{}{}", self.opencode_url, path);
+        let mut request = self.oc_client.post(&url).json(body);
+        if let Some(password) = &self.opencode_password {
+            request = request.basic_auth("opencode", Some(password.as_str()));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+    }
+
+    async fn oc_get(&self, path: &str) -> Result<Value, (StatusCode, Json<Value>)> {
+        self.oc_get_value(path).await.map_err(bad_gateway)
+    }
+
+    async fn project_exists(&self, project_id: &str) -> Result<bool, (StatusCode, Json<Value>)> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal_error)?;
+        Ok(count > 0)
+    }
+}
+
+async fn seed_project_lists(
+    pool: &SqlitePool,
+    project_id: &str,
+    now: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    const SEEDED_LISTS: [(&str, &str); 6] = [
+        ("Backlog", "backlog"),
+        ("Ready", "ready"),
+        ("In Progress", "in_progress"),
+        ("Review", "review"),
+        ("Done", "done"),
+        ("Blocked", "blocked"),
+    ];
+    for (position, (list_name, kind)) in SEEDED_LISTS.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO lists (id, project_id, name, kind, position, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(project_id)
+        .bind(list_name)
+        .bind(kind)
+        .bind(position as f64)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map_err(internal_error)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct AuthUser {
+    id: String,
+    email: String,
+    name: String,
+    is_admin: bool,
+    token_hash: String,
+}
+
+type Unauthorized = (StatusCode, Json<Value>);
+
+fn unauthorized() -> Unauthorized {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+}
+
+fn bad_request(message: &str) -> (StatusCode, Json<Value>) {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message })))
+}
+
+fn forbidden() -> (StatusCode, Json<Value>) {
+    (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" })))
+}
+
+fn not_found() -> (StatusCode, Json<Value>) {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })))
+}
+
+fn conflict(message: &str) -> (StatusCode, Json<Value>) {
+    (StatusCode::CONFLICT, Json(json!({ "error": message })))
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = Unauthorized;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = session_token_from_headers(&parts.headers).ok_or_else(unauthorized)?;
+        let token_hash = sha256_hex(token.as_bytes());
+        let now = Utc::now().to_rfc3339();
+
+        let row = sqlx::query(
+            "SELECT u.id, u.email, u.name, u.is_admin, s.expires_at \
+             FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.token_hash = ?",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| unauthorized())?;
+
+        let Some(row) = row else {
+            return Err(unauthorized());
+        };
+
+        let expires_at: String = row.get("expires_at");
+        if expires_at <= now {
+            return Err(unauthorized());
+        }
+
+        Ok(AuthUser {
+            id: row.get("id"),
+            email: row.get("email"),
+            name: row.get("name"),
+            is_admin: row.get::<i64, _>("is_admin") != 0,
+            token_hash,
+        })
+    }
+}
+
+fn session_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie.split(';').find_map(|part| {
+        let part = part.trim();
+        part.strip_prefix("session=")
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
+fn hash_password(password: &str) -> anyhow::Result<String> {
+    let salt_bytes = random_bytes::<16>();
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|err| anyhow::anyhow!("failed to encode salt: {err}"))?;
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|err| anyhow::anyhow!("failed to hash password: {err}"))?;
+    Ok(hash.to_string())
+}
+
+fn password_matches(password: &str, stored: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(stored) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn session_cookie(state: &AppState, token: &str) -> HeaderValue {
+    let mut value = format!("session={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000");
+    if state.cookie_secure {
+        value.push_str("; Secure");
+    }
+    HeaderValue::from_str(&value).expect("session cookie should be a valid header value")
+}
+
+fn clear_session_cookie(state: &AppState) -> HeaderValue {
+    let mut value = String::from("session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+    if state.cookie_secure {
+        value.push_str("; Secure");
+    }
+    HeaderValue::from_str(&value).expect("clear cookie should be a valid header value")
+}
+
+async fn create_session(pool: &SqlitePool, user_id: &str) -> anyhow::Result<String> {
+    let token = hex_encode(&random_bytes::<32>());
+    let token_hash = sha256_hex(token.as_bytes());
+    let now = Utc::now();
+    let expires_at = now + Duration::days(30);
+
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&token_hash)
+    .bind(user_id)
+    .bind(now.to_rfc3339())
+    .bind(expires_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+
+    Ok(token)
+}
+
+fn user_json(id: &str, email: &str, name: &str, is_admin: bool) -> Value {
+    json!({
+        "id": id,
+        "email": email,
+        "name": name,
+        "is_admin": is_admin,
+    })
+}
+
+fn user_json_with_created_at(row: &sqlx::sqlite::SqliteRow) -> Value {
+    json!({
+        "id": row.get::<String, _>("id"),
+        "email": row.get::<String, _>("email"),
+        "name": row.get::<String, _>("name"),
+        "is_admin": row.get::<i64, _>("is_admin") != 0,
+        "created_at": row.get::<String, _>("created_at"),
+    })
+}
+
+fn normalize_absolute_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_absolute_path(path))
+}
+
+fn is_git_dir(directory: &str) -> bool {
+    Path::new(directory).join(".git").exists()
+}
+
+fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+    let directory: String = row.get::<String, _>("directory");
+    let is_git = is_git_dir(&directory);
+    json!({
+        "id": row.get::<String, _>("id"),
+        "name": row.get::<String, _>("name"),
+        "directory": directory,
+        "is_git": is_git,
+        "opencode_project_id": row.get::<Option<String>, _>("opencode_project_id"),
+        "created_at": row.get::<String, _>("created_at"),
+        "updated_at": row.get::<String, _>("updated_at"),
+    })
+}
+
+fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+    let labels_text: String = row.get::<String, _>("labels");
+    let labels: Value = serde_json::from_str(&labels_text).unwrap_or_else(|_| json!([]));
+    json!({
+        "id": row.get::<String, _>("id"),
+        "project_id": row.get::<String, _>("project_id"),
+        "list_id": row.get::<String, _>("list_id"),
+        "title": row.get::<String, _>("title"),
+        "description": row.get::<String, _>("description"),
+        "priority": row.get::<String, _>("priority"),
+        "labels": labels,
+        "position": row.get::<f64, _>("position"),
+        "pinned_agent_id": row.get::<Option<String>, _>("pinned_agent_id"),
+        "agent_id": row.get::<Option<String>, _>("agent_id"),
+        "agent_slug": row.get::<Option<String>, _>("agent_slug"),
+        "agent_provider_id": Value::Null,
+        "agent_model_id": Value::Null,
+        "agent_variant": Value::Null,
+        "session_id": row.get::<Option<String>, _>("session_id"),
+        "worktree_dir": row.get::<Option<String>, _>("worktree_dir"),
+        "branch": row.get::<Option<String>, _>("branch"),
+        "attempts": row.get::<i64, _>("attempts"),
+        "last_error": row.get::<Option<String>, _>("last_error"),
+        "warning": row.get::<Option<String>, _>("dispatch_warning"),
+        "created_by": row.get::<Option<String>, _>("created_by"),
+        "created_at": row.get::<String, _>("created_at"),
+        "updated_at": row.get::<String, _>("updated_at"),
+    })
+}
+
+async fn card_json_with_agent(
+    pool: &SqlitePool,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let mut value = card_json(row);
+    let agent_id: Option<String> = row.get::<Option<String>, _>("agent_id");
+    let pinned_agent_id: Option<String> = row.get::<Option<String>, _>("pinned_agent_id");
+    let mut candidates: Vec<String> = Vec::new();
+    for candidate in [agent_id, pinned_agent_id] {
+        if let Some(id) = candidate.filter(|s| !s.is_empty()) {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        }
+    }
+    for candidate in candidates {
+        let agent_row = fetch_agent_row(pool, &candidate)
+            .await
+            .map_err(internal_error)?;
+        if let Some(agent_row) = agent_row {
+            let provider_id: Option<String> = agent_row.get::<Option<String>, _>("provider_id");
+            let model_id: Option<String> = agent_row.get::<Option<String>, _>("model_id");
+            let variant: Option<String> = agent_row.get::<Option<String>, _>("variant");
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "agent_provider_id".to_owned(),
+                    provider_id.map(Value::String).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "agent_model_id".to_owned(),
+                    model_id.map(Value::String).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "agent_variant".to_owned(),
+                    variant.map(Value::String).unwrap_or(Value::Null),
+                );
+            }
+            break;
+        }
+    }
+    Ok(value)
+}
+
+#[derive(Clone)]
+struct CardComment {
+    id: String,
+    card_id: String,
+    author_id: Option<String>,
+    author_name: String,
+    body: String,
+    sent_to_agent: bool,
+    sent_at: Option<String>,
+    created_at: String,
+}
+
+impl CardComment {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "card_id": self.card_id,
+            "author_id": self.author_id,
+            "author_name": self.author_name,
+            "body": self.body,
+            "sent_to_agent": self.sent_to_agent,
+            "sent_at": self.sent_at,
+            "created_at": self.created_at,
+        })
+    }
+}
+
+fn card_comment_from_row(row: &sqlx::sqlite::SqliteRow) -> CardComment {
+    CardComment {
+        id: row.get("id"),
+        card_id: row.get("card_id"),
+        author_id: row.get("author_id"),
+        author_name: row.get("author_name"),
+        body: row.get("body"),
+        sent_to_agent: row.get::<Option<i64>, _>("sent_to_agent").unwrap_or(0) != 0,
+        sent_at: row.get("sent_at"),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn comment_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+    card_comment_from_row(row).to_json()
+}
+
+async fn fetch_comment_row(
+    pool: &SqlitePool,
+    comment_id: &str,
+) -> Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    sqlx::query("SELECT * FROM card_comments WHERE id = ?")
+        .bind(comment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+async fn fetch_card_comment(
+    pool: &SqlitePool,
+    card_id: &str,
+    comment_id: &str,
+) -> Result<Option<CardComment>, (StatusCode, Json<Value>)> {
+    let row = sqlx::query("SELECT * FROM card_comments WHERE id = ? AND card_id = ?")
+        .bind(comment_id)
+        .bind(card_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal_error)?;
+    Ok(row.as_ref().map(card_comment_from_row))
+}
+
+async fn list_comments(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<Vec<CardComment>, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT * FROM card_comments WHERE card_id = ? \
+         ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(card_id)
+    .fetch_all(pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(rows.iter().map(card_comment_from_row).collect())
+}
+
+async fn unsent_comments(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<Vec<CardComment>, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT * FROM card_comments WHERE card_id = ? AND sent_to_agent = 0 \
+         ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(card_id)
+    .fetch_all(pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(rows.iter().map(card_comment_from_row).collect())
+}
+
+async fn mark_comments_sent(
+    pool: &SqlitePool,
+    ids: &[String],
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    for id in ids {
+        sqlx::query("UPDATE card_comments SET sent_to_agent = 1, sent_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(internal_error)?;
+    }
+    Ok(())
+}
+
+fn comments_prompt_section(comments: &[CardComment]) -> String {
+    if comments.is_empty() {
+        return String::new();
+    }
+    let mut section = String::from("\n\nComments from the board team:");
+    for comment in comments {
+        section.push_str(&format!("\n- {}: {}", comment.author_name, comment.body));
+    }
+    section.push('\n');
+    section
+}
+
+/// Post a system "outcome" comment authored by the Coordinator. Best-effort:
+/// failures are logged and ignored so a comment can never fail the transition
+/// that triggered it. `sent_to_agent` is 1 so unsent-comment prompt inclusion
+/// (dispatch / request-changes) excludes these.
+async fn post_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
+    let now = Utc::now().to_rfc3339();
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) = sqlx::query(
+        "INSERT INTO card_comments \
+         (id, card_id, author_id, author_name, body, sent_to_agent, sent_at, created_at) \
+         VALUES (?, ?, NULL, 'Coordinator', ?, 1, ?, ?)",
+    )
+    .bind(&id)
+    .bind(card_id)
+    .bind(body)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    {
+        tracing::error!("failed to post outcome comment for card {card_id}: {err}");
+    }
+}
+
+/// Human-readable agent label for outcome comments: a custom agent renders
+/// as `{slug} ({provider_id}/{model_id}[#{variant}])`, anything else as
+/// `{agent_slug or 'build'} (default model)`.
+async fn agent_label(
+    pool: &SqlitePool,
+    agent_id: Option<&str>,
+    agent_slug: Option<&str>,
+) -> String {
+    if let Some(agent_id) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(agent_row)) = fetch_agent_row(pool, agent_id).await {
+            let slug: String = agent_row.get("slug");
+            let slug = slug.trim();
+            let provider_id: Option<String> = agent_row.get("provider_id");
+            let model_id: Option<String> = agent_row.get("model_id");
+            let variant: Option<String> = agent_row.get("variant");
+            if !slug.is_empty() {
+                if let (Some(provider_id), Some(model_id)) = (provider_id, model_id) {
+                    if !provider_id.trim().is_empty() && !model_id.trim().is_empty() {
+                        let mut label = format!("{slug} ({provider_id}/{model_id}");
+                        if let Some(variant) = variant.filter(|v| !v.trim().is_empty()) {
+                            label.push('#');
+                            label.push_str(&variant);
+                        }
+                        label.push(')');
+                        return label;
+                    }
+                }
+                return format!("{slug} (default model)");
+            }
+        }
+    }
+    let slug = agent_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("build");
+    format!("{slug} (default model)")
+}
+
+fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+    let tags_text: String = row.get::<String, _>("tags");
+    let tags: Value = serde_json::from_str(&tags_text).unwrap_or_else(|_| json!([]));
+    json!({
+        "id": row.get::<String, _>("id"),
+        "project_id": row.get::<String, _>("project_id"),
+        "slug": row.get::<String, _>("slug"),
+        "name": row.get::<String, _>("name"),
+        "description": row.get::<String, _>("description"),
+        "mode": row.get::<String, _>("mode"),
+        "provider_id": row.get::<Option<String>, _>("provider_id"),
+        "model_id": row.get::<Option<String>, _>("model_id"),
+        "variant": row.get::<Option<String>, _>("variant"),
+        "system": row.get::<String, _>("system"),
+        "permission_preset": row.get::<String, _>("permission_preset"),
+        "color": row.get::<Option<String>, _>("color"),
+        "steps": row.get::<Option<i64>, _>("steps"),
+        "tags": tags,
+        "max_concurrent": row.get::<i64, _>("max_concurrent"),
+        "enabled": row.get::<i64, _>("enabled") != 0,
+        "file_path": row.get::<Option<String>, _>("file_path"),
+        "created_at": row.get::<String, _>("created_at"),
+        "updated_at": row.get::<String, _>("updated_at"),
+    })
+}
+
+async fn fetch_agent_row(
+    pool: &SqlitePool,
+    agent_id: &str,
+) -> Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    sqlx::query("SELECT * FROM agents WHERE id = ?")
+        .bind(agent_id)
+        .fetch_optional(pool)
+        .await
+}
+
+fn valid_slug(slug: &str) -> bool {
+    let mut chars = slug.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn yaml_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn yaml_scalar(s: &str) -> String {
+    if s.is_empty()
+        || s.contains(':')
+        || s.contains('#')
+        || s.contains('*')
+        || s.contains('\n')
+        || s.contains('"')
+        || s.starts_with(' ')
+        || s.ends_with(' ')
+    {
+        yaml_double_quoted(s)
+    } else {
+        s.to_owned()
+    }
+}
+
+fn permissions_for_preset(preset: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+    match preset {
+        "readonly" => vec![
+            ("*", "*", "deny"),
+            ("read", "*", "allow"),
+            ("grep", "*", "allow"),
+            ("glob", "*", "allow"),
+        ],
+        "full" => vec![("*", "*", "allow")],
+        _ => vec![("*", "*", "allow"), ("shell", "git push *", "ask")],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_agent_file(
+    description: &str,
+    mode: &str,
+    provider_id: &Option<String>,
+    model_id: &Option<String>,
+    variant: &Option<String>,
+    color: &Option<String>,
+    steps: &Option<i64>,
+    permission_preset: &str,
+    system: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("---\n");
+    let _ = writeln!(out, "description: {}", yaml_scalar(description));
+    let _ = writeln!(out, "mode: {}", yaml_scalar(mode));
+    if let (Some(provider), Some(model)) = (provider_id.as_deref(), model_id.as_deref()) {
+        if !provider.is_empty() && !model.is_empty() {
+            let mut model_str = format!("{provider}/{model}");
+            if let Some(variant) = variant.as_deref().filter(|v| !v.is_empty()) {
+                model_str.push('#');
+                model_str.push_str(variant);
+            }
+            let _ = writeln!(out, "model: {model_str}");
+        }
+    }
+    if let Some(color) = color.as_deref().filter(|c| !c.is_empty()) {
+        let _ = writeln!(out, "color: {}", yaml_double_quoted(color));
+    }
+    if let Some(steps) = steps {
+        let _ = writeln!(out, "steps: {steps}");
+    }
+    out.push_str("permissions:\n");
+    for (action, resource, effect) in permissions_for_preset(permission_preset) {
+        let _ = write!(
+            out,
+            "  - action: {}\n    resource: {}\n    effect: {}\n",
+            yaml_scalar(action),
+            yaml_scalar(resource),
+            effect
+        );
+    }
+    out.push_str("---\n");
+    if !system.is_empty() {
+        out.push('\n');
+        out.push_str(system);
+        if !system.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+async fn fetch_card_row(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    sqlx::query("SELECT * FROM cards WHERE id = ?")
+        .bind(card_id)
+        .fetch_optional(pool)
+        .await
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn setup_status(State(state): State<AppState>) -> Result<Json<Value>, StatusCode> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "needs_setup": count == 0 })))
+}
+
+async fn bootstrap(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let email = payload
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let password = payload
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    if email.is_empty() || name.is_empty() {
+        return Err(bad_request("email and name are required"));
+    }
+    if password.len() < 8 {
+        return Err(bad_request("password must be at least 8 characters"));
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    if count > 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "setup already completed" })),
+        ));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let password_hash = hash_password(&password).map_err(internal_error)?;
+    let now = Utc::now().to_rfc3339();
+
+    sqlx::query(
+        "INSERT INTO users (id, email, name, password_hash, is_admin, created_at) \
+         VALUES (?, ?, ?, ?, 1, ?)",
+    )
+    .bind(&id)
+    .bind(&email)
+    .bind(&name)
+    .bind(&password_hash)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let token = create_session(&state.pool, &id)
+        .await
+        .map_err(internal_error)?;
+
+    Ok((
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, session_cookie(&state, &token))],
+        Json(user_json(&id, &email, &name, true)),
+    ))
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, Unauthorized> {
+    let email = payload
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let password = payload
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let row =
+        sqlx::query("SELECT id, email, name, password_hash, is_admin FROM users WHERE email = ?")
+            .bind(email)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| unauthorized())?;
+
+    let Some(row) = row else {
+        return Err(unauthorized());
+    };
+
+    let stored_hash: String = row.get("password_hash");
+    if !password_matches(password, &stored_hash) {
+        return Err(unauthorized());
+    }
+
+    let id: String = row.get("id");
+    let user_email: String = row.get("email");
+    let name: String = row.get("name");
+    let is_admin = row.get::<i64, _>("is_admin") != 0;
+
+    let token = create_session(&state.pool, &id)
+        .await
+        .map_err(|_| unauthorized())?;
+
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, session_cookie(&state, &token))],
+        Json(user_json(&id, &user_email, &name, is_admin)),
+    ))
+}
+
+async fn me(user: AuthUser) -> Json<Value> {
+    Json(user_json(&user.id, &user.email, &user.name, user.is_admin))
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+        .bind(&user.token_hash)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, clear_session_cookie(&state))],
+        Json(json!({ "status": "ok" })),
+    ))
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<Vec<Value>>, (StatusCode, Json<Value>)> {
+    if !user.is_admin {
+        return Err(forbidden());
+    }
+    let rows = sqlx::query(
+        "SELECT id, email, name, is_admin, created_at FROM users ORDER BY created_at ASC, rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(Json(rows.iter().map(user_json_with_created_at).collect()))
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    if !user.is_admin {
+        return Err(forbidden());
+    }
+    let email = payload
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let password = payload
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let is_admin = payload
+        .get("is_admin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if email.is_empty() || name.is_empty() {
+        return Err(bad_request("email and name are required"));
+    }
+    if password.len() < 8 {
+        return Err(bad_request("password must be at least 8 characters"));
+    }
+
+    let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    if existing > 0 {
+        return Err(conflict("email already exists"));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let password_hash = hash_password(&password).map_err(internal_error)?;
+    let now = Utc::now().to_rfc3339();
+
+    let result = sqlx::query(
+        "INSERT INTO users (id, email, name, password_hash, is_admin, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&email)
+    .bind(&name)
+    .bind(&password_hash)
+    .bind(if is_admin { 1_i64 } else { 0_i64 })
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = result {
+        if err.to_string().contains("UNIQUE") {
+            return Err(conflict("email already exists"));
+        }
+        return Err(internal_error(err));
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "email": email,
+            "name": name,
+            "is_admin": is_admin,
+            "created_at": now,
+        })),
+    ))
+}
+
+async fn list_projects(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Vec<Value>>, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+         FROM projects ORDER BY created_at ASC, rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(Json(rows.iter().map(project_json).collect()))
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        return Err(bad_request("name is required"));
+    }
+    let directory_raw = payload
+        .get("directory")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if directory_raw.is_empty() {
+        return Err(bad_request("directory is required"));
+    }
+
+    let canonical_dir = canonicalize_or_normalize(Path::new(&directory_raw));
+    let under_root = state
+        .project_roots
+        .iter()
+        .any(|root| canonical_dir.starts_with(canonicalize_or_normalize(root)));
+    if !under_root {
+        return Err(bad_request("directory is outside project roots"));
+    }
+    let directory = canonical_dir.display().to_string();
+
+    let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE directory = ?")
+        .bind(&directory)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    if existing > 0 {
+        return Err(conflict("directory already exists"));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+
+    let result = sqlx::query(
+        "INSERT INTO projects (id, name, directory, opencode_project_id, created_at, updated_at) \
+         VALUES (?, ?, ?, NULL, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&name)
+    .bind(&directory)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = result {
+        if err.to_string().contains("UNIQUE") {
+            return Err(conflict("directory already exists"));
+        }
+        return Err(internal_error(err));
+    }
+
+    seed_project_lists(&state.pool, &id, &now).await?;
+
+    publish_board_changed(&state, &id, None);
+
+    let is_git = is_git_dir(&directory);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "name": name,
+            "directory": directory,
+            "is_git": is_git,
+            "created_at": now,
+        })),
+    ))
+}
+
+async fn get_board(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let project_row = sqlx::query(
+        "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+         FROM projects WHERE id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
+        return Err(not_found());
+    };
+    let project = project_json(&project_row);
+
+    let list_rows = sqlx::query(
+        "SELECT id, project_id, name, kind, position, created_at FROM lists \
+         WHERE project_id = ? ORDER BY position ASC, created_at ASC, rowid ASC",
+    )
+    .bind(&project_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let mut lists = Vec::new();
+    for list_row in &list_rows {
+        let list_id: String = list_row.get("id");
+        let card_rows = sqlx::query("SELECT * FROM cards WHERE list_id = ? ORDER BY position ASC, created_at ASC, rowid ASC")
+            .bind(&list_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+        let mut cards = Vec::new();
+        for card_row in &card_rows {
+            cards.push(card_json_with_agent(&state.pool, card_row).await?);
+        }
+        lists.push(json!({
+            "id": list_id,
+            "project_id": list_row.get::<String, _>("project_id"),
+            "name": list_row.get::<String, _>("name"),
+            "kind": list_row.get::<String, _>("kind"),
+            "position": list_row.get::<f64, _>("position"),
+            "created_at": list_row.get::<String, _>("created_at"),
+            "cards": cards,
+        }));
+    }
+
+    Ok(Json(json!({ "project": project, "lists": lists })))
+}
+
+async fn create_card(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let project_id = payload
+        .get("project_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if title.is_empty() {
+        return Err(bad_request("title is required"));
+    }
+    if project_id.is_empty() {
+        return Err(not_found());
+    }
+
+    let project_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    if project_exists == 0 {
+        return Err(not_found());
+    }
+
+    let list_id: String = match payload.get("list_id").and_then(Value::as_str) {
+        Some(requested) if !requested.trim().is_empty() => {
+            let row = sqlx::query("SELECT project_id FROM lists WHERE id = ?")
+                .bind(requested)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?;
+            let Some(row) = row else {
+                return Err(bad_request("list not found"));
+            };
+            let list_project_id: String = row.get("project_id");
+            if list_project_id != project_id {
+                return Err(bad_request("list does not belong to project"));
+            }
+            requested.to_owned()
+        }
+        _ => {
+            let row = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM lists WHERE project_id = ? AND kind = 'backlog' \
+                 ORDER BY position ASC LIMIT 1",
+            )
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            let Some(id) = row else {
+                return Err(bad_request("project has no backlog list"));
+            };
+            id
+        }
+    };
+
+    let description = payload
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let priority_raw = payload
+        .get("priority")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let priority = if priority_raw.is_empty() {
+        "medium".to_owned()
+    } else {
+        priority_raw
+    };
+    let labels_value = payload.get("labels").cloned().unwrap_or_else(|| json!([]));
+    let labels = if labels_value.is_array() {
+        labels_value.to_string()
+    } else if labels_value.is_null() {
+        "[]".to_owned()
+    } else {
+        labels_value.to_string()
+    };
+
+    let max_position: Option<f64> =
+        sqlx::query_scalar("SELECT MAX(position) FROM cards WHERE list_id = ?")
+            .bind(&list_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let position = max_position.map(|max| max + 1.0).unwrap_or(0.0);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+
+    sqlx::query(
+        "INSERT INTO cards \
+         (id, project_id, list_id, title, description, priority, labels, position, \
+          pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
+          created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&project_id)
+    .bind(&list_id)
+    .bind(&title)
+    .bind(&description)
+    .bind(&priority)
+    .bind(&labels)
+    .bind(position)
+    .bind(&user.id)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let row = fetch_card_row(&state.pool, &id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(internal_error("card disappeared after insert"));
+    };
+    publish_board_changed(&state, &project_id, Some(&id));
+    Ok((
+        StatusCode::CREATED,
+        Json(card_json_with_agent(&state.pool, &row).await?),
+    ))
+}
+
+async fn get_card(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    Ok(Json(card_json_with_agent(&state.pool, &row).await?))
+}
+
+async fn patch_card(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+
+    let project_id: String = row.get("project_id");
+    let mut title: String = row.get("title");
+    let mut description: String = row.get("description");
+    let mut priority: String = row.get("priority");
+    let mut labels: String = row.get("labels");
+    let mut list_id: String = row.get("list_id");
+    let mut position: f64 = row.get("position");
+    let mut pinned_agent_id: Option<String> = row.get("pinned_agent_id");
+
+    if let Some(value) = payload.get("title") {
+        if value.is_null() {
+            // ignore null title
+        } else {
+            let new_title = value.as_str().unwrap_or_default().trim().to_owned();
+            if new_title.is_empty() {
+                return Err(bad_request("title must not be empty"));
+            }
+            title = new_title;
+        }
+    }
+    if let Some(value) = payload.get("description") {
+        if let Some(text) = value.as_str() {
+            description = text.to_owned();
+        } else if value.is_null() {
+            description = String::new();
+        }
+    }
+    if let Some(value) = payload.get("priority") {
+        if let Some(text) = value.as_str() {
+            if !text.trim().is_empty() {
+                priority = text.trim().to_owned();
+            }
+        }
+    }
+    if let Some(value) = payload.get("labels") {
+        if value.is_null() {
+            labels = "[]".to_owned();
+        } else {
+            labels = value.to_string();
+        }
+    }
+    if let Some(value) = payload.get("list_id") {
+        if !value.is_null() {
+            let requested = value.as_str().unwrap_or_default().trim().to_owned();
+            let list_row = sqlx::query("SELECT project_id FROM lists WHERE id = ?")
+                .bind(&requested)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?;
+            let Some(list_row) = list_row else {
+                return Err(bad_request("list not found"));
+            };
+            let list_project_id: String = list_row.get("project_id");
+            if list_project_id != project_id {
+                return Err(bad_request("list does not belong to project"));
+            }
+            list_id = requested;
+        }
+    }
+    if let Some(value) = payload.get("position") {
+        if let Some(number) = value.as_f64() {
+            position = number;
+        }
+    }
+    if let Some(value) = payload.get("pinned_agent_id") {
+        if value.is_null() {
+            pinned_agent_id = None;
+        } else if let Some(text) = value.as_str() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                pinned_agent_id = None;
+            } else {
+                let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE id = ?")
+                    .bind(trimmed)
+                    .fetch_one(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
+                if exists == 0 {
+                    return Err(bad_request("unknown agent"));
+                }
+                pinned_agent_id = Some(trimmed.to_owned());
+            }
+        } else {
+            return Err(bad_request("pinned_agent_id must be a string or null"));
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
+         list_id = ?, position = ?, pinned_agent_id = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&title)
+    .bind(&description)
+    .bind(&priority)
+    .bind(&labels)
+    .bind(&list_id)
+    .bind(position)
+    .bind(&pinned_agent_id)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let updated = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(updated) = updated else {
+        return Err(not_found());
+    };
+    let updated_project_id: String = updated.get("project_id");
+    publish_board_changed(&state, &updated_project_id, Some(&card_id));
+    Ok(Json(card_json_with_agent(&state.pool, &updated).await?))
+}
+
+async fn delete_card(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let existing = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let project_id: Option<String> = existing.as_ref().map(|row| row.get("project_id"));
+    let result = sqlx::query("DELETE FROM cards WHERE id = ?")
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    if result.rows_affected() == 0 {
+        return Err(not_found());
+    }
+    if let Some(project_id) = project_id.as_deref() {
+        publish_board_changed(&state, project_id, Some(&card_id));
+    }
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+async fn opencode_health(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    Ok(Json(state.oc_get("/api/info").await?))
+}
+
+async fn opencode_default_model(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    Ok(Json(state.oc_get("/api/model/default").await?))
+}
+
+async fn sync_projects(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let upstream = state.oc_get("/api/project").await?;
+    let entries: Vec<Value> = if let Some(array) = upstream.as_array() {
+        array.clone()
+    } else if let Some(array) = upstream.get("data").and_then(Value::as_array) {
+        array.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut synced: usize = 0;
+    let mut skipped: usize = 0;
+    let mut touched_ids: Vec<String> = Vec::new();
+    for entry in &entries {
+        let Some(canonical_raw) = entry
+            .get("canonical")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            skipped += 1;
+            continue;
+        };
+        let canonical_path = canonicalize_or_normalize(Path::new(canonical_raw));
+        let under_root = state
+            .project_roots
+            .iter()
+            .any(|root| canonical_path.starts_with(canonicalize_or_normalize(root)));
+        if !under_root {
+            skipped += 1;
+            continue;
+        }
+        let directory = canonical_path.display().to_string();
+        let name = canonical_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| directory.clone());
+        let oc_id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let existing_id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM projects WHERE directory = ?")
+                .bind(&directory)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?;
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO projects (id, name, directory, opencode_project_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(directory) DO UPDATE SET name = excluded.name, \
+               opencode_project_id = excluded.opencode_project_id, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(&new_id)
+        .bind(&name)
+        .bind(&directory)
+        .bind(&oc_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        if existing_id.is_none() {
+            seed_project_lists(&state.pool, &new_id, &now).await?;
+        }
+        touched_ids.push(existing_id.clone().unwrap_or_else(|| new_id.clone()));
+        synced += 1;
+    }
+    for touched_id in &touched_ids {
+        publish_board_changed(&state, touched_id, None);
+    }
+    Ok(Json(json!({ "synced": synced, "skipped": skipped })))
+}
+
+async fn project_opencode_passthrough(
+    state: &AppState,
+    project_id: &str,
+    path: &str,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(project_id).await? {
+        return Err(not_found());
+    }
+    Ok(Json(state.oc_get(path).await?))
+}
+
+async fn project_opencode_agents(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    project_opencode_passthrough(&state, &project_id, "/api/agent").await
+}
+
+async fn project_opencode_models(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    project_opencode_passthrough(&state, &project_id, "/api/model").await
+}
+
+async fn project_opencode_providers(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    project_opencode_passthrough(&state, &project_id, "/api/provider").await
+}
+
+async fn fetch_opencode_agents(state: &AppState) -> Result<Vec<Value>, String> {
+    let upstream = state.oc_get_value("/api/agent").await?;
+    if let Some(array) = upstream.as_array() {
+        return Ok(array.clone());
+    }
+    if let Some(array) = upstream.get("data").and_then(Value::as_array) {
+        return Ok(array.clone());
+    }
+    if upstream.is_null() {
+        return Ok(Vec::new());
+    }
+    Err("opencode agent response missing data array".to_owned())
+}
+
+fn parse_agent_model(entry: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    fn cleaned(value: Option<&str>) -> Option<String> {
+        value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+    match entry.get("model") {
+        Some(Value::Object(model)) => {
+            let provider = cleaned(
+                model
+                    .get("providerID")
+                    .and_then(Value::as_str)
+                    .or_else(|| model.get("providerId").and_then(Value::as_str))
+                    .or_else(|| model.get("provider_id").and_then(Value::as_str)),
+            );
+            let model_id = cleaned(
+                model
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| model.get("modelID").and_then(Value::as_str))
+                    .or_else(|| model.get("modelId").and_then(Value::as_str))
+                    .or_else(|| model.get("model_id").and_then(Value::as_str)),
+            );
+            let variant = cleaned(model.get("variant").and_then(Value::as_str));
+            (provider, model_id, variant)
+        }
+        Some(Value::String(text)) => {
+            let (base, variant) = match text.split_once('#') {
+                Some((base, v)) => (base, cleaned(Some(v))),
+                None => (text.as_str(), None),
+            };
+            if let Some((provider, model)) = base.split_once('/') {
+                (cleaned(Some(provider)), cleaned(Some(model)), variant)
+            } else {
+                (None, cleaned(Some(base)), variant)
+            }
+        }
+        _ => (None, None, None),
+    }
+}
+
+async fn materialize_opencode_agent(
+    state: &AppState,
+    project_id: &str,
+    slug: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return Err(bad_request("slug is required"));
+    }
+    let entries = fetch_opencode_agents(state).await.map_err(bad_gateway)?;
+    let Some(entry) = entries
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some(slug))
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("agent not found: {slug}") })),
+        ));
+    };
+    let duplicate: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(project_id)
+            .bind(slug)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    if duplicate > 0 {
+        return Err(conflict("agent slug already exists"));
+    }
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| slug.to_owned());
+    let description = entry
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mode = entry
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "primary".to_owned());
+    let (provider_id, model_id, variant) = parse_agent_model(entry);
+    let system = entry
+        .get("system")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let color = entry
+        .get("color")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let file_path: Option<String> = None;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let result = sqlx::query(
+        "INSERT INTO agents \
+         (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
+          system, permission_preset, color, steps, tags, max_concurrent, enabled, file_path, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'edit', ?, NULL, '[]', 3, 1, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(slug)
+    .bind(&name)
+    .bind(&description)
+    .bind(&mode)
+    .bind(&provider_id)
+    .bind(&model_id)
+    .bind(&variant)
+    .bind(&system)
+    .bind(&color)
+    .bind(file_path)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = result {
+        if err.to_string().contains("UNIQUE") {
+            return Err(conflict("agent slug already exists"));
+        }
+        return Err(internal_error(err));
+    }
+    Ok(id)
+}
+
+async fn import_opencode_agent(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let slug = payload
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if slug.is_empty() {
+        return Err(bad_request("slug is required"));
+    }
+    let agent_id = materialize_opencode_agent(&state, &project_id, &slug).await?;
+    let row = fetch_agent_row(&state.pool, &agent_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(internal_error("agent disappeared after insert"));
+    };
+    publish_board_changed(&state, &project_id, None);
+    Ok((StatusCode::CREATED, Json(agent_json(&row))))
+}
+
+fn optional_string_field(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let project_row = sqlx::query("SELECT id, directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
+        return Err(not_found());
+    };
+    let directory: String = project_row.get("directory");
+
+    let slug = payload
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if !valid_slug(&slug) {
+        return Err(bad_request("invalid slug"));
+    }
+
+    let permission_preset = payload
+        .get("permission_preset")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "edit".to_owned());
+    if !matches!(permission_preset.as_str(), "readonly" | "edit" | "full") {
+        return Err(bad_request("unknown permission_preset"));
+    }
+
+    let duplicate: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(&project_id)
+            .bind(&slug)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    if duplicate > 0 {
+        return Err(conflict("agent slug already exists"));
+    }
+
+    let name = optional_string_field(&payload, "name").unwrap_or_else(|| slug.clone());
+    let description = payload
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mode = optional_string_field(&payload, "mode").unwrap_or_else(|| "all".to_owned());
+    let provider_id = optional_string_field(&payload, "provider_id");
+    let model_id = optional_string_field(&payload, "model_id");
+    let variant = optional_string_field(&payload, "variant");
+    let system = payload
+        .get("system")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let color = optional_string_field(&payload, "color");
+    let steps: Option<i64> = payload.get("steps").and_then(Value::as_i64);
+    let tags_text = match payload.get("tags") {
+        Some(value) if value.is_array() => value.to_string(),
+        _ => "[]".to_owned(),
+    };
+    let max_concurrent: i64 = payload
+        .get("max_concurrent")
+        .and_then(Value::as_i64)
+        .unwrap_or(3);
+
+    let file_path = Path::new(&directory)
+        .join(".opencode")
+        .join("agents")
+        .join(format!("{slug}.md"));
+    let file_path_str = file_path.display().to_string();
+    let content = render_agent_file(
+        &description,
+        &mode,
+        &provider_id,
+        &model_id,
+        &variant,
+        &color,
+        &steps,
+        &permission_preset,
+        &system,
+    );
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent).map_err(internal_error)?;
+    }
+    std::fs::write(&file_path, &content).map_err(internal_error)?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let result = sqlx::query(
+        "INSERT INTO agents \
+         (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
+          system, permission_preset, color, steps, tags, max_concurrent, enabled, file_path, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&project_id)
+    .bind(&slug)
+    .bind(&name)
+    .bind(&description)
+    .bind(&mode)
+    .bind(&provider_id)
+    .bind(&model_id)
+    .bind(&variant)
+    .bind(&system)
+    .bind(&permission_preset)
+    .bind(&color)
+    .bind(steps)
+    .bind(&tags_text)
+    .bind(max_concurrent)
+    .bind(&file_path_str)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&file_path);
+        if err.to_string().contains("UNIQUE") {
+            return Err(conflict("agent slug already exists"));
+        }
+        return Err(internal_error(err));
+    }
+
+    let row = fetch_agent_row(&state.pool, &id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(internal_error("agent disappeared after insert"));
+    };
+    publish_board_changed(&state, &project_id, None);
+    Ok((StatusCode::CREATED, Json(agent_json(&row))))
+}
+
+async fn list_agents(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let rows =
+        sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
+            .bind(&project_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let opencode_agents = fetch_opencode_agents(&state).await.unwrap_or_default();
+    Ok(Json(json!({
+        "agents": rows.iter().map(agent_json).collect::<Vec<Value>>(),
+        "opencode_agents": opencode_agents,
+        "builtins": [
+            { "id": "build", "name": "Build", "mode": "primary" },
+            { "id": "plan", "name": "Plan", "mode": "primary" },
+            { "id": "general", "name": "General", "mode": "subagent" },
+            { "id": "explore", "name": "Explore", "mode": "subagent" },
+        ],
+    })))
+}
+
+async fn patch_agent(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, agent_id)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let row = sqlx::query("SELECT * FROM agents WHERE id = ? AND project_id = ?")
+        .bind(&agent_id)
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let mut name: String = row.get("name");
+    let mut description: String = row.get("description");
+    let mut tags: String = row.get("tags");
+    let mut max_concurrent: i64 = row.get("max_concurrent");
+    let mut enabled: i64 = row.get("enabled");
+
+    if let Some(value) = payload.get("enabled") {
+        if let Some(flag) = value.as_bool() {
+            enabled = if flag { 1 } else { 0 };
+        }
+    }
+    if let Some(value) = payload.get("max_concurrent") {
+        if let Some(number) = value.as_i64() {
+            max_concurrent = number;
+        }
+    }
+    if let Some(value) = payload.get("tags") {
+        if value.is_array() {
+            tags = value.to_string();
+        } else if value.is_null() {
+            tags = "[]".to_owned();
+        }
+    }
+    if let Some(value) = payload.get("name") {
+        if let Some(text) = value.as_str() {
+            if !text.trim().is_empty() {
+                name = text.trim().to_owned();
+            }
+        }
+    }
+    if let Some(value) = payload.get("description") {
+        if let Some(text) = value.as_str() {
+            description = text.to_owned();
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE agents SET enabled = ?, max_concurrent = ?, tags = ?, name = ?, \
+         description = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+    )
+    .bind(enabled)
+    .bind(max_concurrent)
+    .bind(&tags)
+    .bind(&name)
+    .bind(&description)
+    .bind(&now)
+    .bind(&agent_id)
+    .bind(&project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let updated = fetch_agent_row(&state.pool, &agent_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(updated) = updated else {
+        return Err(not_found());
+    };
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(agent_json(&updated)))
+}
+
+async fn delete_agent(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, agent_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let row = sqlx::query("SELECT * FROM agents WHERE id = ? AND project_id = ?")
+        .bind(&agent_id)
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let file_path: Option<String> = row.get("file_path");
+    let slug: String = row.get("slug");
+    // Fallback path in case file_path is missing.
+    let fallback = sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?
+        .map(|dir| {
+            Path::new(&dir)
+                .join(".opencode")
+                .join("agents")
+                .join(format!("{slug}.md"))
+                .display()
+                .to_string()
+        });
+
+    sqlx::query("DELETE FROM agents WHERE id = ? AND project_id = ?")
+        .bind(&agent_id)
+        .bind(&project_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    if let Some(path) = file_path.or(fallback) {
+        let _ = std::fs::remove_file(path);
+    }
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+#[derive(Clone)]
+struct DispatchCandidate {
+    slug: String,
+    agent_id: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    max_concurrent: i64,
+    in_progress_count: i64,
+}
+
+async fn list_id_for_kind(
+    pool: &SqlitePool,
+    project_id: &str,
+    kind: &str,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT id FROM lists WHERE project_id = ? AND kind = ? \
+         ORDER BY position ASC, rowid ASC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(kind)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal_error)
+}
+
+async fn card_list_kind(
+    pool: &SqlitePool,
+    list_id: &str,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    sqlx::query_scalar::<_, String>("SELECT kind FROM lists WHERE id = ?")
+        .bind(list_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal_error)
+}
+
+async fn updated_card_json(
+    state: &AppState,
+    card_id: &str,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    card_json_with_agent(&state.pool, &row).await
+}
+
+fn parse_active_sessions(value: &Value) -> Option<HashSet<String>> {
+    // Real v2 shape: {"data": {"ses_x": {...}, ...}} — ids are the object keys.
+    if let Some(map) = value.get("data").and_then(Value::as_object) {
+        let mut set = HashSet::new();
+        for (id, entry) in map {
+            if !id.is_empty() && (entry.is_object() || entry.is_string()) {
+                set.insert(id.clone());
+            }
+        }
+        return Some(set);
+    }
+    let items: &Vec<Value> = value
+        .as_array()
+        .or_else(|| value.get("data").and_then(Value::as_array))?;
+    let mut set = HashSet::new();
+    for item in items {
+        if let Some(id) = item.as_str() {
+            if !id.is_empty() {
+                set.insert(id.to_owned());
+            }
+        } else if let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("sessionID").and_then(Value::as_str))
+            .or_else(|| item.get("sessionId").and_then(Value::as_str))
+        {
+            if !id.is_empty() {
+                set.insert(id.to_owned());
+            }
+        }
+    }
+    Some(set)
+}
+
+fn copy_agent_files(
+    project_directory: &str,
+    worktree_directory: &str,
+    assigned_agent_file_path: Option<&str>,
+) -> Result<(), String> {
+    if let Some(source) = assigned_agent_file_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !Path::new(source).exists() {
+            return Err(format!("agent file missing: {source}"));
+        }
+    }
+    let src_dir = Path::new(project_directory)
+        .join(".opencode")
+        .join("agents");
+    if !src_dir.exists() {
+        return Ok(());
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let entries = std::fs::read_dir(&src_dir)
+        .map_err(|e| format!("failed to copy agent file from {}: {e}", src_dir.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to copy agent file from {}: {e}", src_dir.display()))?;
+        let path = entry.path();
+        let is_md = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "md");
+        if is_md && path.is_file() {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    let dest_dir = Path::new(worktree_directory)
+        .join(".opencode")
+        .join("agents");
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("failed to copy agent file into {}: {e}", dest_dir.display()))?;
+    for src in &files {
+        let Some(file_name) = src.file_name() else {
+            continue;
+        };
+        let dest = dest_dir.join(file_name);
+        std::fs::copy(src, &dest)
+            .map_err(|e| format!("failed to copy agent file {}: {e}", src.display()))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_to_opencode(
+    state: &AppState,
+    card_id: &str,
+    candidate: &DispatchCandidate,
+    opencode_project_id: &Option<String>,
+    project_directory: &str,
+    prompt: &str,
+    attempts_before_increment: i64,
+) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    let mut worktree_dir: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let project_is_git = is_git_dir(project_directory);
+    let mut warning: Option<String> = None;
+    let directory: String = match opencode_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|_| project_is_git)
+    {
+        Some(pid) => {
+            let short: String = card_id.chars().take(8).collect();
+            let name = format!("task-{short}-a{attempts_before_increment}");
+            let resp = state
+                .oc_post("/api/worktree", &json!({ "projectID": pid, "name": name }))
+                .await?;
+            let dir = resp
+                .get("directory")
+                .and_then(Value::as_str)
+                .or_else(|| resp.get("path").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "opencode worktree response missing directory".to_owned())?
+                .to_owned();
+            branch = resp
+                .get("branch")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            worktree_dir = Some(dir.clone());
+            dir
+        }
+        None => {
+            if !project_is_git {
+                warning = Some(
+                    "Not a git repository: running in the project directory without a worktree"
+                        .to_owned(),
+                );
+            }
+            project_directory.to_owned()
+        }
+    };
+
+    if let Some(worktree) = worktree_dir.as_deref() {
+        let assigned_agent_file_path: Option<String> = match candidate
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(agent_id) => match fetch_agent_row(&state.pool, agent_id).await {
+                Ok(Some(agent_row)) => agent_row.get::<Option<String>, _>("file_path"),
+                Ok(None) => None,
+                Err(e) => return Err(format!("failed to load assigned agent file: {e}")),
+            },
+            None => None,
+        };
+        copy_agent_files(
+            project_directory,
+            worktree,
+            assigned_agent_file_path.as_deref(),
+        )?;
+    }
+
+    let session_resp = state
+        .oc_post(
+            "/api/session",
+            &json!({ "location": { "directory": directory } }),
+        )
+        .await?;
+    let session_id = session_resp
+        .get("data")
+        .and_then(|data| data.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| session_resp.get("id").and_then(Value::as_str))
+        .or_else(|| {
+            session_resp
+                .get("data")
+                .and_then(|data| data.get("sessionID"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| session_resp.get("sessionID").and_then(Value::as_str))
+        .or_else(|| session_resp.get("sessionId").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "opencode session response missing id".to_owned())?
+        .to_owned();
+
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/agent"),
+            &json!({ "agent": candidate.slug }),
+        )
+        .await?;
+
+    if candidate.agent_id.is_some() {
+        if let (Some(provider_id), Some(model_id)) = (
+            candidate.provider_id.as_deref(),
+            candidate.model_id.as_deref(),
+        ) {
+            if !provider_id.is_empty() && !model_id.is_empty() {
+                let mut body = json!({
+                    "model": {
+                        "id": model_id,
+                        "providerID": provider_id,
+                    }
+                });
+                if let Some(variant) = candidate.variant.as_deref().filter(|v| !v.is_empty()) {
+                    body["model"]["variant"] = json!(variant);
+                }
+                state
+                    .oc_post(&format!("/api/session/{session_id}/model"), &body)
+                    .await?;
+            }
+        }
+    }
+
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt }),
+        )
+        .await?;
+
+    Ok((session_id, worktree_dir, branch, warning))
+}
+
+async fn coordinator_tick_inner(
+    state: &AppState,
+) -> Result<(u64, u64, u64, u64), (StatusCode, Json<Value>)> {
+    let mut dispatched: i64 = 0;
+    let mut completed: i64 = 0;
+    let mut failed: i64 = 0;
+    let mut accepted: i64 = 0;
+    let mut affected_project_ids: HashSet<String> = HashSet::new();
+
+    // Reconcile (fetch active sessions once; skip entirely on any failure).
+    let active_set: Option<HashSet<String>> = match state.oc_get_value("/api/session/active").await
+    {
+        Ok(value) => parse_active_sessions(&value),
+        Err(_) => None,
+    };
+    if let Some(active) = active_set {
+        // (a) Ready cards pending acceptance: dispatched (session_id set,
+        // never seen active) but not yet accepted into in_progress.
+        let pending_rows = sqlx::query(
+            "SELECT c.id AS id, c.session_id AS session_id, \
+             c.session_seen_active AS session_seen_active, c.project_id AS project_id, \
+             c.agent_id AS agent_id, c.agent_slug AS agent_slug, c.attempts AS attempts, \
+             c.dispatched_at AS dispatched_at \
+             FROM cards c JOIN lists l ON l.id = c.list_id \
+             WHERE l.kind = 'ready' AND c.session_id IS NOT NULL \
+             AND COALESCE(c.session_seen_active, 0) = 0 \
+             ORDER BY c.created_at ASC, c.rowid ASC",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        for row in &pending_rows {
+            let card_id: String = row.get("id");
+            let session_id: String = row.get("session_id");
+            let project_id: String = row.get("project_id");
+            let dispatched_at: Option<String> = row.get("dispatched_at");
+            let now_dt = Utc::now();
+            let now = now_dt.to_rfc3339();
+            if active.contains(&session_id) {
+                if let Some(in_progress_id) =
+                    list_id_for_kind(&state.pool, &project_id, "in_progress").await?
+                {
+                    sqlx::query(
+                        "UPDATE cards SET list_id = ?, session_seen_active = 1, \
+                         updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&in_progress_id)
+                    .bind(&now)
+                    .bind(&card_id)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
+                    let agent_id: Option<String> = row.get("agent_id");
+                    let agent_slug: Option<String> = row.get("agent_slug");
+                    let attempts: i64 = row.get("attempts");
+                    let label =
+                        agent_label(&state.pool, agent_id.as_deref(), agent_slug.as_deref()).await;
+                    post_outcome_comment(
+                        &state.pool,
+                        &card_id,
+                        &format!(
+                            "Agent {label} accepted the card and started working (session {session_id}, attempt {attempts})."
+                        ),
+                    )
+                    .await;
+                    affected_project_ids.insert(project_id.clone());
+                    accepted += 1;
+                }
+            } else if let Some(dispatched_dt) = dispatched_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+            {
+                let timeout_secs = state.acceptance_timeout_secs.min(i64::MAX as u64) as i64;
+                if now_dt > dispatched_dt + Duration::seconds(timeout_secs) {
+                    if let Some(blocked_id) =
+                        list_id_for_kind(&state.pool, &project_id, "blocked").await?
+                    {
+                        sqlx::query(
+                            "UPDATE cards SET list_id = ?, last_error = ?, \
+                             updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&blocked_id)
+                        .bind("agent never started: session not active within timeout")
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                        let attempts: i64 = row.get("attempts");
+                        post_outcome_comment(
+                            &state.pool,
+                            &card_id,
+                            &format!(
+                                "Agent never started: session {session_id} was not active within the acceptance timeout (attempt {attempts})."
+                            ),
+                        )
+                        .await;
+                        affected_project_ids.insert(project_id.clone());
+                        failed += 1;
+                    }
+                }
+            }
+        }
+
+        let rows = sqlx::query(
+            "SELECT c.id AS id, c.session_id AS session_id, \
+             c.session_seen_active AS session_seen_active, c.project_id AS project_id, \
+             c.agent_id AS agent_id, c.agent_slug AS agent_slug, c.attempts AS attempts \
+             FROM cards c JOIN lists l ON l.id = c.list_id \
+             WHERE l.kind = 'in_progress' AND c.session_id IS NOT NULL \
+             ORDER BY c.created_at ASC, c.rowid ASC",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        for row in &rows {
+            let card_id: String = row.get("id");
+            let session_id: String = row.get("session_id");
+            let seen: i64 = row
+                .get::<Option<i64>, _>("session_seen_active")
+                .unwrap_or(0);
+            let project_id: String = row.get("project_id");
+            let now = Utc::now().to_rfc3339();
+            if active.contains(&session_id) {
+                if seen == 0 {
+                    sqlx::query(
+                        "UPDATE cards SET session_seen_active = 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(&card_id)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
+                }
+            } else if seen != 0 {
+                let agent_id: Option<String> = row.get("agent_id");
+                let agent_slug: Option<String> = row.get("agent_slug");
+                let attempts: i64 = row.get("attempts");
+                let label =
+                    agent_label(&state.pool, agent_id.as_deref(), agent_slug.as_deref()).await;
+                // Fetch the transcript first: a successful fetch with no
+                // assistant output is a failure (Blocked), while a failed
+                // fetch keeps the existing Review path (best-effort summary).
+                let transcript_texts = state
+                    .oc_get_value(&format!("/api/session/{session_id}/message"))
+                    .await
+                    .map(|value| extract_assistant_texts(&value));
+                let no_output = matches!(&transcript_texts, Ok(texts) if texts.is_empty());
+                if no_output {
+                    if let Some(blocked_id) =
+                        list_id_for_kind(&state.pool, &project_id, "blocked").await?
+                    {
+                        let err_msg = "agent produced no output (session ended without any assistant response)";
+                        sqlx::query(
+                            "UPDATE cards SET list_id = ?, last_error = ?, \
+                             updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&blocked_id)
+                        .bind(err_msg)
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                        post_outcome_comment(
+                            &state.pool,
+                            &card_id,
+                            &format!("Agent {label} failed: {err_msg} (attempt {attempts})."),
+                        )
+                        .await;
+                        affected_project_ids.insert(project_id.clone());
+                        failed += 1;
+                    }
+                } else if let Some(review_id) =
+                    list_id_for_kind(&state.pool, &project_id, "review").await?
+                {
+                    sqlx::query("UPDATE cards SET list_id = ?, updated_at = ? WHERE id = ?")
+                        .bind(&review_id)
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                    let summary = match &transcript_texts {
+                        Ok(texts) => texts
+                            .last()
+                            .map(|text| text.chars().take(1000).collect::<String>())
+                            .unwrap_or_default(),
+                        Err(_) => String::new(),
+                    };
+                    let mut body = format!("Agent {label} finished the card (attempt {attempts}).");
+                    if !summary.is_empty() {
+                        body.push_str("\n\n");
+                        body.push_str(&summary);
+                    }
+                    post_outcome_comment(&state.pool, &card_id, &body).await;
+                    affected_project_ids.insert(project_id.clone());
+                    completed += 1;
+                }
+            } else {
+                sqlx::query(
+                    "UPDATE cards SET session_seen_active = 1, updated_at = ? WHERE id = ?",
+                )
+                .bind(&now)
+                .bind(&card_id)
+                .execute(&state.pool)
+                .await
+                .map_err(internal_error)?;
+            }
+        }
+    }
+
+    // Dispatch ready cards in creation order.
+    let ready_rows = sqlx::query(
+        "SELECT c.id AS id FROM cards c JOIN lists l ON l.id = c.list_id \
+         WHERE l.kind = 'ready' ORDER BY c.created_at ASC, c.rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let ready_ids: Vec<String> = ready_rows
+        .iter()
+        .map(|r| r.get::<String, _>("id"))
+        .collect();
+
+    for card_id in &ready_ids {
+        let Some(card_row) = fetch_card_row(&state.pool, card_id)
+            .await
+            .map_err(internal_error)?
+        else {
+            continue;
+        };
+        let list_id: String = card_row.get("list_id");
+        if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("ready") {
+            continue;
+        }
+        // Ready cards with a session are pending acceptance; do not redispatch.
+        let existing_session_id: Option<String> = card_row.get("session_id");
+        if existing_session_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let attempts_before_increment: i64 = card_row.get("attempts");
+        let project_id: String = card_row.get("project_id");
+        let title: String = card_row.get("title");
+        let description: String = card_row.get("description");
+        let priority: String = card_row.get("priority");
+        let labels_text: String = card_row.get("labels");
+        let pinned_agent_id: Option<String> = card_row.get("pinned_agent_id");
+
+        let project_row =
+            sqlx::query("SELECT directory, opencode_project_id FROM projects WHERE id = ?")
+                .bind(&project_id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(internal_error)?;
+        let Some(project_row) = project_row else {
+            continue;
+        };
+        let project_directory: String = project_row.get("directory");
+        let opencode_project_id: Option<String> = project_row.get("opencode_project_id");
+
+        // Enabled custom agents for this project, ordered by current
+        // in-progress count ASC (ties keep created_at order from the query).
+        let agent_rows = sqlx::query(
+            "SELECT * FROM agents WHERE project_id = ? AND enabled != 0 \
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(&project_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        let mut candidates: Vec<DispatchCandidate> = Vec::new();
+        for agent_row in &agent_rows {
+            let agent_id: String = agent_row.get("id");
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM cards c JOIN lists l ON l.id = c.list_id \
+                 WHERE c.agent_id = ? AND (l.kind = 'in_progress' \
+                 OR (l.kind = 'ready' AND c.session_id IS NOT NULL))",
+            )
+            .bind(&agent_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            candidates.push(DispatchCandidate {
+                slug: agent_row.get("slug"),
+                agent_id: Some(agent_id),
+                provider_id: agent_row.get("provider_id"),
+                model_id: agent_row.get("model_id"),
+                variant: agent_row.get("variant"),
+                max_concurrent: agent_row.get("max_concurrent"),
+                in_progress_count: count,
+            });
+        }
+        candidates.sort_by_key(|c| c.in_progress_count);
+
+        if let Some(pinned) = pinned_agent_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(pos) = candidates
+                .iter()
+                .position(|c| c.agent_id.as_deref() == Some(pinned))
+            {
+                let pinned_candidate = candidates.remove(pos);
+                candidates.insert(0, pinned_candidate);
+            }
+        }
+
+        // Builtin fallback is the candidate only when no enabled custom
+        // agent exists for the project; when customs exist but all are at
+        // cap the card stays Ready (concurrency cap).
+        let candidate: DispatchCandidate = if candidates.is_empty() {
+            DispatchCandidate {
+                slug: "build".to_owned(),
+                agent_id: None,
+                provider_id: None,
+                model_id: None,
+                variant: None,
+                max_concurrent: i64::MAX,
+                in_progress_count: 0,
+            }
+        } else {
+            let Some(found) = candidates
+                .iter()
+                .find(|c| c.in_progress_count < c.max_concurrent)
+                .cloned()
+            else {
+                continue;
+            };
+            found
+        };
+
+        let mut prompt = format!("Please complete the following task.\n\nTitle: {title}\n");
+        if !description.is_empty() {
+            prompt.push_str(&format!("\nDescription:\n{description}\n"));
+        }
+        prompt.push_str(&format!("\nPriority: {priority}\nLabels: {labels_text}\n"));
+        prompt.push_str(
+            "\nPlease complete this task. When you are done, report completion. \
+             If you are blocked, report that you are blocked and why.\n",
+        );
+
+        let unsent = unsent_comments(&state.pool, card_id).await?;
+        let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
+        if !unsent.is_empty() {
+            prompt.push_str(&comments_prompt_section(&unsent));
+        }
+
+        let attempt = dispatch_to_opencode(
+            state,
+            card_id,
+            &candidate,
+            &opencode_project_id,
+            &project_directory,
+            &prompt,
+            attempts_before_increment,
+        )
+        .await;
+
+        let now = Utc::now().to_rfc3339();
+        match attempt {
+            Err(err) => {
+                if let Some(blocked_id) =
+                    list_id_for_kind(&state.pool, &project_id, "blocked").await?
+                {
+                    sqlx::query(
+                        "UPDATE cards SET list_id = ?, last_error = ?, \
+                         dispatch_warning = NULL, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&blocked_id)
+                    .bind(&err)
+                    .bind(&now)
+                    .bind(card_id)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
+                    post_outcome_comment(&state.pool, card_id, &format!("Dispatch failed: {err}"))
+                        .await;
+                }
+                affected_project_ids.insert(project_id.clone());
+                failed += 1;
+            }
+            Ok((session_id, worktree_dir, branch, warning)) => {
+                // Stay in Ready pending acceptance; reconcile moves the card
+                // to in_progress once its session is seen active.
+                sqlx::query(
+                    "UPDATE cards SET session_id = ?, agent_id = ?, \
+                     agent_slug = ?, worktree_dir = COALESCE(?, worktree_dir), \
+                     branch = COALESCE(?, branch), attempts = attempts + 1, \
+                     dispatched_at = ?, dispatch_warning = ?, \
+                     session_seen_active = 0, last_error = NULL, updated_at = ? \
+                     WHERE id = ?",
+                )
+                .bind(&session_id)
+                .bind(&candidate.agent_id)
+                .bind(&candidate.slug)
+                .bind(&worktree_dir)
+                .bind(&branch)
+                .bind(&now)
+                .bind(&warning)
+                .bind(&now)
+                .bind(card_id)
+                .execute(&state.pool)
+                .await
+                .map_err(internal_error)?;
+                mark_comments_sent(&state.pool, &unsent_ids).await?;
+                affected_project_ids.insert(project_id.clone());
+                dispatched += 1;
+            }
+        }
+    }
+
+    if dispatched + completed + failed + accepted > 0 {
+        for affected_project_id in &affected_project_ids {
+            publish_board_changed(state, affected_project_id, None);
+        }
+    }
+
+    Ok((
+        dispatched.max(0) as u64,
+        completed.max(0) as u64,
+        failed.max(0) as u64,
+        accepted.max(0) as u64,
+    ))
+}
+
+/// Spec-shaped core used by the background loop: never surfaces errors,
+/// logging and returning zeroes instead so the loop cannot crash.
+async fn coordinator_tick(state: &AppState) -> (u64, u64, u64, u64) {
+    match coordinator_tick_inner(state).await {
+        Ok(counts) => counts,
+        Err(err) => {
+            tracing::error!("coordinator tick failed: {err:?}");
+            (0, 0, 0, 0)
+        }
+    }
+}
+
+async fn coordinator_tick_handler(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (dispatched, completed, failed, accepted) = coordinator_tick(&state).await;
+    Ok(Json(json!({
+        "dispatched": dispatched,
+        "completed": completed,
+        "failed": failed,
+        "accepted": accepted,
+    })))
+}
+
+async fn coordinator_status(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut counts = serde_json::Map::new();
+    for kind in ["ready", "in_progress", "blocked"] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM cards c JOIN lists l ON l.id = c.list_id \
+             WHERE l.kind = ?",
+        )
+        .bind(kind)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        counts.insert(kind.to_owned(), json!(count));
+    }
+    Ok(Json(json!({
+        "enabled": state.coordinator_enabled,
+        "interval_secs": state.coordinator_interval_secs,
+        "ready": counts.get("ready").cloned().unwrap_or_else(|| json!(0)),
+        "in_progress": counts.get("in_progress").cloned().unwrap_or_else(|| json!(0)),
+        "blocked": counts.get("blocked").cloned().unwrap_or_else(|| json!(0)),
+    })))
+}
+
+async fn card_session_passthrough(
+    state: &AppState,
+    card_id: &str,
+    suffix: &str,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("no session for card"));
+    };
+    Ok(Json(
+        state
+            .oc_get(&format!("/api/session/{session_id}/{suffix}"))
+            .await?,
+    ))
+}
+
+async fn get_card_messages(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    card_session_passthrough(&state, &card_id, "message").await
+}
+
+async fn get_card_session_diff(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    card_session_passthrough(&state, &card_id, "diff").await
+}
+
+async fn post_card_session_prompt(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if text.trim().is_empty() {
+        return Err(bad_request("text must not be empty"));
+    }
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("no session for card"));
+    };
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    if matches!(kind.as_deref(), Some("done") | Some("blocked")) {
+        return Err(bad_request("session closed for card"));
+    }
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": text }),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    if kind.as_deref() == Some("review") {
+        let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
+            .await?
+            .ok_or_else(|| internal_error("in_progress list missing"))?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(&in_progress_id)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(json!({ "status": "ok", "card_id": card_id })))
+}
+
+async fn list_opencode_permissions(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    Ok(Json(state.oc_get("/api/permission/request").await?))
+}
+
+async fn reply_opencode_permission(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((session_id, request_id)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let reply = payload
+        .get("reply")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !matches!(reply, "once" | "always" | "reject") {
+        return Err(bad_request("invalid reply"));
+    }
+    let upstream = state
+        .oc_post(
+            &format!("/api/session/{session_id}/permission/{request_id}/reply"),
+            &json!({ "reply": reply }),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    if upstream.is_null() {
+        Ok(Json(json!({})))
+    } else {
+        Ok(Json(upstream))
+    }
+}
+
+async fn approve_card(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("review") {
+        return Err(bad_request("card is not in review"));
+    }
+    let done_id = list_id_for_kind(&state.pool, &project_id, "done")
+        .await?
+        .ok_or_else(|| internal_error("done list missing"))?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE cards SET list_id = ?, updated_at = ? WHERE id = ?")
+        .bind(&done_id)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let updated = updated_card_json(&state, &card_id).await?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(updated))
+}
+
+async fn create_card_comment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let card_row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(card_row) = card_row else {
+        return Err(not_found());
+    };
+    let project_id: String = card_row.get("project_id");
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if body.is_empty() {
+        return Err(bad_request("body is required"));
+    }
+    let author_name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
+        .bind(&user.id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or_else(|| user.name.clone());
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO card_comments \
+         (id, card_id, author_id, author_name, body, sent_to_agent, sent_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, 0, NULL, ?)",
+    )
+    .bind(&id)
+    .bind(&card_id)
+    .bind(&user.id)
+    .bind(&author_name)
+    .bind(&body)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let row = fetch_comment_row(&state.pool, &id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(internal_error("comment disappeared after insert"));
+    };
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok((StatusCode::CREATED, Json(comment_json(&row))))
+}
+
+async fn list_card_comments(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let card_row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    if card_row.is_none() {
+        return Err(not_found());
+    }
+    let comments = list_comments(&state.pool, &card_id).await?;
+    let values: Vec<Value> = comments.iter().map(|c| c.to_json()).collect();
+    Ok(Json(Value::Array(values)))
+}
+
+async fn delete_card_comment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath((card_id, comment_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let card_row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(card_row) = card_row else {
+        return Err(not_found());
+    };
+    let project_id: String = card_row.get("project_id");
+    let Some(comment) = fetch_card_comment(&state.pool, &card_id, &comment_id).await? else {
+        return Err(not_found());
+    };
+    if comment.author_id.as_deref() != Some(user.id.as_str()) && !user.is_admin {
+        return Err(forbidden());
+    }
+    sqlx::query("DELETE FROM card_comments WHERE id = ? AND card_id = ?")
+        .bind(&comment_id)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(json!({ "status": "ok" })))
+}
+
+async fn send_card_comment_to_agent(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((card_id, comment_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let card_row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(card_row) = card_row else {
+        return Err(not_found());
+    };
+    let Some(comment) = fetch_card_comment(&state.pool, &card_id, &comment_id).await? else {
+        return Err(not_found());
+    };
+    if comment.sent_to_agent {
+        return Err(bad_request("comment already sent to agent"));
+    }
+    let project_id: String = card_row.get("project_id");
+    let list_id: String = card_row.get("list_id");
+    let session_id: Option<String> = card_row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("card has no session"));
+    };
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    // Ready here implies ready-with-session (session checked above); its
+    // list stays unchanged, unlike review which moves to in_progress below.
+    if !matches!(
+        kind.as_deref(),
+        Some("in_progress") | Some("review") | Some("ready")
+    ) {
+        return Err(bad_request("card is not in progress or review"));
+    }
+    let prompt_text = format!(
+        "Card comment from {}:\n{}\n\nPlease take this into account.",
+        comment.author_name, comment.body
+    );
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt_text }),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    mark_comments_sent(&state.pool, std::slice::from_ref(&comment_id)).await?;
+    if kind.as_deref() == Some("review") {
+        let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
+            .await?
+            .ok_or_else(|| internal_error("in_progress list missing"))?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(&in_progress_id)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    }
+    let row = fetch_comment_row(&state.pool, &comment_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(comment_json(&row)))
+}
+
+async fn request_changes_card(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("review") {
+        return Err(bad_request("card is not in review"));
+    }
+    let feedback = payload
+        .get("feedback")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if feedback.is_empty() {
+        return Err(bad_request("feedback is required"));
+    }
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.is_empty()) else {
+        return Err(bad_request("card has no session"));
+    };
+    let include_comments = payload
+        .get("include_comments")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unsent = if include_comments {
+        unsent_comments(&state.pool, &card_id).await?
+    } else {
+        Vec::new()
+    };
+    let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
+    let prompt_text = if unsent.is_empty() {
+        feedback.clone()
+    } else {
+        format!("{}{}", feedback, comments_prompt_section(&unsent))
+    };
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt_text }),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    mark_comments_sent(&state.pool, &unsent_ids).await?;
+    let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
+        .await?
+        .ok_or_else(|| internal_error("in_progress list missing"))?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+    )
+    .bind(&in_progress_id)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let updated = updated_card_json(&state, &card_id).await?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(updated))
+}
+
+async fn retry_card(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("blocked") {
+        return Err(bad_request("card is not blocked"));
+    }
+    let ready_id = list_id_for_kind(&state.pool, &project_id, "ready")
+        .await?
+        .ok_or_else(|| internal_error("ready list missing"))?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET list_id = ?, last_error = NULL, session_seen_active = 0, \
+         session_id = NULL, dispatched_at = NULL, dispatch_warning = NULL, \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(&ready_id)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let updated = updated_card_json(&state, &card_id).await?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(updated))
+}
+
+async fn interrupt_card(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    let session_id: Option<String> = row.get("session_id");
+    let session_id = session_id.filter(|s| !s.is_empty());
+    // Allowed from in_progress, or from Ready while pending acceptance
+    // (Ready with a session). Ready without a session is rejected below
+    // as "card is not in progress" for the eligible-kind check.
+    let eligible = matches!(kind.as_deref(), Some("in_progress"))
+        || (kind.as_deref() == Some("ready") && session_id.is_some());
+    if !eligible {
+        return Err(bad_request("card is not in progress"));
+    }
+    let Some(session_id) = session_id else {
+        return Err(bad_request("card has no session"));
+    };
+    state
+        .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
+        .await
+        .map_err(bad_gateway)?;
+    let ready_id = list_id_for_kind(&state.pool, &project_id, "ready")
+        .await?
+        .ok_or_else(|| internal_error("ready list missing"))?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET list_id = ?, session_id = NULL, agent_id = NULL, \
+         agent_slug = NULL, session_seen_active = 0, dispatched_at = NULL, \
+         dispatch_warning = NULL, updated_at = ? WHERE id = ?",
+    )
+    .bind(&ready_id)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    post_outcome_comment(
+        &state.pool,
+        &card_id,
+        &format!("Interrupted by {}.", user.name),
+    )
+    .await;
+    let updated = updated_card_json(&state, &card_id).await?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(updated))
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator chat
+// ---------------------------------------------------------------------------
+
+fn text_from_content_part(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(text_from_content_part)
+            .collect::<Vec<_>>()
+            .join(""),
+        Value::Object(_) => {
+            if let Some(kind) = value.get("type").and_then(Value::as_str) {
+                if kind != "text" {
+                    // Still accept {text} parts without a usable type check
+                    // only when type is "text"; other typed parts are skipped
+                    // unless they carry no text of their own below.
+                    if value.get("text").and_then(Value::as_str).is_none() {
+                        return String::new();
+                    }
+                    if kind != "text" {
+                        return String::new();
+                    }
+                }
+            }
+            if let Some(text) = value.get("text").and_then(Value::as_str) {
+                return text.to_owned();
+            }
+            if let Some(content) = value.get("content") {
+                return text_from_content_part(content);
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+fn assistant_text_from_item(item: &Value) -> Option<String> {
+    for key in ["content", "parts", "text"] {
+        if let Some(value) = item.get(key) {
+            let text = text_from_content_part(value);
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn extract_assistant_texts(value: &Value) -> Vec<String> {
+    let items: &[Value] = if let Some(array) = value.as_array() {
+        array
+    } else if let Some(array) = value.get("data").and_then(Value::as_array) {
+        array
+    } else {
+        return Vec::new();
+    };
+    let mut texts = Vec::new();
+    for item in items {
+        if let Some(role) = item.get("role").and_then(Value::as_str) {
+            if role != "assistant" {
+                continue;
+            }
+        }
+        if let Some(text) = assistant_text_from_item(item) {
+            if !text.trim().is_empty() {
+                texts.push(text);
+            }
+        }
+    }
+    texts
+}
+
+fn find_fenced_block(text: &str, label: &str) -> Option<(usize, usize, String)> {
+    let needle = format!("```{label}");
+    let start = text.find(&needle)?;
+    let after = start + needle.len();
+    let inner_start = text[after..]
+        .find('\n')
+        .map(|idx| after + idx + 1)
+        .unwrap_or(after);
+    if let Some(close_rel) = text[inner_start..].find("```") {
+        let close = inner_start + close_rel;
+        Some((start, close + 3, text[inner_start..close].to_owned()))
+    } else {
+        Some((
+            start,
+            text.len(),
+            text[inner_start.min(text.len())..].to_owned(),
+        ))
+    }
+}
+
+fn parse_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, String>) {
+    let block = find_fenced_block(reply_raw, "board-actions").or_else(|| {
+        find_fenced_block(reply_raw, "json").filter(|(_, _, inner)| inner.contains("actions"))
+    });
+    let Some((start, end, inner)) = block else {
+        return (reply_raw.trim().to_owned(), Ok(Vec::new()));
+    };
+    let mut reply_text = format!("{}{}", &reply_raw[..start], &reply_raw[end..])
+        .trim()
+        .to_owned();
+    if reply_text.is_empty() {
+        reply_text = reply_raw
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("```"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned();
+    }
+    match serde_json::from_str::<Value>(inner.trim()) {
+        Ok(value) => {
+            if let Some(actions) = value.get("actions").and_then(Value::as_array) {
+                (reply_text, Ok(actions.clone()))
+            } else if let Some(actions) = value.as_array() {
+                (reply_text, Ok(actions.clone()))
+            } else {
+                (
+                    reply_text,
+                    Err("missing actions array in board-actions block".to_owned()),
+                )
+            }
+        }
+        Err(err) => (reply_text, Err(err.to_string())),
+    }
+}
+
+async fn resolve_chat_list(
+    pool: &SqlitePool,
+    project_id: &str,
+    ident: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, name, kind FROM lists WHERE project_id = ? \
+         ORDER BY position ASC, created_at ASC, rowid ASC",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let trimmed = ident.trim();
+    if trimmed.is_empty() {
+        for row in &rows {
+            let kind: String = row.get("kind");
+            if kind == "backlog" {
+                return Ok(Some((row.get("id"), kind)));
+            }
+        }
+        return Ok(None);
+    }
+    for row in &rows {
+        let id: String = row.get("id");
+        if id == trimmed {
+            return Ok(Some((id, row.get("kind"))));
+        }
+    }
+    for row in &rows {
+        let kind: String = row.get("kind");
+        if kind == trimmed {
+            return Ok(Some((row.get("id"), kind)));
+        }
+    }
+    for row in &rows {
+        let kind: String = row.get("kind");
+        if kind.eq_ignore_ascii_case(trimmed) {
+            return Ok(Some((row.get("id"), kind)));
+        }
+    }
+    for row in &rows {
+        let name: String = row.get("name");
+        if name.eq_ignore_ascii_case(trimmed) {
+            return Ok(Some((row.get("id"), row.get("kind"))));
+        }
+    }
+    Ok(None)
+}
+
+async fn chat_max_position(pool: &SqlitePool, list_id: &str) -> Result<f64, String> {
+    let max_position: Option<f64> =
+        sqlx::query_scalar("SELECT MAX(position) FROM cards WHERE list_id = ?")
+            .bind(list_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|err| err.to_string())?;
+    Ok(max_position.map(|max| max + 1.0).unwrap_or(0.0))
+}
+
+async fn fetch_card_in_project(
+    pool: &SqlitePool,
+    project_id: &str,
+    card_id: &str,
+) -> Result<Option<sqlx::sqlite::SqliteRow>, String> {
+    sqlx::query("SELECT * FROM cards WHERE id = ? AND project_id = ?")
+        .bind(card_id)
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+fn action_str<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
+    action.get(key).and_then(Value::as_str)
+}
+
+fn action_str_first<'a>(action: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(value) = action_str(action, key) {
+            if !value.trim().is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn action_error(op: &str, message: impl Into<String>) -> Value {
+    json!({ "op": op, "status": "error", "error": message.into() })
+}
+
+async fn apply_create_card_action(
+    state: &AppState,
+    project_id: &str,
+    user_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let title = action_str(action, "title")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if title.is_empty() {
+        return Err("title is required".to_owned());
+    }
+    let ident = action_str_first(
+        action,
+        &["list_kind", "list", "list_name", "kind", "list_id", "to"],
+    )
+    .unwrap_or_default();
+    let (list_id, _kind) = resolve_chat_list(&state.pool, project_id, ident)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "list not found".to_owned())?;
+    let description = action_str(action, "description")
+        .unwrap_or_default()
+        .to_owned();
+    let priority = action_str(action, "priority")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "medium".to_owned());
+    let labels = match action.get("labels") {
+        Some(value) if !value.is_null() => value.to_string(),
+        _ => "[]".to_owned(),
+    };
+    let position = chat_max_position(&state.pool, &list_id).await?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO cards \
+         (id, project_id, list_id, title, description, priority, labels, position, \
+          pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
+          created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(&list_id)
+    .bind(&title)
+    .bind(&description)
+    .bind(&priority)
+    .bind(&labels)
+    .bind(position)
+    .bind(user_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "op": "create_card",
+        "status": "ok",
+        "card_id": id,
+        "title": title,
+    }))
+}
+
+async fn apply_update_card_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let row = fetch_card_in_project(&state.pool, project_id, &card_id)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let mut title: String = row.get("title");
+    let mut description: String = row.get("description");
+    let mut priority: String = row.get("priority");
+    let mut labels: String = row.get("labels");
+    let mut list_id: String = row.get("list_id");
+    let mut position: f64 = row.get("position");
+    let mut position_dirty = false;
+
+    if let Some(value) = action.get("title") {
+        if value.is_null() {
+            // ignore null title
+        } else if let Some(text) = value.as_str() {
+            let new_title = text.trim().to_owned();
+            if new_title.is_empty() {
+                return Err("title must not be empty".to_owned());
+            }
+            title = new_title;
+        } else {
+            return Err("title must be a string".to_owned());
+        }
+    }
+    if let Some(value) = action.get("description") {
+        if let Some(text) = value.as_str() {
+            description = text.to_owned();
+        } else if value.is_null() {
+            description = String::new();
+        } else {
+            return Err("description must be a string".to_owned());
+        }
+    }
+    if let Some(value) = action.get("priority") {
+        if let Some(text) = value.as_str() {
+            if !text.trim().is_empty() {
+                priority = text.trim().to_owned();
+            }
+        } else if !value.is_null() {
+            return Err("priority must be a string".to_owned());
+        }
+    }
+    if let Some(value) = action.get("labels") {
+        if value.is_null() {
+            labels = "[]".to_owned();
+        } else {
+            labels = value.to_string();
+        }
+    }
+    if let Some(ident) = action_str_first(
+        action,
+        &["list_kind", "list", "list_name", "kind", "to", "list_id"],
+    ) {
+        let (new_list_id, _kind) = resolve_chat_list(&state.pool, project_id, ident)
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "list not found".to_owned())?;
+        if new_list_id != list_id {
+            position = chat_max_position(&state.pool, &new_list_id).await?;
+            position_dirty = true;
+        }
+        list_id = new_list_id;
+    }
+    if let Some(value) = action.get("position") {
+        if let Some(number) = value.as_f64() {
+            position = number;
+            position_dirty = true;
+        }
+    }
+    let _ = position_dirty;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
+         list_id = ?, position = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+    )
+    .bind(&title)
+    .bind(&description)
+    .bind(&priority)
+    .bind(&labels)
+    .bind(&list_id)
+    .bind(position)
+    .bind(&now)
+    .bind(&card_id)
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "op": "update_card",
+        "status": "ok",
+        "card_id": card_id,
+        "title": title,
+    }))
+}
+
+async fn apply_move_card_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let ident = action_str_first(
+        action,
+        &["to", "list_kind", "list", "list_name", "kind", "list_id"],
+    )
+    .ok_or_else(|| "target list is required".to_owned())?;
+    let (list_id, kind) = resolve_chat_list(&state.pool, project_id, ident)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "list not found".to_owned())?;
+    let position = chat_max_position(&state.pool, &list_id).await?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET list_id = ?, position = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+    )
+    .bind(&list_id)
+    .bind(position)
+    .bind(&now)
+    .bind(&card_id)
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "op": "move_card",
+        "status": "ok",
+        "card_id": card_id,
+        "to": kind,
+    }))
+}
+
+async fn apply_assign_agent_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let slug_or_id = action_str_first(action, &["agent_slug", "slug", "agent", "agent_id"])
+        .ok_or_else(|| "agent not found".to_owned())?
+        .trim()
+        .to_owned();
+    let agent_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(project_id)
+            .bind(&slug_or_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| err.to_string())?;
+    let agent_id = match agent_id {
+        Some(id) => id,
+        None => {
+            let by_id: Option<String> =
+                sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND id = ?")
+                    .bind(project_id)
+                    .bind(&slug_or_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            match by_id {
+                Some(id) => id,
+                None => materialize_opencode_agent(state, project_id, &slug_or_id)
+                    .await
+                    .map_err(|_| "agent not found".to_owned())?,
+            }
+        }
+    };
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET pinned_agent_id = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+    )
+    .bind(&agent_id)
+    .bind(&now)
+    .bind(&card_id)
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "op": "assign_agent",
+        "status": "ok",
+        "card_id": card_id,
+        "agent_id": agent_id,
+        "agent_slug": slug_or_id,
+    }))
+}
+
+async fn apply_add_comment_action(
+    state: &AppState,
+    project_id: &str,
+    user: &AuthUser,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let body = action_str(action, "body")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if body.is_empty() {
+        return Err("body is required".to_owned());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO card_comments \
+         (id, card_id, author_id, author_name, body, sent_to_agent, sent_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, 0, NULL, ?)",
+    )
+    .bind(&id)
+    .bind(&card_id)
+    .bind(&user.id)
+    .bind(&user.name)
+    .bind(&body)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "op": "add_comment",
+        "status": "ok",
+        "card_id": card_id,
+        "comment_id": id,
+    }))
+}
+
+async fn apply_delete_card_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    sqlx::query("DELETE FROM cards WHERE id = ? AND project_id = ?")
+        .bind(&card_id)
+        .bind(project_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "op": "delete_card",
+        "status": "ok",
+        "card_id": card_id,
+    }))
+}
+
+async fn apply_chat_actions(
+    state: &AppState,
+    project_id: &str,
+    user: &AuthUser,
+    actions: &[Value],
+) -> Vec<Value> {
+    let mut applied = Vec::new();
+    for action in actions {
+        let op = action_str(action, "op")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let entry = match op.as_str() {
+            "create_card" => apply_create_card_action(state, project_id, &user.id, action)
+                .await
+                .unwrap_or_else(|err| action_error("create_card", err)),
+            "update_card" => apply_update_card_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error("update_card", err)),
+            "move_card" => apply_move_card_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error("move_card", err)),
+            "assign_agent" => apply_assign_agent_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error("assign_agent", err)),
+            "add_comment" => apply_add_comment_action(state, project_id, user, action)
+                .await
+                .unwrap_or_else(|err| action_error("add_comment", err)),
+            "delete_card" => apply_delete_card_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error("delete_card", err)),
+            _ => action_error(&op, "unknown op"),
+        };
+        applied.push(entry);
+    }
+    applied
+}
+
+fn normalized_setting(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn coordinator_chat_model_body(
+    provider_id: &str,
+    model_id: &str,
+    variant: Option<&str>,
+) -> Value {
+    let mut model = serde_json::Map::new();
+    model.insert("id".to_owned(), json!(model_id));
+    model.insert("providerID".to_owned(), json!(provider_id));
+    if let Some(variant) = variant.map(str::trim).filter(|v| !v.is_empty()) {
+        model.insert("variant".to_owned(), json!(variant));
+    }
+    json!({ "model": model })
+}
+
+async fn get_coordinator_chat_messages(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let session_row =
+        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let session_id: Option<String> = session_row
+        .map(|row| row.get::<Option<String>, _>("session_id"))
+        .flatten();
+    let rows = sqlx::query(
+        "SELECT id, role, author_name, body, actions_json, created_at \
+         FROM chat_messages WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(&project_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let messages: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let actions_text: String = row.get("actions_json");
+            let actions: Value = serde_json::from_str::<Value>(&actions_text)
+                .ok()
+                .filter(|v: &Value| v.is_array())
+                .unwrap_or_else(|| json!([]));
+            json!({
+                "id": row.get::<String, _>("id"),
+                "role": row.get::<String, _>("role"),
+                "author_name": row.get::<String, _>("author_name"),
+                "body": row.get::<String, _>("body"),
+                "actions": actions,
+                "created_at": row.get::<String, _>("created_at"),
+            })
+        })
+        .collect();
+    let session_value = session_id
+        .filter(|s| !s.trim().is_empty())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    Ok(Json(json!({
+        "session_id": session_value,
+        "messages": messages,
+    })))
+}
+
+async fn get_coordinator_chat_settings(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let row = sqlx::query(
+        "SELECT provider_id, model_id, variant, session_id \
+         FROM coordinator_sessions WHERE project_id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let (provider_id, model_id, variant, session_id) = match row {
+        Some(row) => (
+            row.get::<Option<String>, _>("provider_id"),
+            row.get::<Option<String>, _>("model_id"),
+            row.get::<Option<String>, _>("variant"),
+            row.get::<Option<String>, _>("session_id")
+                .filter(|s| !s.trim().is_empty()),
+        ),
+        None => (None, None, None, None),
+    };
+    Ok(Json(json!({
+        "provider_id": provider_id,
+        "model_id": model_id,
+        "variant": variant,
+        "session_id": session_id,
+    })))
+}
+
+async fn put_coordinator_chat_settings(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let provider_id = normalized_setting(&payload, "provider_id");
+    let model_id = normalized_setting(&payload, "model_id");
+    let variant = normalized_setting(&payload, "variant");
+    if provider_id.is_some() != model_id.is_some() {
+        return Err(bad_request(
+            "provider_id and model_id must be set together",
+        ));
+    }
+    let existing_row =
+        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let existing_session_id: Option<String> = existing_row
+        .map(|row| row.get::<Option<String>, _>("session_id"))
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO coordinator_sessions \
+         (project_id, session_id, provider_id, model_id, variant, created_at, updated_at) \
+         VALUES (?, NULL, ?, ?, ?, ?, ?) \
+         ON CONFLICT(project_id) DO UPDATE SET \
+           provider_id = excluded.provider_id, \
+           model_id = excluded.model_id, \
+           variant = excluded.variant, \
+           updated_at = excluded.updated_at",
+    )
+    .bind(&project_id)
+    .bind(&provider_id)
+    .bind(&model_id)
+    .bind(&variant)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if let (Some(session_id), Some(provider), Some(model)) =
+        (&existing_session_id, &provider_id, &model_id)
+    {
+        state
+            .oc_post(
+                &format!("/api/session/{session_id}/model"),
+                &coordinator_chat_model_body(provider, model, variant.as_deref()),
+            )
+            .await
+            .map_err(bad_gateway)?;
+    }
+    Ok(Json(json!({
+        "provider_id": provider_id,
+        "model_id": model_id,
+        "variant": variant,
+        "session_id": existing_session_id,
+    })))
+}
+
+async fn post_coordinator_chat(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let project_row = sqlx::query("SELECT id, name, directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
+        return Err(not_found());
+    };
+    let project_name: String = project_row.get("name");
+    let directory: String = project_row.get("directory");
+
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if message.trim().is_empty() {
+        return Err(bad_request("message is required"));
+    }
+
+    // Session: reuse stored one or create + switch agent + store.
+    let existing_row = sqlx::query(
+        "SELECT session_id, provider_id, model_id, variant \
+         FROM coordinator_sessions WHERE project_id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let (stored_session, stored_provider_id, stored_model_id, stored_variant) =
+        match existing_row {
+            Some(row) => (
+                row.get::<Option<String>, _>("session_id"),
+                row.get::<Option<String>, _>("provider_id"),
+                row.get::<Option<String>, _>("model_id"),
+                row.get::<Option<String>, _>("variant"),
+            ),
+            None => (None, None, None, None),
+        };
+    let session_id = match stored_session.filter(|s| !s.trim().is_empty()) {
+        Some(existing) => existing,
+        None => {
+            let resp = state
+                .oc_post(
+                    "/api/session",
+                    &json!({ "location": { "directory": directory } }),
+                )
+                .await
+                .map_err(bad_gateway)?;
+            let new_session_id = resp
+                .get("data")
+                .and_then(|data| data.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| resp.get("id").and_then(Value::as_str))
+                .or_else(|| {
+                    resp.get("data")
+                        .and_then(|data| data.get("sessionID"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| resp.get("sessionID").and_then(Value::as_str))
+                .or_else(|| resp.get("sessionId").and_then(Value::as_str))
+                .or_else(|| {
+                    resp.get("data")
+                        .and_then(|data| data.get("sessionId"))
+                        .and_then(Value::as_str)
+                })
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| bad_gateway("opencode session response missing id".to_owned()))?
+                .to_owned();
+            state
+                .oc_post(
+                    &format!("/api/session/{new_session_id}/agent"),
+                    &json!({ "agent": "build" }),
+                )
+                .await
+                .map_err(bad_gateway)?;
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "INSERT INTO coordinator_sessions (project_id, session_id, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(project_id) DO UPDATE SET \
+                   session_id = excluded.session_id, updated_at = excluded.updated_at",
+            )
+            .bind(&project_id)
+            .bind(&new_session_id)
+            .bind(&now)
+            .bind(&now)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            new_session_id
+        }
+    };
+
+    // Apply the saved coordinator-chat model (if any) before prompting.
+    // A failure here returns 502 before any user/coordinator message is
+    // persisted, matching the prompt-failure semantics below.
+    if let (Some(provider_id), Some(model_id)) = (&stored_provider_id, &stored_model_id) {
+        if !provider_id.trim().is_empty() && !model_id.trim().is_empty() {
+            state
+                .oc_post(
+                    &format!("/api/session/{session_id}/model"),
+                    &coordinator_chat_model_body(
+                        provider_id,
+                        model_id,
+                        stored_variant.as_deref(),
+                    ),
+                )
+                .await
+                .map_err(bad_gateway)?;
+        }
+    }
+
+    // Baseline assistant-text count before prompting.
+    let baseline_value = state
+        .oc_get_value(&format!("/api/session/{session_id}/message"))
+        .await
+        .map_err(bad_gateway)?;
+    let baseline = extract_assistant_texts(&baseline_value).len();
+
+    // Build prompt with board context.
+    let mut prompt = String::new();
+    prompt.push_str(
+        "You are the board coordinator. Help the user manage this board and respond naturally. \
+         To create/update/move/assign/comment/delete cards include exactly one fenced block \
+         ```board-actions\n{\"actions\":[...]}\n``` with ops: \
+         create_card{title,list_kind?,description?,priority?,labels?}, \
+         update_card{card_id,...}, move_card{card_id,to}, \
+         assign_agent{card_id,agent_slug}, add_comment{card_id,body}, \
+         delete_card{card_id}. Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
+    );
+    prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
+    prompt.push_str("Lists/cards:\n");
+    let card_rows = sqlx::query(
+        "SELECT c.id AS id, c.title AS title, l.kind AS kind FROM cards c \
+         JOIN lists l ON l.id = c.list_id WHERE c.project_id = ? \
+         ORDER BY l.position ASC, c.position ASC, c.created_at ASC, c.rowid ASC",
+    )
+    .bind(&project_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    for row in &card_rows {
+        prompt.push_str(&format!(
+            "- [{}] {} \"{}\"\n",
+            row.get::<String, _>("kind"),
+            row.get::<String, _>("id"),
+            row.get::<String, _>("title")
+        ));
+    }
+    let agent_rows = sqlx::query(
+        "SELECT slug FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(&project_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let slugs: Vec<String> = agent_rows
+        .iter()
+        .map(|r| r.get::<String, _>("slug"))
+        .collect();
+    prompt.push_str(&format!("Agents: {}\n", slugs.join(", ")));
+    prompt.push_str(&format!("\nUser message: {message}"));
+
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt }),
+        )
+        .await
+        .map_err(bad_gateway)?;
+
+    // Persist the user message now that the prompt succeeded.
+    let user_message_id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO chat_messages \
+         (id, project_id, role, author_id, author_name, body, actions_json, created_at) \
+         VALUES (?, ?, 'user', ?, ?, ?, '[]', ?)",
+    )
+    .bind(&user_message_id)
+    .bind(&project_id)
+    .bind(&user.id)
+    .bind(&user.name)
+    .bind(&message)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    // Poll for a new assistant reply beyond the baseline.
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
+    let mut reply_raw: Option<String> = None;
+    loop {
+        if let Ok(value) = state
+            .oc_get_value(&format!("/api/session/{session_id}/message"))
+            .await
+        {
+            let texts = extract_assistant_texts(&value);
+            if texts.len() > baseline {
+                reply_raw = Some(texts[baseline..].join("\n"));
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let Some(reply_raw) = reply_raw else {
+        return Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "error": "coordinator did not reply in time" })),
+        ));
+    };
+
+    let (reply_text, parsed_actions) = parse_reply_actions(&reply_raw);
+    let actions_applied = match parsed_actions {
+        Ok(actions) => apply_chat_actions(&state, &project_id, &user, &actions).await,
+        Err(err) => vec![json!({
+            "op": "parse_block",
+            "status": "error",
+            "error": err,
+        })],
+    };
+
+    let coordinator_message_id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let actions_json = serde_json::to_string(&actions_applied).unwrap_or_else(|_| "[]".to_owned());
+    sqlx::query(
+        "INSERT INTO chat_messages \
+         (id, project_id, role, author_id, author_name, body, actions_json, created_at) \
+         VALUES (?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?)",
+    )
+    .bind(&coordinator_message_id)
+    .bind(&project_id)
+    .bind(&reply_text)
+    .bind(&actions_json)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    publish_board_changed(&state, &project_id, None);
+
+    Ok(Json(json!({
+        "reply": reply_text,
+        "actions_applied": actions_applied,
+        "session_id": session_id,
+    })))
+}
+
+fn internal_error(err: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+    tracing::error!("internal error: {err}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "internal server error" })),
+    )
+}
+
+pub async fn build_app(config: Config) -> anyhow::Result<Router> {
+    let options = SqliteConnectOptions::from_str(&config.database_url)
+        .map_err(|err| anyhow::anyhow!("invalid database url: {err}"))?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true);
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await?;
+
+    sqlx::migrate!("./migrations").run(&pool).await?;
+
+    let oc_client = reqwest::Client::builder().build()?;
+    let opencode_url = config.opencode_url.trim().trim_end_matches('/').to_owned();
+
+    let (tx, _rx) = broadcast::channel::<String>(256);
+
+    let state = AppState {
+        pool,
+        cookie_secure: config.cookie_secure,
+        project_roots: config.project_roots,
+        oc_client,
+        opencode_url,
+        opencode_password: config.opencode_password,
+        coordinator_enabled: config.coordinator_enabled,
+        coordinator_interval_secs: config.coordinator_interval_secs,
+        acceptance_timeout_secs: config.acceptance_timeout_secs,
+        chat_reply_timeout_secs: config.chat_reply_timeout_secs,
+        tx,
+    };
+
+    if state.coordinator_enabled {
+        let loop_state = state.clone();
+        let interval_secs = state.coordinator_interval_secs.max(1);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            loop {
+                interval.tick().await;
+                let (dispatched, completed, failed, accepted) = coordinator_tick(&loop_state).await;
+                if dispatched + completed + failed + accepted > 0 {
+                    tracing::info!(
+                        dispatched,
+                        completed,
+                        failed,
+                        accepted,
+                        "coordinator tick completed"
+                    );
+                }
+            }
+        });
+    }
+
+    Ok(Router::new()
+        .route("/", get(serve_index))
+        .route("/app.js", get(serve_app_js))
+        .route("/style.css", get(serve_style_css))
+        .route("/healthz", get(healthz))
+        .route("/api/ws", get(ws_handler))
+        .route("/api/auth/setup-status", get(setup_status))
+        .route("/api/auth/bootstrap", post(bootstrap))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/me", get(me))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/opencode/health", get(opencode_health))
+        .route("/api/opencode/default-model", get(opencode_default_model))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/sync", post(sync_projects))
+        .route("/api/projects/{id}/board", get(get_board))
+        .route(
+            "/api/projects/{id}/opencode/agents",
+            get(project_opencode_agents),
+        )
+        .route(
+            "/api/projects/{id}/opencode/models",
+            get(project_opencode_models),
+        )
+        .route(
+            "/api/projects/{id}/opencode/providers",
+            get(project_opencode_providers),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat",
+            post(post_coordinator_chat),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/messages",
+            get(get_coordinator_chat_messages),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/settings",
+            get(get_coordinator_chat_settings).put(put_coordinator_chat_settings),
+        )
+        .route(
+            "/api/projects/{id}/agents",
+            get(list_agents).post(create_agent),
+        )
+        .route(
+            "/api/projects/{id}/agents/from-opencode",
+            post(import_opencode_agent),
+        )
+        .route(
+            "/api/projects/{id}/agents/{agentId}",
+            patch(patch_agent).delete(delete_agent),
+        )
+        .route("/api/cards", post(create_card))
+        .route(
+            "/api/cards/{id}",
+            get(get_card).patch(patch_card).delete(delete_card),
+        )
+        .route("/api/cards/{id}/approve", post(approve_card))
+        .route(
+            "/api/cards/{id}/comments",
+            get(list_card_comments).post(create_card_comment),
+        )
+        .route(
+            "/api/cards/{id}/comments/{commentId}",
+            delete(delete_card_comment),
+        )
+        .route(
+            "/api/cards/{id}/comments/{commentId}/send-to-agent",
+            post(send_card_comment_to_agent),
+        )
+        .route(
+            "/api/cards/{id}/request-changes",
+            post(request_changes_card),
+        )
+        .route("/api/cards/{id}/retry", post(retry_card))
+        .route("/api/cards/{id}/interrupt", post(interrupt_card))
+        .route("/api/coordinator/tick", post(coordinator_tick_handler))
+        .route("/api/coordinator/status", get(coordinator_status))
+        .route("/api/cards/{id}/messages", get(get_card_messages))
+        .route(
+            "/api/cards/{id}/session-prompt",
+            post(post_card_session_prompt),
+        )
+        .route("/api/cards/{id}/session-diff", get(get_card_session_diff))
+        .route("/api/opencode/permissions", get(list_opencode_permissions))
+        .route(
+            "/api/opencode/permissions/{sessionID}/{requestID}/reply",
+            post(reply_opencode_permission),
+        )
+        .with_state(state))
+}

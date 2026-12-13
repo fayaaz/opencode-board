@@ -1,0 +1,1339 @@
+//! RED-phase tests for global (OpenCode) agent visibility + import.
+//!
+//! Contract under test (future implementation):
+//! - `GET /api/projects/{id}/agents` gains `"opencode_agents"`: normalized
+//!   passthrough of upstream `GET /api/agent` `data` entries
+//!   ({id,name,description,mode,model:{providerID,id,variant}|string|null,...}).
+//!   Unknown project 404. Upstream down -> `opencode_agents = []` (still 200
+//!   with `agents`/`builtins`).
+//! - `POST /api/projects/{id}/agents/from-opencode {slug}` (auth): fetch
+//!   upstream `/api/agent`, find entry `id == slug`; not found -> 404
+//!   `{"error":...}`; upstream fail -> 502. Existing (project,slug) -> 409.
+//!   Creates a profile: slug=id, name=name||slug, description||"", mode||
+//!   "primary", provider/model/variant parsed tolerantly from entry.model
+//!   (object {id,providerID,variant?} OR string "provider/model[#variant]"
+//!   OR absent->nulls), system||"", color if present, steps=null,
+//!   permission_preset="edit", tags=[], max_concurrent=3, enabled=true,
+//!   file_path=null (no .opencode/agents file written for imports).
+//!   201 profile JSON, same shape as create-agent.
+//! - Imported profile fully usable: pin via PATCH card, dispatch switches
+//!   agent slug + model (provider/model/variant), card enrichment shows
+//!   provider/model.
+//! - Coordinator chat `assign_agent {card_id, agent_slug}`: slug not in DB
+//!   agents for project -> materialize via same import logic, then pin;
+//!   unknown slug everywhere -> error entry.
+//! - Frontend: `GET /app.js` contains "/from-opencode" and "Global agents".
+//!
+//! Fake OpenCode merges the strict real-shapes fake
+//! (`tests/model_visibility.rs` / `tests/real_api_shapes.rs`: session create
+//! activates immediately; agent body exactly `{"agent": ...}`; model body
+//! exactly `{"model": {"id","providerID","variant"?}}`) with the
+//! coordinator-chat fake (`tests/coordinator_chat.rs`: queued replies,
+//! messages list, POST prompt appends user+assistant,
+//! `GET /api/session/{id}/message`), plus:
+//! - `GET /api/agent` -> `{"location":{"directory":"<ROOT>"},"data":[...]}`.
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use opencode_board::{build_app, Config};
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const EMAIL: &str = "admin@example.com";
+const NAME: &str = "Admin User";
+const PASSWORD: &str = "correct-horse-battery";
+// base64("opencode:testpw") == "b3BlbmNvZGU6dGVzdHB3"
+const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
+
+// ---------------------------------------------------------------------------
+// Temp dirs / DB (mirroring tests/model_visibility.rs)
+// ---------------------------------------------------------------------------
+
+fn temp_database_url() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "opencode-board-global-agents-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    format!("sqlite://{}?mode=rwc", path.display())
+}
+
+fn temp_project_root() -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "opencode-board-global-agents-root-{}",
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("project root should be creatable");
+    std::fs::canonicalize(&root).expect("project root should canonicalize")
+}
+
+fn project_dir(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).expect("project dir should be creatable");
+    std::fs::canonicalize(&dir).expect("project dir should canonicalize")
+}
+
+// ---------------------------------------------------------------------------
+// FAKE OpenCode server: strict real shapes + agent catalog + chat messages
+// ---------------------------------------------------------------------------
+
+struct FakeState {
+    calls: Vec<String>,
+    agent_bodies: Vec<String>,
+    model_bodies: Vec<String>,
+    prompt_bodies: Vec<String>,
+    active: HashSet<String>,
+    worktree_dir: String,
+    project_list: Value,
+    /// Root reported as `location.directory` by `GET /api/agent`.
+    agent_location_dir: String,
+    // chat (coordinator_chat pattern)
+    replies: VecDeque<String>,
+    messages: Vec<(String, String)>,
+    fail_prompt: bool,
+    no_reply: bool,
+    session_create_count: usize,
+    session_counter: usize,
+    create_directories: Vec<String>,
+    last_prompt_text: String,
+    prompt_texts: Vec<String>,
+}
+
+fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let got = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if got == EXPECTED_AUTH {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
+    }
+}
+
+fn invalid_request() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "_tag": "InvalidRequestError" })),
+    )
+}
+
+fn body_text(body: &Bytes) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn parse_body(raw: &str) -> Option<Value> {
+    serde_json::from_str(raw).ok()
+}
+
+/// Real agent endpoint: body MUST be exactly `{"agent": "<Agent.ID>"}`.
+fn is_valid_agent_body(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.len() == 1
+        && obj
+            .get("agent")
+            .and_then(Value::as_str)
+            .is_some_and(|agent| !agent.is_empty())
+}
+
+/// Real model endpoint: body MUST be
+/// `{"model": {"id": ..., "providerID": ..., "variant": ...?}}`.
+fn is_valid_model_body(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.len() != 1 {
+        return false;
+    }
+    let Some(model) = obj.get("model") else {
+        return false;
+    };
+    let Some(model) = model.as_object() else {
+        return false;
+    };
+    let allowed: HashSet<&str> = ["id", "providerID", "variant"].into_iter().collect();
+    if !model.keys().all(|key| allowed.contains(key.as_str())) {
+        return false;
+    }
+    let id_ok = model
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let provider_ok = model
+        .get("providerID")
+        .and_then(Value::as_str)
+        .is_some_and(|provider| !provider.is_empty());
+    let variant_ok = model
+        .get("variant")
+        .map(|variant| variant.as_str().is_some_and(|v| !v.is_empty()))
+        .unwrap_or(true);
+    id_ok && provider_ok && variant_ok
+}
+
+async fn fake_worktree(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let worktree_dir = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/worktree {}", body_text(&body)));
+        st.worktree_dir.clone()
+    };
+    Ok(Json(json!({ "directory": worktree_dir })))
+}
+
+async fn fake_create_session(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let directory = parse_body(&raw)
+        .and_then(|v| {
+            v.get("location")
+                .and_then(|loc| loc.get("directory"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut st = state.lock().expect("fake state lock");
+    st.calls.push(format!("POST /api/session {raw}"));
+    st.session_create_count += 1;
+    st.session_counter += 1;
+    let id = format!("ses_real_{}", st.session_counter);
+    st.create_directories.push(directory);
+    // Active-on-create: immediate activation (acceptance tick-2 works).
+    st.active.insert(id.clone());
+    Ok(Json(json!({ "data": { "id": id, "projectID": "oc-1" } })))
+}
+
+async fn fake_session_agent(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.agent_bodies.push(raw.clone());
+    }
+    match parse_body(&raw) {
+        Some(value) if is_valid_agent_body(&value) => Ok(Json(json!({ "data": {} }))),
+        _ => Err(invalid_request()),
+    }
+}
+
+async fn fake_session_model(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.model_bodies.push(raw.clone());
+    }
+    match parse_body(&raw) {
+        Some(value) if is_valid_model_body(&value) => Ok(Json(json!({ "data": {} }))),
+        _ => Err(invalid_request()),
+    }
+}
+
+/// Merged prompt handler: strict real-shapes validation (non-empty `text`)
+/// plus the coordinator-chat pattern (record prompt text, append user msg,
+/// pop a queued reply as assistant msg unless `no_reply`/`fail_prompt`).
+async fn fake_session_prompt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let text = parse_body(&raw)
+        .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("POST /api/session/{id}/prompt {raw}"));
+        st.prompt_bodies.push(raw.clone());
+        if st.fail_prompt {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "prompt failed" })),
+            ));
+        }
+        if text.is_empty() {
+            return Err(invalid_request());
+        }
+        st.last_prompt_text = text.clone();
+        st.prompt_texts.push(text.clone());
+        st.messages.push(("user".to_owned(), text));
+        if !st.no_reply {
+            if let Some(reply) = st.replies.pop_front() {
+                st.messages.push(("assistant".to_owned(), reply));
+            }
+        }
+    }
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_messages(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let data: Vec<Value> = st
+        .messages
+        .iter()
+        .map(|(role, text)| {
+            json!({
+                "role": role,
+                "content": [{ "type": "text", "text": text }],
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": data })))
+}
+
+async fn fake_session_interrupt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push(format!(
+            "POST /api/session/{id}/interrupt {}",
+            body_text(&body)
+        ));
+        st.active.remove(&id);
+    }
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_active(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let ids = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/session/active ".to_owned());
+        let mut ids: Vec<String> = st.active.iter().cloned().collect();
+        ids.sort();
+        ids
+    };
+    let mut map = serde_json::Map::new();
+    for id in ids {
+        map.insert(id, json!({ "type": "running" }));
+    }
+    Ok(Json(json!({ "data": Value::Object(map) })))
+}
+
+async fn fake_info(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/info ".to_owned());
+    }
+    Ok(Json(json!({ "version": "2.4.5" })))
+}
+
+async fn fake_project(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let list = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/project ".to_owned());
+        st.project_list.clone()
+    };
+    Ok(Json(list))
+}
+
+async fn fake_default_model(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/model/default ".to_owned());
+    }
+    Ok(Json(json!({
+        "id": "muse-ember-1.1-free",
+        "providerID": "opencode",
+        "modelID": "muse-ember-1.1-free",
+        "name": "Muse Ember 1.1 Free"
+    })))
+}
+
+/// Global agent catalog. NOTE: `fast-explore` uses the STRING model form
+/// `"provider/model"` to exercise parser tolerance on import.
+async fn fake_agent_catalog(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let location_dir = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/agent ".to_owned());
+        st.agent_location_dir.clone()
+    };
+    Ok(Json(json!({
+        "location": { "directory": location_dir },
+        "data": [
+            { "id": "build", "name": "Build", "mode": "primary",
+              "description": "default" },
+            { "id": "deep-reviewer", "name": "Deep Reviewer", "mode": "all",
+              "description": "Thorough reviewer",
+              "model": { "id": "claude-sonnet-5",
+                         "providerID": "anthropic", "variant": "high" },
+              "system": "Review deeply.", "color": "#3366ff" },
+            { "id": "fast-explore", "name": "Fast Explore", "mode": "subagent",
+              "description": "Quick lookup",
+              "model": "opencode-go/deepseek-v4.1-flash" }
+        ]
+    })))
+}
+
+async fn spawn_fake_opencode(
+    root: &Path,
+    worktree_dir: &str,
+) -> (String, Arc<Mutex<FakeState>>) {
+    let state = Arc::new(Mutex::new(FakeState {
+        calls: Vec::new(),
+        agent_bodies: Vec::new(),
+        model_bodies: Vec::new(),
+        prompt_bodies: Vec::new(),
+        active: HashSet::new(),
+        worktree_dir: worktree_dir.to_owned(),
+        project_list: json!([]),
+        agent_location_dir: root.display().to_string(),
+        replies: VecDeque::new(),
+        messages: Vec::new(),
+        fail_prompt: false,
+        no_reply: false,
+        session_create_count: 0,
+        session_counter: 0,
+        create_directories: Vec::new(),
+        last_prompt_text: String::new(),
+        prompt_texts: Vec::new(),
+    }));
+    let app = Router::new()
+        .route("/api/worktree", post(fake_worktree))
+        .route("/api/session", post(fake_create_session))
+        .route("/api/session/active", get(fake_session_active))
+        .route("/api/session/{id}/agent", post(fake_session_agent))
+        .route("/api/session/{id}/model", post(fake_session_model))
+        .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
+        .route("/api/session/{id}/message", get(fake_session_messages))
+        .route("/api/info", get(fake_info))
+        .route("/api/project", get(fake_project))
+        .route("/api/model/default", get(fake_default_model))
+        .route("/api/agent", get(fake_agent_catalog))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake opencode should bind");
+    let addr = listener
+        .local_addr()
+        .expect("fake opencode should have a local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+fn queue_replies(fake: &Arc<Mutex<FakeState>>, replies: Vec<String>) {
+    let mut st = fake.lock().expect("fake state lock");
+    st.replies.extend(replies);
+}
+
+fn last_parsed_body(bodies: &[String], what: &str) -> Value {
+    let raw = bodies
+        .last()
+        .unwrap_or_else(|| panic!("expected at least one recorded {what} call body"));
+    serde_json::from_str(raw)
+        .unwrap_or_else(|err| panic!("recorded {what} body should be JSON ({err}), got: {raw}"))
+}
+
+fn last_agent_body(fake: &Arc<Mutex<FakeState>>) -> Value {
+    let st = fake.lock().expect("fake state lock");
+    last_parsed_body(&st.agent_bodies, "agent")
+}
+
+fn last_model_body(fake: &Arc<Mutex<FakeState>>) -> Value {
+    let st = fake.lock().expect("fake state lock");
+    last_parsed_body(&st.model_bodies, "model")
+}
+
+// ---------------------------------------------------------------------------
+// App helpers (mirroring tests/model_visibility.rs)
+// ---------------------------------------------------------------------------
+
+async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body should be readable")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn session_cookie_pair(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(header::SET_COOKIE)
+        .expect("response should have a Set-Cookie header")
+        .to_str()
+        .expect("Set-Cookie should be valid UTF-8");
+    raw.split(';')
+        .map(str::trim)
+        .find(|part| part.starts_with("session="))
+        .expect("Set-Cookie should contain a session= cookie")
+        .to_owned()
+}
+
+async fn request_json(
+    app: Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    payload: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if payload.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let body = match payload {
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
+        None => Body::empty(),
+    };
+    let request = builder.body(body).expect("request should build");
+    let (status, headers, bytes) = send(app, request).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn request_raw(
+    app: Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let request = builder.body(Body::empty()).expect("request should build");
+    let (status, headers, bytes) = send(app, request).await;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (status, headers, text)
+}
+
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "POST", uri, cookie, Some(payload)).await
+}
+
+async fn get_json(
+    app: Router,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "GET", uri, cookie, None).await
+}
+
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "PATCH", uri, cookie, Some(payload)).await
+}
+
+async fn login_cookie(app: Router) -> String {
+    let (status, headers, body) = post_json(
+        app,
+        "/api/auth/login",
+        &json!({ "email": EMAIL, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login should succeed, got: {body}");
+    session_cookie_pair(&headers)
+}
+
+struct Setup {
+    app: Router,
+    cookie: String,
+    root: PathBuf,
+    #[allow(dead_code)]
+    dir: PathBuf,
+    project_id: String,
+    db_url: String,
+    fake: Arc<Mutex<FakeState>>,
+    #[allow(dead_code)]
+    worktree_dir: String,
+}
+
+async fn create_project_ok(
+    app: Router,
+    cookie: &str,
+    root: &Path,
+    dir_name: &str,
+    name: &str,
+) -> String {
+    let dir = project_dir(root, dir_name);
+    let (status, _h, project) = post_json(
+        app,
+        "/api/projects",
+        &json!({ "name": name, "directory": dir.display().to_string() }),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project {name} should succeed, got: {project}"
+    );
+    project["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
+        .to_owned()
+}
+
+async fn setup() -> Setup {
+    let root = temp_project_root();
+    let dir = project_dir(&root, "alpha");
+    let worktree_dir = root.join("worktree-task-x").display().to_string();
+    let (fake_url, fake) = spawn_fake_opencode(&root, &worktree_dir).await;
+
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![root.clone()];
+    let app = build_app(config).await.expect("build_app should succeed");
+
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
+    let cookie = session_cookie_pair(&headers);
+
+    let (status, _h, project) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Alpha", "directory": dir.display().to_string() }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project should succeed, got: {project}"
+    );
+    let project_id = project["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
+        .to_owned();
+
+    Setup {
+        app,
+        cookie,
+        root,
+        dir,
+        project_id,
+        db_url,
+        fake,
+        worktree_dir,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Board / card / agent helpers
+// ---------------------------------------------------------------------------
+
+async fn get_board_ok(app: Router, cookie: &str, project_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/board"),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get board should succeed, got body: {body}"
+    );
+    body
+}
+
+fn lists(board: &Value) -> &Vec<Value> {
+    board["lists"]
+        .as_array()
+        .expect("board.lists should be an array")
+}
+
+fn list_by_kind<'a>(board: &'a Value, kind: &str) -> &'a Value {
+    lists(board)
+        .iter()
+        .find(|list| list["kind"].as_str() == Some(kind))
+        .unwrap_or_else(|| panic!("board should have a {kind} list, got: {board}"))
+}
+
+fn list_id_by_kind(board: &Value, kind: &str) -> String {
+    list_by_kind(board, kind)["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{kind} list should have a string id, got: {board}"))
+        .to_owned()
+}
+
+async fn fetch_card_ok(app: Router, cookie: &str, card_id: &str) -> Value {
+    let (status, _h, body) = get_json(app, &format!("/api/cards/{card_id}"), Some(cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get card should succeed, got body: {body}"
+    );
+    body
+}
+
+async fn create_card_ok(
+    app: Router,
+    cookie: &str,
+    project_id: &str,
+    title: &str,
+    description: &str,
+) -> Value {
+    let (status, _h, body) = post_json(
+        app,
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": title,
+            "description": description,
+        }),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create card should succeed, got: {body}"
+    );
+    body
+}
+
+/// Create a card and PATCH it into the Ready list; returns the card id.
+async fn create_ready_card(
+    app: Router,
+    cookie: &str,
+    project_id: &str,
+    title: &str,
+    description: &str,
+) -> String {
+    let card = create_card_ok(app.clone(), cookie, project_id, title, description).await;
+    let card_id = card["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("card should have a string id, got: {card}"))
+        .to_owned();
+    let board = get_board_ok(app.clone(), cookie, project_id).await;
+    let ready_id = list_id_by_kind(&board, "ready");
+    let (status, _h, body) = patch_json(
+        app,
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": ready_id }),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "moving card to Ready should succeed, got: {body}"
+    );
+    card_id
+}
+
+async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &Value) -> Value {
+    let (status, _h, body) = post_json(
+        app,
+        &format!("/api/projects/{project_id}/agents"),
+        payload,
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create agent should succeed, got: {body}"
+    );
+    body
+}
+
+fn entry_id(entry: &Value) -> Option<String> {
+    if let Some(s) = entry.as_str() {
+        return Some(s.to_owned());
+    }
+    entry["id"]
+        .as_str()
+        .or_else(|| entry["slug"].as_str())
+        .map(str::to_owned)
+}
+
+async fn get_agents_ok(app: Router, cookie: &str, project_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/agents"),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get agents should succeed, got status {status} body: {body}"
+    );
+    body
+}
+
+async fn import_from_opencode(
+    app: Router,
+    cookie: Option<&str>,
+    project_id: &str,
+    slug: &str,
+) -> (StatusCode, Value) {
+    let (status, _h, body) = post_json(
+        app,
+        &format!("/api/projects/{project_id}/agents/from-opencode"),
+        &json!({ "slug": slug }),
+        cookie,
+    )
+    .await;
+    (status, body)
+}
+
+async fn import_ok(s: &Setup, project_id: &str, slug: &str) -> Value {
+    let (status, body) = import_from_opencode(
+        s.app.clone(),
+        Some(&s.cookie),
+        project_id,
+        slug,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "import of {slug:?} into {project_id} should be 201, got status {status} body: {body}"
+    );
+    body
+}
+
+fn agent_id_of(agent: &Value) -> String {
+    agent["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("agent should have a string id, got: {agent}"))
+        .to_owned()
+}
+
+async fn tick_ok(app: Router, cookie: &str) -> Value {
+    let (status, _h, body) =
+        post_json(app, "/api/coordinator/tick", &json!({}), Some(cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "tick should succeed, got status {status} body: {body}"
+    );
+    body
+}
+
+// Coordinator-chat helpers (mirroring tests/coordinator_chat.rs)
+
+async fn post_chat(
+    s: &Setup,
+    project_id: &str,
+    message: &str,
+) -> (StatusCode, Value) {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/coordinator-chat"),
+        &json!({ "message": message }),
+        Some(&s.cookie),
+    )
+    .await;
+    (status, body)
+}
+
+/// Build an assistant reply carrying a ```board-actions block.
+fn reply_with_actions(lead: &str, actions: Value) -> String {
+    let block = json!({ "actions": actions }).to_string();
+    format!("{lead}\n```board-actions\n{block}\n```")
+}
+
+fn actions_applied(body: &Value) -> &Vec<Value> {
+    body["actions_applied"]
+        .as_array()
+        .unwrap_or_else(|| panic!("actions_applied should be an array, got: {body}"))
+}
+
+// ---------------------------------------------------------------------------
+// 1. list_includes_opencode_agents
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_includes_opencode_agents() {
+    let s = setup().await;
+
+    let (status, _h, text) = request_raw(
+        s.app.clone(),
+        "GET",
+        &format!("/api/projects/{}/agents", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET agents should succeed, got status {status} body: {text}"
+    );
+    assert!(
+        text.contains("deep-reviewer"),
+        "agents body should mention global agent \"deep-reviewer\", got: {text}"
+    );
+
+    let body: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|err| panic!("agents body should be JSON ({err}), got: {text}"));
+    assert!(
+        body.get("agents").is_some_and(|a| a.is_array()),
+        "body.agents should be present as an array, got: {body}"
+    );
+    assert!(
+        body.get("builtins").is_some_and(|b| b.is_array()),
+        "body.builtins should be present as an array, got: {body}"
+    );
+    let opencode_agents = body["opencode_agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.opencode_agents should be an array, got: {body}"));
+    assert!(
+        opencode_agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("deep-reviewer")),
+        "opencode_agents should contain id \"deep-reviewer\", got: {opencode_agents:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. import_global_agent_profile_fields (+409 duplicate, 404 unknown, 401 unauth)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn import_global_agent_profile_fields() {
+    let s = setup().await;
+
+    let (status, profile) = import_from_opencode(
+        s.app.clone(),
+        Some(&s.cookie),
+        &s.project_id,
+        "deep-reviewer",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "import deep-reviewer should be 201, got status {status} body: {profile}"
+    );
+    assert_eq!(profile["slug"], json!("deep-reviewer"), "profile: {profile}");
+    assert_eq!(profile["provider_id"], json!("anthropic"), "profile: {profile}");
+    assert_eq!(profile["model_id"], json!("claude-sonnet-5"), "profile: {profile}");
+    assert_eq!(profile["variant"], json!("high"), "profile: {profile}");
+    assert_eq!(profile["mode"], json!("all"), "profile: {profile}");
+    assert_eq!(profile["name"], json!("Deep Reviewer"), "profile: {profile}");
+    assert_eq!(profile["enabled"], json!(true), "profile: {profile}");
+    assert!(
+        profile.get("file_path").is_some(),
+        "profile JSON should include the file_path field (null for imports), got: {profile}"
+    );
+
+    // Second import of the same slug into the same project -> 409.
+    let (status, body) = import_from_opencode(
+        s.app.clone(),
+        Some(&s.cookie),
+        &s.project_id,
+        "deep-reviewer",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "second import of the same slug should be 409, got status {status} body: {body}"
+    );
+
+    // Unknown slug -> 404 {"error": ...}.
+    let (status, body) =
+        import_from_opencode(s.app.clone(), Some(&s.cookie), &s.project_id, "nope").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "import of unknown slug should be 404, got status {status} body: {body}"
+    );
+    assert!(
+        body.get("error").is_some(),
+        "404 body should contain an \"error\" field, got: {body}"
+    );
+
+    // Unauthenticated -> 401.
+    let (status, _body) =
+        import_from_opencode(s.app.clone(), None, &s.project_id, "deep-reviewer").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated import should be 401"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. import_string_model_form
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn import_string_model_form() {
+    let s = setup().await;
+
+    let profile = import_ok(&s, &s.project_id, "fast-explore").await;
+    assert_eq!(profile["slug"], json!("fast-explore"), "profile: {profile}");
+    assert_eq!(profile["provider_id"], json!("opencode-go"), "profile: {profile}");
+    assert_eq!(
+        profile["model_id"],
+        json!("deepseek-v4.1-flash"),
+        "profile: {profile}"
+    );
+    let variant = profile
+        .get("variant")
+        .unwrap_or_else(|| panic!("profile should contain a variant field, got: {profile}"));
+    assert!(
+        variant.is_null(),
+        "string model form without #variant should import variant null, got: {profile}"
+    );
+    assert_eq!(profile["mode"], json!("subagent"), "profile: {profile}");
+}
+
+// ---------------------------------------------------------------------------
+// 4. imported_agent_dispatches_with_model
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn imported_agent_dispatches_with_model() {
+    let s = setup().await;
+
+    let profile = import_ok(&s, &s.project_id, "deep-reviewer").await;
+    let imported_id = agent_id_of(&profile);
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Imported reviewer work",
+        "Dispatch to the imported deep-reviewer",
+    )
+    .await;
+
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": imported_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "pinning card to imported agent should succeed, got: {body}"
+    );
+
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "tick body: {body}");
+    assert_eq!(body["failed"], json!(0), "tick body: {body}");
+
+    let agent_body = last_agent_body(&s.fake);
+    assert_eq!(
+        agent_body,
+        json!({ "agent": "deep-reviewer" }),
+        "agent call should switch to the imported slug, got: {agent_body}"
+    );
+
+    let model_body = last_model_body(&s.fake);
+    assert_eq!(
+        model_body,
+        json!({
+            "model": {
+                "id": "claude-sonnet-5",
+                "providerID": "anthropic",
+                "variant": "high",
+            }
+        }),
+        "model call should carry the imported agent's provider/model/variant, got: {model_body}"
+    );
+
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["agent_provider_id"],
+        json!("anthropic"),
+        "card enrichment should show provider anthropic, got: {card}"
+    );
+    assert_eq!(
+        card["agent_model_id"],
+        json!("claude-sonnet-5"),
+        "card enrichment should show model claude-sonnet-5, got: {card}"
+    );
+    assert_eq!(
+        card["agent_variant"],
+        json!("high"),
+        "card enrichment should show variant high, got: {card}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. import_available_in_second_project
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn import_available_in_second_project() {
+    let s = setup().await;
+
+    // Import into the first project...
+    let _first = import_ok(&s, &s.project_id, "deep-reviewer").await;
+
+    // ...then the same slug into a second, separate project must also succeed
+    // (profiles are per-project, not globally unique).
+    let project2_id =
+        create_project_ok(s.app.clone(), &s.cookie, &s.root, "beta", "Beta").await;
+    let second = import_ok(&s, &project2_id, "deep-reviewer").await;
+    assert_eq!(second["slug"], json!("deep-reviewer"), "profile: {second}");
+    assert_eq!(second["provider_id"], json!("anthropic"), "profile: {second}");
+    assert_eq!(second["model_id"], json!("claude-sonnet-5"), "profile: {second}");
+}
+
+// ---------------------------------------------------------------------------
+// 6. chat_assign_global_slug_materializes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn chat_assign_global_slug_materializes() {
+    let s = setup().await;
+
+    // Fresh second project: no import has happened there.
+    let project2_id =
+        create_project_ok(s.app.clone(), &s.cookie, &s.root, "beta", "Beta").await;
+    let listing = get_agents_ok(s.app.clone(), &s.cookie, &project2_id).await;
+    let agents_before = listing["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.agents should be an array, got: {listing}"));
+    assert!(
+        !agents_before
+            .iter()
+            .any(|a| a["slug"] == json!("deep-reviewer")),
+        "fresh project2 should not yet have a deep-reviewer profile, got: {listing}"
+    );
+
+    // Card sitting in backlog.
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project2_id,
+        "Needs deep review",
+        "Assign the global deep-reviewer via chat",
+    )
+    .await;
+    let card_id = card["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("card should have a string id, got: {card}"))
+        .to_owned();
+
+    let reply = reply_with_actions(
+        "Assigning the global reviewer.",
+        json!([
+            { "op": "assign_agent", "card_id": card_id, "agent_slug": "deep-reviewer" },
+        ]),
+    );
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &project2_id, "Assign deep-reviewer to the review card").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}, body: {body}");
+    assert_eq!(applied[0]["op"], json!("assign_agent"), "body: {body}");
+    assert_eq!(
+        applied[0]["status"],
+        json!("ok"),
+        "assign_agent of a global slug should apply ok (materialize + pin), body: {body}"
+    );
+
+    let fetched = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let pinned = fetched["pinned_agent_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| panic!("card should be pinned after chat assign, got: {fetched}"))
+        .to_owned();
+
+    // The materialized profile now exists in project2's DB agents.
+    let listing = get_agents_ok(s.app.clone(), &s.cookie, &project2_id).await;
+    let agents = listing["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.agents should be an array, got: {listing}"));
+    let imported = agents
+        .iter()
+        .find(|a| a["slug"] == json!("deep-reviewer"))
+        .unwrap_or_else(|| panic!("agents list should now contain deep-reviewer, got: {listing}"));
+    assert_eq!(
+        imported["id"],
+        json!(pinned),
+        "card pinned_agent_id should be the materialized profile id, got card: {fetched}, agent: {imported}"
+    );
+    assert_eq!(
+        imported["provider_id"],
+        json!("anthropic"),
+        "materialized profile provider, got: {imported}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. opencode_down_still_lists_db_agents
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn opencode_down_still_lists_db_agents() {
+    let s = setup().await;
+
+    // A DB profile exists (created locally, no upstream needed).
+    let _created = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &json!({
+            "slug": "fast-coder",
+            "description": "Fast coder",
+            "provider_id": "opencode-go",
+            "model_id": "deepseek-v4.1-flash",
+            "variant": "high",
+            "max_concurrent": 2,
+        }),
+    )
+    .await;
+
+    // Second app: same DB + same roots, unreachable OpenCode upstream.
+    let mut config2 = Config::for_test(&s.db_url);
+    config2.opencode_url = "http://127.0.0.1:1".to_owned();
+    config2.opencode_password = Some("testpw".to_owned());
+    config2.project_roots = vec![s.root.clone()];
+    let app2 = build_app(config2).await.expect("second build_app should succeed");
+    let cookie2 = login_cookie(app2.clone()).await;
+
+    let body = get_agents_ok(app2, &cookie2, &s.project_id).await;
+    let agents = body["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.agents should be present as an array, got: {body}"));
+    assert!(
+        agents.iter().any(|a| entry_id(a).as_deref() == Some("fast-coder")
+            || a["slug"] == json!("fast-coder")),
+        "DB agents should still be listed while upstream is down, got: {body}"
+    );
+    let builtins = body["builtins"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.builtins should be present as an array, got: {body}"));
+    assert!(
+        !builtins.is_empty(),
+        "body.builtins should be present (non-empty) while upstream is down, got: {body}"
+    );
+    let opencode_agents = body["opencode_agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.opencode_agents should be an array (empty when upstream down), got: {body}"));
+    assert!(
+        opencode_agents.is_empty(),
+        "opencode_agents should be empty when upstream is down, got: {opencode_agents:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. frontend_hooks
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn frontend_hooks() {
+    let s = setup().await;
+
+    let (status, _h, text) = request_raw(s.app, "GET", "/app.js", Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK, "GET /app.js should be 200, got body: {text}");
+    for needle in ["/from-opencode", "Global agents"] {
+        assert!(
+            text.contains(needle),
+            "app.js should contain {needle:?}, got (truncated): {}",
+            &text[..text.len().min(2000)]
+        );
+    }
+}

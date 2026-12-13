@@ -1,0 +1,93 @@
+use std::path::PathBuf;
+
+use opencode_board::{build_app, parse_opencode_password, Config};
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn truthy(value: Option<String>) -> bool {
+    value
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn opencode_password() -> Option<String> {
+    if let Ok(file) = std::env::var("OPENCODE_PASSWORD_FILE") {
+        if !file.is_empty() {
+            match std::fs::read_to_string(&file) {
+                Ok(contents) => {
+                    if let Some(password) = parse_opencode_password(&contents) {
+                        return Some(password);
+                    }
+                }
+                Err(err) => tracing::warn!("failed to read OPENCODE_PASSWORD_FILE {file}: {err}"),
+            }
+        }
+    }
+    std::env::var("OPENCODE_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let database_url = env_or("DATABASE_URL", "sqlite:/data/board.db?mode=rwc");
+    let opencode_url = env_or("OPENCODE_URL", "http://host.docker.internal:49374");
+    let project_roots: Vec<PathBuf> = std::env::var("BOARD_PROJECT_ROOTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let cookie_secure = truthy(std::env::var("COOKIE_SECURE").ok());
+    let port: u16 = env_or("PORT", "8787").parse().unwrap_or(8787);
+
+    let coordinator_enabled = std::env::var("COORDINATOR_ENABLED")
+        .map(|v| truthy(Some(v)))
+        .unwrap_or(true);
+    let coordinator_interval_secs: u64 = env_or("COORDINATOR_INTERVAL_SECS", "30")
+        .parse()
+        .unwrap_or(30);
+    let acceptance_timeout_secs: u64 = env_or("ACCEPTANCE_TIMEOUT_SECS", "900")
+        .parse()
+        .unwrap_or(900);
+    let chat_reply_timeout_secs: u64 = env_or("CHAT_REPLY_TIMEOUT_SECS", "60")
+        .parse()
+        .unwrap_or(60);
+
+    let config = Config {
+        database_url,
+        opencode_url,
+        opencode_password: opencode_password(),
+        project_roots,
+        cookie_secure,
+        coordinator_enabled,
+        coordinator_interval_secs,
+        acceptance_timeout_secs,
+        chat_reply_timeout_secs,
+    };
+
+    let app = build_app(config).await?;
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("listening on {addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
