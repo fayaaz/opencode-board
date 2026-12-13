@@ -10836,6 +10836,62 @@ fn assistant_texts_since(value: &Value, baseline: &ReplyBaseline) -> Vec<String>
     }
 }
 
+/// Full assistant items belonging to the current turn (cloned
+/// verbatim), in the same oldest-first order and baseline semantics
+/// as `assistant_texts_since` — but NOT filtered to text-bearing
+/// items, so tool-only steps are included. Anchored baselines use
+/// item identity/timestamps; legacy timestamp-less upstreams fall
+/// back to position relative to the baseline text count.
+fn assistant_items_since(value: &Value, baseline: &ReplyBaseline) -> Vec<Value> {
+    let mut items = Vec::new();
+    if baseline.anchored() {
+        for item in sorted_message_items(value) {
+            if item_is_assistant(item) && item_is_new(item, baseline) {
+                items.push(item.clone());
+            }
+        }
+    } else {
+        let mut texts_seen = 0usize;
+        for item in sorted_message_items(value) {
+            if !item_is_assistant(item) {
+                continue;
+            }
+            if texts_seen >= baseline.assistant_texts {
+                items.push(item.clone());
+            }
+            if assistant_text_from_item(item).is_some_and(|t| !t.trim().is_empty()) {
+                texts_seen += 1;
+            }
+        }
+    }
+    items
+}
+
+/// Every upstream part of the current turn, flattened in order
+/// across its assistant items: text, reasoning, tool (with state:
+/// status/input/output/error/diffs) and step parts are preserved
+/// verbatim. Items carrying only a top-level text (legacy shapes
+/// with no `content`/`parts` array) synthesize a single text part so
+/// persisted history is never emptier than the captured reply text.
+fn assistant_parts_since(value: &Value, baseline: &ReplyBaseline) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for item in assistant_items_since(value, baseline) {
+        let item_parts = assistant_item_parts(&item);
+        if item_parts.is_empty() {
+            if let Some(text) = assistant_text_from_item(&item) {
+                if !text.trim().is_empty() {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+            }
+        } else {
+            for part in item_parts {
+                parts.push(part.clone());
+            }
+        }
+    }
+    parts
+}
+
 fn has_new_idle_item(value: &Value, baseline: &ReplyBaseline) -> bool {
     if baseline.anchored() {
         message_items(value).into_iter().any(|item| {
@@ -12059,6 +12115,7 @@ async fn finalize_coordinator_turn(
     turn_id: &str,
     raw_reply: &str,
     complete: bool,
+    parts: &[Value],
 ) -> Result<Option<FinalizedTurn>, (StatusCode, Json<Value>)> {
     let now_dt = Utc::now();
     let now = now_dt.to_rfc3339();
@@ -12159,18 +12216,21 @@ async fn finalize_coordinator_turn(
     // One coordinator message per turn: a later reconcile updates the
     // SAME message (same id/created_at) instead of duplicating it.
     let message_id = uuid::Uuid::new_v4().to_string();
+    let parts_json = serde_json::to_string(&parts).unwrap_or_else(|_| "[]".to_owned());
     sqlx::query(
         "INSERT INTO chat_messages \
-         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at, turn_id) \
-         VALUES (?, ?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?, ?) \
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, parts_json, created_at, turn_id) \
+         VALUES (?, ?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?, ?, ?) \
          ON CONFLICT(turn_id) DO UPDATE SET \
-           body = excluded.body, actions_json = excluded.actions_json",
+           body = excluded.body, actions_json = excluded.actions_json, \
+           parts_json = excluded.parts_json",
     )
     .bind(&message_id)
     .bind(&turn.project_id)
     .bind(&turn.coordinator_session_id)
     .bind(&reply_text)
     .bind(&actions_json)
+    .bind(&parts_json)
     .bind(&now)
     .bind(turn_id)
     .execute(&state.pool)
@@ -12293,7 +12353,9 @@ async fn reconcile_coordinator_turns(state: &AppState) -> u64 {
             &turn.upstream_session_id,
         );
         if terminal {
-            match finalize_coordinator_turn(state, &turn.id, &joined, true).await {
+            let captured_parts = assistant_parts_since(&value, &turn.baseline);
+            match finalize_coordinator_turn(state, &turn.id, &joined, true, &captured_parts).await
+            {
                 Ok(Some(_)) => finalized += 1,
                 Ok(None) => {}
                 Err(err) => {
@@ -12334,6 +12396,8 @@ async fn reconcile_coordinator_turns(state: &AppState) -> u64 {
                 "session_id": turn.upstream_session_id,
                 "coordinator_session_id": turn.coordinator_session_id,
                 "text": joined,
+                "parts": assistant_parts_since(&value, &turn.baseline),
+                "messages": assistant_items_since(&value, &turn.baseline),
             }),
         );
     }
@@ -12844,7 +12908,7 @@ async fn get_coordinator_chat_messages(
         None => active.clone(),
     };
     let rows = sqlx::query(
-        "SELECT id, role, author_name, body, actions_json, created_at, turn_id \
+        "SELECT id, role, author_name, body, actions_json, parts_json, created_at, turn_id \
          FROM chat_messages WHERE project_id = ? AND coordinator_session_id = ? \
          ORDER BY created_at ASC, rowid ASC",
     )
@@ -12861,12 +12925,22 @@ async fn get_coordinator_chat_messages(
                 .ok()
                 .filter(|v: &Value| v.is_array())
                 .unwrap_or_else(|| json!([]));
+            let parts_text: Option<String> = row
+                .try_get::<Option<String>, _>("parts_json")
+                .ok()
+                .flatten();
+            let parts: Value = parts_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                .filter(|v: &Value| v.is_array())
+                .unwrap_or_else(|| json!([]));
             json!({
                 "id": row.get::<String, _>("id"),
                 "role": row.get::<String, _>("role"),
                 "author_name": row.get::<String, _>("author_name"),
                 "body": row.get::<String, _>("body"),
                 "actions": actions,
+                "parts": parts,
                 "created_at": row.get::<String, _>("created_at"),
                 "turn_id": row.get::<Option<String>, _>("turn_id"),
                 "coordinator_session_id": target.id,
@@ -14231,6 +14305,12 @@ async fn post_coordinator_chat(
         tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
     let mut reply_raw: Option<String> = None;
     let mut last_partial = String::new();
+    // Full upstream parts/items of the turn as last seen: streamed
+    // live via `chat_partial` and persisted (parts_json) with the
+    // coordinator message so reloads render tool/reasoning/step
+    // history without depending on the upstream transcript fetch.
+    let mut captured_parts: Vec<Value> = Vec::new();
+    let mut last_partial_signature = String::new();
     let mut previous_snapshot: Option<String> = None;
     let mut unchanged_polls: usize = 0;
     loop {
@@ -14247,33 +14327,56 @@ async fn post_coordinator_chat(
             // count: the upstream window drops old items while a long
             // multi-step reply streams (see `ReplyBaseline`).
             let new_texts = assistant_texts_since(&value, &baseline);
-            if !new_texts.is_empty() {
-                let joined = new_texts.join("\n");
-                if joined != last_partial {
-                    publish_json(
-                        &state,
-                        json!({
-                            "type": "chat_partial",
-                            "project_id": project_id,
-                            "session_id": session_id,
-                            "coordinator_session_id": local_session_id,
-                            "text": joined,
-                        }),
-                    );
-                    // Durable progress: a reload (or the background
-                    // reconciler after a restart) sees the turn moving.
+            // Capture the full parts/items of this turn from the same
+            // snapshot (no extra upstream fetch) and stream them live
+            // whenever they change — including tool/reasoning progress
+            // that arrives before, or without, any new text. `text`
+            // stays for backwards compatibility.
+            let new_items = assistant_items_since(&value, &baseline);
+            let new_parts = assistant_parts_since(&value, &baseline);
+            if !new_parts.is_empty() {
+                captured_parts = new_parts.clone();
+            }
+            let joined_text = new_texts.join("\n");
+            let partial_signature = format!(
+                "{joined_text}\n{}",
+                serde_json::to_string(&new_parts).unwrap_or_default()
+            );
+            if (!new_parts.is_empty() || !new_texts.is_empty())
+                && partial_signature != last_partial_signature
+            {
+                publish_json(
+                    &state,
+                    json!({
+                        "type": "chat_partial",
+                        "project_id": project_id,
+                        "session_id": session_id,
+                        "coordinator_session_id": local_session_id,
+                        "text": joined_text,
+                        "parts": new_parts,
+                        "messages": new_items,
+                    }),
+                );
+                last_partial_signature = partial_signature;
+                if !joined_text.is_empty() {
+                    // Durable progress (OPENCO-51): a reload (or the
+                    // background reconciler after a restart) sees the
+                    // turn moving; parts ride along in chat_partial above.
                     let progress_now = Utc::now().to_rfc3339();
                     let _ = sqlx::query(
                         "UPDATE coordinator_turns SET reply_text = ?, updated_at = ? \
                          WHERE id = ?",
                     )
-                    .bind(&joined)
+                    .bind(&joined_text)
                     .bind(&progress_now)
                     .bind(&turn_id)
                     .execute(&state.pool)
                     .await;
-                    last_partial = joined.clone();
+                    last_partial = joined_text.clone();
                 }
+            }
+            if !new_texts.is_empty() {
+                let joined = joined_text;
                 let snapshot = chat_messages_snapshot(&value, &joined);
                 if !new_texts.is_empty() && previous_snapshot.as_ref() == Some(&snapshot) {
                     unchanged_polls += 1;
@@ -14362,6 +14465,12 @@ async fn post_coordinator_chat(
             .await
             {
                 let final_texts = assistant_texts_since(&value, &baseline);
+                // Refresh captured parts from the final snapshot so a
+                // timed-out turn persists the latest tool/step history.
+                let final_parts = assistant_parts_since(&value, &baseline);
+                if !final_parts.is_empty() {
+                    captured_parts = final_parts;
+                }
                 if !final_texts.is_empty() {
                     captured = final_texts.join("\n");
                     let newest_step = sorted_assistant_items(&value).last().copied();
@@ -14410,7 +14519,7 @@ async fn post_coordinator_chat(
     };
 
     let finalized =
-        finalize_coordinator_turn(&state, &turn_id, &reply_raw, !capture_timed_out).await?;
+        finalize_coordinator_turn(&state, &turn_id, &reply_raw, !capture_timed_out, &captured_parts).await?;
     let (reply_text, actions_applied) = match finalized {
         Some(finalized) => (finalized.reply_text, finalized.actions),
         None => {
@@ -14466,6 +14575,7 @@ async fn post_coordinator_chat(
         StatusCode::OK,
         Json(json!({
             "reply": reply_text,
+            "parts": captured_parts,
             "actions_applied": actions_applied,
             "session_id": session_id,
             "coordinator_session_id": local_session_id,

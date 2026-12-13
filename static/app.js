@@ -1023,7 +1023,8 @@ function normalizeChatMessage(message) {
   }
   const rawRole = String(message.type || message.role || "").toLowerCase();
   const role = rawRole === "coordinator" ? "assistant" : rawRole || "system";
-  const parts = Array.isArray(message.content) ? message.content : null;
+  const parts = Array.isArray(message.parts) ? message.parts
+    : Array.isArray(message.content) ? message.content : null;
   let text = typeof message.body === "string" ? String(message.body)
     : typeof message.text === "string" ? message.text : "";
   if (!text && parts) {
@@ -1189,7 +1190,20 @@ function renderCoordinatorChatMessage(message) {
   el.appendChild(meta);
   const body = document.createElement("div");
   body.className = "coordinator-chat-body";
-  body.innerHTML = chatMessageHtml(message.body || "");
+  // Stored turns carry their full upstream parts: render them through
+  // the shared session message renderer (tool/reasoning/step parts)
+  // so the fallback history matches the live transcript even when
+  // the upstream transcript fetch fails.
+  const storedParts = Array.isArray(message.parts) ? message.parts : null;
+  if (storedParts && storedParts.length && message.role !== "user") {
+    const rendered = sessionMessageElement(
+      { type: "assistant", content: storedParts },
+      null
+    );
+    body.innerHTML = rendered ? rendered.innerHTML : chatMessageHtml(message.body || "");
+  } else {
+    body.innerHTML = chatMessageHtml(message.body || "");
+  }
   el.appendChild(body);
   if (message.role === "user") {
     const retryBtn = document.createElement("button");
@@ -1306,7 +1320,7 @@ function clearCoordinatorChatProvisional() {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
   listEl
-    .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic")
+    .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic, .coordinator-chat-live-transcript")
     .forEach((el) => el.remove());
 }
 
@@ -1583,6 +1597,32 @@ function handleCoordinatorChatPartial(data) {
   }
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
+  // Live tool/reasoning/step progress: render the streamed new
+  // assistant items through the shared session transcript renderer
+  // into a live holder after the optimistic user bubble (history
+  // above is untouched). Falls back to the text typing bubble only
+  // for legacy partials with no parts/messages.
+  const liveItems = Array.isArray(data.messages) && data.messages.length ? data.messages : null;
+  const liveParts = Array.isArray(data.parts) && data.parts.length ? data.parts : null;
+  if (liveItems || liveParts) {
+    const stickToBottom = updateChatNearBottom(listEl);
+    listEl
+      .querySelectorAll(":scope > .coordinator-chat-typing")
+      .forEach((el) => el.remove());
+    let liveEl = listEl.querySelector(":scope > .coordinator-chat-live-transcript");
+    if (!liveEl) {
+      liveEl = document.createElement("div");
+      liveEl.className = "coordinator-chat-live-transcript";
+      liveEl.setAttribute("data-chat-preserve", "true");
+      liveEl.dataset.liveCoordinatorTranscript = "true";
+      listEl.appendChild(liveEl);
+    }
+    const items = liveItems || [{ id: "live-partial", type: "assistant", content: liveParts }];
+    renderChatMessages(items, liveEl, { surface: "coordinator" });
+    setCoordinatorChatStatus(true);
+    if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
+    return;
+  }
   showCoordinatorChatTyping(data.text || "");
 }
 
@@ -1752,6 +1792,11 @@ async function loadCoordinatorChat(projectId) {
   // chips are appended to that one conversation; when no transcript is
   // available yet (no coordinator session), fall back to stored messages.
   let renderedTranscript = false;
+  // A live holder from streamed partials must not duplicate the full
+  // transcript/fallback render below.
+  listEl
+    .querySelectorAll(":scope > .coordinator-chat-live-transcript")
+    .forEach((el) => el.remove());
   try {
     const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
     if (!isCurrent()) return;
@@ -1804,9 +1849,82 @@ function appendCoordinatorActionChips(listEl, storedMessages) {
   listEl
     .querySelectorAll(":scope > .coordinator-chat-actions")
     .forEach((el) => el.remove());
+  // Chips belong next to the message that produced them, interleaved
+  // in the transcript — not collected at the end of the whole list.
+  // Walk the stored messages in order against the rendered nodes: a
+  // user message advances past its user node; a coordinator message
+  // consumes the assistant window up to the next user node, and its
+  // chips anchor after that window's matching (last-line) assistant
+  // node, or its last assistant node when no line matches.
+  const rendered = Array.from(listEl.children).filter(
+    (el) =>
+      el.dataset &&
+      el.dataset.chatKey &&
+      !el.hasAttribute("data-chat-preserve") &&
+      !el.classList.contains("sv-empty")
+  );
+  const isUserNode = (el) =>
+    el.classList.contains("sv-user") ||
+    el.classList.contains("coordinator-chat-message-user");
+  const isAssistantNode = (el) =>
+    el.classList.contains("sv-assistant") ||
+    el.classList.contains("coordinator-chat-message-coordinator");
+  let cursor = 0;
+  const insertedByAnchor = new Map();
   for (const message of storedMessages || []) {
+    const role = String((message && (message.role || message.type)) || "").toLowerCase();
+    if (role === "user") {
+      const excerpt = String(message.body || message.text || "").trim();
+      let found = -1;
+      for (let i = cursor; i < rendered.length; i++) {
+        if (
+          isUserNode(rendered[i]) &&
+          excerpt &&
+          (rendered[i].textContent || "").includes(excerpt)
+        ) {
+          found = i;
+          break;
+        }
+      }
+      cursor = found >= 0 ? found + 1 : Math.min(cursor + 1, rendered.length);
+      continue;
+    }
+    let windowEnd = rendered.length;
+    for (let i = cursor; i < rendered.length; i++) {
+      if (isUserNode(rendered[i])) {
+        windowEnd = i;
+        break;
+      }
+    }
+    let anchor = null;
+    let anchorIndex = -1;
+    const lines = String(message.body || message.text || "")
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const lastLine = lines.length ? lines[lines.length - 1] : "";
+    for (let i = cursor; i < windowEnd; i++) {
+      if (lastLine && (rendered[i].textContent || "").includes(lastLine)) {
+        anchor = rendered[i];
+        anchorIndex = i;
+      }
+    }
+    if (!anchor) {
+      for (let i = windowEnd - 1; i >= cursor; i--) {
+        if (isAssistantNode(rendered[i])) {
+          anchor = rendered[i];
+          anchorIndex = i;
+          break;
+        }
+      }
+    }
+    if (!anchor && windowEnd > cursor) {
+      anchor = rendered[windowEnd - 1];
+      anchorIndex = windowEnd - 1;
+    }
+    if (anchorIndex >= 0) cursor = anchorIndex + 1;
     const actions = message && Array.isArray(message.actions) ? message.actions : [];
-    if (!actions.length) continue;
+    if (!actions.length || !anchor) continue;
     const chips = document.createElement("div");
     chips.className = "coordinator-chat-actions";
     chips.setAttribute("data-chat-preserve", "true");
@@ -1820,7 +1938,10 @@ function appendCoordinatorActionChips(listEl, storedMessages) {
       if (action.error) chip.title = action.error;
       chips.appendChild(chip);
     }
-    listEl.appendChild(chips);
+    const previous = insertedByAnchor.get(anchor);
+    if (previous) previous.after(chips);
+    else anchor.after(chips);
+    insertedByAnchor.set(anchor, chips);
   }
 }
 
@@ -3885,9 +4006,11 @@ function sessionTextOf(msg) {
   if (!msg) return "";
   if (typeof msg === "string") return msg;
   if (typeof msg.text === "string" && msg.text) return msg.text;
-  if (Array.isArray(msg.content)) {
+  const textParts = Array.isArray(msg.content) ? msg.content
+    : Array.isArray(msg.parts) ? msg.parts : null;
+  if (textParts) {
     const parts = [];
-    for (const part of msg.content) {
+    for (const part of textParts) {
       if (typeof part === "string") parts.push(part);
       else if (part && typeof part.text === "string") parts.push(part.text);
       else if (part && typeof part.content === "string") parts.push(part.content);
@@ -4537,7 +4660,10 @@ function sessionMessageKey(msg) {
 
 function sessionMessageElement(msg, effectiveCard) {
   if (!msg) return null;
-  const kind = String(msg.type || msg.role || "").toLowerCase();
+  const rawKind = String(msg.type || msg.role || "").toLowerCase();
+  // Stored coordinator messages (role "coordinator", body + parts)
+  // render exactly like upstream assistant items.
+  const kind = rawKind === "coordinator" ? "assistant" : rawKind;
   // Terminal "idle" markers are session plumbing, not conversation.
   if (kind === "idle") return null;
   const key = sessionMessageKey(msg);
@@ -4563,8 +4689,10 @@ function sessionMessageElement(msg, effectiveCard) {
       sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
       sessionMetaSpan("sv-meta-usage", sessionUsageLabel(msg));
     if (meta) html += '<div class="sv-meta">' + meta + "</div>";
-    if (Array.isArray(msg.content)) {
-      for (const part of msg.content) {
+    const contentParts = Array.isArray(msg.content) ? msg.content
+      : Array.isArray(msg.parts) ? msg.parts : null;
+    if (contentParts) {
+      for (const part of contentParts) {
         if (typeof part === "string") {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part)) + "</div>";
           continue;
@@ -4688,12 +4816,14 @@ function renderSessionTranscript(messages, container, card) {
     }
     return 0;
   });
+  const isLiveCoordinatorHolder =
+    !!(el.dataset && el.dataset.liveCoordinatorTranscript === "true");
   const jumpButtonId =
-    el.id === "coordinator-chat-messages"
+    el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder
       ? "coordinator-chat-jump-latest"
       : "session-viewer-jump-latest";
   const nodes = [];
-  const isCoordinator = el.id === "coordinator-chat-messages";
+  const isCoordinator = el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder;
   for (const msg of list) {
     const node = sessionMessageElement(msg, effectiveCard);
     if (node) {
