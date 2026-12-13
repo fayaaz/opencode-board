@@ -2,13 +2,15 @@
 //! `board` CLI token so it can move/change/update tickets directly via
 //! shell (`board move/...`) in addition to the board-actions block.
 //!
-//! Contract under test (future implementation):
-//! - Every `POST /api/projects/{id}/coordinator-chat` mints a fresh API
-//!   token scoped to (project_id, card_id=NULL, session_id=chat session
-//!   id), revoking prior unrevoked tokens for that session, and includes
-//!   in the prompt text `BOARD_TOKEN=<token>` (current token value),
-//!   `BOARD_URL=http://127.0.0.1:8787`, and instructions mentioning
-//!   `board move` and that the CLI is available.
+//! Contract under test (current implementation):
+//! - The first `POST /api/projects/{id}/coordinator-chat` for a coordinator
+//!   session mints an API token scoped to (project_id, card_id=NULL,
+//!   session_id=chat session id) and includes in the prompt text
+//!   `BOARD_TOKEN=<token>`, `BOARD_URL=http://127.0.0.1:8787`, and
+//!   instructions mentioning `board move` and that the CLI is available.
+//! - Follow-up messages reuse that token instead of rotating it: the
+//!   follow-up prompt carries only the new user message, so it contains no
+//!   `BOARD_TOKEN=`, and the priming token stays valid/not revoked.
 //! - Token auth (existing middleware): Bearer token allows card ops
 //!   within its project (GET board/card, PATCH move/update, POST
 //!   comment), denies other project (403), no token/expired/revoked
@@ -690,11 +692,11 @@ async fn chat_token_scoped_to_project() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. chat_token_rotates_each_message
+// 4. chat_token_persists_across_messages
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn chat_token_rotates_each_message() {
+async fn chat_token_persists_across_messages() {
     let s = setup().await;
 
     // A card in the chat's project to probe tokens against.
@@ -702,15 +704,15 @@ async fn chat_token_rotates_each_message() {
         s.app.clone(),
         &s.cookie,
         &s.project_id,
-        "Rotation probe card",
-        "used to check chat token rotation",
+        "Token probe card",
+        "used to check chat token persistence",
     )
     .await;
     let card_id = id_of(&card, "probe card");
 
     queue_replies(&s.fake, vec!["ok".to_owned(), "ok again".to_owned()]);
 
-    // First chat message.
+    // First chat message: mints and embeds the session's board token.
     let _body1 = post_chat_ok(&s, &s.project_id, "First message").await;
     let prompts1 = fake_prompt_texts(&s.fake);
     assert_eq!(
@@ -720,15 +722,14 @@ async fn chat_token_rotates_each_message() {
     );
     let token1 = extract_token(&prompts1[0]);
 
-    // Token1 works before the second message rotates it.
     let (status, body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &token1).await;
     assert_eq!(
         status,
         StatusCode::OK,
-        "first chat token should work before rotation, got status {status} body: {body}"
+        "first chat token should work before the second message, got status {status} body: {body}"
     );
 
-    // Second chat message.
+    // Second chat message: reuses the existing token instead of rotating it.
     let _body2 = post_chat_ok(&s, &s.project_id, "Second message").await;
     let prompts2 = fake_prompt_texts(&s.fake);
     assert_eq!(
@@ -736,29 +737,18 @@ async fn chat_token_rotates_each_message() {
         2,
         "fake should have recorded two prompts after second chat, prompts: {prompts2:?}"
     );
-    let token2 = extract_token(&prompts2[1]);
-
-    assert_ne!(
-        token1, token2,
-        "chat token should rotate on each message, token1={token1} token2={token2}, \
-         prompt1:\n{}\nprompt2:\n{}",
-        prompts2[0], prompts2[1]
+    assert!(
+        !prompts2[1].contains("BOARD_TOKEN="),
+        "follow-up prompt must NOT resend or mint a rotated board token, got:\n{}",
+        prompts2[1]
     );
 
-    // Prior token is revoked (revoking prior unrevoked tokens for the
-    // session) -> 401; the fresh token works -> 200.
+    // The priming token was not revoked and still authorizes card ops.
     let (status, body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &token1).await;
     assert_eq!(
         status,
-        StatusCode::UNAUTHORIZED,
-        "rotated-out first chat token should be 401, got status {status} body: {body}"
-    );
-
-    let (status, body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &token2).await;
-    assert_eq!(
-        status,
         StatusCode::OK,
-        "second (current) chat token should be 200, got status {status} body: {body}"
+        "priming chat token should remain valid across messages, got status {status} body: {body}"
     );
     assert_eq!(body["id"], json!(card_id), "GET card body: {body}");
 }

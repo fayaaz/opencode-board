@@ -2,8 +2,9 @@
 
 Status: **implemented** (design from research ticket `OPENCO-26`; attachments
 and wait added by the follow-up). This note is the source of truth for
-packaging, install, scope, and the attachment working-directory decision.
-
+packaging, install, scope, and the attachment working-directory decision; the
+agent/human install, verify, update, uninstall, and troubleshooting procedure
+lives in [`docs/opencode-plugin-install.md`](opencode-plugin-install.md).
 Research baseline: OpenCode **v2.4.5** (V2 API), `@opencode/plugin` **2.5.1**
 (Dec 2026). Sources are listed at the end.
 
