@@ -10,6 +10,7 @@ let allProviders = [];
 let allModels = [];
 let draggedCardId = null;
 let lastSessionCardId = null;
+let lastSessionSessionId = null;
 let sessionViewerTimer = null;
 let landingPollTimer = null;
 // "Create task from this session" state: while the drawer is showing the
@@ -549,6 +550,17 @@ function renderCoordinatorChatMessage(message) {
   body.className = "coordinator-chat-body";
   body.innerHTML = chatMessageHtml(message.body || "");
   el.appendChild(body);
+  const chatFiles = Array.isArray(message.files)
+    ? message.files
+    : (Array.isArray(message.attachments) ? message.attachments : []);
+  if (chatFiles.length > 0) {
+    const filesEl = document.createElement("div");
+    filesEl.className = "sv-user-files";
+    filesEl.innerHTML = chatFiles
+      .map((file) => sessionAttachmentHtml(file, null))
+      .join("");
+    el.appendChild(filesEl);
+  }
   if (message.role === "user") {
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
@@ -791,11 +803,43 @@ async function loadCoordinatorChat(projectId) {
       const transcriptMessages = Array.isArray(transcript)
         ? transcript
         : asArray(transcript, ["messages", "data"]);
+      let permissions = [];
+      let questions = [];
+      if (chatSessionId) {
+        const [permissionResult, questionResult] = await Promise.allSettled([
+          fetchJson("/api/opencode/permissions"),
+          fetchJson("/api/opencode/questions"),
+        ]);
+        if (permissionResult.status === "fulfilled") {
+          const permissionData = permissionResult.value;
+          const all = Array.isArray(permissionData)
+            ? permissionData
+            : asArray(permissionData, ["permissions", "data"]);
+          permissions = all.filter((perm) => {
+            const sid = perm && (perm.sessionID || perm.sessionId || perm.session_id);
+            return String(sid || "") === String(chatSessionId);
+          });
+        }
+        if (questionResult.status === "fulfilled") {
+          const questionData = questionResult.value;
+          const all = Array.isArray(questionData)
+            ? questionData
+            : asArray(questionData, ["questions", "forms"]);
+          questions = all.filter(
+            (question) => sessionQuestionSessionId(question) === String(chatSessionId)
+          );
+        }
+      }
       renderSessionTranscript(transcriptMessages, transcriptEl, {
         session_id: chatSessionId,
+      }, {
+        permissions: permissions,
+        questions: questions,
       });
+      updateCoordinatorWaitingState(permissions, questions);
     } catch (e) {
       transcriptEl.innerHTML = "";
+      updateCoordinatorWaitingState([], []);
     }
   }
   await loadCoordinatorChatSettings(pid);
@@ -2955,15 +2999,38 @@ function toggleChecklistItemInMarkdown(markdown, index) {
   return setChecklistItemChecked(markdown, index, !item.checked);
 }
 
+function markdownLiteSafeUrl(raw) {
+  const url = String(raw == null ? "" : raw).trim();
+  if (!url) return "";
+  // Only allow explicit web/mail/relative links. `javascript:` and `data:`
+  // URLs are rejected so agent- or user-authored Markdown cannot inject
+  // script through a link target.
+  if (/^(https?:\/\/|mailto:|\/|#)/i.test(url)) return url;
+  return "";
+}
+
 function markdownLite(text, options) {
   const opts = options || {};
   // Always escape HTML first; every transform below works on the escaped
   // text, so user-authored markup can never become live HTML.
   let html = escapeHtml(text == null ? "" : text);
+  // Fenced blocks keep their language hint for code-block styling; the
+  // language is sanitised because it becomes an attribute.
   const codeBlocks = [];
-  html = html.replace(/```[^\n]*\n?([\s\S]*?)```/g, (match, code) => {
-    codeBlocks.push(code);
+  html = html.replace(/```([^\n]*)\n?([\s\S]*?)```/g, (match, info, code) => {
+    const lang = String(info || "")
+      .trim()
+      .split(/\s+/)[0]
+      .replace(/[^a-zA-Z0-9_+-]/g, "");
+    codeBlocks.push({ code: code, lang: lang });
     return "\u0000" + (codeBlocks.length - 1) + "\u0000";
+  });
+  // Inline code is parked before link detection so a URL inside `code` is
+  // never turned into a link.
+  const inlineCodes = [];
+  html = html.replace(/`([^`\n]+)`/g, (match, code) => {
+    inlineCodes.push(code);
+    return "\u0001" + (inlineCodes.length - 1) + "\u0001";
   });
   html = html.replace(/^#{1,6}\s+([^\n]+)$/gm, "<h4>$1</h4>");
   // Task-list items before generic bullets. In the description preview
@@ -2991,8 +3058,44 @@ function markdownLite(text, options) {
   );
   html = html.replace(/^\s*[-*]\s+([^\n]+)$/gm, "• $1");
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  html = html.replace(/\u0000(\d+)\u0000/g, (match, idx) => '<pre class="sv-code">' + codeBlocks[Number(idx)] + "</pre>");
+  // Markdown links first, parked as placeholders, then bare autolinks on
+  // the remaining text. Both use safe targets and open in a new tab.
+  const links = [];
+  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
+    const safe = markdownLiteSafeUrl(url);
+    if (!safe) return match;
+    links.push(
+      '<a class="sv-link" href="' + safe + '" target="_blank" rel="noreferrer noopener">' + label + "</a>"
+    );
+    return "\u0002" + (links.length - 1) + "\u0002";
+  });
+  html = html.replace(/(^|[\s(])(https?:\/\/[^\s<]+)/g, (match, prefix, url) => {
+    let trailing = "";
+    let clean = url;
+    const punctuation = /[.,;:!?]+$/.exec(clean);
+    if (punctuation) {
+      trailing = punctuation[0];
+      clean = clean.slice(0, -trailing.length);
+    }
+    if (!clean) return match;
+    return (
+      prefix +
+      '<a class="sv-link" href="' + clean + '" target="_blank" rel="noreferrer noopener">' +
+      clean +
+      "</a>" +
+      trailing
+    );
+  });
+  html = html.replace(/\u0001(\d+)\u0001/g, (match, idx) => "<code>" + inlineCodes[Number(idx)] + "</code>");
+  html = html.replace(/\u0002(\d+)\u0002/g, (match, idx) => links[Number(idx)]);
+  html = html.replace(/\u0000(\d+)\u0000/g, (match, idx) => {
+    const block = codeBlocks[Number(idx)];
+    return (
+      '<pre class="sv-code"' +
+      (block.lang ? ' data-lang="' + block.lang + '"' : "") +
+      "><code>" + block.code + "</code></pre>"
+    );
+  });
   return html;
 }
 
@@ -3159,53 +3262,296 @@ function sessionToolOutputText(state) {
   return "";
 }
 
+function sessionToolIcon(name) {
+  const tool = String(name || "").toLowerCase();
+  if (/^(read|view|open)$/.test(tool)) return "▤";
+  if (/^(write|edit|patch|multiedit|apply_patch)$/.test(tool)) return "✎";
+  if (/^(shell|bash|exec|command)$/.test(tool)) return "❯";
+  if (/^(glob|grep|search|find)$/.test(tool)) return "⌕";
+  if (/^(webfetch|fetch|http|websearch)$/.test(tool)) return "◈";
+  if (/^(task|todo|todowrite|todoredo)$/.test(tool)) return "☑";
+  if (/question/.test(tool)) return "?";
+  if (/skill/.test(tool)) return "◆";
+  return "•";
+}
+
+function sessionToolStatusInfo(statusLower) {
+  switch (statusLower) {
+    case "completed":
+    case "done":
+      return { label: "done", icon: "✓" };
+    case "error":
+      return { label: "error", icon: "✗" };
+    case "running":
+    case "streaming":
+      return { label: "running", icon: "◐" };
+    case "pending":
+      return { label: "pending", icon: "…" };
+    default:
+      return { label: statusLower || "unknown", icon: "•" };
+  }
+}
+
+function sessionToolTitle(part, state) {
+  const metadata = (state.metadata && typeof state.metadata === "object") ? state.metadata : {};
+  const input = (state.input !== undefined && state.input !== null)
+    ? state.input
+    : (part && part.input);
+  const pick = (value) => String(value == null ? "" : value).trim().split("\n")[0].slice(0, 180);
+  if (metadata.title) return pick(metadata.title);
+  if (input && typeof input === "object") {
+    for (const key of ["description", "command", "path", "filePath", "file_path", "pattern", "query", "url"]) {
+      if (input[key]) return pick(input[key]);
+    }
+  }
+  return part && part.title ? pick(part.title) : "";
+}
+
+function sessionToolInputHtml(input, open) {
+  if (input === undefined || input === null) return "";
+  const detailsOpen = open ? " open" : "";
+  if (typeof input !== "object" || Array.isArray(input)) {
+    const text = typeof input === "string" ? input : (() => {
+      try { return JSON.stringify(input, null, 2); } catch (e) { return String(input); }
+    })();
+    return '<details class="sv-tool-section"' + detailsOpen +
+      "><summary>Input</summary><pre class=\"sv-tool-code\">" +
+      escapeHtml(text) + "</pre></details>";
+  }
+  const used = new Set();
+  let body = "";
+  const emitScalar = (key) => {
+    const value = input[key];
+    if (value === null || value === undefined || typeof value === "object") return;
+    if (used.has(key)) return;
+    used.add(key);
+    const label = key
+      .replace(/([a-z])([A-Z])/g, "$1 $2")
+      .replaceAll("_", " ")
+      .toLowerCase();
+    if (key === "command") {
+      body += '<pre class="sv-tool-code sv-tool-command">$ ' + escapeHtml(String(value)) + "</pre>";
+    } else {
+      body += '<div class="sv-tool-field"><span class="sv-tool-field-key">' +
+        escapeHtml(label) + '</span><span class="sv-tool-field-value">' +
+        escapeHtml(String(value)) + "</span></div>";
+    }
+  };
+  for (const key of ["command", "path", "filePath", "file_path", "filename", "pattern", "query", "url", "description", "prompt"]) {
+    emitScalar(key);
+  }
+  for (const key of Object.keys(input)) {
+    if (input[key] !== null && typeof input[key] !== "object") emitScalar(key);
+  }
+  const rest = {};
+  let hasRest = false;
+  for (const key of Object.keys(input)) {
+    if (!used.has(key) && input[key] !== null && typeof input[key] === "object") {
+      rest[key] = input[key];
+      hasRest = true;
+    }
+  }
+  if (hasRest) {
+    body += '<pre class="sv-tool-code">' +
+      escapeHtml((() => { try { return JSON.stringify(rest, null, 2); } catch (e) { return String(rest); } })()) +
+      "</pre>";
+  }
+  if (!body) {
+    body = '<pre class="sv-tool-code">' +
+      escapeHtml((() => { try { return JSON.stringify(input, null, 2); } catch (e) { return String(input); } })()) +
+      "</pre>";
+  }
+  return '<details class="sv-tool-section"' + detailsOpen +
+    "><summary>Input</summary>" + body + "</details>";
+}
+
+function sessionDiffStats(patch) {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of String(patch || "").split("\n")) {
+    if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+  }
+  return { additions: additions, deletions: deletions };
+}
+
+function sessionDiffLines(patch) {
+  return String(patch || "")
+    .split("\n")
+    .map((line) => {
+      let cls = "sv-diff-line sv-diff-ctx";
+      if (/^(?:\+\+\+|---|Index:|diff |\\ No newline)/.test(line)) {
+        cls = "sv-diff-line sv-diff-meta";
+      } else if (line.startsWith("@@")) {
+        cls = "sv-diff-line sv-diff-hunk";
+      } else if (line.startsWith("+")) {
+        cls = "sv-diff-line sv-diff-add";
+      } else if (line.startsWith("-")) {
+        cls = "sv-diff-line sv-diff-del";
+      }
+      return '<span class="' + cls + '">' + escapeHtml(line) + "</span>";
+    })
+    .join("\n");
+}
+
+function sessionToolDiffHtml(state) {
+  const metadata = (state && state.metadata && typeof state.metadata === "object") ? state.metadata : {};
+  let files = Array.isArray(metadata.files) ? metadata.files : [];
+  if (files.length === 0 && Array.isArray(metadata.diff)) files = metadata.diff;
+  if (files.length === 0 && typeof metadata.diff === "string") {
+    files = [{ file: metadata.file || metadata.path || "", patch: metadata.diff }];
+  }
+  if (files.length === 0 && typeof metadata.patch === "string") {
+    files = [{ file: metadata.file || metadata.path || "", patch: metadata.patch }];
+  }
+  if (files.length === 0) return "";
+  let html = "";
+  for (const entry of files) {
+    let file = "";
+    let patch = "";
+    let additions = null;
+    let deletions = null;
+    let status = "";
+    if (typeof entry === "string") {
+      patch = entry;
+    } else if (entry && typeof entry === "object") {
+      file = entry.file || entry.path || entry.filename || "";
+      patch = entry.patch || entry.diff || "";
+      additions = Number(entry.additions);
+      deletions = Number(entry.deletions);
+      status = entry.status || "";
+    }
+    if (!patch) continue;
+    const stats = sessionDiffStats(patch);
+    if (!Number.isFinite(additions)) additions = stats.additions;
+    if (!Number.isFinite(deletions)) deletions = stats.deletions;
+    html += '<div class="sv-diff">';
+    html += '<div class="sv-diff-header"><span class="sv-diff-file">' +
+      escapeHtml(file || "diff") + "</span>";
+    if (status) {
+      html += '<span class="sv-diff-status">' + escapeHtml(String(status)) + "</span>";
+    }
+    html += '<span class="sv-diff-stats"><span class="sv-diff-add-count">+' +
+      escapeHtml(String(additions)) + '</span> <span class="sv-diff-del-count">-' +
+      escapeHtml(String(deletions)) + "</span></span></div>";
+    html += '<pre class="sv-diff-body">' + sessionDiffLines(patch) + "</pre>";
+    html += "</div>";
+  }
+  return html;
+}
+
 function sessionToolHtml(part) {
   const state = (part && typeof part.state === "object" && part.state) || {};
   const status = String(state.status || part.status || "").trim();
   const statusLower = status.toLowerCase();
-  const icons = { completed: "✓", error: "✗", running: "▶", streaming: "…", pending: "…" };
-  const icon = icons[statusLower] || (statusLower ? "…" : "");
+  const statusInfo = sessionToolStatusInfo(statusLower);
   const toolName = part.name || part.tool || "tool";
-  const metadata = (state.metadata && typeof state.metadata === "object") ? state.metadata : {};
-  const title = metadata.title || part.title || "";
+  const title = sessionToolTitle(part, state);
   const toolClass = "sv-tool" +
     (statusLower === "error" ? " sv-tool-error" : "") +
     (statusLower ? " sv-tool-" + statusLower.replace(/[^a-z0-9-]/g, "") : "");
   let html = '<div class="' + escapeHtml(toolClass) + '" data-status="' + escapeHtml(status) + '">';
-  html += '<div class="sv-tool-header"><span class="sv-tool-status">' +
-    escapeHtml(icon + (status ? " " + status : "")) +
-    '</span> <strong>' + escapeHtml(toolName) + "</strong>";
-  if (title) html += ' <span>' + escapeHtml(title) + "</span>";
+  html += '<div class="sv-tool-header">';
+  html += '<span class="sv-tool-icon" aria-hidden="true">' +
+    escapeHtml(sessionToolIcon(toolName)) + "</span>";
+  html += '<strong class="sv-tool-name">' + escapeHtml(toolName) + "</strong>";
+  html += '<span class="sv-tool-status">' +
+    escapeHtml(statusInfo.icon + " " + statusInfo.label) + "</span>";
+  if (title) html += '<span class="sv-tool-title">' + escapeHtml(title) + "</span>";
   html += "</div>";
   html += '<div class="sv-tool-body">';
   const input = state.input !== undefined ? state.input : part.input;
-  if (input !== undefined) {
-    let inputText = "";
-    try { inputText = JSON.stringify(input, null, 2); } catch (e) { inputText = String(input); }
-    html += '<details class="sv-tool-input"><summary>Input</summary><pre>' + escapeHtml(inputText) + "</pre></details>";
-  }
+  html += sessionToolInputHtml(input, statusLower === "running" || statusLower === "streaming");
+  html += sessionToolDiffHtml(state);
   const outputText = sessionToolOutputText(state);
   if (outputText) {
-    html += "<details" + (statusLower === "error" ? " open" : "") + "><summary>Output</summary><pre>" +
-      escapeHtml(outputText) + "</pre></details>";
+    const capped = outputText.length > 20000
+      ? outputText.slice(0, 20000) + "\n… output truncated"
+      : outputText;
+    html += '<details class="sv-tool-section"' + (statusLower === "error" ? " open" : "") +
+      "><summary>Output</summary><pre class=\"sv-tool-code\">" +
+      escapeHtml(capped) + "</pre></details>";
   }
   if (state.error) {
-    const errorText = typeof state.error === "string" ? state.error : (() => { try { return JSON.stringify(state.error, null, 2); } catch (e) { return String(state.error); } })();
-    html += '<pre class="sv-tool-error-text">' + escapeHtml(errorText) + "</pre>";
+    const errorText = typeof state.error === "string"
+      ? state.error
+      : (() => { try { return JSON.stringify(state.error, null, 2); } catch (e) { return String(state.error); } })();
+    html += '<pre class="sv-tool-code sv-tool-error-text">' + escapeHtml(errorText) + "</pre>";
   } else if (statusLower === "error" && outputText) {
-    html += '<pre class="sv-tool-error-text">' + escapeHtml(outputText) + "</pre>";
+    html += '<pre class="sv-tool-code sv-tool-error-text">' + escapeHtml(outputText) + "</pre>";
   }
   html += "</div></div>";
   return html;
 }
 
-function renderSessionTranscript(messages, container, card) {
+function sessionFileMeta(file) {
+  if (typeof file === "string") return { name: file, url: "", mime: "" };
+  const obj = (file && typeof file === "object") ? file : {};
+  const source = (obj.source && typeof obj.source === "object") ? obj.source : {};
+  const name = obj.filename || obj.name || obj.path || obj.id || source.name || "attachment";
+  const mime = obj.mime || obj.content_type || obj.contentType || source.mime || "";
+  let url = typeof obj.url === "string" ? obj.url : "";
+  const data = typeof obj.data === "string" ? obj.data : (typeof source.data === "string" ? source.data : "");
+  if (!url && data) {
+    url = "data:" + (mime || "application/octet-stream") + ";base64," + data;
+  }
+  if (!url) {
+    const id = obj.id || obj.attachment_id || obj.attachmentId;
+    const cardId = obj.card_id || obj.cardId;
+    if (id && cardId) url = attachmentUrl(cardId, id);
+  }
+  return { name: String(name), url: url, mime: String(mime) };
+}
+
+function sessionAttachmentHtml(file, card) {
+  const meta = sessionFileMeta(file);
+  const id = file && typeof file === "object" ? (file.id || file.attachment_id || "") : "";
+  if (!meta.url && id && card && card.id) meta.url = attachmentUrl(card.id, id);
+  const isImage = /^image\//i.test(meta.mime) ||
+    /^data:image\//i.test(meta.url) ||
+    /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(meta.name);
+  const cls = "sv-attachment" + (isImage ? " sv-attachment-image" : " sv-attachment-file");
+  const thumb = isImage && meta.url
+    ? '<img class="sv-attachment-thumb" src="' + escapeHtml(meta.url) + '" alt="' +
+      escapeHtml(meta.name) + '" loading="lazy">'
+    : '<span class="sv-attachment-thumb sv-attachment-icon" aria-hidden="true">' +
+      (isImage ? "▣" : "▤") + "</span>";
+  const inner = thumb + '<span class="sv-attachment-name">' + escapeHtml(meta.name) + "</span>";
+  if (meta.url) {
+    return '<a class="' + cls + '" href="' + escapeHtml(meta.url) +
+      '" target="_blank" rel="noreferrer noopener">' + inner + "</a>";
+  }
+  return '<span class="' + cls + '">' + inner + "</span>";
+}
+
+function sessionFileParts(msg) {
+  if (!msg) return [];
+  const out = [];
+  const pushAll = (value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) if (item) out.push(item);
+    }
+  };
+  pushAll(msg.files);
+  pushAll(msg.attachments);
+  if (Array.isArray(msg.content)) {
+    for (const part of msg.content) {
+      if (part && typeof part === "object" && String(part.type || "").toLowerCase() === "file") {
+        out.push(part);
+      }
+    }
+  }
+  return out;
+}
+
+function renderSessionTranscript(messages, container, card, options) {
   let el = null;
   if (typeof container === "string") el = $(container);
   else if (container) el = container;
   if (!el) el = $("session-viewer-body") || $("session-viewer");
   if (!el) return;
   const effectiveCard = card || currentCard;
+  const gates = options || {};
   const rawList = Array.isArray(messages) ? messages : asArray(messages, ["messages", "data"]);
   const list = [...rawList].sort((a, b) => {
     const aCreated = a && a.time ? Number(a.time.created) : NaN;
@@ -3215,26 +3561,22 @@ function renderSessionTranscript(messages, container, card) {
     }
     return 0;
   });
-  if (!list || list.length === 0) {
-    el.innerHTML = '<p class="sv-empty">No messages yet.</p>';
-    fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
-    return;
-  }
   let html = "";
-  for (const msg of list) {
+  if (!list || list.length === 0) {
+    html += '<p class="sv-empty">No messages yet.</p>';
+  }
+  for (const msg of (list || [])) {
     if (!msg) continue;
     const kind = String(msg.type || msg.role || "").toLowerCase();
     if (kind === "user") {
       const text = sessionTextOf(msg);
       html += '<div class="sv-user' + msgEnter("s:" + msg.id) + '"><div class="sv-user-bubble"><div class="sv-text">' +
         markdownLite(text) + "</div>";
-      const files = Array.isArray(msg.files) ? msg.files : (Array.isArray(msg.attachments) ? msg.attachments : []);
+      const files = sessionFileParts(msg);
       if (files.length > 0) {
-        const names = files.map((f) => {
-          if (typeof f === "string") return f;
-          return f.name || f.filename || f.path || f.id || (() => { try { return JSON.stringify(f); } catch (e) { return String(f); } })();
-        }).join(", ");
-        html += '<div class="sv-user-files">' + escapeHtml("Files: " + names) + "</div>";
+        html += '<div class="sv-user-files">' +
+          files.map((file) => sessionAttachmentHtml(file, effectiveCard)).join("") +
+          "</div>";
       }
       html += "</div></div>";
     } else if (kind === "assistant") {
@@ -3257,17 +3599,27 @@ function renderSessionTranscript(messages, container, card) {
           }
           if (!part || typeof part !== "object") continue;
           const partType = String(part.type || "").toLowerCase();
+          const partText = part.text || part.content || "";
           if (partType === "text") {
-            html += '<div class="sv-text">' + markdownLite(part.text || part.content || "") + "</div>";
+            if (partText) html += '<div class="sv-text">' + markdownLite(partText) + "</div>";
           } else if (partType === "reasoning") {
-            html += '<details class="sv-reasoning"><summary>Reasoning</summary><pre>' +
-              escapeHtml(part.text || part.content || "") + "</pre></details>";
+            if (partText) {
+              html += '<details class="sv-reasoning"><summary><span>Reasoning</span>' +
+                '<span class="sv-reasoning-hint">click to read</span></summary>' +
+                '<div class="sv-reasoning-body sv-text">' + markdownLite(partText) + "</div></details>";
+            }
           } else if (partType === "tool") {
             html += sessionToolHtml(part);
+          } else if (partType === "file") {
+            html += '<div class="sv-user-files">' + sessionAttachmentHtml(part, effectiveCard) + "</div>";
+          } else if (partType === "step-start" || partType === "step-finish") {
+            // Streaming bookkeeping parts carry no user-facing content.
           } else {
             let raw = "";
             try { raw = JSON.stringify(part, null, 2); } catch (e) { raw = String(part); }
-            html += '<pre class="sv-unknown">' + escapeHtml(raw) + "</pre>";
+            html += '<details class="sv-unknown"><summary>Unsupported part: ' +
+              escapeHtml(partType || "unknown") + '</summary><pre class="sv-tool-code">' +
+              escapeHtml(raw) + "</pre></details>";
           }
         }
       } else {
@@ -3282,14 +3634,39 @@ function renderSessionTranscript(messages, container, card) {
         (otherText ? " — " + escapeHtml(otherText) : "") + "</div>";
     }
   }
+  // Pending permissions/questions belong at the point the transcript stopped,
+  // not in a detached box above it. The containers are always present so the
+  // surface can be filled after the (separate) permission/question fetches.
+  html += '<div class="sv-inline-gates">' +
+    '<div class="sv-inline-permissions"></div>' +
+    '<div class="sv-inline-questions"></div>' +
+    "</div>";
   el.innerHTML = html;
   fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
+  const permissionTarget = el.querySelector(".sv-inline-permissions");
+  const questionTarget = el.querySelector(".sv-inline-questions");
+  if (permissionTarget) {
+    renderSessionPermissions(
+      Array.isArray(gates.permissions) ? gates.permissions : [],
+      effectiveCard && effectiveCard.id,
+      permissionTarget
+    );
+  }
+  if (questionTarget) {
+    renderSessionQuestions(
+      Array.isArray(gates.questions) ? gates.questions : [],
+      effectiveCard,
+      questionTarget
+    );
+  }
 }
 
-function renderSessionPermissions(list, cardId) {
-  const container = $("session-permissions");
-  if (!container) return;
-  container.innerHTML = "";
+function renderSessionPermissions(list, cardId, container) {
+  const target = typeof container === "string"
+    ? $(container)
+    : (container || $("session-inline-permissions") || $("session-permissions"));
+  if (!target) return;
+  target.innerHTML = "";
   const permissions = Array.isArray(list) ? list : asArray(list, ["permissions", "data"]);
   if (!permissions || permissions.length === 0) return;
   const effectiveCardId =
@@ -3298,13 +3675,14 @@ function renderSessionPermissions(list, cardId) {
     if (!perm || typeof perm !== "object") continue;
     const sessionID =
       perm.sessionID || perm.sessionId || perm.session_id ||
-      (currentCard && currentCard.session_id) || "";
+      lastSessionSessionId || (currentCard && currentCard.session_id) || "";
     const requestId =
       perm.id || perm.requestID || perm.requestId || perm.request_id || "";
     const box = document.createElement("div");
-    box.className = "permission-request session-permission";
+    box.className = "permission-request session-permission sv-inline-gate";
 
     const heading = document.createElement("div");
+    heading.className = "sv-inline-gate-heading";
     heading.textContent = "Waiting for permission";
     box.appendChild(heading);
 
@@ -3353,7 +3731,12 @@ function renderSessionPermissions(list, cardId) {
             `/api/opencode/permissions/${encodeURIComponent(sessionID)}/${encodeURIComponent(requestId)}/reply`,
             jsonOptions("POST", { reply: reply })
           );
-          await loadSessionMessages(effectiveCardId);
+          // Refresh both the inline gate and the sidebar inbox so the same
+          // request can never be answered twice from stale surfaces.
+          await Promise.all([
+            loadSessionMessages(effectiveCardId).catch(() => {}),
+            loadPermissions().catch(() => {}),
+          ]);
         } catch (e) {
           setMessage("Failed to reply to permission: " + e.message);
         }
@@ -3361,8 +3744,115 @@ function renderSessionPermissions(list, cardId) {
       actions.appendChild(btn);
     }
     box.appendChild(actions);
-    container.appendChild(box);
+    target.appendChild(box);
   }
+}
+
+function sessionQuestionSessionId(question) {
+  if (!question || typeof question !== "object") return "";
+  return String(
+    question.sessionID || question.sessionId || question.session_id ||
+    (question.session && (question.session.id || question.session.sessionID)) || ""
+  );
+}
+
+function renderSessionQuestions(list, card, container) {
+  const target = typeof container === "string"
+    ? $(container)
+    : (container || $("session-inline-questions") || $("questions-list"));
+  if (!target) return;
+  target.innerHTML = "";
+  const questions = Array.isArray(list) ? list : asArray(list, ["questions", "forms"]);
+  if (!questions || questions.length === 0) return;
+  const sessionID = String(
+    (card && card.session_id) || lastSessionSessionId ||
+    (currentCard && currentCard.session_id) || ""
+  );
+  const cardId = card && card.id ? card.id : (currentCard && currentCard.id);
+  const filtered = sessionID
+    ? questions.filter((question) => sessionQuestionSessionId(question) === sessionID)
+    : questions;
+  for (const question of filtered) {
+    if (!question || typeof question !== "object") continue;
+    target.appendChild(renderQuestion(question, {
+      inline: true,
+      onAnswered: async () => {
+        if (cardId) await loadSessionMessages(cardId).catch(() => {});
+      },
+    }));
+  }
+}
+
+function updateSessionWaitingState(permissions, questions) {
+  const viewer = $("session-viewer");
+  const statusEl = $("session-viewer-status");
+  const input = $("session-chat-input");
+  const perms = Array.isArray(permissions) ? permissions : [];
+  const qs = Array.isArray(questions) ? questions : [];
+  let state = "";
+  let text = "";
+  let placeholder = "Message the session...";
+  if (perms.length > 0) {
+    const first = perms[0] || {};
+    const action = first.action || first.permission || first.type || "";
+    state = "permission";
+    text = "⏸ Waiting for permission" + (action ? ": " + action : "");
+    placeholder = "Answer the permission above to continue…";
+  } else if (qs.length > 0) {
+    const first = qs[0] || {};
+    const title = first.title || first.header || "";
+    state = "question";
+    text = "⏸ Waiting for your answer" + (title && title !== "Questions" ? ": " + title : "");
+    placeholder = "Answer the agent's question above to continue…";
+  }
+  if (viewer) {
+    viewer.classList.toggle("waiting-for-input", !!state);
+    if (state) viewer.dataset.waiting = state;
+    else delete viewer.dataset.waiting;
+  }
+  if (statusEl) {
+    statusEl.hidden = !state;
+    statusEl.textContent = text;
+    statusEl.classList.toggle("sv-waiting-question", state === "question");
+    statusEl.classList.toggle("sv-waiting-permission", state === "permission");
+  }
+  if (input) input.placeholder = placeholder;
+}
+
+function updateCoordinatorWaitingState(permissions, questions) {
+  const section = $("coordinator-chat-section");
+  const statusEl = $("coordinator-chat-status");
+  const input = $("coordinator-chat-input");
+  const perms = Array.isArray(permissions) ? permissions : [];
+  const qs = Array.isArray(questions) ? questions : [];
+  let state = "";
+  let text = "";
+  let placeholder = "Ask the coordinator…";
+  if (perms.length > 0) {
+    const first = perms[0] || {};
+    const action = first.action || first.permission || first.type || "";
+    state = "permission";
+    text = "⏸ Waiting for permission" + (action ? ": " + action : "");
+    placeholder = "Answer the permission above to continue…";
+  } else if (qs.length > 0) {
+    const first = qs[0] || {};
+    const title = first.title || first.header || "";
+    state = "question";
+    text = "⏸ Waiting for your answer" + (title && title !== "Questions" ? ": " + title : "");
+    placeholder = "Answer the agent's question above to continue…";
+  }
+  if (section) {
+    section.classList.toggle("waiting-for-input", !!state);
+    if (state) section.dataset.waiting = state;
+    else delete section.dataset.waiting;
+  }
+  if (statusEl) {
+    statusEl.hidden = !state;
+    statusEl.textContent = text;
+    statusEl.classList.toggle("sv-waiting-question", state === "question");
+    statusEl.classList.toggle("sv-waiting-permission", state === "permission");
+  }
+  if (input) input.placeholder = placeholder;
 }
 
 async function loadSessionMessages(cardId) {
@@ -3372,9 +3862,10 @@ async function loadSessionMessages(cardId) {
   const viewer = $("session-viewer");
   if (viewer) viewer.hidden = false;
   const cardForHeader = (currentCard && String(currentCard.id) === String(id)) ? currentCard : null;
+  lastSessionSessionId = String((cardForHeader && cardForHeader.session_id) || "");
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) {
-    sessionIdEl.textContent = cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
+    sessionIdEl.textContent = lastSessionSessionId;
   }
   const agentModelEl = $("session-viewer-agent-model");
   if (agentModelEl && cardForHeader) {
@@ -3385,28 +3876,45 @@ async function loadSessionMessages(cardId) {
     agentModelEl.textContent = [slug, modelLabel].filter(Boolean).join(" · ");
   }
   const bodyEl = $("session-viewer-body") || viewer;
+  let messages = [];
+  let sessionPermissions = [];
+  let sessionQuestions = [];
   try {
     const data = await fetchJson(`/api/cards/${id}/messages`);
-    const messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
-    renderSessionTranscript(messages, bodyEl, cardForHeader || currentCard);
-    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+    messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
   } catch (e) {
     if (bodyEl) {
       bodyEl.innerHTML = '<div class="sv-error">' +
         escapeHtml("Failed to load session messages: " + e.message) + "</div>";
     }
     setMessage("Failed to load session messages: " + e.message);
+    return;
   }
-  let sessionPermissions = [];
-  try {
-    const permissionData = await fetchJson(`/api/cards/${id}/session-permissions`);
+  const [permissionResult, questionResult] = await Promise.allSettled([
+    fetchJson(`/api/cards/${id}/session-permissions`),
+    fetchJson("/api/opencode/questions"),
+  ]);
+  if (permissionResult.status === "fulfilled") {
+    const permissionData = permissionResult.value;
     sessionPermissions = Array.isArray(permissionData)
       ? permissionData
       : asArray(permissionData, ["permissions", "data"]);
-  } catch (e) {
-    sessionPermissions = [];
   }
-  renderSessionPermissions(sessionPermissions, id);
+  if (questionResult.status === "fulfilled") {
+    const questionData = questionResult.value;
+    const allQuestions = Array.isArray(questionData)
+      ? questionData
+      : asArray(questionData, ["questions", "forms"]);
+    sessionQuestions = lastSessionSessionId
+      ? allQuestions.filter((question) => sessionQuestionSessionId(question) === lastSessionSessionId)
+      : [];
+  }
+  renderSessionTranscript(messages, bodyEl, cardForHeader || currentCard, {
+    permissions: sessionPermissions,
+    questions: sessionQuestions,
+  });
+  updateSessionWaitingState(sessionPermissions, sessionQuestions);
+  if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
 }
 
 function stopSessionViewerAutoRefresh() {
@@ -4147,13 +4655,15 @@ async function loadQuestions() {
   updateInboxCountBadge("questions-count-badge", questions.length);
 }
 
-function renderQuestion(question) {
+function renderQuestion(question, options) {
+  const opts = options || {};
   const box = document.createElement("div");
-  box.className = "agent-question question-request";
+  box.className = "agent-question question-request" + (opts.inline ? " sv-inline-gate" : "");
   const sessionID = question.sessionID || question.sessionId || question.session_id || "";
   const requestId = question.id || question.requestID || question.requestId || "";
 
   const heading = document.createElement("div");
+  heading.className = "sv-inline-gate-heading";
   const genericTitle = !question.title || question.title === "Questions";
   heading.textContent =
     "Agent question" + (genericTitle ? "" : ": " + question.title);
@@ -4202,10 +4712,11 @@ function renderQuestion(question) {
     const wrap = document.createElement("div");
     wrap.className = "agent-question-field";
     const label = document.createElement("div");
+    label.className = "agent-question-label";
     label.textContent = [field.title, field.text].filter(Boolean).join(": ") || "Answer";
     wrap.appendChild(label);
 
-    const options = (field.options || [])
+    const optionsList = (field.options || [])
       .map((o) =>
         typeof o === "string"
           ? { value: o, label: o }
@@ -4220,13 +4731,14 @@ function renderQuestion(question) {
 
     let selector = null;
     let customInput = null;
-    if (options.length > 0) {
+    if (optionsList.length > 0) {
       selector = document.createElement("select");
+      selector.className = "question-options";
       const emptyOpt = document.createElement("option");
       emptyOpt.value = "";
       emptyOpt.textContent = "(choose…)";
       selector.appendChild(emptyOpt);
-      for (const option of options) {
+      for (const option of optionsList) {
         const opt = document.createElement("option");
         opt.value = option.value;
         opt.textContent = option.label;
@@ -4235,11 +4747,13 @@ function renderQuestion(question) {
       wrap.appendChild(selector);
       customInput = document.createElement("input");
       customInput.type = "text";
+      customInput.className = "question-free-text";
       customInput.placeholder = "Or type a custom answer…";
       wrap.appendChild(customInput);
     } else {
       selector = document.createElement("input");
       selector.type = "text";
+      selector.className = "question-free-text";
       wrap.appendChild(selector);
     }
     box.appendChild(wrap);
@@ -4249,10 +4763,16 @@ function renderQuestion(question) {
         : String(selector.value || "").trim();
   }
 
+  const raw = document.createElement("details");
+  raw.className = "question-raw";
+  const rawSummary = document.createElement("summary");
+  rawSummary.textContent = "Raw request";
   const detail = document.createElement("pre");
   detail.className = "output";
   detail.textContent = JSON.stringify(question, null, 2);
-  box.appendChild(detail);
+  raw.appendChild(rawSummary);
+  raw.appendChild(detail);
+  box.appendChild(raw);
 
   const actions = document.createElement("div");
   actions.className = "actions";
@@ -4275,6 +4795,7 @@ function renderQuestion(question) {
         jsonOptions("POST", { answer: answer }));
       setMessage("Answer sent to the agent.");
       await loadQuestions();
+      if (opts.onAnswered) await opts.onAnswered();
       if (currentProjectId) await loadBoard(currentProjectId);
     } catch (e) {
       setMessage("Failed to answer agent question: " + e.message);

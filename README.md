@@ -174,15 +174,31 @@ pauses waiting for a human answer (in the v2 API this is a pending form,
 cards' sessions for pending questions/forms; a card with one moves to
 **Blocked** with the question text in `last_error` (shown as a ❓ badge on
 the card face) and in a Coordinator comment. The paused session is kept —
-answer from the sidebar's **Agent questions** inbox
+answer from the inline **Agent question** panel at the end of the session
+transcript, or from the sidebar's **Agent questions** inbox
 (`GET /api/opencode/questions`, `POST /api/opencode/questions/{sessionID}/{requestID}/reply`)
-and the card returns to **In Progress** as the session resumes. Retry from
+and the card returns to **In Progress** as the session resumes. Both
+surfaces use the same reply endpoint and refresh each other, so a request
+cannot be answered twice. Retry from
 a question-blocked card instead abandons the paused session (cancelling
 its pending form upstream) and redispatches fresh. **Review is a human gate:** nothing is
 merged or marked done automatically — Approve moves the card to Done,
 Request changes sends your feedback as a new prompt to the same session and
 returns the card to In Progress. Interrupt stops the session and returns the
 card to Ready.
+
+### Session transcript rendering
+
+The session viewer and Coordinator Chat transcript render the OpenCode
+transcript rather than raw JSON: tool calls show their name, running/done/error
+status, structured inputs/outputs and file diffs (`+`/`-` lines); reasoning is
+collapsible; fenced code keeps its language; Markdown links open safely in a
+new tab; and user attachments render inline as thumbnails or filenames.
+Pending permissions appear inline at the end of the transcript with **Allow
+once / Always / Reject**, and pending agent questions appear there with their
+options plus a free-text answer. While one is pending, the session header and
+composer say so (e.g. “Waiting for permission”). The sidebar inboxes remain
+available for board-wide monitoring.
 
 ### Picking a model for a ticket
 
@@ -563,7 +579,8 @@ make clean            # cargo clean
   question/form; an agent that merely ended its turn with a question in
   prose lands in Review instead — read the session transcript there, then
   Request changes or comment + Retry with your answer. If the session is
-  paused on the `question` tool, check the **Agent questions** inbox in the
+  paused on the `question` tool, open the card's session transcript (the
+  question is inline at the end) or check the **Agent questions** inbox in the
   sidebar (and run **Tick now**) — the card should appear in Blocked with a
   ❓ badge carrying the question.
 - **Reset everything.** `docker compose down -v` deletes the `board-data`
