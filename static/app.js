@@ -1493,6 +1493,38 @@ function boardLists(data) {
   return asArray(data, ["lists"]);
 }
 
+// Collapsed columns are a per-browser display preference (narrow rails),
+// persisted in localStorage by list id; the column itself just carries the
+// `column-collapsed` class. Rename/reorder are server-side (see
+// PATCH /api/lists/{id}); collapse is intentionally not shared.
+const COLLAPSED_COLUMNS_KEY = "opencode-board-collapsed-columns";
+
+function collapsedColumnIds() {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_COLUMNS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) return new Set(parsed.map(String));
+  } catch (e) {
+    // Storage unavailable / corrupt: fall through to "nothing collapsed".
+  }
+  return new Set();
+}
+
+function isColumnCollapsed(listId) {
+  return collapsedColumnIds().has(String(listId));
+}
+
+function setColumnCollapsed(listId, collapsed) {
+  const ids = collapsedColumnIds();
+  if (collapsed) ids.add(String(listId));
+  else ids.delete(String(listId));
+  try {
+    localStorage.setItem(COLLAPSED_COLUMNS_KEY, JSON.stringify([...ids]));
+  } catch (e) {
+    // Best-effort persistence; the in-memory class toggle still applies.
+  }
+}
+
 function renderBoard(data) {
   const columnsEl = $("board-columns");
   columnsEl.innerHTML = "";
@@ -1500,7 +1532,7 @@ function renderBoard(data) {
   const filtersActive = hasActiveBoardFilters();
   let totalCount = 0;
   let visibleCount = 0;
-  for (const list of lists) {
+  for (const [listIndex, list] of lists.entries()) {
     const column = document.createElement("section");
     column.className = "column";
     column.dataset.listId = list.id;
@@ -1512,24 +1544,150 @@ function renderBoard(data) {
       column.dataset.projectId = columnProjectId;
       column.setAttribute("data-project-id", columnProjectId);
     }
+    const collapsed = isColumnCollapsed(list.id);
+    if (collapsed) column.classList.add("column-collapsed");
+    column.dataset.collapsed = String(collapsed);
+    column.setAttribute("data-collapsed", String(collapsed));
 
-    const heading = document.createElement("h3");
-    const nameSpan = document.createElement("span");
-    nameSpan.textContent = list.name || list.kind || "List";
-    const kindBadge = document.createElement("span");
-    kindBadge.className = "badge kind";
-    kindBadge.textContent = list.kind || "";
-    heading.append(nameSpan, kindBadge);
-    column.appendChild(heading);
-
-    const cardsEl = document.createElement("div");
-    cardsEl.className = "cards";
     const allCards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
     totalCount += allCards.length;
     // Client-side filtering: only matching cards are rendered, but the
     // underlying board data (and its ordering) is left untouched.
     const cards = filtersActive ? filterBoardCards(allCards) : allCards;
     visibleCount += cards.length;
+
+    const heading = document.createElement("h3");
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "column-name";
+    nameSpan.textContent = list.name || list.kind || "List";
+    const kindBadge = document.createElement("span");
+    kindBadge.className = "badge kind";
+    kindBadge.textContent = list.kind || "";
+    const countBadge = document.createElement("span");
+    countBadge.className = "badge column-count";
+    countBadge.textContent = String(allCards.length);
+    countBadge.title = allCards.length + (allCards.length === 1 ? " card" : " cards");
+    heading.append(nameSpan, kindBadge, countBadge);
+
+    // Column controls: collapse to a narrow rail, inline rename, and
+    // display-reorder via list position (swap positions with the
+    // neighbour). Rename/reorder are hidden in the All-projects view:
+    // its columns are synthetic (one per kind) with no single list to
+    // patch. Collapse works everywhere (local preference).
+    const headActions = document.createElement("span");
+    headActions.className = "column-head-actions";
+
+    const collapseBtn = document.createElement("button");
+    collapseBtn.type = "button";
+    collapseBtn.className = "column-collapse-btn";
+    collapseBtn.textContent = collapsed ? "▸" : "▾";
+    collapseBtn.title = collapsed ? "Expand column" : "Collapse column";
+    collapseBtn.setAttribute("aria-expanded", String(!collapsed));
+    collapseBtn.setAttribute("aria-label", (collapsed ? "Expand" : "Collapse") + " column " + (list.name || list.kind || ""));
+    collapseBtn.addEventListener("click", () => {
+      const nowCollapsed = !column.classList.contains("column-collapsed");
+      column.classList.toggle("column-collapsed", nowCollapsed);
+      column.dataset.collapsed = String(nowCollapsed);
+      column.setAttribute("data-collapsed", String(nowCollapsed));
+      setColumnCollapsed(list.id, nowCollapsed);
+      collapseBtn.textContent = nowCollapsed ? "▸" : "▾";
+      collapseBtn.title = nowCollapsed ? "Expand column" : "Collapse column";
+      collapseBtn.setAttribute("aria-expanded", String(!nowCollapsed));
+    });
+    headActions.appendChild(collapseBtn);
+
+    if (!isAllProjectsView) {
+      // Display-reorder: swap this list's position with its neighbour.
+      async function moveColumn(direction) {
+        const neighbour = lists[listIndex + direction];
+        if (!neighbour) return;
+        try {
+          await fetchJson(`/api/lists/${list.id}`, jsonOptions("PATCH", { position: neighbour.position ?? 0 }));
+          await fetchJson(`/api/lists/${neighbour.id}`, jsonOptions("PATCH", { position: list.position ?? 0 }));
+          await loadBoard(currentProjectId);
+        } catch (e) {
+          setMessage("Failed to reorder column: " + e.message);
+        }
+      }
+      const moveLeftBtn = document.createElement("button");
+      moveLeftBtn.type = "button";
+      moveLeftBtn.className = "column-move-left-btn";
+      moveLeftBtn.textContent = "‹";
+      moveLeftBtn.title = "Move column left";
+      moveLeftBtn.setAttribute("aria-label", "Move column left");
+      moveLeftBtn.disabled = listIndex === 0;
+      moveLeftBtn.addEventListener("click", () => moveColumn(-1));
+      const moveRightBtn = document.createElement("button");
+      moveRightBtn.type = "button";
+      moveRightBtn.className = "column-move-right-btn";
+      moveRightBtn.textContent = "›";
+      moveRightBtn.title = "Move column right";
+      moveRightBtn.setAttribute("aria-label", "Move column right");
+      moveRightBtn.disabled = listIndex === lists.length - 1;
+      moveRightBtn.addEventListener("click", () => moveColumn(1));
+      headActions.append(moveLeftBtn, moveRightBtn);
+
+      // Inline rename (display name only; the server never changes kind).
+      const renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.className = "column-rename-btn";
+      renameBtn.textContent = "✎";
+      renameBtn.title = "Rename column";
+      renameBtn.setAttribute("aria-label", "Rename column");
+      renameBtn.addEventListener("click", () => {
+        if (isAllProjectsView) return;
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "column-rename-input";
+        input.value = list.name || list.kind || "";
+        input.maxLength = 80;
+        input.setAttribute("aria-label", "Column name");
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "column-rename-save-btn";
+        saveBtn.textContent = "Save";
+        saveBtn.title = "Save column name";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "column-rename-cancel-btn";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.title = "Cancel rename";
+        let settled = false;
+        function cancelRename() {
+          if (settled) return;
+          settled = true;
+          if (currentBoard) renderBoard(currentBoard);
+        }
+        async function saveRename() {
+          if (settled) return;
+          const newName = input.value.trim();
+          if (!newName || newName === (list.name || "")) { cancelRename(); return; }
+          settled = true;
+          try {
+            await fetchJson(`/api/lists/${list.id}`, jsonOptions("PATCH", { name: newName }));
+            await loadBoard(currentProjectId);
+          } catch (e) {
+            setMessage("Failed to rename column: " + e.message);
+            if (currentBoard) renderBoard(currentBoard);
+          }
+        }
+        saveBtn.addEventListener("click", saveRename);
+        cancelBtn.addEventListener("click", cancelRename);
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") { event.preventDefault(); saveRename(); }
+          else if (event.key === "Escape") { event.preventDefault(); cancelRename(); }
+        });
+        nameSpan.replaceWith(input, saveBtn, cancelBtn);
+        input.focus();
+        input.select();
+      });
+      headActions.appendChild(renameBtn);
+    }
+    heading.appendChild(headActions);
+    column.appendChild(heading);
+
+    const cardsEl = document.createElement("div");
+    cardsEl.className = "cards";
     for (const card of cards) {
       cardsEl.appendChild(renderCard(card, { showProject: isAllProjectsView }));
     }
@@ -1794,13 +1952,25 @@ function renderCard(card, options) {
   const showProject = opts.showProject || isAllProjectsView || !!card.project_name;
   const el = document.createElement("article");
   const sourceSessionId = card.source_session_id || card.sourceSessionId || "";
+  // Animated border while the card's session is running: the server flags
+  // `session_running` (session assigned + card in the In Progress list);
+  // the list_kind/kind check is a fallback for payloads without the flag.
+  const sessionRunning =
+    card.session_running === true ||
+    (!!card.session_id &&
+      (card.list_kind === "in_progress" || card.kind === "in_progress"));
   el.className =
     "card" +
     (isAllProjectsView ? " all-projects-card" : "") +
     (sourceSessionId ? " from-session source-session-linked" : "") +
+    (sessionRunning ? " card-running session-running" : "") +
     (highlightedCardId && String(card.id) === String(highlightedCardId)
       ? " highlighted-card highlight-source-session"
       : "");
+  if (sessionRunning) {
+    el.dataset.sessionRunning = "true";
+    el.setAttribute("data-session-running", "true");
+  }
   // Dragging is disabled in the All-projects view (moves across projects
   // are refused there; see the column drop handler).
   el.draggable = !isAllProjectsView;
@@ -1830,6 +2000,13 @@ function renderCard(card, options) {
     projectBadge.setAttribute("data-project-id", card.project_id || "");
     projectBadge.textContent = projectNameForCard(card) || card.project_id || "";
     meta.appendChild(projectBadge);
+  }
+  if (sessionRunning) {
+    const runningBadge = document.createElement("span");
+    runningBadge.className = "badge running-badge";
+    runningBadge.textContent = "● running";
+    runningBadge.title = "Session running";
+    meta.appendChild(runningBadge);
   }
   if (card.ticket_key) {
     const ticketBadge = document.createElement("span");

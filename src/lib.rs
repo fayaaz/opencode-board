@@ -1446,6 +1446,10 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     // `card_json_with_agent` from the assigned/pinned agent, else null
     // for OpenCode's default model).
     if let Some(obj) = value.as_object_mut() {
+        // Default false (kept out of the big json! macro above);
+        // `card_json_with_agent` sets it true while the card's session is
+        // running (session assigned + In Progress list).
+        obj.insert("session_running".to_owned(), json!(false));
         let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
         obj.insert("provider_id".to_owned(), opt(&ticket_model_provider_id));
         obj.insert(
@@ -1489,15 +1493,29 @@ async fn card_json_with_agent(
     // Surface the list kind alongside list_id so API/CLI clients (e.g.
     // `board wait`) can branch on review/done/blocked without a board fetch.
     let list_id_for_kind: String = row.get("list_id");
-    if let Ok(Some(kind)) =
-        sqlx::query_scalar::<_, String>("SELECT kind FROM lists WHERE id = ?")
-            .bind(&list_id_for_kind)
-            .fetch_optional(pool)
-            .await
-    {
+    let list_kind_row = sqlx::query_scalar::<_, String>("SELECT kind FROM lists WHERE id = ?")
+        .bind(&list_id_for_kind)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    if let Some(kind) = list_kind_row.clone() {
         if let Some(obj) = value.as_object_mut() {
             obj.insert("list_kind".to_owned(), Value::String(kind));
         }
+    }
+    // `session_running`: the card's agent session is running while a
+    // session is assigned and the card sits in the In Progress list (the
+    // coordinator moves it there once the session is seen active, and out
+    // to Review when it finishes; Blocked/Review cards are not running).
+    // Derived from DB state only — no OpenCode call on the board path.
+    let session_running = list_kind_row.as_deref() == Some("in_progress")
+        && row
+            .get::<Option<String>, _>("session_id")
+            .map(|session_id| !session_id.trim().is_empty())
+            .unwrap_or(false);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("session_running".to_owned(), json!(session_running));
     }
     // Attachment metadata (no bytes) so the board face can badge counts and
     // the drawer can render thumbnails without a second fetch.
@@ -2865,14 +2883,18 @@ async fn all_projects_board_response(
         .iter()
         .map(|(kind, name)| ((*kind).to_owned(), (*name).to_owned()))
         .collect();
+    // The first real list seen per kind wins over the canonical default
+    // name, so a display rename (kind unchanged) shows in this grouped view.
+    let mut seen_kinds: Vec<String> = Vec::new();
     for list_row in &list_rows {
         let kind: String = list_row.get("kind");
         if !kind_order.contains(&kind) {
             kind_order.push(kind.clone());
         }
-        kind_names
-            .entry(kind)
-            .or_insert_with(|| list_row.get("name"));
+        if !seen_kinds.contains(&kind) {
+            seen_kinds.push(kind.clone());
+            kind_names.insert(kind, list_row.get("name"));
+        }
     }
     let mut lists = Vec::new();
     for kind in &kind_order {
@@ -3012,6 +3034,96 @@ async fn get_board(
     }
 
     Ok(Json(json!({ "project": project, "lists": lists })))
+}
+
+/// Maximum display-name length for a board column (rename).
+const MAX_LIST_NAME_LEN: usize = 80;
+
+/// Rename / display-reorder one board column: `PATCH /api/lists/{id}` with
+/// `{ "name": "...", "position": 2.5 }` (either or both). This is
+/// display-only: `kind` is never changed (any `kind` in the payload is
+/// ignored), so coordinator semantics keyed on kind keep working no matter
+/// what a column is called or where it sits. Human (cookie) auth only in
+/// practice: Bearer API tokens are not allowlisted for this route.
+async fn patch_list(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(list_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = sqlx::query(
+        "SELECT id, project_id, name, kind, position, created_at FROM lists WHERE id = ?",
+    )
+    .bind(&list_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
+
+    let mut name: String = row.get("name");
+    let mut position: f64 = row.get("position");
+    let mut changed = false;
+    if let Some(value) = payload.get("name") {
+        let Some(text) = value.as_str() else {
+            return Err(bad_request("name must be a string"));
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(bad_request("name must not be empty"));
+        }
+        if trimmed.chars().count() > MAX_LIST_NAME_LEN {
+            return Err(bad_request("name must be at most 80 characters"));
+        }
+        name = trimmed.to_owned();
+        changed = true;
+    }
+    if let Some(value) = payload.get("position") {
+        let Some(number) = value.as_f64().filter(|n| n.is_finite()) else {
+            return Err(bad_request("position must be a number"));
+        };
+        position = number;
+        changed = true;
+    }
+    // `kind` is deliberately not read from the payload: renaming or
+    // reordering a column must never change coordinator semantics.
+    if !changed {
+        return Err(bad_request(
+            "nothing to update: provide name and/or position",
+        ));
+    }
+
+    sqlx::query("UPDATE lists SET name = ?, position = ? WHERE id = ?")
+        .bind(&name)
+        .bind(position)
+        .bind(&list_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    publish_board_changed(&state, &project_id, None);
+
+    let updated = sqlx::query(
+        "SELECT id, project_id, name, kind, position, created_at FROM lists WHERE id = ?",
+    )
+    .bind(&list_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let Some(updated) = updated else {
+        return Err(not_found());
+    };
+    Ok(Json(json!({
+        "id": updated.get::<String, _>("id"),
+        "project_id": updated.get::<String, _>("project_id"),
+        "name": updated.get::<String, _>("name"),
+        "kind": updated.get::<String, _>("kind"),
+        "position": updated.get::<f64, _>("position"),
+        "created_at": updated.get::<String, _>("created_at"),
+    })))
 }
 
 fn payload_string_field(payload: &Value, keys: &[&str]) -> Option<String> {
@@ -9791,6 +9903,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/all-projects/board", get(get_all_projects_board))
         .route("/api/projects/board", get(get_all_projects_board))
         .route("/api/projects/{id}/board", get(get_board))
+        .route("/api/lists/{id}", patch(patch_list))
         .route(
             "/api/projects/{id}/opencode/agents",
             get(project_opencode_agents),

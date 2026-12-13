@@ -114,10 +114,32 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 .column:first-child { padding-left: 0; }
 .column.drag-over { background: var(--panel-2); outline: 1px dashed var(--accent); outline-offset: -6px; }
 .column h3 { font-family: var(--font-mono); margin: 2px 0 10px; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.column-head-actions { display: inline-flex; gap: 4px; align-items: center; margin-left: auto; flex: none; }
+.column-head-actions button { padding: 1px 7px; font-size: 12px; line-height: 1.5; }
+.column-rename-input { flex: 0 1 140px; min-width: 80px; padding: 2px 6px; font-size: 12px; text-transform: none; letter-spacing: normal; }
+/* Collapsed column: a narrow rail showing only the vertical column name,
+   its card count, and the expand button. Cards/quick-add are hidden but
+   the rail itself remains a drop target. */
+.column.column-collapsed { flex: 0 0 48px; min-width: 48px; padding-left: 8px; padding-right: 8px; }
+.column-collapsed .cards, .column-collapsed .quick-add { display: none; }
+.column-collapsed h3 { flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 6px; }
+.column-collapsed .column-name { writing-mode: vertical-rl; }
+.column-collapsed .badge.kind { display: none; }
+.column-collapsed .column-head-actions { flex-direction: column; margin-left: 0; }
+.column-collapsed .column-rename-btn, .column-collapsed .column-move-left-btn, .column-collapsed .column-move-right-btn { display: none; }
 .cards { display: flex; flex-direction: column; gap: 8px; min-height: 40px; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; cursor: grab; transition: background-color .15s ease, border-color .15s ease; }
 .card:hover { background: var(--panel-2); border-color: var(--border-strong); }
 .card:active { cursor: grabbing; }
+/* Animated border while the card's session is running (renderCard adds
+   .card-running/.session-running from `session_running`); disabled under
+   prefers-reduced-motion below, where a static accent border remains. */
+@keyframes card-running-pulse {
+  0%, 100% { border-color: var(--border); box-shadow: 0 0 0 1px transparent; }
+  50% { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+}
+.card.card-running, .card.session-running { animation: card-running-pulse 1.6s ease-in-out infinite; }
+.running-badge { color: var(--accent); border-color: var(--accent); }
 .card-title { font-weight: 500; color: var(--text); font-size: 14px; line-height: 1.35; margin-bottom: 6px; }
 .card p { margin: 2px 0 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
 .card-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -315,6 +337,7 @@ input[type="checkbox"] { width: auto; }
 
 @media (prefers-reduced-motion: reduce) {
   .chat-enter, .msg-enter, .drawer, .session-viewer { animation: none; }
+  .card.card-running, .card.session-running { animation: none; border-color: var(--accent); }
   button { transition: none; }
   button:active:not(:disabled) { transform: none; }
 }
