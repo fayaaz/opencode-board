@@ -6097,6 +6097,10 @@ async fn coordinator_tick_inner(
         }
     }
 
+    // Durable coordinator turns: complete any timed-out/disconnected/
+    // orphaned turn exactly once (late text + board-actions).
+    reconcile_coordinator_turns(state).await;
+
     Ok((
         dispatched.max(0) as u64,
         completed.max(0) as u64,
@@ -10582,6 +10586,44 @@ impl ReplyBaseline {
     fn anchored(&self) -> bool {
         !self.ids.is_empty() || self.newest_created.is_some()
     }
+
+    /// Serialized onto the durable turn row so a later reconcile pass
+    /// (a different process, after a restart) still knows which upstream
+    /// items predate the turn.
+    fn to_json(&self) -> Value {
+        json!({
+            "ids": self.ids.iter().cloned().collect::<Vec<_>>(),
+            "newest_created": self.newest_created,
+            "assistant_texts": self.assistant_texts,
+            "idle_items": self.idle_items,
+        })
+    }
+
+    fn from_json(value: &Value) -> Self {
+        let ids = value
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            ids,
+            newest_created: value.get("newest_created").and_then(Value::as_f64),
+            assistant_texts: value
+                .get("assistant_texts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            idle_items: value
+                .get("idle_items")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+        }
+    }
 }
 
 fn item_is_new(item: &Value, baseline: &ReplyBaseline) -> bool {
@@ -10622,6 +10664,26 @@ fn has_new_idle_item(value: &Value, baseline: &ReplyBaseline) -> bool {
     } else {
         count_idle_items(value) > baseline.idle_items
     }
+}
+
+/// Whether the newest assistant step has reached a terminal marker — a new
+/// idle item or a `finish: "stop"` — and is no longer in flight. A marker
+/// never ends a turn while the newest step is still streaming (an idle item
+/// can appear between steps, and finishing early drops a later step
+/// carrying board-actions). Shared by the blocking capture loop, its
+/// final-snapshot fetch and the durable-turn reconciler so all three
+/// recognise a completed upstream turn identically.
+fn assistant_turn_terminal(
+    newest_step: Option<&Value>,
+    value: &Value,
+    baseline: &ReplyBaseline,
+) -> bool {
+    !newest_step.is_some_and(assistant_step_in_flight)
+        && (has_new_idle_item(value, baseline)
+            || newest_step
+                .and_then(|item| item.get("finish"))
+                .and_then(Value::as_str)
+                == Some("stop"))
 }
 
 fn find_fenced_block(text: &str, label: &str) -> Option<(usize, usize, String)> {
@@ -11015,6 +11077,16 @@ async fn fetch_card_in_project(
 
 fn action_str<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
     action.get(key).and_then(Value::as_str)
+}
+
+/// Normalized `op` of an action, shared by live application and the
+/// durable-turn idempotency ledger.
+fn action_op(action: &Value) -> String {
+    action_str(action, "op")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_owned()
 }
 
 fn action_str_first<'a>(action: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -11667,53 +11739,424 @@ async fn apply_update_landing_status_action(
     .await
 }
 
-async fn apply_chat_actions(
+async fn apply_chat_action(
     state: &AppState,
     project_id: &str,
     user: &AuthUser,
-    actions: &[Value],
-) -> Vec<Value> {
-    let mut applied = Vec::new();
-    for action in actions {
-        let op = action_str(action, "op")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_owned());
-        let entry = match op.as_str() {
-            "create_card" => apply_create_card_action(state, project_id, &user.id, action)
+    action: &Value,
+) -> Value {
+    let op = action_op(action);
+    match op.as_str() {
+        "create_card" => apply_create_card_action(state, project_id, &user.id, action)
+            .await
+            .unwrap_or_else(|err| action_error("create_card", err)),
+        "update_card" => apply_update_card_action(state, project_id, action)
+            .await
+            .unwrap_or_else(|err| action_error("update_card", err)),
+        "move_card" => apply_move_card_action(state, project_id, action)
+            .await
+            .unwrap_or_else(|err| action_error("move_card", err)),
+        "assign_agent" => apply_assign_agent_action(state, project_id, action)
+            .await
+            .unwrap_or_else(|err| action_error("assign_agent", err)),
+        "assign_model" => apply_assign_model_action(state, project_id, action)
+            .await
+            .unwrap_or_else(|err| action_error("assign_model", err)),
+        "add_comment" => apply_add_comment_action(state, project_id, user, action)
+            .await
+            .unwrap_or_else(|err| action_error("add_comment", err)),
+        "delete_card" => apply_delete_card_action(state, project_id, action)
+            .await
+            .unwrap_or_else(|err| action_error("delete_card", err)),
+        "mark_landed" => apply_mark_landed_action(state, project_id, action)
+            .await
+            .unwrap_or_else(|err| action_error("mark_landed", err)),
+        "update_landing_status" | "set_landing_status" => {
+            apply_update_landing_status_action(state, project_id, action)
                 .await
-                .unwrap_or_else(|err| action_error("create_card", err)),
-            "update_card" => apply_update_card_action(state, project_id, action)
-                .await
-                .unwrap_or_else(|err| action_error("update_card", err)),
-            "move_card" => apply_move_card_action(state, project_id, action)
-                .await
-                .unwrap_or_else(|err| action_error("move_card", err)),
-            "assign_agent" => apply_assign_agent_action(state, project_id, action)
-                .await
-                .unwrap_or_else(|err| action_error("assign_agent", err)),
-            "assign_model" => apply_assign_model_action(state, project_id, action)
-                .await
-                .unwrap_or_else(|err| action_error("assign_model", err)),
-            "add_comment" => apply_add_comment_action(state, project_id, user, action)
-                .await
-                .unwrap_or_else(|err| action_error("add_comment", err)),
-            "delete_card" => apply_delete_card_action(state, project_id, action)
-                .await
-                .unwrap_or_else(|err| action_error("delete_card", err)),
-            "mark_landed" => apply_mark_landed_action(state, project_id, action)
-                .await
-                .unwrap_or_else(|err| action_error("mark_landed", err)),
-            "update_landing_status" | "set_landing_status" => {
-                apply_update_landing_status_action(state, project_id, action)
-                    .await
-                    .unwrap_or_else(|err| action_error("update_landing_status", err))
-            }
-            _ => action_error(&op, "unknown op"),
-        };
-        applied.push(entry);
+                .unwrap_or_else(|err| action_error("update_landing_status", err))
+        }
+        _ => action_error(&op, "unknown op"),
     }
-    applied
+}
+
+const COORDINATOR_TURN_COLUMNS: &str = "id, project_id, coordinator_session_id, upstream_session_id, \
+     user_message_id, baseline_json, status, reply_text, actions_json, error, attempts, \
+     unchanged_polls, last_snapshot";
+
+/// A persisted coordinator-chat turn: created before the upstream prompt
+/// so a timed-out/disconnected capture can be reconciled later (see
+/// `finalize_coordinator_turn` / `reconcile_coordinator_turns`).
+struct CoordinatorTurn {
+    id: String,
+    project_id: String,
+    coordinator_session_id: String,
+    upstream_session_id: String,
+    user_message_id: Option<String>,
+    baseline: ReplyBaseline,
+    reply_text: String,
+    unchanged_polls: i64,
+    last_snapshot: Option<String>,
+}
+
+fn coordinator_turn_from_row(row: &sqlx::sqlite::SqliteRow) -> CoordinatorTurn {
+    CoordinatorTurn {
+        id: row.get("id"),
+        project_id: row.get("project_id"),
+        coordinator_session_id: row.get("coordinator_session_id"),
+        upstream_session_id: row.get("upstream_session_id"),
+        user_message_id: row
+            .get::<Option<String>, _>("user_message_id")
+            .filter(|s| !s.trim().is_empty()),
+        baseline: ReplyBaseline::from_json(
+            &serde_json::from_str::<Value>(&row.get::<String, _>("baseline_json"))
+                .unwrap_or(Value::Null),
+        ),
+        reply_text: row.get("reply_text"),
+        unchanged_polls: row.get("unchanged_polls"),
+        last_snapshot: row.get("last_snapshot"),
+    }
+}
+
+async fn fetch_coordinator_turn(
+    state: &AppState,
+    turn_id: &str,
+) -> Result<Option<CoordinatorTurn>, (StatusCode, Json<Value>)> {
+    let row = sqlx::query(&format!(
+        "SELECT {COORDINATOR_TURN_COLUMNS} FROM coordinator_turns WHERE id = ?"
+    ))
+    .bind(turn_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(row.as_ref().map(coordinator_turn_from_row))
+}
+
+/// The human whose board-actions a turn applies. Recovered from the turn's
+/// persisted user message so the reconciler (no `AuthUser` in scope)
+/// attributes `add_comment` exactly like the original send did.
+async fn coordinator_turn_user(
+    state: &AppState,
+    user_message_id: Option<&str>,
+) -> AuthUser {
+    let mut user = AuthUser {
+        id: String::new(),
+        email: String::new(),
+        name: "Coordinator".to_owned(),
+        is_admin: false,
+        token_hash: String::new(),
+        api_token: None,
+    };
+    let Some(message_id) = user_message_id else {
+        return user;
+    };
+    let row = sqlx::query("SELECT author_id, author_name FROM chat_messages WHERE id = ?")
+        .bind(message_id)
+        .fetch_optional(&state.pool)
+        .await;
+    if let Ok(Some(row)) = row {
+        if let Some(id) = row.get::<Option<String>, _>("author_id") {
+            user.id = id;
+        }
+        user.name = row.get::<String, _>("author_name");
+    }
+    user
+}
+
+struct FinalizedTurn {
+    reply_text: String,
+    actions: Vec<Value>,
+}
+
+/// Finalize a turn exactly once. The atomic claim (`status` -> `finalizing`
+/// with a short lease) plus the `(turn_id, action_index)` primary key and
+/// the unique `chat_messages.turn_id` make capture, timeout-reconcile and
+/// retry paths idempotent: only the winning caller applies actions or
+/// upserts the stored coordinator message.
+async fn finalize_coordinator_turn(
+    state: &AppState,
+    turn_id: &str,
+    raw_reply: &str,
+    complete: bool,
+) -> Result<Option<FinalizedTurn>, (StatusCode, Json<Value>)> {
+    let now_dt = Utc::now();
+    let now = now_dt.to_rfc3339();
+    let lease_until = (now_dt + Duration::seconds(60)).to_rfc3339();
+    let claimed = sqlx::query(
+        "UPDATE coordinator_turns SET status = 'finalizing', lease_until = ?, updated_at = ? \
+         WHERE id = ? AND status IN ('pending', 'partial') \
+         AND (lease_until IS NULL OR lease_until < ?)",
+    )
+    .bind(&lease_until)
+    .bind(&now)
+    .bind(turn_id)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if claimed.rows_affected() != 1 {
+        // Another path already owns or finished this turn: never apply
+        // anything twice.
+        return Ok(None);
+    }
+    let Some(turn) = fetch_coordinator_turn(state, turn_id).await? else {
+        return Ok(None);
+    };
+    let user = coordinator_turn_user(state, turn.user_message_id.as_deref()).await;
+
+    let (reply_text, parsed_actions) = parse_reply_actions(raw_reply);
+    let mut actions: Vec<Value> = Vec::new();
+    for (index, action) in parsed_actions.actions.iter().enumerate() {
+        let op = action_op(action);
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO coordinator_turn_actions \
+             (turn_id, action_index, op, result_json, applied_at) \
+             VALUES (?, ?, ?, 'null', ?)",
+        )
+        .bind(turn_id)
+        .bind(index as i64)
+        .bind(&op)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        if inserted.rows_affected() == 1 {
+            let entry = apply_chat_action(state, &turn.project_id, &user, action).await;
+            let entry_json = serde_json::to_string(&entry).unwrap_or_else(|_| "null".to_owned());
+            sqlx::query(
+                "UPDATE coordinator_turn_actions SET result_json = ? \
+                 WHERE turn_id = ? AND action_index = ?",
+            )
+            .bind(&entry_json)
+            .bind(turn_id)
+            .bind(index as i64)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            actions.push(entry);
+        } else {
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT result_json FROM coordinator_turn_actions \
+                 WHERE turn_id = ? AND action_index = ?",
+            )
+            .bind(turn_id)
+            .bind(index as i64)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            actions.push(
+                stored
+                    .and_then(|stored| serde_json::from_str::<Value>(&stored).ok())
+                    .unwrap_or(Value::Null),
+            );
+        }
+    }
+    if let Some(error) = parsed_actions.error {
+        actions.push(json!({
+            "op": "parse_block",
+            "status": "error",
+            "error": error,
+        }));
+    }
+    let partial_error = if complete {
+        None
+    } else {
+        Some(format!(
+            "coordinator reply capture timed out after {}s; the captured reply may be incomplete and the upstream turn may still exist in the session transcript",
+            state.chat_reply_timeout_secs
+        ))
+    };
+    if let Some(error) = &partial_error {
+        actions.push(json!({
+            "op": "capture_timeout",
+            "status": "error",
+            "error": error,
+        }));
+    }
+    let actions_json = serde_json::to_string(&actions).unwrap_or_else(|_| "[]".to_owned());
+
+    // One coordinator message per turn: a later reconcile updates the
+    // SAME message (same id/created_at) instead of duplicating it.
+    let message_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO chat_messages \
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at, turn_id) \
+         VALUES (?, ?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?, ?) \
+         ON CONFLICT(turn_id) DO UPDATE SET \
+           body = excluded.body, actions_json = excluded.actions_json",
+    )
+    .bind(&message_id)
+    .bind(&turn.project_id)
+    .bind(&turn.coordinator_session_id)
+    .bind(&reply_text)
+    .bind(&actions_json)
+    .bind(&now)
+    .bind(turn_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    sqlx::query(
+        "UPDATE coordinator_turns SET reply_text = ?, actions_json = ?, error = ?, \
+         status = ?, completed_at = ?, lease_until = NULL, updated_at = ? WHERE id = ?",
+    )
+    .bind(&reply_text)
+    .bind(&actions_json)
+    .bind(&partial_error)
+    .bind(if complete { "completed" } else { "partial" })
+    .bind(if complete { Some(now.clone()) } else { None })
+    .bind(&now)
+    .bind(turn_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    sqlx::query("UPDATE coordinator_chat_sessions SET updated_at = ? WHERE id = ?")
+        .bind(&now)
+        .bind(&turn.coordinator_session_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+    publish_json(
+        state,
+        json!({
+            "type": "chat_message",
+            "project_id": turn.project_id,
+            "session_id": turn.upstream_session_id,
+            "coordinator_session_id": turn.coordinator_session_id,
+        }),
+    );
+    publish_board_changed(state, &turn.project_id, None);
+
+    Ok(Some(FinalizedTurn {
+        reply_text,
+        actions,
+    }))
+}
+
+/// Whether the upstream transcript shows this turn has reached a terminal
+/// step (the same helpers the blocking capture loop uses). The newest step
+/// must not still be in flight.
+fn coordinator_transcript_terminal(
+    value: &Value,
+    baseline: &ReplyBaseline,
+    active: Option<&HashSet<String>>,
+    session_id: &str,
+) -> bool {
+    let newest_step = sorted_assistant_items(value).last().copied();
+    // An active-set fetch can lag between steps, so leaving the active set
+    // only counts as terminal once the newest step is no longer in flight
+    // (the same guard `assistant_turn_terminal` applies to idle/stop).
+    if newest_step.is_some_and(assistant_step_in_flight) {
+        return false;
+    }
+    assistant_turn_terminal(newest_step, value, baseline)
+        || matches!(active, Some(set) if !set.contains(session_id))
+}
+
+/// Complete timed-out/disconnected/orphaned turns in the background. Driven
+/// by the coordinator tick so a late upstream turn is never orphaned: late
+/// text, tool parts and board-actions are persisted and applied exactly
+/// once. Errors are logged and skipped, never fatal.
+async fn reconcile_coordinator_turns(state: &AppState) -> u64 {
+    let rows = match sqlx::query(&format!(
+        "SELECT {COORDINATOR_TURN_COLUMNS} FROM coordinator_turns \
+         WHERE status IN ('pending', 'partial') \
+         ORDER BY created_at ASC, rowid ASC LIMIT 20"
+    ))
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!("coordinator turn reconcile query failed: {err}");
+            return 0;
+        }
+    };
+    let mut finalized = 0;
+    for row in &rows {
+        let turn = coordinator_turn_from_row(row);
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.oc_get_value(&format!(
+                "/api/session/{}/message",
+                turn.upstream_session_id
+            )),
+        )
+        .await;
+        let Ok(Ok(value)) = fetched else {
+            tracing::warn!(
+                turn_id = %turn.id,
+                session_id = %turn.upstream_session_id,
+                "coordinator turn reconcile fetch failed; will retry next tick"
+            );
+            continue;
+        };
+        let new_texts = assistant_texts_since(&value, &turn.baseline);
+        let joined = new_texts.join("\n");
+        if joined.trim().is_empty() {
+            continue;
+        }
+        let active: Option<HashSet<String>> = match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.oc_get_value("/api/session/active"),
+        )
+        .await
+        {
+            Ok(Ok(active_value)) => parse_active_sessions(&active_value),
+            _ => None,
+        };
+        let terminal = coordinator_transcript_terminal(
+            &value,
+            &turn.baseline,
+            active.as_ref(),
+            &turn.upstream_session_id,
+        );
+        if terminal {
+            match finalize_coordinator_turn(state, &turn.id, &joined, true).await {
+                Ok(Some(_)) => finalized += 1,
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("coordinator turn finalize failed: {err:?}");
+                }
+            }
+            continue;
+        }
+        // Not terminal yet: persist visible progress for the next reload.
+        let snapshot = chat_messages_snapshot(&value, &joined);
+        let unchanged_polls = if turn.reply_text == joined
+            && turn.last_snapshot.as_deref() == Some(snapshot.as_str())
+        {
+            turn.unchanged_polls + 1
+        } else {
+            0
+        };
+        let now = Utc::now().to_rfc3339();
+        if let Err(err) = sqlx::query(
+            "UPDATE coordinator_turns SET reply_text = ?, unchanged_polls = ?, \
+             last_snapshot = ?, attempts = attempts + 1, updated_at = ? WHERE id = ?",
+        )
+        .bind(&joined)
+        .bind(unchanged_polls)
+        .bind(&snapshot)
+        .bind(&now)
+        .bind(&turn.id)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::warn!("coordinator turn progress update failed: {err}");
+        }
+        publish_json(
+            state,
+            json!({
+                "type": "chat_partial",
+                "project_id": turn.project_id,
+                "session_id": turn.upstream_session_id,
+                "coordinator_session_id": turn.coordinator_session_id,
+                "text": joined,
+            }),
+        );
+    }
+    finalized
 }
 
 fn normalized_setting(payload: &Value, key: &str) -> Option<String> {
@@ -12220,7 +12663,7 @@ async fn get_coordinator_chat_messages(
         None => active.clone(),
     };
     let rows = sqlx::query(
-        "SELECT id, role, author_name, body, actions_json, created_at \
+        "SELECT id, role, author_name, body, actions_json, created_at, turn_id \
          FROM chat_messages WHERE project_id = ? AND coordinator_session_id = ? \
          ORDER BY created_at ASC, rowid ASC",
     )
@@ -12244,7 +12687,45 @@ async fn get_coordinator_chat_messages(
                 "body": row.get::<String, _>("body"),
                 "actions": actions,
                 "created_at": row.get::<String, _>("created_at"),
+                "turn_id": row.get::<Option<String>, _>("turn_id"),
                 "coordinator_session_id": target.id,
+            })
+        })
+        .collect();
+    // Non-completed durable turns: a reload (or a restart mid-turn) shows
+    // the pending/partial/failed turn progressing instead of a hanging
+    // user message with no reply state.
+    let turn_rows = sqlx::query(
+        "SELECT id, status, upstream_session_id, coordinator_session_id, user_message_id, \
+         reply_text, actions_json, error, created_at, updated_at \
+         FROM coordinator_turns \
+         WHERE project_id = ? AND coordinator_session_id = ? AND status != 'completed' \
+         ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(&project_id)
+    .bind(&target.id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let turns: Vec<Value> = turn_rows
+        .iter()
+        .map(|row| {
+            let actions_text: String = row.get("actions_json");
+            let actions: Value = serde_json::from_str::<Value>(&actions_text)
+                .ok()
+                .filter(|v: &Value| v.is_array())
+                .unwrap_or_else(|| json!([]));
+            json!({
+                "id": row.get::<String, _>("id"),
+                "status": row.get::<String, _>("status"),
+                "upstream_session_id": row.get::<String, _>("upstream_session_id"),
+                "coordinator_session_id": row.get::<String, _>("coordinator_session_id"),
+                "user_message_id": row.get::<Option<String>, _>("user_message_id"),
+                "reply_text": row.get::<String, _>("reply_text"),
+                "actions": actions,
+                "error": row.get::<Option<String>, _>("error"),
+                "created_at": row.get::<String, _>("created_at"),
+                "updated_at": row.get::<String, _>("updated_at"),
             })
         })
         .collect();
@@ -12255,6 +12736,7 @@ async fn get_coordinator_chat_messages(
         "active_coordinator_session_id": active.id,
         "sessions": sessions,
         "messages": messages,
+        "turns": turns,
     })))
 }
 
@@ -12575,7 +13057,7 @@ async fn post_coordinator_chat(
     user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<Value>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let project_row = sqlx::query("SELECT id, name, directory FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.pool)
@@ -12932,13 +13414,54 @@ async fn post_coordinator_chat(
     if !chat_files.is_empty() {
         prompt_body.insert("files".to_owned(), json!(chat_files));
     }
-    state
+    // Durable turn FIRST: the pending row (ids + pre-prompt baseline)
+    // exists before the upstream prompt, so a timed-out or disconnected
+    // capture is never orphaned — the coordinator tick reconciles it.
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let turn_created_at = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO coordinator_turns \
+         (id, project_id, coordinator_session_id, upstream_session_id, user_message_id, \
+          baseline_json, status, reply_text, actions_json, error, attempts, unchanged_polls, \
+          last_snapshot, lease_until, created_at, updated_at, completed_at) \
+         VALUES (?, ?, ?, ?, NULL, ?, 'pending', '', '[]', NULL, 0, 0, NULL, NULL, ?, ?, NULL)",
+    )
+    .bind(&turn_id)
+    .bind(&project_id)
+    .bind(&local_session_id)
+    .bind(&session_id)
+    .bind(serde_json::to_string(&baseline.to_json()).unwrap_or_else(|_| "{}".to_owned()))
+    .bind(&turn_created_at)
+    .bind(&turn_created_at)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let prompt_result = state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
             &Value::Object(prompt_body),
         )
-        .await
-        .map_err(bad_gateway)?;
+        .await;
+    if let Err(err) = prompt_result {
+        let (status, body) = bad_gateway(err);
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "UPDATE coordinator_turns SET status = 'failed', error = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(
+            body.0
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("prompt failed")
+                .to_owned(),
+        )
+        .bind(&now)
+        .bind(&turn_id)
+        .execute(&state.pool)
+        .await;
+        return Err((status, body));
+    }
 
     // Persist the user message now that the prompt succeeded.
     let user_message_id = uuid::Uuid::new_v4().to_string();
@@ -12958,6 +13481,13 @@ async fn post_coordinator_chat(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
+    sqlx::query("UPDATE coordinator_turns SET user_message_id = ?, updated_at = ? WHERE id = ?")
+        .bind(&user_message_id)
+        .bind(&now)
+        .bind(&turn_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
     // Seed the session title from its first user message and bump activity.
     let title_seed = truncate_session_label(message.trim(), 60);
     sqlx::query(
@@ -13033,6 +13563,18 @@ async fn post_coordinator_chat(
                             "text": joined,
                         }),
                     );
+                    // Durable progress: a reload (or the background
+                    // reconciler after a restart) sees the turn moving.
+                    let progress_now = Utc::now().to_rfc3339();
+                    let _ = sqlx::query(
+                        "UPDATE coordinator_turns SET reply_text = ?, updated_at = ? \
+                         WHERE id = ?",
+                    )
+                    .bind(&joined)
+                    .bind(&progress_now)
+                    .bind(&turn_id)
+                    .execute(&state.pool)
+                    .await;
                     last_partial = joined.clone();
                 }
                 let snapshot = chat_messages_snapshot(&value, &joined);
@@ -13052,15 +13594,9 @@ async fn post_coordinator_chat(
                     let newest_step = sorted_assistant_items(&value).last().copied();
                     let in_flight = newest_step.is_some_and(assistant_step_in_flight);
                     // A terminal marker never ends the turn while the
-                    // newest step is still in flight: an idle item can
-                    // appear between steps, and finishing early drops
-                    // the later step carrying the board-actions block.
-                    let terminal = !in_flight
-                        && (has_new_idle_item(&value, &baseline)
-                            || newest_step
-                                .and_then(|item| item.get("finish"))
-                                .and_then(Value::as_str)
-                                == Some("stop"));
+                    // newest step is still in flight — see
+                    // `assistant_turn_terminal`.
+                    let terminal = assistant_turn_terminal(newest_step, &value, &baseline);
                     if terminal {
                         reply_raw = Some(joined);
                         break;
@@ -13111,123 +13647,111 @@ async fn post_coordinator_chat(
     // On deadline, never silently drop a captured reply: take one
     // final snapshot (the completed turn may have landed just after
     // the last poll) and, if any new assistant text was captured,
-    // persist it below — applying any board-actions it carries — with
-    // a visible `capture_timeout` error chip when the turn had not
-    // reached a terminal marker. Only a turn with no captured text at
-    // all keeps the bare 504.
+    // persist it — applying any board-actions it carries — with a
+    // visible `capture_timeout` error chip when the turn had not
+    // reached a terminal marker. A turn with no captured text at all is
+    // NOT a 504 dead end: it stays pending and is completed later by the
+    // background reconciler.
     let mut capture_timed_out = false;
     let reply_raw = match reply_raw {
         Some(reply_raw) => reply_raw,
         None => {
-        let mut captured = last_partial.clone();
-        let mut completed_on_final_fetch = false;
-        if let Ok(Ok(value)) = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            state.oc_get_value(&format!("/api/session/{session_id}/message")),
-        )
-        .await
-        {
-            let final_texts = assistant_texts_since(&value, &baseline);
-            if !final_texts.is_empty() {
-                captured = final_texts.join("\n");
-                let newest_step = sorted_assistant_items(&value).last().copied();
-                let in_flight = newest_step.is_some_and(assistant_step_in_flight);
-                completed_on_final_fetch = !in_flight
-                    && (has_new_idle_item(&value, &baseline)
-                        || newest_step
-                            .and_then(|item| item.get("finish"))
-                            .and_then(Value::as_str)
-                            == Some("stop"));
+            let mut captured = last_partial.clone();
+            let mut completed_on_final_fetch = false;
+            if let Ok(Ok(value)) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.oc_get_value(&format!("/api/session/{session_id}/message")),
+            )
+            .await
+            {
+                let final_texts = assistant_texts_since(&value, &baseline);
+                if !final_texts.is_empty() {
+                    captured = final_texts.join("\n");
+                    let newest_step = sorted_assistant_items(&value).last().copied();
+                    completed_on_final_fetch =
+                        assistant_turn_terminal(newest_step, &value, &baseline);
+                }
             }
-        }
-        if captured.trim().is_empty() {
-            tracing::warn!(
-                session_id = %session_id,
-                baseline_texts = baseline.assistant_texts,
-                timeout_secs = state.chat_reply_timeout_secs,
-                "coordinator chat reply timed out; upstream turn may still exist in the session transcript"
-            );
-            return Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(json!({ "error": "coordinator did not reply in time" })),
-            ));
-        }
-        capture_timed_out = !completed_on_final_fetch;
-        if capture_timed_out {
-            tracing::warn!(
-                session_id = %session_id,
-                timeout_secs = state.chat_reply_timeout_secs,
-                "coordinator chat reply capture timed out with a partial reply; persisting the captured text and its actions with a capture_timeout chip"
-            );
-        }
-        captured
+            if captured.trim().is_empty() {
+                tracing::warn!(
+                    session_id = %session_id,
+                    baseline_texts = baseline.assistant_texts,
+                    timeout_secs = state.chat_reply_timeout_secs,
+                    "coordinator chat reply timed out; the pending turn stays reconcilable"
+                );
+                let _ = sqlx::query(
+                    "UPDATE coordinator_turns SET attempts = attempts + 1, updated_at = ? \
+                     WHERE id = ?",
+                )
+                .bind(Utc::now().to_rfc3339())
+                .bind(&turn_id)
+                .execute(&state.pool)
+                .await;
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "status": "pending",
+                        "turn_id": turn_id,
+                        "reply": Value::Null,
+                        "actions_applied": [],
+                        "session_id": session_id,
+                        "coordinator_session_id": local_session_id,
+                    })),
+                )
+                    .into_response());
+            }
+            capture_timed_out = !completed_on_final_fetch;
+            if capture_timed_out {
+                tracing::warn!(
+                    session_id = %session_id,
+                    timeout_secs = state.chat_reply_timeout_secs,
+                    "coordinator chat reply capture timed out with a partial reply; persisting the captured text and its actions with a capture_timeout chip"
+                );
+            }
+            captured
         }
     };
 
-    let (reply_text, parsed_actions) = parse_reply_actions(&reply_raw);
-    let mut actions_applied =
-        apply_chat_actions(&state, &project_id, &user, &parsed_actions.actions).await;
-    if let Some(error) = parsed_actions.error {
-        actions_applied.push(json!({
-            "op": "parse_block",
-            "status": "error",
-            "error": error,
-        }));
-    }
-    if capture_timed_out {
-        actions_applied.push(json!({
-            "op": "capture_timeout",
-            "status": "error",
-            "error": format!(
-                "coordinator reply capture timed out after {}s; the captured reply may be incomplete and the upstream turn may still exist in the session transcript",
-                state.chat_reply_timeout_secs
-            ),
-        }));
-    }
+    let finalized =
+        finalize_coordinator_turn(&state, &turn_id, &reply_raw, !capture_timed_out).await?;
+    let (reply_text, actions_applied) = match finalized {
+        Some(finalized) => (finalized.reply_text, finalized.actions),
+        None => {
+            // Another path (the reconciler) already finalized this turn:
+            // report the persisted state instead of applying anything
+            // a second time.
+            let row = sqlx::query(
+                "SELECT reply_text, actions_json FROM coordinator_turns WHERE id = ?",
+            )
+            .bind(&turn_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            match row {
+                Some(row) => {
+                    let reply_text: String = row.get("reply_text");
+                    let actions_text: String = row.get("actions_json");
+                    let actions = serde_json::from_str::<Value>(&actions_text)
+                        .ok()
+                        .and_then(|value| value.as_array().cloned())
+                        .unwrap_or_default();
+                    (reply_text, actions)
+                }
+                None => (reply_raw.clone(), Vec::new()),
+            }
+        }
+    };
 
-    let coordinator_message_id = uuid::Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
-    let actions_json = serde_json::to_string(&actions_applied).unwrap_or_else(|_| "[]".to_owned());
-    sqlx::query(
-        "INSERT INTO chat_messages \
-         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at) \
-         VALUES (?, ?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?)",
-    )
-    .bind(&coordinator_message_id)
-    .bind(&project_id)
-    .bind(&local_session_id)
-    .bind(&reply_text)
-    .bind(&actions_json)
-    .bind(&now)
-    .execute(&state.pool)
-    .await
-    .map_err(internal_error)?;
-    sqlx::query(
-        "UPDATE coordinator_chat_sessions SET updated_at = ? WHERE id = ?",
-    )
-    .bind(&now)
-    .bind(&local_session_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal_error)?;
-
-    publish_json(
-        &state,
-        json!({
-            "type": "chat_message",
-            "project_id": project_id,
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "reply": reply_text,
+            "actions_applied": actions_applied,
             "session_id": session_id,
             "coordinator_session_id": local_session_id,
-        }),
-    );
-    publish_board_changed(&state, &project_id, None);
-
-    Ok(Json(json!({
-        "reply": reply_text,
-        "actions_applied": actions_applied,
-        "session_id": session_id,
-        "coordinator_session_id": local_session_id,
-    })))
+        })),
+    )
+        .into_response())
 }
 
 fn internal_error(err: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
