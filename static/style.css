@@ -133,6 +133,10 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 .session-permission-resources, .session-permission-message { color: var(--muted); font-size: 12.5px; word-break: break-word; }
 .badge.error-badge { color: var(--danger); border-color: var(--danger); }
 .badge.question-badge { color: var(--warn); border-color: var(--warn); }
+.landing-badge { display: inline-block; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.5; padding: 1px 8px; border-radius: 999px; border: 1px solid rgba(244, 180, 52, .45); background: rgba(244, 180, 52, .12); color: var(--warn); }
+.landing-badge-failed { color: var(--danger); border-color: var(--danger); background: rgba(237, 90, 90, .12); }
+.landing-badge-ok, .landing-badge.ok { color: var(--ok); border-color: var(--ok); background: rgba(84, 212, 131, .12); }
+#drawer-landing-row #drawer-landing-text { color: var(--warn); }
 .quick-add { display: flex; gap: 6px; margin-top: 10px; }
 .quick-add input { flex: 1; background: transparent; }
 .quick-add input:focus { background: var(--code-bg); }

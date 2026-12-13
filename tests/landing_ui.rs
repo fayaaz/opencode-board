@@ -1,0 +1,128 @@
+//! RED-phase static-contract tests for landing UI feedback.
+//!
+//! Pins only the frontend contract in the static assets (`/`, `/app.js`,
+//! `/style.css`), fetched unauthenticated via oneshot (the `tests/ui_theme.rs`
+//! pattern). No production code is changed by this file; the implementation
+//! must make these pass.
+//!
+//! Bug: clicking Approve starts backend landing (202) but the UI gives no
+//! feedback — the drawer closes via a generic handler, the card sits in
+//! Review looking unchanged while merge+tests run, and no landing status
+//! is shown anywhere in the UI (`landing_status` grep in `static/` = 0).
+//!
+//! Implementer-facing contract pinned here:
+//! - `static/index.html` contains `id="drawer-landing-row"` (drawer landing
+//!   status row, hidden by default).
+//! - `static/app.js` contains ALL of: `"landing_status"`,
+//!   `"Landing in progress"`, `"landing-badge"`.
+//! - `static/style.css` contains `".landing-badge"`.
+//! - app.js approve flow: on a 202 landing response the drawer STAYS open
+//!   showing landing progress (implementer choice of internal functions;
+//!   presence of the strings above is the pin).
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use opencode_board::{build_app, Config};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+fn temp_database_url() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "opencode-board-landing-ui-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    format!("sqlite://{}?mode=rwc", path.display())
+}
+
+async fn test_app() -> Router {
+    let config = Config::for_test(&temp_database_url());
+    build_app(config).await.expect("build_app should succeed")
+}
+
+/// GET without any auth cookie.
+async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request should build");
+    let response = app
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body should be readable")
+        .to_bytes()
+        .to_vec();
+    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn get_ok_text(app: Router, uri: &str) -> String {
+    let (status, _headers, body) = get_text(app, uri).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET {uri} should be 200 unauthenticated, got status {status}, body: {body}"
+    );
+    body
+}
+
+/// Assert `body` contains every needle, reporting all missing ones at once
+/// (so a RED failure lists exactly which substrings are absent today).
+fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
+    let missing: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|needle| !body.contains(needle))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{uri} should contain all of {needles:?}; missing: {missing:?} \
+         (body is {} chars)",
+        body.chars().count()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1. index.html has the drawer landing status row
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn index_has_landing_row() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/").await;
+    assert_contains_all(&body, "GET /", &[r#"id="drawer-landing-row""#]);
+}
+
+// ---------------------------------------------------------------------------
+// 2. app.js surfaces landing status / progress / badge
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn app_js_landing_feedback() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/app.js").await;
+    assert_contains_all(
+        &body,
+        "GET /app.js",
+        &["landing_status", "Landing in progress", "landing-badge"],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. style.css styles the landing badge
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn css_landing_badge() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/style.css").await;
+    assert_contains_all(&body, "GET /style.css", &[".landing-badge"]);
+}

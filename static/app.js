@@ -11,6 +11,7 @@ let allModels = [];
 let draggedCardId = null;
 let lastSessionCardId = null;
 let sessionViewerTimer = null;
+let landingPollTimer = null;
 // "Create task from this session" state: while the drawer is showing the
 // new-card form for a not-yet-saved card, this holds its source link.
 let pendingCreateFromSession = null;
@@ -1497,6 +1498,93 @@ function renderBoardNowStrip(board) {
   }
 }
 
+function landingShortCommit(card) {
+  return ((card && card.landing_commit) || "").slice(0, 7);
+}
+
+function landingDrawerText(card) {
+  const status = card && card.landing_status;
+  const branch = (card && card.landing_branch) || "ticket branch";
+  if (status === "landing") {
+    return "Landing in progress — merging " + branch + " and running tests…";
+  }
+  if (status === "failed") {
+    return "Landing failed — see comments below.";
+  }
+  if (status === "landed") {
+    return "Landed " + branch + " as " + landingShortCommit(card);
+  }
+  return "";
+}
+
+function updateDrawerLandingRow(card) {
+  const row = $("drawer-landing-row");
+  const textEl = $("drawer-landing-text");
+  const status = card && card.landing_status;
+  if (row) row.hidden = !status;
+  if (textEl) textEl.textContent = status ? landingDrawerText(card) : "";
+  const approveBtn = $("drawer-approve-btn");
+  if (approveBtn) {
+    if (status === "landing") {
+      approveBtn.disabled = true;
+      approveBtn.textContent = "Landing…";
+    } else {
+      approveBtn.disabled = false;
+      approveBtn.textContent = "Approve";
+    }
+  }
+}
+
+function stopLandingPoll() {
+  if (landingPollTimer) {
+    clearInterval(landingPollTimer);
+    landingPollTimer = null;
+  }
+}
+
+function pollLanding(cardId) {
+  stopLandingPoll();
+  let inFlight = false;
+  landingPollTimer = setInterval(async () => {
+    if (inFlight) return;
+    if (!currentCard || String(currentCard.id) !== String(cardId)) {
+      stopLandingPoll();
+      return;
+    }
+    inFlight = true;
+    try {
+      let updated;
+      try {
+        updated = await fetchJson(`/api/cards/${cardId}`);
+      } catch (e) {
+        return;
+      }
+      if (!updated || !currentCard || String(currentCard.id) !== String(cardId)) return;
+      currentCard = updated;
+      updateDrawerLandingRow(updated);
+      if (updated.landing_status === "landed") {
+        stopLandingPoll();
+        await loadBoard(currentProjectId);
+        setMessage("Landed " + landingShortCommit(updated) + " — card moved to Done");
+        const approveBtn = $("drawer-approve-btn");
+        if (approveBtn) {
+          approveBtn.disabled = false;
+          approveBtn.textContent = "Approve";
+        }
+        closeDrawer();
+      } else if (updated.landing_status === "failed") {
+        stopLandingPoll();
+        await loadComments(updated);
+        await loadBoard(currentProjectId);
+        updateDrawerLandingRow(updated);
+        setMessage("Landing failed — see comments below.");
+      }
+    } finally {
+      inFlight = false;
+    }
+  }, 2000);
+}
+
 function renderCard(card, options) {
   const opts = options || {};
   const showProject = opts.showProject || isAllProjectsView || !!card.project_name;
@@ -1616,6 +1704,23 @@ function renderCard(card, options) {
     badge.title = card.last_error;
     meta.appendChild(badge);
   }
+  if (card.landing_status) {
+    const badge = document.createElement("span");
+    let variant = "";
+    let text = String(card.landing_status);
+    if (card.landing_status === "landing") {
+      text = "Landing…";
+    } else if (card.landing_status === "failed") {
+      variant = " landing-badge-failed";
+      text = "Landing failed";
+    } else if (card.landing_status === "landed") {
+      variant = " landing-badge-ok ok";
+      text = "Landed " + landingShortCommit(card);
+    }
+    badge.className = "badge landing-badge" + variant;
+    badge.textContent = text;
+    meta.appendChild(badge);
+  }
   if (sourceSessionId) {
     const sourceBadge = document.createElement("span");
     sourceBadge.className = "badge source-session-badge";
@@ -1724,6 +1829,7 @@ function setMetaRow(rowId, valueId, value, present) {
 }
 
 async function openDrawer(card) {
+  stopLandingPoll();
   cancelCreateTaskFromSession();
   pendingCreateFromSession = null;
   currentCard = card;
@@ -1842,6 +1948,10 @@ async function openDrawer(card) {
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
+  updateDrawerLandingRow(card);
+  if (card.landing_status === "landing") {
+    pollLanding(card.id);
+  }
   await loadComments(card);
 }
 
@@ -1933,6 +2043,11 @@ async function loadComments(card) {
 }
 
 function closeDrawer() {
+  stopLandingPoll();
+  const landingRow = $("drawer-landing-row");
+  if (landingRow) landingRow.hidden = true;
+  const landingText = $("drawer-landing-text");
+  if (landingText) landingText.textContent = "";
   // Closing the drawer cancels any in-flight "create task from session"
   // generation so a late result can never reopen the form unexpectedly.
   cancelCreateTaskFromSession();
@@ -2685,6 +2800,8 @@ function openNewCardForm(prefill) {
   }
 
   stopSessionViewerAutoRefresh();
+  stopLandingPoll();
+  updateDrawerLandingRow(null);
   closeSessionViewer();
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
@@ -3462,6 +3579,24 @@ function wireEvents() {
     });
   }
 
+  const coordinatorChatClearBtn = $("coordinator-chat-clear-btn");
+  if (coordinatorChatClearBtn) {
+    coordinatorChatClearBtn.addEventListener("click", async () => {
+      if (!currentProjectId || isAllProjectsView) {
+        setMessage("Select a project first (Coordinator Chat is per-project, not available in the All projects view).");
+        return;
+      }
+      if (!confirm("Clear this coordinator chat? This will delete all messages in this chat.")) return;
+      try {
+        await fetchJson(`/api/projects/${currentProjectId}/coordinator-chat`, { method: "DELETE" });
+        await loadCoordinatorChat(currentProjectId);
+        setMessage("Coordinator Chat cleared.");
+      } catch (e) {
+        setMessage("Failed to clear Coordinator Chat: " + e.message);
+      }
+    });
+  }
+
   const chatProviderSelect = $("chat-provider-select");
   if (chatProviderSelect) {
     chatProviderSelect.addEventListener("change", (event) => {
@@ -3756,9 +3891,58 @@ function wireEvents() {
     }
   });
 
-  $("drawer-approve-btn").addEventListener("click", () => {
+  $("drawer-approve-btn").addEventListener("click", async () => {
     if (!currentCard) return;
-    drawerAction(`/api/cards/${currentCard.id}/approve`, { method: "POST" });
+    const cardId = currentCard.id;
+    const approveBtn = $("drawer-approve-btn");
+    approveBtn.disabled = true;
+    approveBtn.textContent = "Landing…";
+    let res;
+    let data = null;
+    try {
+      res = await fetch(`/api/cards/${cardId}/approve`, { method: "POST" });
+      const text = await res.text();
+      if (text) {
+        try { data = JSON.parse(text); } catch (e) { data = text; }
+      }
+    } catch (e) {
+      setMessage("Action failed: " + e.message);
+      approveBtn.disabled = false;
+      approveBtn.textContent = "Approve";
+      return;
+    }
+    if (res.status === 202 || (data && data.status === "landing")) {
+      setMessage("Landing started — merging branch and running tests…");
+      if (currentCard && String(currentCard.id) === String(cardId)) {
+        currentCard = {
+          ...currentCard,
+          landing_status: "landing",
+          landing_branch: (data && data.landing_branch) || currentCard.landing_branch,
+        };
+        updateDrawerLandingRow(currentCard);
+      }
+      pollLanding(cardId);
+      return;
+    }
+    if (res.status === 409) {
+      if (currentCard && String(currentCard.id) === String(cardId)) {
+        currentCard = { ...currentCard, landing_status: "landing" };
+        updateDrawerLandingRow(currentCard);
+      }
+      setMessage("Landing in progress — merging ticket branch and running tests…");
+      pollLanding(cardId);
+      return;
+    }
+    if (!res.ok) {
+      const msg = (data && data.error) || res.statusText || ("HTTP " + res.status);
+      setMessage("Action failed: " + msg);
+      approveBtn.disabled = false;
+      approveBtn.textContent = "Approve";
+      return;
+    }
+    // Immediate Done (no-worktree path): existing behaviour.
+    closeDrawer();
+    await loadBoard(currentProjectId);
   });
 
   $("drawer-retry-btn").addEventListener("click", () => {

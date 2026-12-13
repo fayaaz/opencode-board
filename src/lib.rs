@@ -7439,6 +7439,45 @@ async fn get_coordinator_chat_messages(
     })))
 }
 
+async fn clear_coordinator_chat(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let deleted = sqlx::query("DELETE FROM chat_messages WHERE project_id = ?")
+        .bind(&project_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let messages_deleted = deleted.rows_affected();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE coordinator_sessions SET session_id = NULL, updated_at = ? \
+         WHERE project_id = ?",
+    )
+    .bind(&now)
+    .bind(&project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": Value::Null,
+        }),
+    );
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(json!({
+        "status": "cleared",
+        "messages_deleted": messages_deleted,
+    })))
+}
+
 async fn get_coordinator_chat_settings(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -8050,7 +8089,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         )
         .route(
             "/api/projects/{id}/coordinator-chat",
-            post(post_coordinator_chat),
+            post(post_coordinator_chat).delete(clear_coordinator_chat),
         )
         .route(
             "/api/projects/{id}/coordinator-chat/messages",
