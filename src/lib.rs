@@ -125,14 +125,100 @@ struct AppState {
     landing_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+fn publish_json(state: &AppState, payload: Value) {
+    let _ = state.tx.send(payload.to_string());
+}
+
 fn publish_board_changed(state: &AppState, project_id: &str, card_id: Option<&str>) {
-    let payload = json!({
-        "type": "board_changed",
-        "project_id": project_id,
-        "card_id": card_id,
-    })
-    .to_string();
-    let _ = state.tx.send(payload);
+    publish_json(
+        state,
+        json!({
+            "type": "board_changed",
+            "project_id": project_id,
+            "card_id": card_id,
+        }),
+    );
+}
+
+fn extract_session_id_from_value(value: &Value) -> Option<String> {
+    for container in [Some(value), value.get("data"), value.get("properties")] {
+        if let Some(obj) = container {
+            for key in ["sessionID", "sessionId", "session_id"] {
+                if let Some(sid) = obj.get(key).and_then(Value::as_str) {
+                    if !sid.is_empty() {
+                        return Some(sid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn session_id_for_event_line(line: &str) -> Option<String> {
+    let payload = line.trim().strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let value: Value = serde_json::from_str(payload).ok()?;
+    let sid = extract_session_id_from_value(&value)?;
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(|data| data.get("type"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    // Session-ish events: `session.*`, `permission.asked`, or any event
+    // carrying a session id (the tolerant fallback real shapes need).
+    let sessionish =
+        event_type.starts_with("session.") || event_type == "permission.asked" || !sid.is_empty();
+    if sessionish {
+        Some(sid)
+    } else {
+        None
+    }
+}
+
+async fn relay_opencode_events(state: AppState) {
+    use futures_util::StreamExt as _;
+    let url = format!("{}/api/event", state.opencode_url.trim_end_matches('/'));
+    let mut backoff = std::time::Duration::from_secs(1);
+    loop {
+        let mut request = state.oc_client.get(&url);
+        if let Some(password) = &state.opencode_password {
+            request = request.basic_auth("opencode", Some(password.as_str()));
+        }
+        match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                let mut stream = response.bytes_stream();
+                let mut buffer = String::new();
+                while let Some(chunk) = stream.next().await {
+                    let bytes = match chunk {
+                        Ok(bytes) => bytes,
+                        Err(_) => break,
+                    };
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = buffer.find('\n') {
+                        let line: String = buffer[..pos].trim_end_matches('\r').to_owned();
+                        buffer.drain(..=pos);
+                        if let Some(sid) = session_id_for_event_line(&line) {
+                            publish_json(
+                                &state,
+                                json!({ "type": "session_update", "session_id": sid }),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {}
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = std::cmp::min(backoff * 2, std::time::Duration::from_secs(5));
+    }
 }
 
 async fn handle_ws_socket(mut socket: WebSocket, mut rx: broadcast::Receiver<String>) {
@@ -758,12 +844,28 @@ fn is_git_dir(directory: &str) -> bool {
     Path::new(directory).join(".git").exists()
 }
 
+fn derive_prefix(name: &str) -> String {
+    let prefix: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_uppercase())
+        .take(6)
+        .collect();
+    if prefix.is_empty() {
+        "PRJ".to_owned()
+    } else {
+        prefix
+    }
+}
+
 fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let directory: String = row.get::<String, _>("directory");
     let is_git = is_git_dir(&directory);
+    let name: String = row.get::<String, _>("name");
     json!({
         "id": row.get::<String, _>("id"),
-        "name": row.get::<String, _>("name"),
+        "name": name.clone(),
+        "prefix": derive_prefix(&name),
         "directory": directory,
         "is_git": is_git,
         "opencode_project_id": row.get::<Option<String>, _>("opencode_project_id"),
@@ -1032,6 +1134,14 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             .flatten(),
         "landing_commit": row
             .try_get::<Option<String>, _>("landing_commit")
+            .ok()
+            .flatten(),
+        "ticket_key": row
+            .try_get::<Option<String>, _>("ticket_key")
+            .ok()
+            .flatten(),
+        "ticket_seq": row
+            .try_get::<Option<i64>, _>("ticket_seq")
             .ok()
             .flatten(),
         "attempts": row.get::<i64, _>("attempts"),
@@ -1436,12 +1546,55 @@ fn render_agent_file(
     out
 }
 
+async fn allocate_ticket_key(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<(i64, String), sqlx::Error> {
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+    let name = name.ok_or(sqlx::Error::RowNotFound)?;
+    sqlx::query("UPDATE projects SET next_ticket_seq = next_ticket_seq + 1 WHERE id = ?")
+        .bind(project_id)
+        .execute(pool)
+        .await?;
+    let seq: i64 = sqlx::query_scalar("SELECT next_ticket_seq FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_one(pool)
+        .await?;
+    Ok((seq, format!("{}-{}", derive_prefix(&name), seq)))
+}
+
+async fn resolve_card_id(
+    pool: &SqlitePool,
+    id_or_key: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let exact: Option<String> = sqlx::query_scalar("SELECT id FROM cards WHERE id = ?")
+        .bind(id_or_key)
+        .fetch_optional(pool)
+        .await?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM cards WHERE upper(ticket_key) = upper(?)",
+    )
+    .bind(id_or_key)
+    .fetch_optional(pool)
+    .await
+}
+
 async fn fetch_card_row(
     pool: &SqlitePool,
     card_id: &str,
 ) -> Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    let Some(resolved_id) = resolve_card_id(pool, card_id).await? else {
+        return Ok(None);
+    };
     sqlx::query("SELECT * FROM cards WHERE id = ?")
-        .bind(card_id)
+        .bind(resolved_id)
         .fetch_optional(pool)
         .await
 }
@@ -1789,6 +1942,7 @@ async fn create_project(
         StatusCode::CREATED,
         Json(json!({
             "id": id,
+            "prefix": derive_prefix(&name),
             "name": name,
             "directory": directory,
             "is_git": is_git,
@@ -2372,12 +2526,16 @@ async fn create_card(
         }
     }
 
+    let (ticket_seq, ticket_key) = allocate_ticket_key(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?;
+
     sqlx::query(
         "INSERT INTO cards \
          (id, project_id, list_id, title, description, priority, labels, position, \
           pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
-          created_by, created_at, updated_at, source_session_id, source_card_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?)",
+          created_by, created_at, updated_at, source_session_id, source_card_id, ticket_seq, ticket_key) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&project_id)
@@ -2397,6 +2555,8 @@ async fn create_card(
     .bind(&now)
     .bind(&source_session_id)
     .bind(&source_card_id)
+    .bind(ticket_seq)
+    .bind(&ticket_key)
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
@@ -2445,6 +2605,7 @@ async fn patch_card(
 
     let project_id: String = row.get("project_id");
     user.require_project_scope(&project_id)?;
+    let card_id: String = row.get("id");
     let mut title: String = row.get("title");
     let mut description: String = row.get("description");
     let mut priority: String = row.get("priority");
@@ -2690,6 +2851,7 @@ async fn toggle_card_checklist(
     let Some(row) = row else {
         return Err(not_found());
     };
+    let card_id: String = row.get("id");
     let index_value = payload
         .get("index")
         .or_else(|| payload.get("item_index"))
@@ -2742,6 +2904,10 @@ async fn delete_card(
         .await
         .map_err(internal_error)?;
     let project_id: Option<String> = existing.as_ref().map(|row| row.get("project_id"));
+    let card_id: String = existing
+        .as_ref()
+        .map(|row| row.get::<String, _>("id"))
+        .unwrap_or(card_id);
     let result = sqlx::query("DELETE FROM cards WHERE id = ?")
         .bind(&card_id)
         .execute(&state.pool)
@@ -4802,6 +4968,7 @@ async fn post_card_session_prompt(
     let Some(row) = row else {
         return Err(not_found());
     };
+    let card_id: String = row.get("id");
     let text = payload
         .get("text")
         .and_then(Value::as_str)
@@ -5111,7 +5278,7 @@ async fn load_source_session_info(
         return Err(bad_request("no session for card"));
     };
     Ok(SourceSessionInfo {
-        card_id: card_id.to_owned(),
+        card_id: row.get("id"),
         project_id: row.get("project_id"),
         session_id,
         source_title: row.get("title"),
@@ -6014,6 +6181,7 @@ async fn approve_card(
     let Some(row) = row else {
         return Err(not_found());
     };
+    let card_id: String = row.get("id");
     let project_id: String = row.get("project_id");
     let list_id: String = row.get("list_id");
     if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("review") {
@@ -6104,6 +6272,7 @@ async fn create_card_comment(
     let Some(card_row) = card_row else {
         return Err(not_found());
     };
+    let card_id: String = card_row.get("id");
     let project_id: String = card_row.get("project_id");
     user.require_project_scope(&project_id)?;
     let body = payload
@@ -6173,6 +6342,7 @@ async fn list_card_comments(
     let Some(card_row) = card_row else {
         return Err(not_found());
     };
+    let card_id: String = card_row.get("id");
     let project_id: String = card_row.get("project_id");
     user.require_project_scope(&project_id)?;
     let comments = list_comments(&state.pool, &card_id).await?;
@@ -6191,6 +6361,7 @@ async fn delete_card_comment(
     let Some(card_row) = card_row else {
         return Err(not_found());
     };
+    let card_id: String = card_row.get("id");
     let project_id: String = card_row.get("project_id");
     let Some(comment) = fetch_card_comment(&state.pool, &card_id, &comment_id).await? else {
         return Err(not_found());
@@ -6219,6 +6390,7 @@ async fn send_card_comment_to_agent(
     let Some(card_row) = card_row else {
         return Err(not_found());
     };
+    let card_id: String = card_row.get("id");
     let Some(comment) = fetch_card_comment(&state.pool, &card_id, &comment_id).await? else {
         return Err(not_found());
     };
@@ -6301,6 +6473,7 @@ async fn request_changes_card(
     let Some(row) = row else {
         return Err(not_found());
     };
+    let card_id: String = row.get("id");
     let project_id: String = row.get("project_id");
     let list_id: String = row.get("list_id");
     if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("review") {
@@ -6387,6 +6560,7 @@ async fn retry_card(
     let Some(row) = row else {
         return Err(not_found());
     };
+    let card_id: String = row.get("id");
     let project_id: String = row.get("project_id");
     let list_id: String = row.get("list_id");
     if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("blocked") {
@@ -6434,6 +6608,7 @@ async fn interrupt_card(
     let Some(row) = row else {
         return Err(not_found());
     };
+    let card_id: String = row.get("id");
     let project_id: String = row.get("project_id");
     let list_id: String = row.get("list_id");
     let kind = card_list_kind(&state.pool, &list_id).await?;
@@ -6552,6 +6727,46 @@ fn count_assistant_messages(value: &Value) -> usize {
         }
     }
     count
+}
+
+fn newest_assistant_completed(value: &Value) -> bool {
+    let items: &[Value] = if let Some(array) = value.as_array() {
+        array
+    } else if let Some(array) = value.get("data").and_then(Value::as_array) {
+        array
+    } else {
+        return false;
+    };
+    let created = |item: &Value| {
+        item.get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(Value::as_f64)
+    };
+    let mut assistants: Vec<&Value> = items
+        .iter()
+        .filter(|item| {
+            if let Some(role) = item.get("role").and_then(Value::as_str) {
+                role == "assistant"
+            } else if let Some(kind) = item.get("type").and_then(Value::as_str) {
+                kind == "assistant"
+            } else {
+                true
+            }
+        })
+        .collect();
+    if assistants.iter().any(|item| created(item).is_some()) {
+        assistants.sort_by(|a, b| match (created(a), created(b)) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    }
+    assistants
+        .last()
+        .and_then(|item| item.get("time"))
+        .and_then(|time| time.get("completed"))
+        .is_some_and(Value::is_number)
 }
 
 fn extract_assistant_texts(value: &Value) -> Vec<String> {
@@ -6722,12 +6937,23 @@ async fn fetch_card_in_project(
     project_id: &str,
     card_id: &str,
 ) -> Result<Option<sqlx::sqlite::SqliteRow>, String> {
-    sqlx::query("SELECT * FROM cards WHERE id = ? AND project_id = ?")
+    let row = sqlx::query("SELECT * FROM cards WHERE id = ? AND project_id = ?")
         .bind(card_id)
         .bind(project_id)
         .fetch_optional(pool)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    if row.is_some() {
+        return Ok(row);
+    }
+    sqlx::query(
+        "SELECT * FROM cards WHERE project_id = ? AND upper(ticket_key) = upper(?)",
+    )
+    .bind(project_id)
+    .bind(card_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| err.to_string())
 }
 
 fn action_str<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
@@ -6785,12 +7011,15 @@ async fn apply_create_card_action(
     let position = chat_max_position(&state.pool, &list_id).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
+    let (ticket_seq, ticket_key) = allocate_ticket_key(&state.pool, project_id)
+        .await
+        .map_err(|err| err.to_string())?;
     sqlx::query(
         "INSERT INTO cards \
          (id, project_id, list_id, title, description, priority, labels, position, \
           pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
-          created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?)",
+          created_by, created_at, updated_at, ticket_seq, ticket_key) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(project_id)
@@ -6803,6 +7032,8 @@ async fn apply_create_card_action(
     .bind(user_id)
     .bind(&now)
     .bind(&now)
+    .bind(ticket_seq)
+    .bind(&ticket_key)
     .execute(&state.pool)
     .await
     .map_err(|err| err.to_string())?;
@@ -6819,13 +7050,14 @@ async fn apply_update_card_action(
     project_id: &str,
     action: &Value,
 ) -> Result<Value, String> {
-    let card_id = action_str_first(action, &["card_id", "id"])
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
         .ok_or_else(|| "card_id is required".to_owned())?
         .trim()
         .to_owned();
     let row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = row.get("id");
     let mut title: String = row.get("title");
     let mut description: String = row.get("description");
     let mut priority: String = row.get("priority");
@@ -6923,13 +7155,14 @@ async fn apply_move_card_action(
     project_id: &str,
     action: &Value,
 ) -> Result<Value, String> {
-    let card_id = action_str_first(action, &["card_id", "id"])
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
         .ok_or_else(|| "card_id is required".to_owned())?
         .trim()
         .to_owned();
     let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = _row.get("id");
     let ident = action_str_first(
         action,
         &["to", "list_kind", "list", "list_name", "kind", "list_id"],
@@ -6965,13 +7198,14 @@ async fn apply_assign_agent_action(
     project_id: &str,
     action: &Value,
 ) -> Result<Value, String> {
-    let card_id = action_str_first(action, &["card_id", "id"])
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
         .ok_or_else(|| "card_id is required".to_owned())?
         .trim()
         .to_owned();
     let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = _row.get("id");
     let slug_or_id = action_str_first(action, &["agent_slug", "slug", "agent", "agent_id"])
         .ok_or_else(|| "agent not found".to_owned())?
         .trim()
@@ -7027,13 +7261,14 @@ async fn apply_add_comment_action(
     user: &AuthUser,
     action: &Value,
 ) -> Result<Value, String> {
-    let card_id = action_str_first(action, &["card_id", "id"])
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
         .ok_or_else(|| "card_id is required".to_owned())?
         .trim()
         .to_owned();
     let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = _row.get("id");
     let body = action_str(action, "body")
         .unwrap_or_default()
         .trim()
@@ -7070,13 +7305,14 @@ async fn apply_delete_card_action(
     project_id: &str,
     action: &Value,
 ) -> Result<Value, String> {
-    let card_id = action_str_first(action, &["card_id", "id"])
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
         .ok_or_else(|| "card_id is required".to_owned())?
         .trim()
         .to_owned();
     let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = _row.get("id");
     sqlx::query("DELETE FROM cards WHERE id = ? AND project_id = ?")
         .bind(&card_id)
         .bind(project_id)
@@ -7488,7 +7724,7 @@ async fn post_coordinator_chat(
     prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
     prompt.push_str("Lists/cards:\n");
     let card_rows = sqlx::query(
-        "SELECT c.id AS id, c.title AS title, l.kind AS kind FROM cards c \
+        "SELECT c.id AS id, c.title AS title, c.ticket_key AS ticket_key, l.kind AS kind FROM cards c \
          JOIN lists l ON l.id = c.list_id WHERE c.project_id = ? \
          ORDER BY l.position ASC, c.position ASC, c.created_at ASC, c.rowid ASC",
     )
@@ -7497,12 +7733,26 @@ async fn post_coordinator_chat(
     .await
     .map_err(internal_error)?;
     for row in &card_rows {
-        prompt.push_str(&format!(
-            "- [{}] {} \"{}\"\n",
-            row.get::<String, _>("kind"),
-            row.get::<String, _>("id"),
-            row.get::<String, _>("title")
-        ));
+        let ticket_key: Option<String> = row
+            .try_get::<Option<String>, _>("ticket_key")
+            .ok()
+            .flatten()
+            .filter(|key| !key.trim().is_empty());
+        match ticket_key {
+            Some(ticket_key) => prompt.push_str(&format!(
+                "- [{}] {} {} \"{}\"\n",
+                row.get::<String, _>("kind"),
+                ticket_key,
+                row.get::<String, _>("id"),
+                row.get::<String, _>("title")
+            )),
+            None => prompt.push_str(&format!(
+                "- [{}] {} \"{}\"\n",
+                row.get::<String, _>("kind"),
+                row.get::<String, _>("id"),
+                row.get::<String, _>("title")
+            )),
+        }
     }
     let agent_rows = sqlx::query(
         "SELECT slug FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
@@ -7566,10 +7816,24 @@ async fn post_coordinator_chat(
     .await
     .map_err(internal_error)?;
 
-    // Poll for a new assistant reply beyond the baseline.
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": session_id,
+        }),
+    );
+
+    // Poll for a new assistant reply beyond the baseline. Stream partial
+    // text over WS as it changes, but only finish once the newest
+    // assistant item reports `time.completed`, or the new text is
+    // unchanged across two consecutive polls (one confirming poll).
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
     let mut reply_raw: Option<String> = None;
+    let mut last_partial = String::new();
+    let mut previous_new_texts: Vec<String> = Vec::new();
     loop {
         if let Ok(value) = state
             .oc_get_value(&format!("/api/session/{session_id}/message"))
@@ -7577,8 +7841,29 @@ async fn post_coordinator_chat(
         {
             let texts = extract_assistant_texts(&value);
             if texts.len() > baseline {
-                reply_raw = Some(texts[baseline..].join("\n"));
-                break;
+                let new_texts: Vec<String> = texts[baseline..].to_vec();
+                let joined = new_texts.join("\n");
+                if !new_texts.is_empty() && joined != last_partial {
+                    publish_json(
+                        &state,
+                        json!({
+                            "type": "chat_partial",
+                            "project_id": project_id,
+                            "session_id": session_id,
+                            "text": joined,
+                        }),
+                    );
+                    last_partial = joined.clone();
+                }
+                let stable = !new_texts.is_empty() && new_texts == previous_new_texts;
+                let completed = newest_assistant_completed(&value);
+                previous_new_texts = new_texts;
+                if completed || stable {
+                    reply_raw = Some(joined);
+                    break;
+                }
+            } else {
+                previous_new_texts = Vec::new();
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -7620,6 +7905,14 @@ async fn post_coordinator_chat(
     .await
     .map_err(internal_error)?;
 
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": session_id,
+        }),
+    );
     publish_board_changed(&state, &project_id, None);
 
     Ok(Json(json!({
@@ -7693,6 +7986,13 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         landing_test_command: config.landing_test_command,
         landing_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
+
+    {
+        let relay_state = state.clone();
+        tokio::spawn(async move {
+            relay_opencode_events(relay_state).await;
+        });
+    }
 
     if state.coordinator_enabled {
         let loop_state = state.clone();

@@ -128,6 +128,7 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 .badge.label { color: var(--text-body); }
 .badge.warning { color: var(--warn); border-color: rgba(244, 180, 52, .45); }
 .permission-badge { color: var(--warn); border-color: rgba(244, 180, 52, .45); background: rgba(244, 180, 52, .12); }
+.inbox-count-badge { color: var(--warn); border-color: rgba(244, 180, 52, .45); background: rgba(244, 180, 52, .12); cursor: pointer; vertical-align: middle; }
 #session-permissions .session-permission { margin: 10px 12px 0; }
 .session-permission-resources, .session-permission-message { color: var(--muted); font-size: 12.5px; word-break: break-word; }
 .badge.error-badge { color: var(--danger); border-color: var(--danger); }
@@ -231,6 +232,7 @@ input[type="checkbox"] { width: auto; }
 
 /* Session viewer: plain transcript, flat tool rows, composer at the foot. */
 .session-viewer { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); max-height: 70vh; overflow: hidden; animation: chat-fade-in var(--chat-fade-duration) cubic-bezier(.23, 1, .32, 1) both; }
+.session-viewer[hidden] { display: none; }
 .session-viewer-header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .session-viewer-header h3 { margin: 0; font-family: var(--font-mono); font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
 .sv-session-id, .sv-agent-model { color: var(--faint); font-family: var(--font-mono); font-size: 11.5px; word-break: break-all; }

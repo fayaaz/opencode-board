@@ -23,6 +23,9 @@ let liveReconnectTimer = null;
 let liveDebounceTimer = null;
 let livePendingEvent = null;
 let liveIntentionalClose = false;
+let coordinatorChatSendInFlight = false;
+let coordinatorChatReloadTimer = null;
+let sessionUpdateReloadTimer = null;
 
 // Board search / label / assigned-agent filters (client-side) and the
 // aggregated All-projects view. `currentBoard` always holds the unfiltered
@@ -201,6 +204,14 @@ function disconnectLive() {
     clearTimeout(liveDebounceTimer);
     liveDebounceTimer = null;
   }
+  if (coordinatorChatReloadTimer) {
+    clearTimeout(coordinatorChatReloadTimer);
+    coordinatorChatReloadTimer = null;
+  }
+  if (sessionUpdateReloadTimer) {
+    clearTimeout(sessionUpdateReloadTimer);
+    sessionUpdateReloadTimer = null;
+  }
   if (liveSocket) {
     try { liveSocket.close(); } catch (e) { /* ignore */ }
     liveSocket = null;
@@ -226,6 +237,8 @@ function handleBoardChanged(event) {
     ) {
       await loadBoard(currentProjectId);
       await loadCoordinatorStatus();
+      await loadPermissions();
+      await loadQuestions();
     }
     if (
       currentCard &&
@@ -239,6 +252,30 @@ function handleBoardChanged(event) {
       }
     }
   }, 250);
+}
+
+function handleSessionUpdate(data) {
+  if (!data || data.type !== "session_update") return;
+  const viewer = $("session-viewer");
+  if (!viewer || viewer.hidden) return;
+  const sid = String(data.session_id || data.sessionID || data.sessionId || "");
+  if (!sid) return;
+  const currentSessionId = currentCard ? String(currentCard.session_id || "") : "";
+  const viewerSessionEl = $("session-viewer-session-id");
+  const viewerSessionId =
+    viewerSessionEl ? String(viewerSessionEl.textContent || "").trim() : "";
+  const matchesCurrent = !!currentSessionId && currentSessionId === sid;
+  const matchesLast =
+    !!lastSessionCardId && !!viewerSessionId && viewerSessionId === sid;
+  if (!matchesCurrent && !matchesLast) return;
+  const targetCardId =
+    currentCard && currentCard.id ? currentCard.id : lastSessionCardId;
+  if (!targetCardId) return;
+  if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+  sessionUpdateReloadTimer = setTimeout(async () => {
+    sessionUpdateReloadTimer = null;
+    await loadSessionMessages(targetCardId).catch(() => {});
+  }, 300);
 }
 
 function connectLive() {
@@ -265,7 +302,13 @@ function connectLive() {
     } catch (e) {
       return;
     }
-    if (data && data.type === "board_changed") {
+    if (data && data.type === "chat_partial") {
+      handleCoordinatorChatPartial(data);
+    } else if (data && data.type === "chat_message") {
+      handleCoordinatorChatMessageEvent(data);
+    } else if (data && data.type === "session_update") {
+      handleSessionUpdate(data);
+    } else if (data && data.type === "board_changed") {
       handleBoardChanged(data);
     }
   };
@@ -487,6 +530,77 @@ function renderCoordinatorChatMessage(message) {
     el.appendChild(chips);
   }
   return el;
+}
+
+function coordinatorChatMatchesCurrentProject(data) {
+  return !!(
+    data &&
+    currentProjectId &&
+    !isAllProjectsView &&
+    String(data.project_id || "") === String(currentProjectId)
+  );
+}
+
+function showCoordinatorChatTyping(text) {
+  const listEl = $("coordinator-chat-messages");
+  if (!listEl) return null;
+  const nearBottom =
+    listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 120;
+  let el = listEl.querySelector(".coordinator-chat-typing");
+  if (!el) {
+    el = document.createElement("div");
+    el.className =
+      "coordinator-chat-message coordinator-chat-message-coordinator coordinator-chat-typing";
+    listEl.appendChild(el);
+  }
+  el.textContent = text || "Coordinator is thinking…";
+  if (nearBottom) listEl.scrollTop = listEl.scrollHeight;
+  return el;
+}
+
+function appendOptimisticChatMessage(messageText) {
+  const listEl = $("coordinator-chat-messages");
+  if (!listEl) return null;
+  if (!listEl.querySelector(".coordinator-chat-message")) listEl.innerHTML = "";
+  const el = renderCoordinatorChatMessage({
+    role: "user",
+    author_name: currentUser ? currentUser.name : "",
+    body: messageText,
+  });
+  el.classList.add("coordinator-chat-optimistic");
+  listEl.appendChild(el);
+  fadeInNewChatMessages(listEl, ".coordinator-chat-message");
+  const typing = showCoordinatorChatTyping("Coordinator is thinking…");
+  listEl.scrollTop = listEl.scrollHeight;
+  return typing;
+}
+
+function clearCoordinatorChatProvisional() {
+  const listEl = $("coordinator-chat-messages");
+  if (!listEl) return;
+  listEl
+    .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic")
+    .forEach((el) => el.remove());
+}
+
+function handleCoordinatorChatPartial(data) {
+  if (!coordinatorChatMatchesCurrentProject(data)) return;
+  const listEl = $("coordinator-chat-messages");
+  if (!listEl) return;
+  showCoordinatorChatTyping(data.text || "");
+}
+
+function handleCoordinatorChatMessageEvent(data) {
+  if (!coordinatorChatMatchesCurrentProject(data)) return;
+  if (coordinatorChatReloadTimer) clearTimeout(coordinatorChatReloadTimer);
+  coordinatorChatReloadTimer = setTimeout(async () => {
+    coordinatorChatReloadTimer = null;
+    // While our own send is in flight the POST completion handler
+    // reconciles the list; reloading here would clobber the
+    // provisional typing bubble.
+    if (coordinatorChatSendInFlight) return;
+    await loadCoordinatorChat(currentProjectId).catch(() => {});
+  }, 250);
 }
 
 async function loadCoordinatorChat(projectId) {
@@ -1425,6 +1539,13 @@ function renderCard(card, options) {
     projectBadge.textContent = projectNameForCard(card) || card.project_id || "";
     meta.appendChild(projectBadge);
   }
+  if (card.ticket_key) {
+    const ticketBadge = document.createElement("span");
+    ticketBadge.className = "badge ticket-key-badge";
+    ticketBadge.textContent = card.ticket_key;
+    ticketBadge.title = card.ticket_key;
+    meta.appendChild(ticketBadge);
+  }
   if (card.priority) {
     const badge = document.createElement("span");
     badge.className = "badge priority-" + card.priority;
@@ -1608,7 +1729,8 @@ async function openDrawer(card) {
   currentCard = card;
   currentCardKind = cardKindOf(card);
   const headingEl = $("drawer-heading");
-  if (headingEl) headingEl.textContent = "Card";
+  if (headingEl)
+    headingEl.textContent = card.ticket_key ? "Card " + card.ticket_key : "Card";
   const saveBtnEl = $("drawer-save-btn");
   if (saveBtnEl) saveBtnEl.textContent = "Save";
   const deleteBtnEl = $("drawer-delete-btn");
@@ -2226,7 +2348,15 @@ function renderSessionTranscript(messages, container, card) {
   if (!el) el = $("session-viewer-body") || $("session-viewer");
   if (!el) return;
   const effectiveCard = card || currentCard;
-  const list = Array.isArray(messages) ? messages : asArray(messages, ["messages", "data"]);
+  const rawList = Array.isArray(messages) ? messages : asArray(messages, ["messages", "data"]);
+  const list = [...rawList].sort((a, b) => {
+    const aCreated = a && a.time ? Number(a.time.created) : NaN;
+    const bCreated = b && b.time ? Number(b.time.created) : NaN;
+    if (Number.isFinite(aCreated) && Number.isFinite(bCreated)) {
+      return aCreated - bCreated;
+    }
+    return 0;
+  });
   if (!list || list.length === 0) {
     el.innerHTML = '<p class="sv-empty">No messages yet.</p>';
     fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
@@ -2947,6 +3077,13 @@ function updateAgentModelPreview() {
 
 // ---------------------------------------------------------------- permissions inbox
 
+function updateInboxCountBadge(badgeId, count) {
+  const badge = $(badgeId);
+  if (!badge) return;
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
+}
+
 async function loadPermissions() {
   const listEl = $("permissions-list");
   if (!listEl) return;
@@ -2955,6 +3092,7 @@ async function loadPermissions() {
     data = await fetchJson("/api/opencode/permissions");
   } catch (e) {
     listEl.textContent = "Failed to load permissions: " + e.message;
+    updateInboxCountBadge("permissions-count-badge", 0);
     return;
   }
   const permissions = asArray(data, ["permissions", "requests"]);
@@ -2963,11 +3101,13 @@ async function loadPermissions() {
     const empty = document.createElement("p");
     empty.textContent = "No pending permissions.";
     listEl.appendChild(empty);
+    updateInboxCountBadge("permissions-count-badge", 0);
     return;
   }
   for (const perm of permissions) {
     listEl.appendChild(renderPermission(perm));
   }
+  updateInboxCountBadge("permissions-count-badge", permissions.length);
 }
 
 function renderPermission(perm) {
@@ -3020,6 +3160,7 @@ async function loadQuestions() {
     data = await fetchJson("/api/opencode/questions");
   } catch (e) {
     listEl.textContent = "Failed to load agent questions: " + e.message;
+    updateInboxCountBadge("questions-count-badge", 0);
     return;
   }
   const questions = asArray(data, ["questions", "forms"]);
@@ -3028,11 +3169,13 @@ async function loadQuestions() {
     const empty = document.createElement("p");
     empty.textContent = "No pending agent questions.";
     listEl.appendChild(empty);
+    updateInboxCountBadge("questions-count-badge", 0);
     return;
   }
   for (const question of questions) {
     listEl.appendChild(renderQuestion(question));
   }
+  updateInboxCountBadge("questions-count-badge", questions.length);
 }
 
 function renderQuestion(question) {
@@ -3285,37 +3428,31 @@ function wireEvents() {
       const sendBtn = $("coordinator-chat-send-btn");
       const message = input ? input.value.trim() : "";
       if (!message) return;
+      // Optimistic send: append the user bubble (and a provisional
+      // typing bubble) immediately, before the POST is sent.
+      appendOptimisticChatMessage(message);
+      if (input) input.value = "";
+      coordinatorChatSendInFlight = true;
       if (sendBtn) sendBtn.disabled = true;
       if (input) input.disabled = true;
       try {
-        const data = await fetchJson(
+        await fetchJson(
           `/api/projects/${currentProjectId}/coordinator-chat`,
           jsonOptions("POST", { message })
         );
-        const listEl = $("coordinator-chat-messages");
-        if (listEl) {
-          if (!listEl.querySelector(".coordinator-chat-message")) listEl.innerHTML = "";
-          listEl.appendChild(renderCoordinatorChatMessage({
-            role: "user",
-            author_name: currentUser ? currentUser.name : "",
-            body: message,
-          }));
-          listEl.appendChild(renderCoordinatorChatMessage({
-            role: "coordinator",
-            author_name: "Coordinator",
-            body: data.reply || "",
-            actions: data.actions_applied || [],
-          }));
-          fadeInNewChatMessages(listEl, ".coordinator-chat-message");
-          listEl.scrollTop = listEl.scrollHeight;
-        }
-        if (input) input.value = "";
+        // Both messages are persisted server-side now; drop the
+        // optimistic/provisional nodes and reload history to reconcile
+        // without duplicates.
+        clearCoordinatorChatProvisional();
+        await loadCoordinatorChat(currentProjectId).catch(() => {});
         await loadBoard(currentProjectId);
         await loadCoordinatorStatus();
       } catch (e) {
+        clearCoordinatorChatProvisional();
         setMessage("Coordinator Chat failed: " + e.message);
         await loadCoordinatorChat(currentProjectId).catch(() => {});
       } finally {
+        coordinatorChatSendInFlight = false;
         if (sendBtn) sendBtn.disabled = false;
         if (input) {
           input.disabled = false;
@@ -3368,6 +3505,21 @@ function wireEvents() {
 
   $("refresh-permissions-btn").addEventListener("click", loadPermissions);
   $("refresh-questions-btn").addEventListener("click", loadQuestions);
+
+  const permissionsBadgeEl = $("permissions-count-badge");
+  if (permissionsBadgeEl) {
+    permissionsBadgeEl.addEventListener("click", () => {
+      const sectionEl = $("permissions-inbox");
+      if (sectionEl) sectionEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+  const questionsBadgeEl = $("questions-count-badge");
+  if (questionsBadgeEl) {
+    questionsBadgeEl.addEventListener("click", () => {
+      const sectionEl = $("questions-inbox");
+      if (sectionEl) sectionEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
 
   // Board search + label/agent filters (client-side).
   const boardSearchEl = $("board-search");
@@ -3654,6 +3806,7 @@ function wireEvents() {
       if (!currentCard) return;
       const viewer = $("session-viewer");
       if (viewer) viewer.hidden = false;
+      if (viewer) viewer.scrollIntoView({ behavior: "smooth", block: "start" });
       await loadSessionMessages(currentCard.id);
       startSessionViewerAutoRefresh();
       const bodyEl = $("session-viewer-body");
