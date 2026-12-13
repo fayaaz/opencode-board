@@ -117,8 +117,8 @@
         </div>
         <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
           <div class="chat-transcript-wrap">
-            <div id="coordinator-chat-messages" class="coordinator-chat-messages chat-shell-transcript"></div>
-            <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+            <div id="coordinator-chat-messages" class="coordinator-chat-messages chat-shell-transcript" role="log" aria-live="polite" aria-label="Coordinator transcript" tabindex="0"></div>
+            <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" aria-label="Jump to latest message" aria-keyshortcuts="End" hidden>Jump to latest</button>
             <div class="chat-find-bar" role="search">
               <input id="coordinator-chat-find-input" class="chat-find-input" type="search" placeholder="Find in chat…" aria-label="Find in coordinator chat">
               <button id="coordinator-chat-find-prev" class="chat-find-prev" type="button" title="Previous match" aria-label="Previous match">↑</button>
@@ -193,9 +193,9 @@
           </header>
           <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
             <div class="chat-transcript-wrap">
-              <div id="coordinator-chat-messages" class="chat-shell-transcript coordinator-chat-messages" role="log" aria-live="polite"></div>
-              <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
-              <button id="session-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+              <div id="coordinator-chat-messages" class="chat-shell-transcript coordinator-chat-messages" role="log" aria-live="polite" aria-label="Coordinator transcript" tabindex="0"></div>
+              <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" aria-label="Jump to latest message" aria-keyshortcuts="End" hidden>Jump to latest</button>
+              <button id="session-jump-latest" class="chat-jump-latest" type="button" aria-label="Jump to latest message" aria-keyshortcuts="End" hidden>Jump to latest</button>
               <div class="chat-find-bar" role="search">
                 <input id="coordinator-chat-find-input" class="chat-find-input" type="search" placeholder="Find in chat…" aria-label="Find in chat">
                 <button id="coordinator-chat-find-prev" class="chat-find-prev" type="button" title="Previous match" aria-label="Previous match">↑</button>
@@ -401,7 +401,7 @@
       <button id="session-viewer-close-btn" type="button">Close</button>
     </div>
     <div class="chat-transcript-wrap sv-transcript-wrap">
-      <div id="session-viewer-body" class="session-viewer-body chat-shell-transcript">
+      <div id="session-viewer-body" class="session-viewer-body chat-shell-transcript" role="log" aria-live="polite" aria-label="Session conversation" tabindex="0">
         <div id="session-viewer-nav" class="sv-session-nav" hidden>
           <button id="session-viewer-back-btn" type="button">← Back to parent session</button>
           <span id="session-viewer-nav-title" class="sv-session-nav-title"></span>
@@ -409,6 +409,7 @@
         <div id="session-permissions" class="chat-inline-slot sv-inline-permissions" data-chat-preserve="true"></div>
         <div id="session-inline-questions" class="chat-inline-slot sv-inline-questions" data-chat-preserve="true"></div>
       </div>
+      <span id="session-jump-latest"><button id="session-viewer-jump-latest" class="chat-jump-latest" type="button" aria-label="Jump to latest message" aria-keyshortcuts="End" hidden>Jump to latest</button></span>
       <span id="session-jump-latest"><button id="session-viewer-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button></span>
       <div class="chat-find-bar" role="search">
         <input id="session-viewer-find-input" class="chat-find-input" type="search" placeholder="Find in transcript…" aria-label="Find in session transcript">
