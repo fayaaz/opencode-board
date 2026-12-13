@@ -547,6 +547,22 @@ as described above. Slugs must be lowercase `[a-z0-9_-]` starting with a
 letter or digit, and unique per project. OpenCode's built-in agents
 (`build`, `plan`, `general`, `explore`) are listed alongside custom ones.
 
+Agents can be created from the Agents panel, via
+`POST /api/projects/{id}/agents`, from the coordinator chat's
+`create_agent` board-action, or with `board agent create`. Creation writes
+both the database row and the Markdown file. An existing slug is never
+silently clobbered: the request fails with `409` (a per-action error in
+chat) unless it explicitly passes `overwrite: true`, which deliberately
+replaces the profile and rewrites the file. `board agent sync` upserts a
+JSON definition file the same way (`--no-overwrite` to fail instead), and
+`--from-opencode` imports agents OpenCode exposes but the board does not
+have yet.
+
+API-token access follows the same split as manual landing updates: agent
+creation/import is allowed only for project-scoped coordinator-session
+tokens (`card_id NULL`). Card-scoped dispatch tokens get `403`, and
+deleting an agent remains human-only (cookie auth) in v1.
+
 The import list (`opencode_agents` from `GET /api/projects/{id}/agents`, also
 served raw by `GET /api/projects/{id}/opencode/agents`) is scoped to the
 project directory: the board sends the host's `x-opencode-directory` header
@@ -613,9 +629,12 @@ Properties of these tokens:
   ever appears in the prompt sent to the owning session.
 - **Scoped to the card's project + session**: a token can only touch its
   own project (cross-project use is `403`), and only on the card/board/
-  comment endpoints the CLI needs. There is no `delete` command in v1, and
-  tokens cannot delete cards/comments or use privileged surfaces (user
-  management, coordinator tick, session transcripts, …).
+  comment endpoints the CLI needs (plus the agent list used for slug
+  resolution). There is no `delete` command in v1, and
+  tokens cannot delete cards/comments/agents or use privileged surfaces
+  (user management, coordinator tick, session transcripts, …). Agent
+  creation/import is reserved for the project-scoped coordinator-session
+  token (`card_id NULL`) and is `403` for card-scoped dispatch tokens.
 - **Ephemeral**: expires after 24 hours, is **revoked as soon as its card
   reaches Done or Blocked** (and when its session is interrupted), and is
   **rotated on follow-ups** — request-changes, a sent card comment, and
@@ -647,6 +666,12 @@ board move <card-id> review       # backlog|ready|in_progress|review|done|blocke
 board assign <card-id> <agent-slug>
 board assign-model <card-id> <provider/model[#variant]>
 board assign-model <card-id> --clear-model   # back to the agent/default model
+board agent list                        # agents + upstream OpenCode agents (JSON)
+board agent create my-agent --description "..." \
+              --model provider/model#variant --permission-preset edit
+board agent create my-agent --description "updated" --overwrite
+board agent sync agents.json            # upsert JSON definitions by slug
+board agent sync --from-opencode        # import OpenCode agents the board lacks
 board comment <card-id> "Outcome: ..."
 board upload <card-id> screenshot.png   # image attachments (alias: attach)
 board attachments <card-id>             # list a card's attachments

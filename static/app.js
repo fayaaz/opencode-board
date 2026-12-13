@@ -1195,6 +1195,12 @@ function handleBoardChanged(event) {
       await loadCoordinatorStatus();
       await loadPermissions();
       await loadQuestions();
+      // Agents created by the coordinator chat or the board CLI must show
+      // up in an open Agents panel immediately (board_changed broadcast).
+      const agentsPanel = $("agents-panel");
+      if (agentsPanel && !agentsPanel.hidden && currentProjectId) {
+        await loadAgents(currentProjectId);
+      }
     }
     if (
       currentCard &&

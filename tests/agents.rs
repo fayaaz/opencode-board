@@ -938,3 +938,84 @@ async fn clone_agent_errors_unknown_duplicate_invalid_and_unauth() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated clone should be 401");
 }
+
+// ---------------------------------------------------------------------------
+// 10. Explicit overwrite (upsert by slug) + agents-panel live refresh
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_agent_overwrite_is_explicit_and_preserves_unspecified_settings() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+    let created = create_agent_ok(app.clone(), &cookie, &project_id, &fast_coder_payload()).await;
+    let agent_id = created["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("agent should have a string id, got: {created}"))
+        .to_owned();
+
+    // Overwrite with only a few fields: the rest keeps the existing values
+    // (an upsert never resets settings the caller did not mention).
+    let (status, _h, updated) = post_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        &json!({
+            "slug": "fast-coder",
+            "description": "Overwritten",
+            "permission_preset": "readonly",
+            "overwrite": true,
+        }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "overwrite should be 200 OK, got: {updated}");
+    assert_eq!(updated["id"], json!(agent_id), "overwrite keeps the id: {updated}");
+    assert_eq!(updated["slug"], json!("fast-coder"));
+    assert_eq!(updated["description"], json!("Overwritten"));
+    assert_eq!(updated["permission_preset"], json!("readonly"));
+    assert_eq!(updated["provider_id"], json!("opencode-go"), "model should be preserved: {updated}");
+    assert_eq!(updated["model_id"], json!("deepseek-v4.1-flash"), "model should be preserved: {updated}");
+    assert_eq!(updated["variant"], json!("high"), "variant should be preserved: {updated}");
+    assert_eq!(updated["max_concurrent"], json!(2), "max_concurrent should be preserved: {updated}");
+    assert_eq!(updated["tags"], json!(["rust"]), "tags should be preserved: {updated}");
+
+    let content = std::fs::read_to_string(agent_path(&dir, "fast-coder"))
+        .expect("overwritten agent file should exist");
+    assert!(content.contains("description: Overwritten"), "file: {content}");
+    assert!(content.contains("model: opencode-go/deepseek-v4.1-flash#high"), "file: {content}");
+
+    // A bogus overwrite payload is validated before anything is written.
+    let before = std::fs::read_to_string(agent_path(&dir, "fast-coder"))
+        .expect("agent file should exist");
+    let (status, _h, body) = post_json(
+        app,
+        &format!("/api/projects/{project_id}/agents"),
+        &json!({ "slug": "fast-coder", "permission_preset": "bogus", "overwrite": true }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "bogus preset should be 400: {body}");
+    assert_eq!(
+        std::fs::read_to_string(agent_path(&dir, "fast-coder")).expect("agent file"),
+        before,
+        "a rejected overwrite must not rewrite the file"
+    );
+}
+
+#[test]
+fn agents_panel_refreshes_on_board_changed() {
+    let js = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/static/app.js"))
+        .expect("static/app.js should be readable");
+    let start = js
+        .find("function handleBoardChanged")
+        .expect("app.js should define handleBoardChanged");
+    let end = js[start..]
+        .find("\nfunction ")
+        .map(|offset| start + offset)
+        .unwrap_or(js.len());
+    let body = &js[start..end];
+    assert!(
+        body.contains("loadAgents(currentProjectId)"),
+        "a board_changed event must refresh the open Agents panel so \
+         coordinator/CLI-created agents appear instantly, got:\n{body}"
+    );
+}
+
