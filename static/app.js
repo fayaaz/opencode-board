@@ -250,7 +250,7 @@ function setChatJumpLatestVisible(buttonId, visible) {
 // already near the bottom; otherwise a jump-to-latest affordance shows.
 function patchChatMessageList(container, desiredNodes, options) {
   const opts = options || {};
-  if (!container) return { added: 0, wasNearBottom: true };
+  if (!container) return { added: 0, changed: [], wasNearBottom: true };
   const wasNearBottom = chatShellNearBottom(container);
   const desired = (desiredNodes || []).filter(Boolean);
   const desiredKeys = new Set(desired.map((n) => n.dataset.chatKey || ""));
@@ -262,6 +262,7 @@ function patchChatMessageList(container, desiredNodes, options) {
   const anchor = container.querySelector(":scope > [data-chat-preserve]") || null;
   let insertCursor = anchor;
   let added = 0;
+  const changed = [];
   for (const node of desired) {
     const key = node.dataset.chatKey || "";
     const existing = key ? existingByKey.get(key) : null;
@@ -275,6 +276,7 @@ function patchChatMessageList(container, desiredNodes, options) {
         const details = existing.querySelectorAll("details");
         openIndexes.forEach((i) => { if (details[i]) details[i].open = true; });
         existing.dataset.chatSig = node.dataset.chatSig || "";
+        changed.push(existing);
       }
       placed = existing;
     } else {
@@ -312,7 +314,233 @@ function patchChatMessageList(container, desiredNodes, options) {
   } else if (added > 0 && opts.jumpButtonId) {
     setChatJumpLatestVisible(opts.jumpButtonId, true);
   }
-  return { added, wasNearBottom };
+  return { added, changed, wasNearBottom };
+}
+
+// Message/code copy affordances (transcript UX): one clipboard helper with
+// the modern API plus a legacy fallback, a per-message button appended by
+// sessionMessageElement, and code-block buttons decorated after markdown
+// renders (markdownLite itself stays unchanged for description previews).
+function copyChatText(text) {
+  const value = String(text == null ? "" : text);
+  if (!value) return Promise.resolve(false);
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(value)
+        .then(() => true, () => copyChatTextFallback(value));
+    }
+  } catch (e) {
+    // Clipboard API unavailable/blocked: fall through to the legacy path.
+  }
+  return Promise.resolve(copyChatTextFallback(value));
+}
+
+function copyChatTextFallback(text) {
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return !!ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function bindChatCopyButton(btn) {
+  if (!btn || btn.chatCopyBound) return;
+  // A JS property (not a data attribute) so re-parsed innerHTML copies are
+  // re-bound, while nodes that kept their listener are not double-bound.
+  btn.chatCopyBound = true;
+  btn.addEventListener("click", async () => {
+    const ok = await copyChatText(btn.dataset.copyText || "");
+    btn.textContent = ok ? "Copied" : "Copy failed";
+    btn.classList.toggle("is-copied", ok);
+    setTimeout(() => {
+      btn.textContent = "Copy";
+      btn.classList.remove("is-copied");
+    }, 1400);
+  });
+}
+
+function chatCopyButton(text) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "chat-copy-btn";
+  btn.title = "Copy message";
+  btn.setAttribute("aria-label", "Copy message");
+  btn.textContent = "Copy";
+  btn.dataset.copyText = String(text == null ? "" : text);
+  bindChatCopyButton(btn);
+  return btn;
+}
+
+function decorateCodeBlocks(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const pre of Array.from(root.querySelectorAll("pre.sv-code"))) {
+    if (pre.querySelector(".sv-code-copy-btn")) continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sv-code-copy-btn";
+    btn.title = "Copy code";
+    btn.setAttribute("aria-label", "Copy code");
+    btn.textContent = "Copy";
+    btn.dataset.copyText = pre.textContent || "";
+    bindChatCopyButton(btn);
+    pre.appendChild(btn);
+  }
+}
+
+// Re-bind copy affordances after the incremental renderer replaces a
+// message's innerHTML (event listeners do not survive innerHTML copies).
+function rebindChatCopy(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  decorateCodeBlocks(root);
+  root.querySelectorAll(".chat-copy-btn, .sv-code-copy-btn").forEach(bindChatCopyButton);
+}
+
+// Find-in-transcript: wraps matches in <mark class="chat-find-hit"> and
+// tracks the current hit (is-current) for next/prev navigation. State is
+// per transcript root so both chat surfaces search independently.
+const chatFindState = new Map();
+
+function chatFindSurfacePrefix(root) {
+  return root && root.id === "coordinator-chat-messages" ? "coordinator-chat" : "session-viewer";
+}
+
+function updateChatFindCount(root, state) {
+  const count = $(chatFindSurfacePrefix(root) + "-find-count");
+  if (!count) return;
+  if (!state || !state.query) { count.textContent = ""; return; }
+  if (!state.hits.length) { count.textContent = "0/0"; return; }
+  count.textContent = (state.index + 1) + "/" + state.hits.length;
+}
+
+function chatFindSnapshot(root) {
+  const state = root ? chatFindState.get(root) : null;
+  return state ? { query: state.query, index: state.index } : null;
+}
+
+function clearChatFind(root) {
+  if (!root) return;
+  const parents = new Set();
+  for (const mark of Array.from(root.querySelectorAll("mark.chat-find-hit"))) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+    parents.add(parent);
+  }
+  // Normalize once per parent (merges the text nodes restored above).
+  parents.forEach((parent) => parent.normalize());
+  chatFindState.delete(root);
+  updateChatFindCount(root, null);
+}
+
+function setChatFindCurrent(root, index, scroll) {
+  const state = chatFindState.get(root);
+  if (!state || !state.hits.length) return;
+  const total = state.hits.length;
+  const previous = state.hits[state.index];
+  if (previous) previous.classList.remove("is-current");
+  state.index = ((index % total) + total) % total;
+  const current = state.hits[state.index];
+  if (current) current.classList.add("is-current");
+  if (current && scroll !== false && current.scrollIntoView) {
+    current.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  updateChatFindCount(root, state);
+}
+
+function applyChatFind(root, query, options) {
+  if (!root) return [];
+  clearChatFind(root);
+  const needle = String(query == null ? "" : query).trim();
+  if (!needle) return [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (parent.closest("script, style, button, input, textarea, select, mark.chat-find-hit")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  const needleLower = needle.toLowerCase();
+  const hits = [];
+  for (const node of nodes) {
+    const value = node.nodeValue || "";
+    const lower = value.toLowerCase();
+    let index = lower.indexOf(needleLower);
+    if (index < 0) continue;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    while (index >= 0) {
+      if (index > last) frag.appendChild(document.createTextNode(value.slice(last, index)));
+      const mark = document.createElement("mark");
+      mark.className = "chat-find-hit";
+      mark.textContent = value.slice(index, index + needle.length);
+      frag.appendChild(mark);
+      hits.push(mark);
+      last = index + needle.length;
+      index = lower.indexOf(needleLower, last);
+    }
+    if (last < value.length) frag.appendChild(document.createTextNode(value.slice(last)));
+    if (node.parentNode) node.parentNode.replaceChild(frag, node);
+  }
+  const state = { query: needle, hits, index: 0 };
+  chatFindState.set(root, state);
+  if (hits.length && !(options && options.silent)) setChatFindCurrent(root, 0);
+  else updateChatFindCount(root, state);
+  return hits;
+}
+
+function restoreChatFind(root, snapshot) {
+  if (!snapshot || !snapshot.query) return;
+  const hits = applyChatFind(root, snapshot.query, { silent: true });
+  if (hits.length) {
+    setChatFindCurrent(root, Math.min(snapshot.index, hits.length - 1), false);
+  }
+}
+
+function chatFindNext(root) {
+  const state = chatFindState.get(root);
+  if (state && state.hits.length) setChatFindCurrent(root, state.index + 1);
+}
+
+function chatFindPrev(root) {
+  const state = chatFindState.get(root);
+  if (state && state.hits.length) setChatFindCurrent(root, state.index - 1);
+}
+
+function bindChatFind(rootId, prefix) {
+  const root = $(rootId);
+  const input = $(prefix + "-find-input");
+  if (!root || !input) return;
+  input.addEventListener("input", () => applyChatFind(root, input.value));
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (event.shiftKey) chatFindPrev(root); else chatFindNext(root);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      input.value = "";
+      clearChatFind(root);
+    }
+  });
+  const prev = $(prefix + "-find-prev");
+  if (prev) prev.addEventListener("click", () => chatFindPrev(root));
+  const next = $(prefix + "-find-next");
+  if (next) next.addEventListener("click", () => chatFindNext(root));
 }
 
 // Enter sends, Shift+Enter inserts a newline (chat parity 5/6). Bound
@@ -774,6 +1002,10 @@ const SESSION_CHAT_ID_MAP = {
   "coordinator-chat-status": "session-viewer-status",
   "coordinator-chat-messages": "session-viewer-body",
   "coordinator-chat-jump-latest": "session-viewer-jump-latest",
+  "coordinator-chat-find-input": "session-viewer-find-input",
+  "coordinator-chat-find-prev": "session-viewer-find-prev",
+  "coordinator-chat-find-next": "session-viewer-find-next",
+  "coordinator-chat-find-count": "session-viewer-find-count",
   "coordinator-chat-form": "session-chat-form",
   "coordinator-chat-input": "session-chat-input",
   "chat-attach-chips": "session-chat-attach-chips",
@@ -3939,6 +4171,11 @@ async function toggleChecklistItem(index, checked, checkboxEl) {
   }
 }
 
+function sessionAgentLabel(msg) {
+  if (!msg || typeof msg !== "object") return "";
+  return msg.agent || msg.agent_slug || msg.agent_name || "";
+}
+
 function sessionModelRef(msg, card) {
   const model = msg ? msg.model : null;
   if (typeof model === "string" && model) return model;
@@ -3980,6 +4217,52 @@ function sessionTimeLabel(msg) {
   if (typeof msg.created === "number") return new Date(msg.created).toLocaleString();
   if (typeof msg.created === "string") return msg.created;
   return "";
+}
+
+function sessionCompactCount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+  if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return String(Math.round(n));
+}
+
+// Compact per-message usage line (tokens/cost/duration are optional upstream
+// data): e.g. "1.2k in · 300 out · $0.0042 · 2.3s". Empty when absent.
+function sessionUsageLabel(msg) {
+  if (!msg || typeof msg !== "object") return "";
+  const usage = msg.usage && typeof msg.usage === "object" ? msg.usage : {};
+  const tokens = msg.tokens && typeof msg.tokens === "object" ? msg.tokens
+    : usage.tokens && typeof usage.tokens === "object" ? usage.tokens : null;
+  const parts = [];
+  if (tokens) {
+    const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : {};
+    const input = sessionCompactCount(tokens.input);
+    const output = sessionCompactCount(tokens.output);
+    const reasoning = sessionCompactCount(tokens.reasoning);
+    const cached = sessionCompactCount(cache.read != null ? cache.read : cache.input);
+    if (input) parts.push(input + " in");
+    if (output) parts.push(output + " out");
+    if (reasoning) parts.push(reasoning + " reasoning");
+    if (cached) parts.push(cached + " cached");
+  }
+  const costValue = msg.cost != null ? msg.cost : usage.cost;
+  const cost = Number(costValue);
+  if (Number.isFinite(cost) && cost > 0) {
+    parts.push("$" + (cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2)));
+  }
+  const time = msg.time && typeof msg.time === "object" ? msg.time : null;
+  const created = time ? Number(time.created) : NaN;
+  const completed = time ? Number(time.completed) : NaN;
+  if (Number.isFinite(created) && Number.isFinite(completed) && completed > created) {
+    parts.push(((completed - created) / 1000).toFixed(1) + "s");
+  }
+  return parts.join(" · ");
+}
+
+function sessionMetaSpan(className, value) {
+  if (value == null || value === "") return "";
+  return '<span class="' + className + '">' + escapeHtml(String(value)) + "</span>";
 }
 
 function sessionToolOutputText(state) {
@@ -4267,19 +4550,19 @@ function sessionMessageElement(msg, effectiveCard) {
     if (files.length > 0) {
       html += '<div class="sv-user-files">' + sessionFilesHtml(files) + "</div>";
     }
+    const meta = sessionMetaSpan("sv-meta-agent", sessionAgentLabel(msg)) +
+      sessionMetaSpan("sv-meta-model", sessionModelRef(msg, effectiveCard)) +
+      sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
+      sessionMetaSpan("sv-meta-usage", sessionUsageLabel(msg));
+    if (meta) html += '<div class="sv-meta sv-meta-user">' + meta + "</div>";
     html += "</div></div>";
   } else if (kind === "assistant") {
-    const agent = msg.agent || msg.agent_slug || msg.agent_name || "";
-    const modelRef = sessionModelRef(msg, effectiveCard);
-    const timeLabel = sessionTimeLabel(msg);
-    const metaParts = [];
-    if (agent) metaParts.push(String(agent));
-    if (modelRef) metaParts.push(String(modelRef));
-    if (timeLabel) metaParts.push(String(timeLabel));
     html = '<div class="sv-assistant' + msgEnter(key) + '">';
-    if (metaParts.length > 0) {
-      html += '<div class="sv-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>";
-    }
+    const meta = sessionMetaSpan("sv-meta-agent", sessionAgentLabel(msg)) +
+      sessionMetaSpan("sv-meta-model", sessionModelRef(msg, effectiveCard)) +
+      sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
+      sessionMetaSpan("sv-meta-usage", sessionUsageLabel(msg));
+    if (meta) html += '<div class="sv-meta">' + meta + "</div>";
     if (Array.isArray(msg.content)) {
       for (const part of msg.content) {
         if (typeof part === "string") {
@@ -4327,6 +4610,9 @@ function sessionMessageElement(msg, effectiveCard) {
   if (!el) return null;
   el.dataset.chatKey = key;
   el.dataset.chatSig = chatSigOf(msg);
+  const copyText = sessionTextOf(msg);
+  if (copyText) el.appendChild(chatCopyButton(copyText));
+  decorateCodeBlocks(el);
   return el;
 }
 
@@ -4391,6 +4677,8 @@ function renderSessionTranscript(messages, container, card) {
   if (!el) el = $("session-viewer-body") || $("session-viewer");
   if (!el) return;
   const effectiveCard = card || currentCard;
+  const findSnapshot = chatFindSnapshot(el);
+  if (findSnapshot) clearChatFind(el);
   const rawList = Array.isArray(messages) ? messages : asArray(messages, ["messages", "data"]);
   const list = [...rawList].sort((a, b) => {
     const aCreated = a && a.time ? Number(a.time.created) : NaN;
@@ -4428,10 +4716,11 @@ function renderSessionTranscript(messages, container, card) {
     empty.dataset.chatKey = "__empty__";
     empty.dataset.chatSig = "empty";
     patchChatMessageList(el, [empty], { jumpButtonId });
+    restoreChatFind(el, findSnapshot);
     restoreOpenDetails(el, openDetails);
     return;
   }
-  patchChatMessageList(el, nodes, {
+  const patched = patchChatMessageList(el, nodes, {
     jumpButtonId,
     keepOptimistic: sessionChatSendInFlight || coordinatorChatSendInFlight,
   });
@@ -4448,6 +4737,10 @@ function renderSessionTranscript(messages, container, card) {
     const jumpBtn = $("session-viewer-jump-latest");
     if (jumpWrap && jumpBtn) jumpWrap.hidden = jumpBtn.hidden;
   }
+  // Only nodes replaced by the patcher lost their listeners; new nodes were
+  // bound when sessionMessageElement built them.
+  for (const child of patched.changed) rebindChatCopy(child);
+  restoreChatFind(el, findSnapshot);
   restoreOpenDetails(el, openDetails);
 }
 
@@ -5950,6 +6243,11 @@ function wireEvents() {
       setChatJumpLatestVisible("coordinator-chat-jump-latest", false);
     });
   }
+
+  // Find-in-transcript on both live chat surfaces (the template clone gets
+  // the session ids through SESSION_CHAT_ID_MAP).
+  bindChatFind("coordinator-chat-messages", "coordinator-chat");
+  bindChatFind("session-viewer-body", "session-viewer");
 
   const coordinatorChatInterruptBtn = $("coordinator-chat-interrupt-btn");
   if (coordinatorChatInterruptBtn) {

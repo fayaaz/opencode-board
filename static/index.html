@@ -119,6 +119,12 @@
           <div class="chat-transcript-wrap">
             <div id="coordinator-chat-messages" class="coordinator-chat-messages chat-shell-transcript"></div>
             <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+            <div class="chat-find-bar" role="search">
+              <input id="coordinator-chat-find-input" class="chat-find-input" type="search" placeholder="Find in chat…" aria-label="Find in coordinator chat">
+              <button id="coordinator-chat-find-prev" class="chat-find-prev" type="button" title="Previous match" aria-label="Previous match">↑</button>
+              <button id="coordinator-chat-find-next" class="chat-find-next" type="button" title="Next match" aria-label="Next match">↓</button>
+              <span id="coordinator-chat-find-count" class="chat-find-count" role="status" aria-live="polite"></span>
+            </div>
           </div>
           <form id="coordinator-chat-form" class="chat-composer">
             <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
@@ -190,6 +196,12 @@
               <div id="coordinator-chat-messages" class="chat-shell-transcript coordinator-chat-messages" role="log" aria-live="polite"></div>
               <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
               <button id="session-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+              <div class="chat-find-bar" role="search">
+                <input id="coordinator-chat-find-input" class="chat-find-input" type="search" placeholder="Find in chat…" aria-label="Find in chat">
+                <button id="coordinator-chat-find-prev" class="chat-find-prev" type="button" title="Previous match" aria-label="Previous match">↑</button>
+                <button id="coordinator-chat-find-next" class="chat-find-next" type="button" title="Next match" aria-label="Next match">↓</button>
+                <span id="coordinator-chat-find-count" class="chat-find-count" role="status" aria-live="polite"></span>
+              </div>
               <div id="session-streaming-indicator" class="session-streaming-indicator" hidden>Agent is working…</div>
             </div>
             <div id="session-permissions" class="chat-shell-permissions"></div>
@@ -394,6 +406,12 @@
         <div id="session-inline-questions" class="chat-inline-slot sv-inline-questions" data-chat-preserve="true"></div>
       </div>
       <span id="session-jump-latest"><button id="session-viewer-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button></span>
+      <div class="chat-find-bar" role="search">
+        <input id="session-viewer-find-input" class="chat-find-input" type="search" placeholder="Find in transcript…" aria-label="Find in session transcript">
+        <button id="session-viewer-find-prev" class="chat-find-prev" type="button" title="Previous match" aria-label="Previous match">↑</button>
+        <button id="session-viewer-find-next" class="chat-find-next" type="button" title="Next match" aria-label="Next match">↓</button>
+        <span id="session-viewer-find-count" class="chat-find-count" role="status" aria-live="polite"></span>
+      </div>
     </div>
     <div id="session-streaming-indicator" class="session-streaming-indicator" hidden>● Agent is working…</div>
     <div id="session-chat-typing" class="chat-typing" hidden>Agent is working…</div>

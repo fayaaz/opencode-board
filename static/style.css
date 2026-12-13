@@ -371,7 +371,7 @@ input[type="checkbox"] { width: auto; }
 .sv-user-bubble { background: var(--panel-3); color: var(--text); border: 1px solid var(--border-strong); border-radius: 10px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; }
 .sv-user-files { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-all; }
 .sv-assistant { align-self: stretch; background: transparent; border: none; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.sv-meta { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--faint); }
+.sv-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--faint); }
 .sv-text { white-space: pre-wrap; word-break: break-word; line-height: 1.6; font-size: 14px; color: var(--text-body); }
 .sv-text pre, .sv-code { background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; white-space: pre-wrap; word-break: break-word; overflow: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
 .sv-text code { background: var(--panel-3); color: var(--text); padding: 1px 5px; border-radius: 3px; font-family: var(--font-mono); font-size: 12px; }
@@ -534,3 +534,88 @@ body.chat-modal-open { overflow: hidden; }
 .sv-inline-gate { border: 1px solid var(--border-strong); border-left: 3px solid var(--warn); border-radius: 8px; padding: 8px 10px; margin: 8px 0; background: var(--panel); }
 .session-viewer.waiting-for-input { border-color: var(--warn); }
 .session-viewer.waiting-for-input .chat-shell-header { background: var(--panel-2); }
+
+/* Transcript UX increment: per-message metadata (agent, provider/model#variant,
+   time, tokens/cost), message + code copy buttons, find-in-transcript. */
+.sv-meta span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.sv-meta-user { justify-content: flex-end; margin-top: 6px; }
+.sv-meta-agent { color: var(--accent); }
+.sv-meta-model { color: var(--muted); }
+.sv-meta-time, .sv-meta-usage { color: var(--faint); font-variant-numeric: tabular-nums; }
+
+.chat-copy-btn, .sv-code-copy-btn {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .12s ease, color .12s ease, border-color .12s ease;
+}
+.chat-copy-btn { align-self: flex-start; flex: 0 0 auto; }
+.sv-user .chat-copy-btn { align-self: flex-end; }
+.sv-user:hover .chat-copy-btn, .sv-assistant:hover .chat-copy-btn,
+.chat-copy-btn:focus-visible, .chat-copy-btn.is-copied { opacity: 1; }
+.chat-copy-btn:hover, .sv-code-copy-btn:hover { color: var(--text); border-color: var(--accent); }
+.chat-copy-btn.is-copied { color: var(--ok); border-color: var(--ok); }
+pre.sv-code { position: relative; }
+.sv-code-copy-btn { position: absolute; top: 6px; right: 6px; }
+pre.sv-code:hover .sv-code-copy-btn, .sv-code-copy-btn:focus-visible { opacity: 1; }
+
+.chat-find-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+.chat-find-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--text);
+}
+.chat-find-input:focus { outline: none; border-color: var(--accent); }
+.chat-find-prev, .chat-find-next {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 22px;
+  line-height: 1;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-find-prev:hover, .chat-find-next:hover { color: var(--text); border-color: var(--accent); }
+.chat-find-count {
+  flex: 0 0 auto;
+  min-width: 4ch;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.chat-find-hit {
+  background: rgba(250, 204, 21, .35);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.chat-find-hit.is-current {
+  background: var(--accent);
+  color: #10151c;
+  outline: 1px solid var(--accent);
+}
