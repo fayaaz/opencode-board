@@ -1,0 +1,674 @@
+//! RED-phase tests: coordinator chat must tolerate BARE JSON actions.
+//!
+//! Live bug: the coordinator emitted bare JSON
+//! `{"actions":[...]}` without the ```board-actions fence, so
+//! `parse_reply_actions` (fenced-only) ignored it — the intended
+//! `add_comment` + `move_card` actions were never applied.
+//!
+//! Contract under test (future implementation):
+//! - `parse_reply_actions` additionally accepts a BARE JSON object
+//!   containing `"actions"` anywhere in the reply: scan for `{`
+//!   positions, extract (via `serde_json` StreamDeserializer or a
+//!   balanced-brace scan) the first complete JSON value that is an
+//!   object with an `"actions"` array (or a bare array of actions),
+//!   and strip that JSON span from the reply text (trimmed).
+//! - A `"{"`-starting fragment containing `"actions"` that fails to
+//!   parse as complete JSON -> `parse_block` error entry (existing
+//!   malformed semantics).
+//! - Plain replies without actions JSON -> `actions_applied: []`,
+//!   unchanged (the `coordinator_chat` suite must stay green).
+//!
+//! Fake OpenCode mirrors `tests/coordinator_chat.rs`:
+//! - `POST /api/session {location:{directory}}` ->
+//!   `{"data":{"id":"chat_ses_N"}}` (counter).
+//! - `POST /api/session/{id}/agent` -> records body; 200 `{}`.
+//! - `POST /api/session/{id}/prompt {text}` -> appends user msg and
+//!   pops a queued reply as the assistant msg; 200 `{"data":{}}`.
+//! - `GET /api/session/{id}/message` ->
+//!   `{"data":[{role, content:[{type:"text",text}]}]}`.
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use opencode_board::{build_app, Config};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+const EMAIL: &str = "admin@example.com";
+const NAME: &str = "Admin User";
+const PASSWORD: &str = "correct-horse-battery";
+// base64("opencode:testpw") == "b3BlbmNvZGU6dGVzdHB3"
+const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
+
+// ---------------------------------------------------------------------------
+// Temp dirs / DB (mirroring tests/coordinator_chat.rs)
+// ---------------------------------------------------------------------------
+
+fn temp_database_url() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "opencode-board-chat-actions-tolerance-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    format!("sqlite://{}?mode=rwc", path.display())
+}
+
+fn temp_project_root() -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "opencode-board-chat-actions-tolerance-root-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("project root should be creatable");
+    std::fs::canonicalize(&root).expect("project root should canonicalize")
+}
+
+fn project_dir(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).expect("project dir should be creatable");
+    std::fs::canonicalize(&dir).expect("project dir should canonicalize")
+}
+
+// ---------------------------------------------------------------------------
+// FAKE OpenCode server (mirroring tests/coordinator_chat.rs)
+// ---------------------------------------------------------------------------
+
+struct FakeState {
+    /// Queued assistant replies, popped front on each successful prompt.
+    replies: VecDeque<String>,
+    /// (role, text) messages in the fake session, in order.
+    messages: Vec<(String, String)>,
+    session_counter: usize,
+}
+
+fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let got = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if got == EXPECTED_AUTH {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
+    }
+}
+
+fn body_text(body: &Bytes) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn parse_body(raw: &str) -> Option<Value> {
+    serde_json::from_str(raw).ok()
+}
+
+async fn fake_create_session(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+    _body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake state lock");
+    st.session_counter += 1;
+    let n = st.session_counter;
+    Ok(Json(json!({ "data": { "id": format!("chat_ses_{n}") } })))
+}
+
+async fn fake_session_agent(
+    State(_state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(_id): AxumPath<String>,
+    headers: HeaderMap,
+    _body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    Ok(Json(json!({})))
+}
+
+async fn fake_session_prompt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let text = parse_body(&raw)
+        .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    let mut st = state.lock().expect("fake state lock");
+    st.messages.push(("user".to_owned(), text));
+    if let Some(reply) = st.replies.pop_front() {
+        st.messages.push(("assistant".to_owned(), reply));
+    }
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_messages(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let data: Vec<Value> = st
+        .messages
+        .iter()
+        .map(|(role, text)| {
+            json!({
+                "role": role,
+                "content": [{ "type": "text", "text": text }],
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "data": data })))
+}
+
+async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
+    let state = Arc::new(Mutex::new(FakeState {
+        replies: VecDeque::new(),
+        messages: Vec::new(),
+        session_counter: 0,
+    }));
+    let app = Router::new()
+        .route("/api/session", post(fake_create_session))
+        .route("/api/session/{id}/agent", post(fake_session_agent))
+        .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/message", get(fake_session_messages))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake opencode should bind");
+    let addr = listener
+        .local_addr()
+        .expect("fake opencode should have a local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+fn queue_replies(fake: &Arc<Mutex<FakeState>>, replies: Vec<String>) {
+    let mut st = fake.lock().expect("fake state lock");
+    st.replies.extend(replies);
+}
+
+// ---------------------------------------------------------------------------
+// App helpers (mirroring tests/coordinator_chat.rs)
+// ---------------------------------------------------------------------------
+
+async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app
+        .oneshot(request)
+        .await
+        .expect("service should respond");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body should be readable")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn session_cookie_pair(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(header::SET_COOKIE)
+        .expect("response should have a Set-Cookie header")
+        .to_str()
+        .expect("Set-Cookie should be valid UTF-8");
+    raw.split(';')
+        .map(str::trim)
+        .find(|part| part.starts_with("session="))
+        .expect("Set-Cookie should contain a session= cookie")
+        .to_owned()
+}
+
+async fn request_json(
+    app: Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    payload: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if payload.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let body = match payload {
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
+        None => Body::empty(),
+    };
+    let request = builder.body(body).expect("request should build");
+    let (status, headers, bytes) = send(app, request).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "POST", uri, cookie, Some(payload)).await
+}
+
+async fn get_json(
+    app: Router,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "GET", uri, cookie, None).await
+}
+
+struct Setup {
+    app: Router,
+    cookie: String,
+    project_id: String,
+    fake: Arc<Mutex<FakeState>>,
+}
+
+async fn setup() -> Setup {
+    let root = temp_project_root();
+    let dir = project_dir(&root, "alpha");
+    let (fake_url, fake) = spawn_fake_opencode().await;
+
+    let mut config = Config::for_test(&temp_database_url());
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![root.clone()];
+    config.chat_reply_timeout_secs = 60;
+    let app = build_app(config).await.expect("build_app should succeed");
+
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
+    let cookie = session_cookie_pair(&headers);
+
+    let (status, _h, project) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Alpha", "directory": dir.display().to_string() }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project should succeed, got: {project}"
+    );
+    let project_id = project["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
+        .to_owned();
+
+    Setup {
+        app,
+        cookie,
+        project_id,
+        fake,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Board / card / comment helpers (mirroring tests/coordinator_chat.rs)
+// ---------------------------------------------------------------------------
+
+async fn get_board_ok(app: Router, cookie: &str, project_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/board"),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get board should succeed, got body: {body}"
+    );
+    body
+}
+
+fn lists(board: &Value) -> &Vec<Value> {
+    board["lists"]
+        .as_array()
+        .expect("board.lists should be an array")
+}
+
+fn list_by_kind<'a>(board: &'a Value, kind: &str) -> &'a Value {
+    lists(board)
+        .iter()
+        .find(|list| list["kind"].as_str() == Some(kind))
+        .unwrap_or_else(|| panic!("board should have a {kind} list, got: {board}"))
+}
+
+/// Card objects in the list of the given kind.
+fn cards_in_kind(board: &Value, kind: &str) -> Vec<Value> {
+    list_by_kind(board, kind)["cards"]
+        .as_array()
+        .expect("list.cards should be an array")
+        .clone()
+}
+
+fn find_card_in_kind(board: &Value, kind: &str, card_id: &str) -> Option<Value> {
+    cards_in_kind(board, kind)
+        .into_iter()
+        .find(|card| card["id"].as_str() == Some(card_id))
+}
+
+async fn create_card_ok(
+    app: Router,
+    cookie: &str,
+    project_id: &str,
+    title: &str,
+    description: &str,
+) -> Value {
+    let (status, _h, body) = post_json(
+        app,
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": title,
+            "description": description,
+        }),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create card should succeed, got: {body}"
+    );
+    body
+}
+
+fn id_of(value: &Value, what: &str) -> String {
+    value["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{what} should have a string id, got: {value}"))
+        .to_owned()
+}
+
+async fn list_comments_ok(s: &Setup, card_id: &str) -> Vec<Value> {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/comments"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list comments should succeed, got status {status} body: {body}"
+    );
+    body.as_array()
+        .unwrap_or_else(|| panic!("list comments should return an array, got: {body}"))
+        .clone()
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator-chat helpers
+// ---------------------------------------------------------------------------
+
+async fn post_chat(s: &Setup, project_id: &str, message: &str) -> (StatusCode, Value) {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/coordinator-chat"),
+        &json!({ "message": message }),
+        Some(&s.cookie),
+    )
+    .await;
+    (status, body)
+}
+
+fn actions_applied(body: &Value) -> &Vec<Value> {
+    body["actions_applied"]
+        .as_array()
+        .unwrap_or_else(|| panic!("actions_applied should be an array, got: {body}"))
+}
+
+fn reply_of(body: &Value) -> &str {
+    body["reply"]
+        .as_str()
+        .unwrap_or_else(|| panic!("response should have a string reply, got: {body}"))
+}
+
+/// Compact bare-JSON actions object, exactly as a model that forgot the
+/// fence would emit it: `{"actions":[...]}`.
+fn bare_actions_json(actions: Value) -> String {
+    json!({ "actions": actions }).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 1. bare_json_actions_applied_and_stripped
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bare_json_actions_applied_and_stripped() {
+    let s = setup().await;
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Mark me done",
+        "seed card",
+    )
+    .await;
+    let card_id = id_of(&card, "seed card");
+
+    let reply = format!(
+        "Done — marking it complete.\n{}",
+        bare_actions_json(json!([
+            { "op": "add_comment", "card_id": card_id, "body": "marked done" },
+            { "op": "move_card", "card_id": card_id, "to": "done" },
+        ]))
+    );
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Mark the card done please").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let reply = reply_of(&body);
+    assert!(
+        reply.contains("Done — marking"),
+        "reply should contain the prose lead, got: {reply}"
+    );
+    assert!(
+        !reply.contains("\"actions\""),
+        "reply must have the bare JSON stripped, got: {reply}"
+    );
+
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 2, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("add_comment"), "body: {body}");
+    assert_eq!(applied[0]["status"], json!("ok"), "body: {body}");
+    assert_eq!(applied[1]["op"], json!("move_card"), "body: {body}");
+    assert_eq!(applied[1]["status"], json!("ok"), "body: {body}");
+
+    // Board: the card is in done.
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert!(
+        find_card_in_kind(&board, "done", &card_id).is_some(),
+        "card should be in done list, board: {board}"
+    );
+
+    // Comment exists on the card.
+    let comments = list_comments_ok(&s, &card_id).await;
+    assert!(
+        comments
+            .iter()
+            .any(|c| c["body"].as_str() == Some("marked done")),
+        "card should have the 'marked done' comment, got: {comments:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. json_fenced_actions_still_applied (guard)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn json_fenced_actions_still_applied() {
+    let s = setup().await;
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Fenced card",
+        "seed card",
+    )
+    .await;
+    let card_id = id_of(&card, "seed card");
+
+    let block = bare_actions_json(json!([
+        { "op": "move_card", "card_id": card_id, "to": "ready" },
+    ]));
+    let reply = format!("Done — moving it.\n```json\n{block}\n```");
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Move the card to ready please").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let reply = reply_of(&body);
+    assert!(
+        reply.contains("Done — moving"),
+        "reply should contain the prose lead, got: {reply}"
+    );
+    assert!(
+        !reply.contains("\"actions\""),
+        "reply must have the fenced JSON stripped, got: {reply}"
+    );
+
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("move_card"), "body: {body}");
+    assert_eq!(applied[0]["status"], json!("ok"), "body: {body}");
+
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert!(
+        find_card_in_kind(&board, "ready", &card_id).is_some(),
+        "card should be in ready list, board: {board}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. bare_json_with_surrounding_prose
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bare_json_with_surrounding_prose() {
+    let s = setup().await;
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Surrounded card",
+        "seed card",
+    )
+    .await;
+    let card_id = id_of(&card, "seed card");
+
+    let reply = format!(
+        "Sure thing.\n{}\nLet me know if you need anything else.",
+        bare_actions_json(json!([
+            { "op": "move_card", "card_id": card_id, "to": "ready" },
+        ]))
+    );
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Move the card to ready please").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let reply = reply_of(&body);
+    assert!(
+        reply.contains("Sure thing."),
+        "reply should contain the leading prose, got: {reply}"
+    );
+    assert!(
+        reply.contains("Let me know if you need anything else."),
+        "reply should contain the trailing prose, got: {reply}"
+    );
+    assert!(
+        !reply.contains("\"actions\""),
+        "reply must have the bare JSON stripped, got: {reply}"
+    );
+
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("move_card"), "body: {body}");
+    assert_eq!(applied[0]["status"], json!("ok"), "body: {body}");
+
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert!(
+        find_card_in_kind(&board, "ready", &card_id).is_some(),
+        "card should be in ready list, board: {board}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. plain_reply_with_braces_no_actions
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn plain_reply_with_braces_no_actions() {
+    let s = setup().await;
+
+    queue_replies(
+        &s.fake,
+        vec!["I think {maybe} later, no actions here.".to_owned()],
+    );
+
+    let (status, body) = post_chat(&s, &s.project_id, "What do you think?").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let reply = reply_of(&body);
+    assert!(
+        reply.contains("{maybe}"),
+        "plain reply should be unchanged and contain {{maybe}}, got: {reply}"
+    );
+
+    let applied = actions_applied(&body);
+    assert!(
+        applied.is_empty(),
+        "actions_applied should be empty for a plain reply, got: {applied:?}"
+    );
+}

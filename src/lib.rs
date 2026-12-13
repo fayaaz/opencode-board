@@ -5777,13 +5777,19 @@ async fn reply_opencode_question(
 
 /// Run a git command in `dir`; returns (success, stdout+stderr combined).
 async fn run_git(dir: &str, args: &[&str]) -> (bool, String) {
-    match tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .await
-    {
+    let mut command = tokio::process::Command::new("git");
+    command.arg("-C").arg(dir).args(args);
+    for (key, value) in [
+        ("GIT_AUTHOR_NAME", "opencode-board"),
+        ("GIT_COMMITTER_NAME", "opencode-board"),
+        ("GIT_AUTHOR_EMAIL", "board@local"),
+        ("GIT_COMMITTER_EMAIL", "board@local"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            command.env(key, value);
+        }
+    }
+    match command.output().await {
         Ok(output) => {
             let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6957,7 +6963,7 @@ fn parse_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, String>) 
         find_fenced_block(reply_raw, "json").filter(|(_, _, inner)| inner.contains("actions"))
     });
     let Some((start, end, inner)) = block else {
-        return (reply_raw.trim().to_owned(), Ok(Vec::new()));
+        return parse_bare_reply_actions(reply_raw);
     };
     let mut reply_text = format!("{}{}", &reply_raw[..start], &reply_raw[end..])
         .trim()
@@ -6986,6 +6992,77 @@ fn parse_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, String>) 
         }
         Err(err) => (reply_text, Err(err.to_string())),
     }
+}
+
+/// Whether the failed JSON fragment starting at `start` looks like an
+/// intended actions block: the `actions` key belongs to this opening
+/// brace (no intervening `{`/`[` opens a different fragment). This
+/// keeps plain prose such as `{maybe} … actions` from erroring while
+/// still flagging a malformed `{"actions": …}` block.
+fn bare_actions_fragment(text: &str, start: usize) -> bool {
+    let after_open = text[start + 1..].trim_start();
+    if after_open.starts_with("\"actions\"") || after_open.starts_with("actions") {
+        return true;
+    }
+    if let Some(rel) = text[start..].find("\"actions\"") {
+        let actions_at = start + rel;
+        return !text[start + 1..actions_at].contains(['{', '[']);
+    }
+    false
+}
+
+/// Scan a reply with no fenced block for a bare JSON actions value
+/// (`{"actions":[…]}` or a bare array of action objects) anywhere in
+/// the text. The first complete JSON value that carries actions wins;
+/// its span is stripped from the reply. A malformed actions-looking
+/// fragment yields the same `Err` the fenced path produces (surfaced
+/// to the caller as a `parse_block` entry); anything else is a plain
+/// reply with no actions.
+fn parse_bare_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, String>) {
+    let trimmed = reply_raw.trim().to_owned();
+    for (start, ch) in reply_raw.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+        let mut stream =
+            serde_json::Deserializer::from_str(&reply_raw[start..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(value)) => {
+                let actions = if let Some(actions) =
+                    value.get("actions").and_then(Value::as_array)
+                {
+                    Some(actions.clone())
+                } else if value.as_array().is_some_and(|items| {
+                    !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|item| item.get("op").and_then(Value::as_str).is_some())
+                }) {
+                    value.as_array().cloned()
+                } else {
+                    None
+                };
+                if let Some(actions) = actions {
+                    let end = start + stream.byte_offset();
+                    let reply_text = format!("{}{}", &reply_raw[..start], &reply_raw[end..])
+                        .trim()
+                        .to_owned();
+                    return (reply_text, Ok(actions));
+                }
+            }
+            Some(Err(err)) => {
+                if bare_actions_fragment(reply_raw, start) {
+                    return (trimmed, Err(err.to_string()));
+                }
+            }
+            None => {
+                if bare_actions_fragment(reply_raw, start) {
+                    return (trimmed, Err("incomplete JSON actions block".to_owned()));
+                }
+            }
+        }
+    }
+    (trimmed, Ok(Vec::new()))
 }
 
 async fn resolve_chat_list(
@@ -7554,6 +7631,35 @@ async fn get_coordinator_chat_messages(
     })))
 }
 
+async fn get_coordinator_chat_transcript(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let session_row =
+        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let session_id = session_row
+        .map(|row| row.get::<Option<String>, _>("session_id"))
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let Some(session_id) = session_id else {
+        return Err(bad_request(
+            "no session for this project's coordinator chat",
+        ));
+    };
+    let value = state
+        .oc_get(&format!("/api/session/{session_id}/message"))
+        .await?;
+    Ok(Json(value))
+}
+
 async fn clear_coordinator_chat(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -7980,14 +8086,28 @@ async fn post_coordinator_chat(
     );
 
     // Poll for a new assistant reply beyond the baseline. Stream partial
-    // text over WS as it changes, but only finish once the newest
-    // assistant item reports `time.completed`, or the new text is
-    // unchanged across two consecutive polls (one confirming poll).
+    // text over WS as it changes. A multi-step reply (status text ->
+    // tool call -> follow-up text) reports `time.completed` on each
+    // intermediate step, so completed/stable alone must not finish the
+    // reply while the session is still active: keep polling until the
+    // chat session is no longer in `GET /api/session/active` AND at
+    // least one new assistant text exists, and take ALL new assistant
+    // texts since the baseline joined with "\n" as the final reply.
+    // If the active fetch fails (or yields an unrecognised shape), fall
+    // back to the legacy completion criteria (newest assistant
+    // `time.completed`, or stable text across one confirming poll) so
+    // legacy upstreams/fakes without `/api/session/active` keep
+    // working. While the session is reported active, that fallback
+    // additionally requires the new text to stay unchanged across a
+    // few consecutive polls, so multi-step replies are not truncated
+    // at their first completed step yet legacy fakes that never clear
+    // the active entry still terminate well before the deadline.
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
     let mut reply_raw: Option<String> = None;
     let mut last_partial = String::new();
     let mut previous_new_texts: Vec<String> = Vec::new();
+    let mut stable_polls_while_active: usize = 0;
     loop {
         if let Ok(value) = state
             .oc_get_value(&format!("/api/session/{session_id}/message"))
@@ -8011,13 +8131,37 @@ async fn post_coordinator_chat(
                 }
                 let stable = !new_texts.is_empty() && new_texts == previous_new_texts;
                 let completed = newest_assistant_completed(&value);
+                if stable {
+                    stable_polls_while_active += 1;
+                } else {
+                    stable_polls_while_active = 0;
+                }
                 previous_new_texts = new_texts;
-                if completed || stable {
-                    reply_raw = Some(joined);
-                    break;
+                if !joined.is_empty() {
+                    // Primary completion criterion: the session has
+                    // left the active set (checked each poll). A
+                    // failed/unrecognised active fetch falls back to
+                    // completed/stable; while still active, require
+                    // several stable confirming polls before falling
+                    // back (see above).
+                    let active: Option<HashSet<String>> =
+                        match state.oc_get_value("/api/session/active").await {
+                            Ok(active_value) => parse_active_sessions(&active_value),
+                            Err(_) => None,
+                        };
+                    let finished = match &active {
+                        Some(active_set) if !active_set.contains(&session_id) => true,
+                        Some(_) => stable_polls_while_active >= 3,
+                        None => completed || stable,
+                    };
+                    if finished {
+                        reply_raw = Some(joined);
+                        break;
+                    }
                 }
             } else {
                 previous_new_texts = Vec::new();
+                stable_polls_while_active = 0;
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -8209,6 +8353,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/coordinator-chat/messages",
             get(get_coordinator_chat_messages),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/transcript",
+            get(get_coordinator_chat_transcript),
         )
         .route(
             "/api/projects/{id}/coordinator-chat/settings",

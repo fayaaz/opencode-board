@@ -1631,3 +1631,204 @@ async fn dispatch_prompt_has_landing_instructions() {
         "dispatch prompt should instruct never committing/merging into the \"main checkout\", got prompts: {bodies:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7. Landing works without any configured git identity
+//
+// Live container bug: the board process (appuser, empty HOME, no
+// ~/.gitconfig) has no git user.name/email, so the landing merge commit
+// fails with "Committer identity unknown". Host tests mask this via the
+// developer's global ~/.gitconfig (and repos set up by other tests carry
+// a repo-local user config).
+//
+// Contract (future implementation): landing git invocations must set a
+// fallback identity env (GIT_AUTHOR_NAME="opencode-board",
+// GIT_AUTHOR_EMAIL="board@local", GIT_COMMITTER_NAME/EMAIL same) when not
+// already set in process env — in the `run_git` helper or landing-specific
+// git calls.
+//
+// This test therefore, BEFORE `build_app`:
+//   - sets GIT_CONFIG_NOSYSTEM=1 and HOME=<fresh empty temp dir>,
+//   - removes any GIT_AUTHOR_*/GIT_COMMITTER_* env identity,
+//   - builds the temp repos with `-c user.*` flags ONLY for setup commits
+//     (no repo-local user config is ever written, so no identity exists
+//     anywhere: not global, not system, not local, not env).
+// It then drives a card to review, commits worktree work with `-c` flags
+// (setup only), approves, and expects the landing merge commit to succeed.
+// Env is restored before any assertion on the collected values, so a RED
+// failure does not poison later tests sharing this process.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn landing_works_without_configured_git_identity() {
+    let prior_home = std::env::var_os("HOME");
+    let prior_nosystem = std::env::var_os("GIT_CONFIG_NOSYSTEM");
+    let prior_author_name = std::env::var_os("GIT_AUTHOR_NAME");
+    let prior_author_email = std::env::var_os("GIT_AUTHOR_EMAIL");
+    let prior_committer_name = std::env::var_os("GIT_COMMITTER_NAME");
+    let prior_committer_email = std::env::var_os("GIT_COMMITTER_EMAIL");
+
+    let empty_home = std::env::temp_dir().join(format!(
+        "opencode-board-landing-empty-home-{}",
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&empty_home).expect("empty HOME dir should be creatable");
+    std::env::set_var("HOME", &empty_home);
+    std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    std::env::remove_var("GIT_AUTHOR_NAME");
+    std::env::remove_var("GIT_AUTHOR_EMAIL");
+    std::env::remove_var("GIT_COMMITTER_NAME");
+    std::env::remove_var("GIT_COMMITTER_EMAIL");
+
+    // Setup-only git: identity supplied per-invocation via `-c`, never
+    // persisted into repo-local (or any) config.
+    let git_setup = |dir: &Path, args: &[&str]| -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .arg("-c")
+            .arg("user.name=Test User")
+            .arg("-c")
+            .arg("user.email=test@example.com")
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| {
+                panic!("setup git {args:?} in {} should run: {err}", dir.display())
+            });
+        assert!(
+            output.status.success(),
+            "setup git {args:?} in {} should succeed, got status {} stdout: {} stderr: {}",
+            dir.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    // Main repo + detached worktree, with NO configured identity anywhere.
+    let root = temp_project_root();
+    let main_raw = root.join("repo");
+    std::fs::create_dir_all(&main_raw).expect("main repo dir should be creatable");
+    git_ok(&main_raw, &["init", "-b", "master"]);
+    std::fs::write(main_raw.join("base.txt"), "original line\n")
+        .expect("base.txt should be writable");
+    git_setup(&main_raw, &["add", "base.txt"]);
+    git_setup(&main_raw, &["commit", "-m", "base"]);
+    let main_dir = std::fs::canonicalize(&main_raw).expect("main repo dir should canonicalize");
+    let has_local_identity = Command::new("git")
+        .arg("-C")
+        .arg(&main_dir)
+        .args(["config", "user.email"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    let worktree = root.join("wt").join("task-work");
+    create_worktree(&main_dir, &worktree);
+
+    // build_app happens AFTER the env poison above (emulates the container).
+    let s = bootstrap(root, worktree.display().to_string(), None).await;
+    let project_id = setup_synced_project(&s, &main_dir, "oc-repo").await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Landing without git identity",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(&s, &project_id, &card_id).await;
+
+    // Simulate agent work: setup commit in the WORKTREE via `-c` flags.
+    std::fs::write(worktree.join("feature.txt"), "hello\n")
+        .expect("worktree feature.txt should be writable");
+    git_setup(&worktree, &["add", "feature.txt"]);
+    git_setup(&worktree, &["commit", "-m", "add feature"]);
+
+    let (approve_status, approve_body) = approve_card(&s, &card_id).await;
+
+    // Poll without panicking on the terminal failure state: collect the
+    // outcome so env can be restored before any assertion fires.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut landed_card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    loop {
+        let status = landed_card["landing_status"].as_str().unwrap_or("").to_owned();
+        if status == "landed" || status == "failed" || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        landed_card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    }
+    let comments = list_comments_ok(&s, &card_id).await;
+    let kind_after = card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await;
+    let head_after = git_head(&main_dir);
+    let author_email = git_ok(&main_dir, &["log", "-1", "--format=%ae"]);
+    let head_subject = git_ok(&main_dir, &["log", "-1", "--format=%s"]);
+
+    // Restore env BEFORE asserts (they may panic, e.g. on RED).
+    match &prior_home {
+        Some(value) => std::env::set_var("HOME", value),
+        None => std::env::remove_var("HOME"),
+    }
+    match &prior_nosystem {
+        Some(value) => std::env::set_var("GIT_CONFIG_NOSYSTEM", value),
+        None => std::env::remove_var("GIT_CONFIG_NOSYSTEM"),
+    }
+    match &prior_author_name {
+        Some(value) => std::env::set_var("GIT_AUTHOR_NAME", value),
+        None => std::env::remove_var("GIT_AUTHOR_NAME"),
+    }
+    match &prior_author_email {
+        Some(value) => std::env::set_var("GIT_AUTHOR_EMAIL", value),
+        None => std::env::remove_var("GIT_AUTHOR_EMAIL"),
+    }
+    match &prior_committer_name {
+        Some(value) => std::env::set_var("GIT_COMMITTER_NAME", value),
+        None => std::env::remove_var("GIT_COMMITTER_NAME"),
+    }
+    match &prior_committer_email {
+        Some(value) => std::env::set_var("GIT_COMMITTER_EMAIL", value),
+        None => std::env::remove_var("GIT_COMMITTER_EMAIL"),
+    }
+
+    assert!(
+        !has_local_identity,
+        "precondition: temp repo must have no repo-local user.email (identity must come from nowhere)"
+    );
+    assert_eq!(
+        approve_status,
+        StatusCode::ACCEPTED,
+        "approve of a worktree card in review should start landing and respond 202, got status {approve_status} body: {approve_body} card: {landed_card} comments: {comments:?}"
+    );
+    assert_eq!(
+        landed_card["landing_status"],
+        json!("landed"),
+        "landing should succeed with no git identity anywhere (empty HOME, GIT_CONFIG_NOSYSTEM=1, no repo-local/env identity), got landing_status={:?} card: {landed_card} comments: {comments:?}",
+        landed_card["landing_status"]
+    );
+    assert_eq!(
+        kind_after, "done",
+        "landed card should be in Done, card: {landed_card} comments: {comments:?}"
+    );
+    let commit = landed_card["landing_commit"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "landed card should have a landing_commit string, got: {landed_card} comments: {comments:?}"
+            )
+        })
+        .to_owned();
+    assert_eq!(
+        commit, head_after,
+        "landing_commit should be the new main HEAD (merge commit should exist), card: {landed_card}"
+    );
+    assert!(
+        !author_email.is_empty() && author_email.contains('@'),
+        "merge commit author email should be non-empty and contain \"@\", got: {author_email:?} (subject: {head_subject:?})"
+    );
+    assert!(
+        head_subject.contains(&format!("merge: land ticket {}", card_id8(&card_id))),
+        "main HEAD should be the landing merge commit, got subject: {head_subject:?}"
+    );
+}

@@ -609,8 +609,10 @@ async function loadCoordinatorChat(projectId) {
   if (!pid) return;
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
+  let chatSessionId = "";
   try {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
+    chatSessionId = (data && data.session_id) || "";
     const messages = asArray(data, ["messages"]);
     listEl.innerHTML = "";
     if (messages.length === 0) {
@@ -623,6 +625,24 @@ async function loadCoordinatorChat(projectId) {
     fadeInNewChatMessages(listEl, ".coordinator-chat-message");
   } catch (e) {
     setMessage("Failed to load Coordinator Chat: " + e.message);
+  }
+  // Full coordinator session transcript (tool calls / reasoning),
+  // rendered through the same view as "Jump into session". Any
+  // failure (e.g. no coordinator session yet) leaves it empty. This
+  // runs on every refresh, including after a chat POST completes.
+  const transcriptEl = $("coordinator-chat-transcript");
+  if (transcriptEl) {
+    try {
+      const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
+      const transcriptMessages = Array.isArray(transcript)
+        ? transcript
+        : asArray(transcript, ["messages", "data"]);
+      renderSessionTranscript(transcriptMessages, transcriptEl, {
+        session_id: chatSessionId,
+      });
+    } catch (e) {
+      transcriptEl.innerHTML = "";
+    }
   }
   await loadCoordinatorChatSettings(pid);
 }
