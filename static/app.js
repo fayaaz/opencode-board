@@ -11,6 +11,12 @@ let allModels = [];
 let draggedCardId = null;
 let lastSessionCardId = null;
 let sessionViewerTimer = null;
+// "Create task from this session" state: while the drawer is showing the
+// new-card form for a not-yet-saved card, this holds its source link.
+let pendingCreateFromSession = null;
+let createTaskAbortController = null;
+let createTaskGeneration = 0;
+let highlightedCardId = null;
 let liveSocket = null;
 let liveReconnectDelayMs = 1000;
 let liveReconnectTimer = null;
@@ -1381,12 +1387,16 @@ function renderCard(card, options) {
   const opts = options || {};
   const showProject = opts.showProject || isAllProjectsView || !!card.project_name;
   const el = document.createElement("article");
-  el.className = "card" + (isAllProjectsView ? " all-projects-card" : "");
+  const sourceSessionId = card.source_session_id || card.sourceSessionId || "";
+  el.className =
+    "card" +
+    (isAllProjectsView ? " all-projects-card" : "") +
+    (sourceSessionId ? " from-session source-session-linked" : "") +
+    (highlightedCardId && String(card.id) === String(highlightedCardId)
+      ? " highlighted-card highlight-source-session"
+      : "");
   // Dragging is disabled in the All-projects view (moves across projects
-  // are refused there; see the column drop handler). In a single project
-  // cards stay draggable even when filtered: the dragstart handler below
-  // announces/clears filters before the drag is applied, so the first
-  // effect of starting a drag on a filtered board is clearing the filters.
+  // are refused there; see the column drop handler).
   el.draggable = !isAllProjectsView;
   if (isAllProjectsView) el.classList.add("drag-disabled");
   el.dataset.cardId = card.id;
@@ -1484,6 +1494,14 @@ function renderCard(card, options) {
     badge.textContent = (isQuestion ? "❓ " : "") + card.last_error;
     badge.title = card.last_error;
     meta.appendChild(badge);
+  }
+  if (sourceSessionId) {
+    const sourceBadge = document.createElement("span");
+    sourceBadge.className = "badge source-session-badge";
+    sourceBadge.textContent = "from session " + sourceSessionId;
+    sourceBadge.title = "Source session: " + sourceSessionId;
+    meta.appendChild(sourceBadge);
+  }
   }
   el.appendChild(meta);
 
@@ -1586,8 +1604,22 @@ function setMetaRow(rowId, valueId, value, present) {
 }
 
 async function openDrawer(card) {
+  cancelCreateTaskFromSession();
+  pendingCreateFromSession = null;
   currentCard = card;
   currentCardKind = cardKindOf(card);
+  const headingEl = $("drawer-heading");
+  if (headingEl) headingEl.textContent = "Card";
+  const saveBtnEl = $("drawer-save-btn");
+  if (saveBtnEl) saveBtnEl.textContent = "Save";
+  const deleteBtnEl = $("drawer-delete-btn");
+  if (deleteBtnEl) deleteBtnEl.hidden = false;
+  const commentsSectionEl = $("drawer-comments");
+  if (commentsSectionEl) commentsSectionEl.hidden = false;
+  const viewSessionBtnEl = $("drawer-view-session-btn");
+  if (viewSessionBtnEl) viewSessionBtnEl.hidden = false;
+  const viewDiffBtnEl = $("drawer-view-diff-btn");
+  if (viewDiffBtnEl) viewDiffBtnEl.hidden = false;
   $("drawer-title").value = card.title || "";
   $("drawer-description").value = card.description || "";
   setDescriptionEditorMode("write");
@@ -1640,6 +1672,20 @@ async function openDrawer(card) {
   }
 
   setMetaRow("drawer-session-row", "drawer-session-id", card.session_id, !!card.session_id);
+  const sourceSessionId = card.source_session_id || card.sourceSessionId || "";
+  setMetaRow(
+    "drawer-source-session-row",
+    "drawer-source-session-id",
+    sourceSessionId,
+    !!sourceSessionId
+  );
+  const sourceBanner = $("drawer-source-session-banner");
+  if (sourceBanner) {
+    sourceBanner.hidden = !sourceSessionId;
+    sourceBanner.textContent = sourceSessionId
+      ? "Created from session " + sourceSessionId + " (source session linked)."
+      : "";
+  }
   setMetaRow("drawer-agent-row", "drawer-agent-id", slug || card.agent_id, !!(slug || card.agent_id));
   setMetaRow("drawer-provider-row", "drawer-agent-provider", provider || "—", hasAgent);
   setMetaRow("drawer-model-row", "drawer-agent-model", modelText, hasAgent);
@@ -1655,6 +1701,9 @@ async function openDrawer(card) {
       : "",
     !!card.permission_pending
   );
+
+  const createTaskBtn = $("session-viewer-create-task-btn");
+  if (createTaskBtn) createTaskBtn.hidden = !card.session_id;
 
   // Conditional action buttons based on the card's list kind.
   $("drawer-approve-btn").hidden = currentCardKind !== "review";
@@ -1763,11 +1812,22 @@ async function loadComments(card) {
 }
 
 function closeDrawer() {
+  // Closing the drawer cancels any in-flight "create task from session"
+  // generation so a late result can never reopen the form unexpectedly.
+  cancelCreateTaskFromSession();
+  pendingCreateFromSession = null;
   stopSessionViewerAutoRefresh();
   closeSessionViewer();
   $("card-drawer").hidden = true;
   currentCard = null;
   currentCardKind = null;
+  const headingEl = $("drawer-heading");
+  if (headingEl) headingEl.textContent = "Card";
+  const sourceBanner = $("drawer-source-session-banner");
+  if (sourceBanner) {
+    sourceBanner.hidden = true;
+    sourceBanner.textContent = "";
+  }
 }
 
 function renderIntoPre(preId, data) {
@@ -2394,6 +2454,199 @@ function openSessionViewer() {
   startSessionViewerAutoRefresh();
   const bodyEl = $("session-viewer-body");
   if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+}
+
+// ---------------------------------------------------------------- create task from session
+
+function resetCreateTaskButton() {
+  const btn =
+    $("session-viewer-create-task-btn") ||
+    document.querySelector(".create-task-from-session-btn");
+  if (!btn) return;
+  btn.textContent = "Create task from this session";
+  btn.disabled = false;
+  btn.classList.remove("generating");
+}
+
+function cancelCreateTaskFromSession() {
+  // Cancel-safe: abort the in-flight generation and invalidate its token so
+  // a late response is discarded instead of opening the form unexpectedly.
+  createTaskGeneration += 1;
+  if (createTaskAbortController) {
+    try { createTaskAbortController.abort(); } catch (e) { /* ignore */ }
+    createTaskAbortController = null;
+  }
+  resetCreateTaskButton();
+}
+
+function highlightCreatedCard(cardId) {
+  highlightedCardId = cardId;
+  const el = document.querySelector(
+    '[data-card-id="' + String(cardId).replaceAll('"', "") + '"]'
+  );
+  if (el) {
+    el.classList.add("highlighted-card");
+    el.classList.add("highlight-source-session");
+    if (el.scrollIntoView) el.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function openNewCardForm(prefill) {
+  const opts = prefill || {};
+  // The normal card form is the drawer; switch it into create mode with the
+  // generated (or, on failure, blank manual-entry) values prefilled.
+  pendingCreateFromSession = {
+    source_card_id: opts.sourceCardId || opts.source_card_id || null,
+    source_session_id: opts.sourceSessionId || opts.source_session_id || null,
+    project_id: opts.projectId || opts.project_id || currentProjectId || null,
+  };
+  currentCard = null;
+  currentCardKind = null;
+  const headingEl = $("drawer-heading");
+  if (headingEl) headingEl.textContent = "New task from session";
+  const saveBtnEl = $("drawer-save-btn");
+  if (saveBtnEl) saveBtnEl.textContent = "Save";
+  const deleteBtnEl = $("drawer-delete-btn");
+  if (deleteBtnEl) deleteBtnEl.hidden = true;
+  $("drawer-approve-btn").hidden = true;
+  $("drawer-request-changes-btn").hidden = true;
+  $("drawer-retry-btn").hidden = true;
+  $("drawer-interrupt-btn").hidden = true;
+  const viewSessionBtnEl = $("drawer-view-session-btn");
+  if (viewSessionBtnEl) viewSessionBtnEl.hidden = true;
+  const viewDiffBtnEl = $("drawer-view-diff-btn");
+  if (viewDiffBtnEl) viewDiffBtnEl.hidden = true;
+  const commentsSectionEl = $("drawer-comments");
+  if (commentsSectionEl) commentsSectionEl.hidden = true;
+  const commentsListEl = $("drawer-comments-list");
+  if (commentsListEl) commentsListEl.innerHTML = "";
+
+  $("drawer-title").value = opts.title || "";
+  $("drawer-description").value = opts.description || "";
+  const priorityEl = $("drawer-priority");
+  priorityEl.value = opts.priority || "medium";
+  $("drawer-labels").value =
+    opts.labelsText || labelsToText(opts.labels) || "sessions, ai";
+  loadAgentsForDrawer(null).catch(() => {});
+
+  setMetaRow("drawer-session-row", "drawer-session-id", "", false);
+  setMetaRow(
+    "drawer-source-session-row",
+    "drawer-source-session-id",
+    pendingCreateFromSession.source_session_id,
+    !!pendingCreateFromSession.source_session_id
+  );
+  setMetaRow("drawer-agent-row", "drawer-agent-id", "", false);
+  setMetaRow("drawer-provider-row", "drawer-agent-provider", "", false);
+  setMetaRow("drawer-model-row", "drawer-agent-model", "", false);
+  setMetaRow("drawer-attempts-row", "drawer-attempts", "", false);
+  setMetaRow("drawer-error-row", "drawer-last-error", "", false);
+  setMetaRow("drawer-warning-row", "drawer-warning", "", false);
+  const agentInfo = $("drawer-agent-model-info");
+  if (agentInfo) agentInfo.hidden = true;
+
+  const sourceBanner = $("drawer-source-session-banner");
+  if (sourceBanner) {
+    sourceBanner.hidden = !pendingCreateFromSession.source_session_id;
+    sourceBanner.textContent = pendingCreateFromSession.source_session_id
+      ? "New task in Backlog, created from session " +
+        pendingCreateFromSession.source_session_id +
+        ". Saving creates the card in Backlog linked to this source session."
+      : "New task in Backlog.";
+  }
+
+  stopSessionViewerAutoRefresh();
+  closeSessionViewer();
+  $("session-diff").textContent = "";
+  $("drawer-output").textContent = "";
+  $("card-drawer").hidden = false;
+  resetCreateTaskButton();
+  const titleEl = $("drawer-title");
+  if (titleEl) titleEl.focus();
+}
+
+async function createTaskFromSession() {
+  if (!currentCard || !currentCard.session_id) {
+    setMessage("No session to create a task from.");
+    return;
+  }
+  const sourceCard = currentCard;
+  const sourceCardId = sourceCard.id;
+  const sourceSessionId = sourceCard.session_id;
+  const btn = $("session-viewer-create-task-btn");
+
+  if (createTaskAbortController) {
+    try { createTaskAbortController.abort(); } catch (e) { /* ignore */ }
+    createTaskAbortController = null;
+  }
+  const generation = ++createTaskGeneration;
+  const controller = new AbortController();
+  createTaskAbortController = controller;
+  if (btn) {
+    btn.textContent = "Generating...";
+    btn.disabled = false;
+    btn.classList.add("generating");
+    btn.title = "Generating a summary from the session… click to cancel";
+  }
+
+  try {
+    // Transient generation only: this calls the board's session-generate
+    // proxy, which uses POST /api/session/{id}/generate upstream. It never
+    // sends a message (prompt) into the source session.
+    const options = jsonOptions("POST", {});
+    options.signal = controller.signal;
+    const data = await fetchJson(
+      `/api/cards/${sourceCardId}/session-generate`,
+      options
+    );
+    if (generation !== createTaskGeneration || controller.signal.aborted) return;
+    const title =
+      (data && (data.title || data.name)) || "";
+    let description = (data && (data.description || data.summary)) || "";
+    if (!description && data && typeof data.text === "string" && !title) {
+      description = data.text;
+    }
+    openNewCardForm({
+      title: String(title || ""),
+      description: String(description || ""),
+      priority: (data && data.priority) || "medium",
+      labels: data && data.labels,
+      labelsText: data && Array.isArray(data.labels) && data.labels.length
+        ? labelsToText(data.labels)
+        : "",
+      sourceCardId: (data && (data.source_card_id || data.card_id)) || sourceCardId,
+      sourceSessionId:
+        (data && (data.source_session_id || data.session_id)) || sourceSessionId,
+      projectId: sourceCard.project_id || currentProjectId,
+    });
+  } catch (e) {
+    if (
+      generation !== createTaskGeneration ||
+      controller.signal.aborted ||
+      (e && e.name === "AbortError")
+    ) {
+      return;
+    }
+    // Failure falls back to manual entry in the same (blank) card form.
+    setMessage(
+      "Could not generate a task from this session (" + e.message +
+      "). Enter the new task manually."
+    );
+    openNewCardForm({
+      title: "",
+      description: "",
+      sourceCardId: sourceCardId,
+      sourceSessionId: sourceSessionId,
+      projectId: sourceCard.project_id || currentProjectId,
+    });
+  } finally {
+    if (createTaskAbortController === controller) {
+      createTaskAbortController = null;
+    }
+    if (generation === createTaskGeneration) {
+      resetCreateTaskButton();
+    }
+  }
 }
 
 async function drawerAction(url, options, reload) {
@@ -3284,6 +3537,44 @@ function wireEvents() {
   }
 
   $("drawer-save-btn").addEventListener("click", async () => {
+    if (pendingCreateFromSession) {
+      // Create mode ("Create task from this session"): saving creates a new
+      // card. No list_id is sent, so the board creates it in Backlog,
+      // linked to the source session via source_session_id.
+      const title = $("drawer-title").value.trim();
+      if (!title) {
+        setMessage("Title is required.");
+        return;
+      }
+      const projectId =
+        pendingCreateFromSession.project_id || currentProjectId;
+      if (!projectId) {
+        setMessage("Select a project first.");
+        return;
+      }
+      try {
+        const created = await fetchJson("/api/cards", jsonOptions("POST", {
+          project_id: projectId,
+          title: title,
+          description: $("drawer-description").value,
+          priority: $("drawer-priority").value,
+          labels: parseCommaList($("drawer-labels").value),
+          pinned_agent_id: $("drawer-pinned-agent").value || null,
+          source_session_id: pendingCreateFromSession.source_session_id,
+          source_card_id: pendingCreateFromSession.source_card_id,
+        }));
+        closeDrawer();
+        await loadBoard(currentProjectId);
+        if (created && created.id) {
+          highlightCreatedCard(created.id);
+          // Open the new card so its linked source session is visible.
+          setTimeout(() => { openDrawer(created); }, 0);
+        }
+      } catch (e) {
+        setMessage("Failed to create card: " + e.message);
+      }
+      return;
+    }
     if (!currentCard) return;
     const id = currentCard.id;
     try {
@@ -3382,9 +3673,23 @@ function wireEvents() {
     });
   }
 
+  const sessionCreateTaskBtn = $("session-viewer-create-task-btn");
+  if (sessionCreateTaskBtn) {
+    sessionCreateTaskBtn.textContent = "Create task from this session";
+    sessionCreateTaskBtn.addEventListener("click", () => {
+      // While generating, clicking the "Generating..." button cancels it.
+      if (createTaskAbortController) {
+        cancelCreateTaskFromSession();
+        return;
+      }
+      createTaskFromSession();
+    });
+  }
+
   const sessionCloseBtn = $("session-viewer-close-btn");
   if (sessionCloseBtn) {
     sessionCloseBtn.addEventListener("click", () => {
+      cancelCreateTaskFromSession();
       closeSessionViewer();
     });
   }

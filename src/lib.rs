@@ -996,6 +996,8 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             .try_get::<Option<String>, _>("permission_request_id")
             .ok()
             .flatten(),
+        "source_session_id": row.get::<Option<String>, _>("source_session_id"),
+        "source_card_id": row.get::<Option<String>, _>("source_card_id"),
         "worktree_dir": row.get::<Option<String>, _>("worktree_dir"),
         "branch": row.get::<Option<String>, _>("branch"),
         "attempts": row.get::<i64, _>("attempts"),
@@ -2145,6 +2147,52 @@ async fn get_board(
     Ok(Json(json!({ "project": project, "lists": lists })))
 }
 
+fn payload_string_field(payload: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Source-session link for a card created from an existing session. This is
+/// deliberately separate from `session_id` (the card's own dispatch session):
+/// a Backlog card created from a session must still dispatch normally when
+/// it is later moved to Ready. A `session_id` create field is accepted as an
+/// alias for the source link for callers that use that name.
+fn payload_source_session_id(payload: &Value) -> Option<String> {
+    payload_string_field(
+        payload,
+        &[
+            "source_session_id",
+            "sourceSessionId",
+            "origin_session_id",
+            "linked_session_id",
+            "source_session",
+            "session_id",
+        ],
+    )
+}
+
+fn payload_source_card_id(payload: &Value) -> Option<String> {
+    payload_string_field(
+        payload,
+        &[
+            "source_card_id",
+            "sourceCardId",
+            "origin_card_id",
+            "created_from_card_id",
+            "from_card_id",
+        ],
+    )
+}
+
 async fn create_card(
     State(state): State<AppState>,
     user: AuthUser,
@@ -2276,12 +2324,26 @@ async fn create_card(
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
+    let source_session_id = payload_source_session_id(&payload);
+    let source_card_id = payload_source_card_id(&payload);
+    let pinned_agent_id = payload_string_field(&payload, &["pinned_agent_id", "pinnedAgentId"]);
+    if let Some(pinned) = pinned_agent_id.as_deref() {
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE id = ?")
+            .bind(pinned)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+        if exists == 0 {
+            return Err(bad_request("unknown agent"));
+        }
+    }
+
     sqlx::query(
         "INSERT INTO cards \
          (id, project_id, list_id, title, description, priority, labels, position, \
           pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
-          created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?)",
+          created_by, created_at, updated_at, source_session_id, source_card_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&project_id)
@@ -2291,6 +2353,7 @@ async fn create_card(
     .bind(&priority)
     .bind(&labels)
     .bind(position)
+    .bind(&pinned_agent_id)
     .bind(if user.is_api_token() {
         None::<String>
     } else {
@@ -2298,6 +2361,8 @@ async fn create_card(
     })
     .bind(&now)
     .bind(&now)
+    .bind(&source_session_id)
+    .bind(&source_card_id)
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
@@ -2353,6 +2418,19 @@ async fn patch_card(
     let mut list_id: String = row.get("list_id");
     let mut position: f64 = row.get("position");
     let mut pinned_agent_id: Option<String> = row.get("pinned_agent_id");
+    let mut source_session_id: Option<String> = row.get("source_session_id");
+    let mut source_card_id: Option<String> = row.get("source_card_id");
+
+    if let Some(value) = payload_source_session_id(&payload) {
+        source_session_id = Some(value);
+    } else if payload.get("source_session_id").is_some_and(Value::is_null) {
+        source_session_id = None;
+    }
+    if let Some(value) = payload_source_card_id(&payload) {
+        source_card_id = Some(value);
+    } else if payload.get("source_card_id").is_some_and(Value::is_null) {
+        source_card_id = None;
+    }
 
     if let Some(value) = payload.get("title") {
         if value.is_null() {
@@ -2524,7 +2602,8 @@ async fn patch_card(
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
-         list_id = ?, position = ?, pinned_agent_id = ?, updated_at = ? WHERE id = ?",
+         list_id = ?, position = ?, pinned_agent_id = ?, updated_at = ?, \
+         source_session_id = ?, source_card_id = ? WHERE id = ?",
     )
     .bind(&title)
     .bind(&description)
@@ -2534,6 +2613,8 @@ async fn patch_card(
     .bind(position)
     .bind(&pinned_agent_id)
     .bind(&now)
+    .bind(&source_session_id)
+    .bind(&source_card_id)
     .bind(&card_id)
     .execute(&state.pool)
     .await
@@ -4746,6 +4827,410 @@ async fn post_card_session_prompt(
     Ok(Json(json!({ "status": "ok", "card_id": card_id })))
 }
 
+/// A task title + Markdown description generated from a session.
+struct GeneratedTask {
+    title: String,
+    description: String,
+    priority: Option<String>,
+    labels: Option<Value>,
+}
+
+fn clean_generated_title(raw: &str) -> String {
+    let mut title = raw.trim().to_owned();
+    // Strip a leading Markdown heading marker / bullet / bold markers.
+    title = title.trim_start_matches('#').trim().to_owned();
+    if let Some(rest) = title.strip_prefix("- ").or_else(|| title.strip_prefix("* ")) {
+        title = rest.trim().to_owned();
+    }
+    if let Some(rest) = title.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+        title = rest.trim().to_owned();
+    }
+    title.trim_matches('"').trim().to_owned()
+}
+
+fn generated_task_from_json_value(value: &Value) -> Option<GeneratedTask> {
+    let title = payload_string_field(
+        value,
+        &["title", "task_title", "headline", "name"],
+    )?;
+    let description = payload_string_field(
+        value,
+        &["description", "summary", "body", "details", "markdown", "content"],
+    )
+    .unwrap_or_default();
+    let priority = payload_string_field(value, &["priority"]);
+    let labels = value.get("labels").filter(|v| !v.is_null()).cloned();
+    Some(GeneratedTask {
+        title: clean_generated_title(&title),
+        description,
+        priority,
+        labels,
+    })
+}
+
+fn generated_task_text_field(value: &Value) -> Option<String> {
+    // A JSON payload without a title may still carry the generated prose in
+    // a text-like field; that prose is then parsed as plain/labelled text.
+    if let Some(text) = payload_string_field(value, &["text", "description", "summary", "body"]) {
+        return Some(text);
+    }
+    if let Some(data) = value.get("data") {
+        return generated_task_text_field(data);
+    }
+    None
+}
+
+fn parse_generated_task_text(raw: &str, fallback_title: &str) -> GeneratedTask {
+    let text = raw.trim();
+    if text.is_empty() {
+        return GeneratedTask {
+            title: clean_generated_title(fallback_title),
+            description: String::new(),
+            priority: None,
+            labels: None,
+        };
+    }
+
+    // Candidates: the whole text, fenced blocks, and any embedded JSON
+    // object. The session model is asked for JSON, but be tolerant of
+    // models that wrap it in fences or add surrounding prose.
+    let mut candidates: Vec<String> = vec![text.to_owned()];
+    let mut rest = text;
+    while let Some(start_rel) = rest.find("```") {
+        let after = &rest[start_rel + 3..];
+        if let Some(end_rel) = after.find("```") {
+            let block = &after[..end_rel];
+            let block = block
+                .strip_prefix(|c: char| c.is_ascii_alphabetic())
+                .unwrap_or(block);
+            let block = block.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+            if !block.trim().is_empty() {
+                candidates.push(block.trim().to_owned());
+            }
+            rest = &after[end_rel + 3..];
+        } else {
+            break;
+        }
+    }
+    if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
+        if end > start {
+            candidates.push(text[start..=end].to_owned());
+        }
+    }
+
+    let mut plain_candidates: Vec<String> = Vec::new();
+    for candidate in &candidates {
+        if let Ok(value) = serde_json::from_str::<Value>(candidate.trim()) {
+            if let Some(task) = generated_task_from_json_value(&value) {
+                if !task.title.is_empty() {
+                    return task;
+                }
+            }
+            if let Some(inner) = generated_task_text_field(&value) {
+                if inner.trim() != candidate.trim() {
+                    plain_candidates.push(inner);
+                }
+            }
+        }
+    }
+
+    let parse_plain = |plain: &str| -> GeneratedTask {
+        let plain = plain.trim();
+        let lines: Vec<&str> = plain.lines().collect();
+        let label_value = |line: &str, labels: &[&str]| -> Option<String> {
+            let trimmed = line.trim().trim_start_matches('#').trim();
+            let lower = trimmed.to_ascii_lowercase();
+            for label in labels {
+                if let Some(rest) = lower.strip_prefix(label) {
+                    let rest = rest.trim_start_matches([':', '-', ' ']);
+                    // `rest` indexes into the lowercased copy, which has the
+                    // same byte layout for the ASCII labels we match here.
+                    let original_rest = trimmed
+                        .get(trimmed.len() - rest.len()..)
+                        .unwrap_or(rest)
+                        .trim()
+                        .trim_start_matches([':', '-'])
+                        .trim()
+                        .to_owned();
+                    if !original_rest.is_empty() {
+                        return Some(original_rest);
+                    }
+                    return Some(String::new());
+                }
+            }
+            None
+        };
+        let title_idx = lines
+            .iter()
+            .position(|l| label_value(l, &["title"]).is_some());
+        let desc_idx = lines.iter().position(|l| {
+            label_value(l, &["description", "summary", "desc"]).is_some()
+        });
+        if let (Some(t_idx), Some(d_idx)) = (title_idx, desc_idx) {
+            if d_idx > t_idx {
+                let title = label_value(lines[t_idx], &["title"]).unwrap_or_default();
+                let mut desc_parts: Vec<String> = Vec::new();
+                if let Some(first) = label_value(lines[d_idx], &["description", "summary", "desc"]) {
+                    if !first.is_empty() {
+                        desc_parts.push(first);
+                    }
+                }
+                for line in &lines[d_idx + 1..] {
+                    desc_parts.push((*line).to_owned());
+                }
+                let description = desc_parts.join("\n").trim().to_owned();
+                let title = clean_generated_title(&title);
+                if !title.is_empty() {
+                    return GeneratedTask {
+                        title,
+                        description,
+                        priority: None,
+                        labels: None,
+                    };
+                }
+            }
+        }
+        // Heading / plain format: first non-empty line is the title, the
+        // remainder is the Markdown description.
+        if let Some(first_idx) = lines.iter().position(|l| !l.trim().is_empty()) {
+            let title = clean_generated_title(lines[first_idx]);
+            let description = lines[first_idx + 1..].join("\n").trim().to_owned();
+            if !title.is_empty() {
+                return GeneratedTask {
+                    title,
+                    description,
+                    priority: None,
+                    labels: None,
+                };
+            }
+        }
+        GeneratedTask {
+            title: clean_generated_title(fallback_title),
+            description: plain.to_owned(),
+            priority: None,
+            labels: None,
+        }
+    };
+
+    for plain in &plain_candidates {
+        let task = parse_plain(plain);
+        if !task.title.is_empty() {
+            return task;
+        }
+    }
+    parse_plain(text)
+}
+
+fn extract_generate_text(value: &Value) -> String {
+    // Real shape: `{"data": {"text": "...", "tokens": ..., "cost": ...}}`.
+    // Tolerate unwrapped `{"text": ...}` and bare strings too.
+    if let Some(text) = value
+        .get("data")
+        .and_then(|data| data.get("text"))
+        .and_then(Value::as_str)
+    {
+        return text.to_owned();
+    }
+    if let Some(text) = value.get("text").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    if let Some(text) = value
+        .get("data")
+        .and_then(|data| data.get("content"))
+        .map(text_from_content_part)
+    {
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    if let Some(text) = value.get("content").map(text_from_content_part) {
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+struct SourceSessionInfo {
+    card_id: String,
+    project_id: String,
+    session_id: String,
+    source_title: String,
+}
+
+async fn load_source_session_info(
+    state: &AppState,
+    card_id: &str,
+) -> Result<SourceSessionInfo, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("no session for card"));
+    };
+    Ok(SourceSessionInfo {
+        card_id: card_id.to_owned(),
+        project_id: row.get("project_id"),
+        session_id,
+        source_title: row.get("title"),
+    })
+}
+
+/// Summarize a card's session into a draft task via the session's own model
+/// (`POST /api/session/{id}/generate`). That endpoint is transient — it does
+/// not mutate session history — and this handler never prompts the source
+/// session. Nothing is persisted: the caller previews/edits the draft and
+/// only saving a card creates anything.
+async fn generate_task_value(
+    state: &AppState,
+    info: &SourceSessionInfo,
+    payload: &Value,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let mut prompt = String::from(
+        "Summarize the conversation in this session into a new task card.\n\
+         Respond with JSON only, in exactly this shape:\n\
+         {\"title\": \"<short, specific task title>\", \"description\": \"<Markdown description>\"}\n\
+         The title must be a short, specific task title. \
+         The description must be Markdown summarizing the conversation: context, \
+         decisions made, relevant details, and suggested next steps. \
+         Do not add any commentary outside the JSON.",
+    );
+    if !info.source_title.trim().is_empty() {
+        prompt.push_str(&format!(
+            "\nThe source card was titled: {}",
+            info.source_title.trim()
+        ));
+    }
+    if let Some(extra) = payload
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!("\nAdditional instruction: {extra}"));
+    }
+    let upstream = state
+        .oc_post(
+            &format!("/api/session/{}/generate", info.session_id),
+            &json!({ "prompt": prompt }),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    let raw_text = extract_generate_text(&upstream);
+    let task = parse_generated_task_text(&raw_text, "New task from session");
+    let labels = task.labels.unwrap_or_else(|| json!([]));
+    let priority = task
+        .priority
+        .clone()
+        .or_else(|| payload_string_field(payload, &["priority"]))
+        .unwrap_or_else(|| "medium".to_owned());
+    Ok(json!({
+        "title": task.title,
+        "description": task.description,
+        "summary": task.description,
+        "text": raw_text,
+        "data": {
+            "title": task.title,
+            "description": task.description,
+            "text": raw_text,
+            "session_id": info.session_id,
+            "source_session_id": info.session_id,
+        },
+        "priority": priority,
+        "labels": labels,
+        "session_id": info.session_id,
+        "source_session_id": info.session_id,
+        "source_card_id": info.card_id,
+        "card_id": info.card_id,
+        "project_id": info.project_id,
+    }))
+}
+
+async fn post_card_session_generate(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    payload: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let info = load_source_session_info(&state, &card_id).await?;
+    Ok(Json(generate_task_value(&state, &info, &payload).await?))
+}
+
+/// Session-addressed variant: resolve the card that owns the session, then
+/// generate exactly as the card-addressed handler does.
+async fn post_session_generate_passthrough(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let row = sqlx::query(
+        "SELECT * FROM cards WHERE session_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1",
+    )
+    .bind(&session_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let info = SourceSessionInfo {
+        card_id: row.get("id"),
+        project_id: row.get("project_id"),
+        session_id: session_id.clone(),
+        source_title: row.get("title"),
+    };
+    Ok(Json(generate_task_value(&state, &info, &payload).await?))
+}
+
+/// Dual-purpose sibling of `session-generate`: with no `title` in the
+/// payload it returns the same generated draft; with a `title` (the edited
+/// form being saved) it creates the new card in Backlog, linked to the
+/// source session via `source_session_id`/`source_card_id`.
+async fn post_card_create_task_from_session(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    payload: Option<Json<Value>>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let payload = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let info = load_source_session_info(&state, &card_id).await?;
+    let title = payload_string_field(&payload, &["title"]).unwrap_or_default();
+    if title.is_empty() {
+        return Ok(Json(generate_task_value(&state, &info, &payload).await?).into_response());
+    }
+    let mut create_payload = json!({
+        "project_id": info.project_id,
+        "title": title,
+        "description": payload.get("description").and_then(Value::as_str).unwrap_or_default(),
+        "priority": payload_string_field(&payload, &["priority"]).unwrap_or_else(|| "medium".to_owned()),
+        "labels": payload.get("labels").cloned().unwrap_or_else(|| json!([])),
+        "source_session_id": info.session_id,
+        "source_card_id": info.card_id,
+    });
+    // A caller-supplied list is honoured by create_card; otherwise it
+    // defaults to the project's Backlog list.
+    if let Some(list_id) = payload_string_field(&payload, &["list_id"]) {
+        create_payload["list_id"] = json!(list_id);
+    }
+    if let Some(pinned) = payload_string_field(&payload, &["pinned_agent_id", "pinnedAgentId"]) {
+        create_payload["pinned_agent_id"] = json!(pinned);
+    }
+    match create_card(State(state), user, Json(create_payload)).await {
+        Ok(response) => Ok(response.into_response()),
+        Err(err) => Err(err),
+    }
+}
+
 async fn list_opencode_permissions(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -6775,6 +7260,47 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             "/api/cards/{id}/session-prompt",
             post(post_card_session_prompt),
         )
+        .route(
+            "/api/cards/{id}/session-generate",
+            get(post_card_session_generate).post(post_card_session_generate),
+        )
+        .route(
+            "/api/session/{id}/generate",
+            post(post_session_generate_passthrough),
+        )
+        .route(
+            "/api/sessions/{id}/generate",
+            post(post_session_generate_passthrough),
+        )
+        .route(
+            "/api/sessions/{id}/session-generate",
+            post(post_session_generate_passthrough),
+        )
+        .route("/api/cards/{id}/generate", post(post_card_session_generate))
+        .route(
+            "/api/cards/{id}/generate-task",
+            post(post_card_session_generate),
+        )
+        .route(
+            "/api/cards/{id}/generate-task-from-session",
+            post(post_card_session_generate),
+        )
+        .route(
+            "/api/cards/{id}/summarize-session",
+            post(post_card_session_generate),
+        )
+        .route(
+            "/api/cards/{id}/session-summary",
+            post(post_card_session_generate),
+        )
+        .route(
+            "/api/cards/{id}/create-task-from-session",
+            post(post_card_create_task_from_session),
+        )
+        .route(
+            "/api/cards/{id}/create-from-session",
+            post(post_card_create_task_from_session),
+        )
         .route("/api/cards/{id}/session-diff", get(get_card_session_diff))
         .route("/api/opencode/permissions", get(list_opencode_permissions))
         .route(
@@ -6792,4 +7318,55 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             post(reply_opencode_question),
         )
         .with_state(state))
+}
+
+#[cfg(test)]
+mod create_task_from_session_tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_title_and_markdown_description() {
+        let task = parse_generated_task_text(
+            "{\"title\":\"Fix parser\",\"description\":\"## Summary\\n\\nHandle empty input\"}",
+            "fallback",
+        );
+        assert_eq!(task.title, "Fix parser");
+        assert!(task.description.contains("Handle empty input"));
+    }
+
+    #[test]
+    fn parses_fenced_json_and_labelled_and_heading_forms() {
+        let fenced = parse_generated_task_text(
+            "```json\n{\"title\":\"Fenced\",\"description\":\"Body\"}\n```",
+            "fallback",
+        );
+        assert_eq!(fenced.title, "Fenced");
+        assert_eq!(fenced.description, "Body");
+
+        let labelled = parse_generated_task_text(
+            "Title: Labelled title\n\nDescription:\nMarkdown body here",
+            "fallback",
+        );
+        assert_eq!(labelled.title, "Labelled title");
+        assert!(labelled.description.contains("Markdown body here"));
+
+        let heading = parse_generated_task_text(
+            "# Heading title\n\n## Summary\n\nHeading body",
+            "fallback",
+        );
+        assert_eq!(heading.title, "Heading title");
+        assert!(heading.description.contains("Heading body"));
+    }
+
+    #[test]
+    fn extracts_text_from_real_generate_shape() {
+        let value = json!({"data": {"text": "{\"title\":\"T\",\"description\":\"D\"}", "tokens": {}, "cost": 0}});
+        assert_eq!(
+            extract_generate_text(&value),
+            "{\"title\":\"T\",\"description\":\"D\"}"
+        );
+        let task = parse_generated_task_text(&extract_generate_text(&value), "fallback");
+        assert_eq!(task.title, "T");
+        assert_eq!(task.description, "D");
+    }
 }
