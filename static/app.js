@@ -4612,6 +4612,19 @@ function sessionToolHtml(part) {
   if (summary && !title) html += ' <span class="sv-tool-summary">' + escapeHtml(summary) + "</span>";
   html += "</div>";
   html += '<div class="sv-tool-body">';
+  // todowrite/todoread tools render as a legible todo list instead of
+  // a raw input JSON dump; task (and other delegating) tools carry
+  // the child session id in state.metadata.sessionId (task.ts) and
+  // get a navigable link into that child transcript.
+  const todoList = sessionTodosFromToolPart(part, input, state);
+  const childSessionId = sessionSubtaskChildId(part, part.sessionID || "");
+  if (todoList) {
+    html += sessionTodoListHtml(todoList);
+  }
+  if (childSessionId) {
+    html += '<div class="sv-tool-child-actions">' +
+      sessionChildSessionLinkHtml(childSessionId) + "</div>";
+  }
   // Rich diff first when the tool carries one (metadata/input/output).
   const diffCandidate = sessionDiffCandidate(part, state, input);
   const outputText = sessionToolOutputText(state);
@@ -4634,10 +4647,14 @@ function sessionToolHtml(part) {
     html += sessionDiffHtml({ patch: outputText, file: summary || "diff" });
     renderedDiff = true;
   }
-  if (input !== undefined) {
+  if (input !== undefined && !todoList) {
     html += sessionToolInputHtml(input);
   }
-  if (outputText && !renderedDiff) {
+  const outputIsTodoJson = !!(
+    todoList && outputText &&
+    (outputText.trim().startsWith("{") || outputText.trim().startsWith("["))
+  );
+  if (outputText && !renderedDiff && !outputIsTodoJson) {
     html += "<details" + (statusLower === "error" ? " open" : "") + "><summary>Output</summary><pre>" +
       escapeHtml(outputText) + "</pre></details>";
   }
@@ -4649,6 +4666,538 @@ function sessionToolHtml(part) {
   }
   html += "</div></div>";
   return html;
+}
+
+// ---------------------------------------------------------------------------
+// Rich OpenCode part types (webui parity): step boundaries, subtasks,
+// todos, compaction, snapshots/patches, retries and agent/model
+// switches. Real shapes are the v1 SessionV1.Part union (parts carry
+// id/sessionID/messageID) and the v2 message-level fields documented
+// in tests/session_part_types.rs. Every renderer below is tolerant
+// of the spelling variants producers use and escapes all text.
+
+function sessionPartType(part) {
+  if (!part || typeof part !== "object") return "";
+  return String(part.type || "").toLowerCase().replace(/_/g, "-");
+}
+
+function sessionNumericMs(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function sessionCountLabel(value) {
+  const n = sessionNumericMs(value);
+  if (n === null) return "";
+  const digits = String(Math.trunc(Math.abs(n)));
+  const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return (n < 0 ? "-" : "") + grouped;
+}
+
+function sessionTokenUsageLabel(tokens) {
+  if (!tokens || typeof tokens !== "object") return "";
+  const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : {};
+  const pick = (...vals) => {
+    for (const v of vals) {
+      const n = sessionNumericMs(v);
+      if (n !== null) return n;
+    }
+    return null;
+  };
+  const parts = [];
+  const add = (label, n) => {
+    if (n !== null && n !== 0) parts.push(sessionCountLabel(n) + " " + label);
+  };
+  add("in", pick(tokens.input, tokens.input_tokens, tokens.inputTokens, tokens.prompt));
+  add("out", pick(tokens.output, tokens.output_tokens, tokens.outputTokens, tokens.completion));
+  add("reasoning", pick(tokens.reasoning, tokens.reasoning_tokens, tokens.reasoningTokens));
+  add("cache read", pick(cache.read, cache.read_tokens, tokens.cacheRead));
+  add("cache write", pick(cache.write, cache.write_tokens, tokens.cacheWrite));
+  if (parts.length === 0) {
+    const total = pick(tokens.total, tokens.total_tokens, tokens.totalTokens);
+    if (total !== null && total !== 0) parts.push(sessionCountLabel(total) + " total");
+  }
+  return parts.join(" · ");
+}
+
+function sessionCostLabel(cost) {
+  if (cost === null || cost === undefined || cost === "") return "";
+  const n = sessionNumericMs(cost);
+  if (n === null) return "";
+  if (n === 0) return "$0";
+  const fixed = n.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  return "$" + fixed;
+}
+
+function sessionDurationLabel(ms) {
+  const n = sessionNumericMs(ms);
+  if (n === null || n < 0) return "";
+  if (n < 1000) return Math.round(n) + "ms";
+  const seconds = n / 1000;
+  if (seconds < 60) return String(Math.round(seconds * 10) / 10) + "s";
+  const minutes = Math.floor(seconds / 60);
+  return minutes + "m " + Math.round(seconds - minutes * 60) + "s";
+}
+
+function sessionPartTimeValue(part, keys) {
+  const t = part && part.time && typeof part.time === "object" ? part.time : {};
+  for (const key of keys) {
+    if (t[key] !== undefined) return t[key];
+    if (part && part[key] !== undefined) return part[key];
+  }
+  return undefined;
+}
+
+function sessionPartStartMs(part) {
+  return sessionNumericMs(sessionPartTimeValue(part, ["start", "created", "startedAt", "at"]));
+}
+
+function sessionPartEndMs(part) {
+  return sessionNumericMs(sessionPartTimeValue(part, ["end", "completed", "finishedAt"]));
+}
+
+function sessionStepDurationMs(part, fallbackStartMs) {
+  if (!part || typeof part !== "object") return null;
+  const direct = sessionNumericMs(
+    part.durationMs !== undefined ? part.durationMs
+      : part.duration_ms !== undefined ? part.duration_ms
+      : part.elapsedMs !== undefined ? part.elapsedMs
+      : typeof part.duration === "number" ? part.duration
+      : undefined
+  );
+  if (direct !== null) return direct;
+  const start = sessionPartStartMs(part);
+  const end = sessionPartEndMs(part);
+  if (start !== null && end !== null && end >= start) return end - start;
+  const fallback = sessionNumericMs(fallbackStartMs);
+  if (fallback !== null && end !== null && end >= fallback) return end - fallback;
+  return null;
+}
+
+function sessionErrorText(error) {
+  if (error === null || error === undefined) return "";
+  if (typeof error === "string") return error.trim();
+  if (typeof error !== "object") return "";
+  const data = error.data && typeof error.data === "object" ? error.data : {};
+  const message = error.message || data.message || "";
+  const name = error.name || error.type || "";
+  const status =
+    error.status !== undefined ? error.status
+      : error.statusCode !== undefined ? error.statusCode
+      : data.status !== undefined ? data.status
+      : data.statusCode;
+  let text = "";
+  if (name && message && String(name) !== String(message)) {
+    text = String(name) + ": " + String(message);
+  } else {
+    text = String(message || name || "");
+  }
+  if (status !== undefined && status !== null && status !== "") {
+    text += " (" + String(status) + ")";
+  }
+  if (!text) {
+    const body = data.responseBody || error.responseBody || data.body || error.body;
+    if (typeof body === "string" && body.trim()) text = body.trim().slice(0, 240);
+  }
+  return text.trim();
+}
+
+function sessionModelRefValue(model) {
+  if (model === null || model === undefined || model === "") return "";
+  if (typeof model === "string") return model;
+  try {
+    return sessionModelRef({ model: model }, null) || "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function sessionStepMetaBits(part, context) {
+  const bits = [];
+  const agent =
+    (part && (part.agent || part.mode)) || (context && context.agent) || "";
+  if (agent) bits.push(String(agent));
+  let modelRef = "";
+  try {
+    modelRef = sessionModelRef(part, null);
+  } catch (e) {
+    modelRef = "";
+  }
+  if (!modelRef && context) modelRef = context.modelRef || "";
+  if (modelRef) bits.push(String(modelRef));
+  return bits;
+}
+
+function sessionSnapshotIdOf(part) {
+  if (!part || typeof part !== "object") return "";
+  const snap = part.snapshot;
+  if (typeof snap === "string") return snap;
+  if (snap && typeof snap === "object") return String(snap.end || snap.start || "");
+  return String(part.snapshotID || part.snapshotId || "");
+}
+
+function sessionShortId(id) {
+  const s = String(id || "");
+  return s.length > 20 ? s.slice(0, 20) + "…" : s;
+}
+
+function sessionStepSnapshotHtml(part) {
+  const snapshotId = sessionSnapshotIdOf(part);
+  if (!snapshotId) return "";
+  return ' <span class="sv-step-snapshot" title="' + escapeHtml(snapshotId) +
+    '">snapshot ' + escapeHtml(sessionShortId(snapshotId)) + "</span>";
+}
+
+function sessionStepStartHtml(part, context) {
+  const p = part && typeof part === "object" ? part : {};
+  const bits = sessionStepMetaBits(p, context);
+  let html = '<div class="sv-step sv-step-start"><span class="sv-step-label">Step start</span>';
+  if (bits.length > 0) {
+    html += ' <span class="sv-step-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += sessionStepSnapshotHtml(p);
+  html += "</div>";
+  return html;
+}
+
+function sessionStepFinishHtml(part, context) {
+  const p = part && typeof part === "object" ? part : {};
+  const bits = [];
+  const reason = p.reason || p.finish || p.rawFinish || "";
+  if (reason) bits.push(String(reason));
+  const tokensLabel = sessionTokenUsageLabel(p.tokens);
+  if (tokensLabel) bits.push(tokensLabel);
+  const costLabel = sessionCostLabel(p.cost !== undefined ? p.cost : p.costUsd);
+  if (costLabel) bits.push(costLabel);
+  const durationMs =
+    context && context.durationMs !== undefined && context.durationMs !== null
+      ? sessionNumericMs(context.durationMs)
+      : sessionStepDurationMs(p, null);
+  const durationLabel = sessionDurationLabel(durationMs);
+  if (durationLabel) bits.push(durationLabel);
+  for (const bit of sessionStepMetaBits(p, context)) bits.push(bit);
+  let html = '<div class="sv-step sv-step-finish"><span class="sv-step-label">Step finish</span>';
+  if (bits.length > 0) {
+    html += ' <span class="sv-step-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += sessionStepSnapshotHtml(p);
+  html += "</div>";
+  return html;
+}
+
+function sessionChildIdCandidate(value, owning) {
+  if (typeof value !== "string") return "";
+  const v = value.trim();
+  if (!v || v === owning) return "";
+  return v;
+}
+
+function sessionSubtaskChildId(part, owningSessionId) {
+  if (!part || typeof part !== "object") return "";
+  const owning = String(owningSessionId || part.sessionID || "");
+  const directKeys = [
+    "childSessionID", "childSessionId", "child_session_id",
+    "subtaskSessionID", "subtaskSessionId", "subtask_session_id",
+    "delegateSessionID", "delegateSessionId",
+  ];
+  for (const key of directKeys) {
+    const found = sessionChildIdCandidate(part[key], owning);
+    if (found) return found;
+  }
+  // task.ts stores the child as state.metadata.sessionId on the
+  // spawning tool part; tolerant producers put the same fields on
+  // the subtask part's own metadata. Bare part.sessionID is the
+  // *owning* session (v1 partBase) and is deliberately not a child
+  // candidate; camelCase sessionId only counts when it differs.
+  const containers = [
+    part.metadata,
+    part.state && typeof part.state === "object" ? part.state.metadata : null,
+    part.state && typeof part.state === "object" ? part.state : null,
+  ];
+  const metaKeys = [
+    "childSessionID", "childSessionId", "child_session_id",
+    "sessionId", "sessionID",
+  ];
+  for (const container of containers) {
+    if (!container || typeof container !== "object") continue;
+    for (const key of metaKeys) {
+      const found = sessionChildIdCandidate(container[key], owning);
+      if (found) return found;
+    }
+  }
+  return sessionChildIdCandidate(part.sessionId, owning);
+}
+
+function sessionChildSessionLinkHtml(childSessionId, label) {
+  const id = String(childSessionId || "").trim();
+  if (!id) return "";
+  return '<button type="button" class="sv-child-session-link sv-subtask-link" data-child-session-id="' +
+    escapeHtml(id) + '" data-session-id="' + escapeHtml(id) + '">' +
+    escapeHtml(label || "Open child session") + "</button>";
+}
+
+function sessionSubtaskHtml(part, owningSessionId) {
+  const p = part && typeof part === "object" ? part : {};
+  const agent = p.agent || p.subagent_type || p.agentType || p.agentName || "";
+  const description = p.description || p.title || p.name || "";
+  const prompt = p.prompt || p.text || (typeof p.content === "string" ? p.content : "");
+  let modelRef = "";
+  try {
+    modelRef = sessionModelRef(p, null) || sessionModelRefValue(p.model);
+  } catch (e) {
+    modelRef = "";
+  }
+  const childSessionId = sessionSubtaskChildId(p, owningSessionId);
+  let html = '<div class="sv-subtask">';
+  html += '<div class="sv-subtask-header"><span class="sv-subtask-icon">⑂</span> ' +
+    '<span class="sv-subtask-label">Subtask</span>';
+  if (agent) {
+    html += ' <span class="badge sv-subtask-agent">' + escapeHtml(String(agent)) + "</span>";
+  }
+  if (modelRef) {
+    html += ' <span class="sv-subtask-model">' + escapeHtml(String(modelRef)) + "</span>";
+  }
+  html += "</div>";
+  if (description) {
+    html += '<div class="sv-subtask-description">' + escapeHtml(String(description)) + "</div>";
+  }
+  if (prompt) {
+    html += '<div class="sv-subtask-prompt sv-text">' + markdownLite(String(prompt)) + "</div>";
+  }
+  if (p.command) {
+    html += '<div class="sv-subtask-command"><code>' + escapeHtml(String(p.command)) + "</code></div>";
+  }
+  if (childSessionId) {
+    html += '<div class="sv-subtask-actions">' +
+      sessionChildSessionLinkHtml(childSessionId) + "</div>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionTodoStatusIcon(status) {
+  const key = String(status || "").toLowerCase();
+  if (key === "completed" || key === "done" || key === "complete") return "✓";
+  if (key === "in_progress" || key === "inprogress" || key === "running") return "▶";
+  if (key === "cancelled" || key === "canceled" || key === "error") return "✗";
+  return "○";
+}
+
+function sessionTodoListHtml(todos) {
+  if (!Array.isArray(todos) || todos.length === 0) return "";
+  const items = [];
+  let done = 0;
+  for (const todo of todos) {
+    let content = "";
+    let status = "";
+    let priority = "";
+    if (typeof todo === "string") {
+      content = todo;
+    } else if (todo && typeof todo === "object") {
+      content = todo.content || todo.text || todo.title || todo.name || "";
+      status = todo.status || todo.state || "";
+      priority = todo.priority || "";
+    }
+    if (!String(content).trim()) continue;
+    const statusNorm = String(status || "pending").toLowerCase().replace(/[^a-z0-9-]/g, "") || "pending";
+    if (statusNorm === "completed" || statusNorm === "done") done += 1;
+    let item = '<li class="sv-todo sv-todo-' + escapeHtml(statusNorm) + '">' +
+      '<span class="sv-todo-icon">' + escapeHtml(sessionTodoStatusIcon(status)) + "</span> " +
+      '<span class="sv-todo-content">' + escapeHtml(String(content)) + "</span>";
+    if (status) {
+      item += ' <span class="sv-todo-status">' + escapeHtml(String(status)) + "</span>";
+    }
+    if (priority) {
+      const prioNorm = String(priority).toLowerCase().replace(/[^a-z0-9-]/g, "");
+      item += ' <span class="sv-todo-priority sv-todo-priority-' + escapeHtml(prioNorm) + '">' +
+        escapeHtml(String(priority)) + "</span>";
+    }
+    item += "</li>";
+    items.push(item);
+  }
+  if (items.length === 0) return "";
+  return '<div class="sv-todo-wrap"><div class="sv-todos-label">Todos · ' +
+    done + "/" + items.length + '</div><ul class="sv-todos">' + items.join("") + "</ul></div>";
+}
+
+function sessionTodoHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  let todos = null;
+  if (Array.isArray(p.todos)) todos = p.todos;
+  else if (Array.isArray(p.todo)) todos = p.todo;
+  else if (Array.isArray(p.items)) todos = p.items;
+  else if (Array.isArray(p.content)) todos = p.content;
+  else if (p.content || p.text || p.title) todos = [p];
+  return sessionTodoListHtml(todos);
+}
+
+function sessionTodosFromToolPart(part, input, state) {
+  const name = String((part && (part.name || part.tool)) || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+  if (name !== "todowrite" && name !== "todoread" && name !== "todo" && name !== "todos") {
+    return null;
+  }
+  const candidates = [
+    input && typeof input === "object" && !Array.isArray(input) ? input.todos : null,
+    Array.isArray(input) ? input : null,
+    state && state.metadata && typeof state.metadata === "object" ? state.metadata.todos : null,
+    part && part.metadata && typeof part.metadata === "object" ? part.metadata.todos : null,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate;
+  }
+  const outputText = typeof sessionToolOutputText === "function"
+    ? sessionToolOutputText(state || {})
+    : "";
+  const trimmed = String(outputText || "").trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && Array.isArray(parsed.todos)) return parsed.todos;
+      if (Array.isArray(parsed)) return parsed;
+    } catch (e) { /* not JSON: not a todo list we can render */ }
+  }
+  return null;
+}
+
+function sessionCompactionHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const bits = [];
+  if (p.status) bits.push(String(p.status));
+  const reason = p.reason || (p.auto === true ? "auto" : p.auto === false ? "manual" : "");
+  if (reason) bits.push(String(reason));
+  if (p.overflow) bits.push("overflow");
+  const modelRef = sessionModelRefValue(p.model) || (() => {
+    try { return sessionModelRef(p, null); } catch (e) { return ""; }
+  })();
+  if (modelRef) bits.push(String(modelRef));
+  const tokensLabel = sessionTokenUsageLabel(p.tokens);
+  if (tokensLabel) bits.push(tokensLabel);
+  const costLabel = sessionCostLabel(p.cost);
+  if (costLabel) bits.push(costLabel);
+  const errText = sessionErrorText(p.error);
+  if (errText) bits.push(errText);
+  let html = '<div class="sv-compaction"><span class="sv-compaction-label">Compaction</span>';
+  if (bits.length > 0) {
+    html += ' <span class="sv-compaction-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += "</div>";
+  const summary = p.summary || (typeof p.text === "string" && p.type === "compaction" ? p.text : "");
+  if (summary) {
+    html += '<div class="sv-compaction-summary">' + markdownLite(String(summary)) + "</div>";
+  }
+  return html;
+}
+
+function sessionSnapshotHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const snapshotId = sessionSnapshotIdOf(p);
+  let files = null;
+  if (Array.isArray(p.files)) files = p.files;
+  else if (p.snapshot && typeof p.snapshot === "object" && Array.isArray(p.snapshot.files)) {
+    files = p.snapshot.files;
+  }
+  if (!snapshotId && (!files || files.length === 0)) return "";
+  let html = '<div class="sv-snapshot"><span class="sv-snapshot-label">Snapshot</span>';
+  if (snapshotId) {
+    html += ' <code class="sv-snapshot-id" title="' + escapeHtml(snapshotId) + '">' +
+      escapeHtml(sessionShortId(snapshotId)) + "</code>";
+  }
+  if (files && files.length > 0) {
+    html += ' <span class="sv-snapshot-files">' +
+      escapeHtml(files.length + (files.length === 1 ? " file: " : " files: ") + files.join(", ")) +
+      "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionPatchHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const hash = String(p.hash || "");
+  const files = Array.isArray(p.files) ? p.files : [];
+  if (!hash && files.length === 0) return "";
+  let html = '<div class="sv-patch"><span class="sv-patch-label">Patch</span>';
+  if (hash) {
+    html += ' <code class="sv-patch-hash">' + escapeHtml(hash) + "</code>";
+  }
+  if (files.length > 0) {
+    html += ' <span class="sv-patch-files">' +
+      escapeHtml(files.length + (files.length === 1 ? " file: " : " files: ") + files.join(", ")) +
+      "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionRetryHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const attempt = sessionNumericMs(p.attempt);
+  const bits = [];
+  const errText = sessionErrorText(p.error) || sessionErrorText(p.message);
+  if (errText) bits.push(errText);
+  const retryAfterRaw =
+    p.retryAfterMs !== undefined ? p.retryAfterMs
+      : p.error && typeof p.error === "object" ? p.error.retryAfterMs
+      : undefined;
+  const retryAfterLabel = sessionDurationLabel(retryAfterRaw);
+  if (retryAfterLabel) bits.push("retry in " + retryAfterLabel);
+  let html = '<div class="sv-retry"><span class="sv-retry-label">Retry' +
+    (attempt !== null ? " attempt " + attempt : "") + "</span>";
+  if (bits.length > 0) {
+    html += ' <span class="sv-retry-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionAgentSwitchHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const type = sessionPartType(p);
+  const agent = p.agent || p.name || p.agentName || "";
+  const previous = p.previous || p.from || p.prev || "";
+  const main = previous && agent ? String(previous) + " → " + String(agent) : String(agent || previous || "");
+  if (!main) return "";
+  const label = type === "agent-switched" ? "Agent switched" : "Agent";
+  return '<div class="sv-agent-switch"><span class="sv-agent-switch-label">' +
+    escapeHtml(label) + '</span> <span class="sv-agent-switch-name">' +
+    escapeHtml(main) + "</span></div>";
+}
+
+function sessionModelSwitchHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const model = sessionModelRefValue(p.model) || sessionModelRefValue(p.modelID);
+  const previous = sessionModelRefValue(p.previous) || sessionModelRefValue(p.from);
+  const main = previous && model ? previous + " → " + model : model || previous;
+  if (!main) return "";
+  return '<div class="sv-model-switch"><span class="sv-model-switch-label">Model switched</span> ' +
+    '<span class="sv-model-switch-name">' + escapeHtml(main) + "</span></div>";
+}
+
+function sessionUnknownPartHtml(part, partType) {
+  const p = part && typeof part === "object" ? part : {};
+  const label = String(partType || sessionPartType(p) || "part");
+  const skip = new Set([
+    "type", "id", "sessionID", "sessionId", "messageID", "messageId",
+    "callID", "callId",
+  ]);
+  const picked = [];
+  for (const key of Object.keys(p)) {
+    if (skip.has(key)) continue;
+    const v = p[key];
+    if (typeof v === "string" && v.trim()) {
+      picked.push(key + ": " + (v.length > 240 ? v.slice(0, 240) + "…" : v));
+    } else if (typeof v === "number" || typeof v === "boolean") {
+      picked.push(key + ": " + String(v));
+    }
+  }
+  const body = picked.length > 0
+    ? picked.map((line) => '<div class="sv-unknown-field">' + escapeHtml(line) + "</div>").join("")
+    : '<div class="sv-unknown-empty">No readable fields</div>';
+  return '<details class="sv-unknown"><summary><span class="sv-unknown-label">' +
+    escapeHtml(label) + '</span></summary><div class="sv-unknown-body">' + body + "</div></details>";
 }
 
 function sessionMessageKey(msg) {
@@ -4676,6 +5225,31 @@ function sessionMessageElement(msg, effectiveCard) {
     if (files.length > 0) {
       html += '<div class="sv-user-files">' + sessionFilesHtml(files) + "</div>";
     }
+    // Non-text content parts on v1-shaped user messages (subtask
+    // delegations, agent mentions) render like their assistant-side
+    // counterparts instead of being dropped with the text join.
+    if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (!part || typeof part !== "object") continue;
+        const userPartType = sessionPartType(part);
+        if (userPartType === "subtask") {
+          html += sessionSubtaskHtml(part, msg.sessionID || msg.sessionId || part.sessionID || "");
+        } else if (userPartType === "agent" || userPartType === "agent-switched") {
+          html += sessionAgentSwitchHtml(part);
+        }
+      }
+    }
+    if (Array.isArray(msg.agents)) {
+      for (const agentRef of msg.agents) {
+        const agentName =
+          typeof agentRef === "string"
+            ? agentRef
+            : (agentRef && (agentRef.name || agentRef.agent)) || "";
+        if (agentName) {
+          html += sessionAgentSwitchHtml({ type: "agent", name: String(agentName) });
+        }
+      }
+    }
     const meta = sessionMetaSpan("sv-meta-agent", sessionAgentLabel(msg)) +
       sessionMetaSpan("sv-meta-model", sessionModelRef(msg, effectiveCard)) +
       sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
@@ -4689,6 +5263,15 @@ function sessionMessageElement(msg, effectiveCard) {
       sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
       sessionMetaSpan("sv-meta-usage", sessionUsageLabel(msg));
     if (meta) html += '<div class="sv-meta">' + meta + "</div>";
+    const agent = sessionAgentLabel(msg) || "";
+    const modelRef = sessionModelRef(msg, effectiveCard);
+    const stepContext = {
+      agent: agent,
+      modelRef: modelRef,
+      sessionId: msg.sessionID || msg.sessionId || "",
+    };
+    let lastStepStartMs = null;
+    let hadStepFinishPart = false;
     const contentParts = Array.isArray(msg.content) ? msg.content
       : Array.isArray(msg.parts) ? msg.parts : null;
     if (contentParts) {
@@ -4698,7 +5281,7 @@ function sessionMessageElement(msg, effectiveCard) {
           continue;
         }
         if (!part || typeof part !== "object") continue;
-        const partType = String(part.type || "").toLowerCase();
+        const partType = sessionPartType(part);
         if (partType === "text") {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text || part.content || "")) + "</div>";
         } else if (partType === "reasoning") {
@@ -4710,22 +5293,98 @@ function sessionMessageElement(msg, effectiveCard) {
           html += sessionDiffHtml(part);
         } else if (partType === "file") {
           html += sessionFilesHtml([part]);
+        } else if (partType === "step-start") {
+          html += sessionStepStartHtml(part, stepContext);
+          const stepStartMs = sessionPartStartMs(part);
+          if (stepStartMs !== null) lastStepStartMs = stepStartMs;
+        } else if (partType === "step-finish") {
+          hadStepFinishPart = true;
+          html += sessionStepFinishHtml(part, {
+            agent: stepContext.agent,
+            modelRef: stepContext.modelRef,
+            sessionId: stepContext.sessionId,
+            durationMs: sessionStepDurationMs(part, lastStepStartMs),
+          });
+        } else if (partType === "subtask") {
+          html += sessionSubtaskHtml(
+            part,
+            msg.sessionID || msg.sessionId || stepContext.sessionId || part.sessionID || ""
+          );
+        } else if (partType === "todo") {
+          html += sessionTodoHtml(part);
+        } else if (partType === "compaction") {
+          html += sessionCompactionHtml(part);
+        } else if (partType === "snapshot") {
+          html += sessionSnapshotHtml(part);
+        } else if (partType === "patch") {
+          html += sessionPatchHtml(part);
+        } else if (partType === "retry") {
+          html += sessionRetryHtml(part);
+        } else if (partType === "agent" || partType === "agent-switched") {
+          html += sessionAgentSwitchHtml(part);
+        } else if (partType === "model-switched") {
+          html += sessionModelSwitchHtml(part);
         } else if (typeof part.text === "string" && part.text) {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text)) + "</div>";
         } else if (typeof part.content === "string" && part.content) {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.content)) + "</div>";
         } else {
-          let raw = "";
-          try { raw = JSON.stringify(part, null, 2); } catch (e) { raw = String(part); }
-          html += '<details class="sv-unknown"><summary>' + escapeHtml(partType || "part") +
-            '</summary><pre>' + escapeHtml(raw) + "</pre></details>";
+          // Genuinely unknown/future part types degrade to a
+          // labelled collapsed block with readable scalar fields —
+          // never a raw JSON dump by default.
+          html += sessionUnknownPartHtml(part, partType);
         }
       }
     } else {
       const text = sessionTextOf(msg);
       if (text) html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(text)) + "</div>";
     }
+    if (msg.error) {
+      const errText = sessionErrorText(msg.error);
+      if (errText) {
+        html += '<div class="sv-message-error"><span class="sv-message-error-label">Error</span> ' +
+          escapeHtml(errText) + "</div>";
+      }
+    }
+    // v2 assistant messages carry the step summary at message level
+    // (finish/cost/tokens + time.created/completed) instead of a
+    // step-finish part; render it compactly when no part did.
+    if (
+      !hadStepFinishPart &&
+      (msg.tokens !== undefined || msg.cost !== undefined || msg.finish || msg.rawFinish)
+    ) {
+      html += sessionStepFinishHtml(
+        {
+          type: "step-finish",
+          reason: msg.finish || msg.rawFinish || "",
+          cost: msg.cost,
+          tokens: msg.tokens,
+          time: msg.time,
+        },
+        {
+          agent: stepContext.agent,
+          modelRef: stepContext.modelRef,
+          sessionId: stepContext.sessionId,
+          durationMs: sessionStepDurationMs({ time: msg.time }, null),
+        }
+      );
+    }
+    if (msg.retry) {
+      html += sessionRetryHtml(msg.retry);
+    }
+    if (msg.snapshot) {
+      html += sessionSnapshotHtml({ snapshot: msg.snapshot });
+    }
     html += "</div>";
+  } else if (kind === "compaction") {
+    html = '<div class="sv-compaction-wrap' + msgEnter(key) + '">' +
+      sessionCompactionHtml(msg) + "</div>";
+  } else if (kind === "agent-switched") {
+    html = '<div class="sv-agent-switch-wrap' + msgEnter(key) + '">' +
+      sessionAgentSwitchHtml(msg) + "</div>";
+  } else if (kind === "model-switched") {
+    html = '<div class="sv-model-switch-wrap' + msgEnter(key) + '">' +
+      sessionModelSwitchHtml(msg) + "</div>";
   } else {
     const label = kind || "message";
     const otherText = sessionTextOf(msg);
@@ -4759,6 +5418,89 @@ function sessionMessageSignature(msg) {
 function sessionMessageHtml(msg, effectiveCard) {
   const el = sessionMessageElement(msg, effectiveCard || currentCard);
   return el ? el.outerHTML : "";
+}
+
+// Child-session navigation (webui parity): subtask/task parts carry
+// a child session id; clicking through swaps the card-session
+// transcript to that child (rendered through the same incremental
+// patcher, so capture/restore, patching and scroll behaviour are
+// unchanged) and a nav bar offers the way back. While a child is
+// viewed the composer is disabled — it posts to the card's own
+// session, not the child.
+let viewedSessionId = null;
+let viewedSessionCardId = null;
+const sessionViewStack = [];
+
+function resetSessionViewNavigation() {
+  viewedSessionId = null;
+  viewedSessionCardId = null;
+  sessionViewStack.length = 0;
+  updateSessionViewNav();
+}
+
+function currentSessionViewId() {
+  return (
+    viewedSessionId ||
+    (currentCard && currentCard.session_id ? String(currentCard.session_id) : "") ||
+    ""
+  );
+}
+
+function updateSessionViewNav() {
+  const viewingChildId = viewedSessionId;
+  const nav = $("session-viewer-nav");
+  const backBtn = $("session-viewer-back-btn");
+  const navTitle = $("session-viewer-nav-title");
+  const viewer = $("session-viewer");
+  if (nav) nav.hidden = !viewingChildId;
+  if (backBtn) backBtn.disabled = sessionViewStack.length === 0 && !viewingChildId;
+  if (navTitle) {
+    navTitle.textContent = viewingChildId
+      ? "Viewing child session " + viewingChildId
+      : "";
+  }
+  if (viewer && viewer.classList) {
+    viewer.classList.toggle("viewing-child-session", !!viewingChildId);
+  }
+  const inputEl = $("session-chat-input");
+  if (inputEl) {
+    inputEl.disabled = !!viewingChildId;
+    inputEl.placeholder = viewingChildId
+      ? "You are viewing a child session — go back to message the card session…"
+      : "Message the session...";
+  }
+  if (typeof updateSessionComposerState === "function") {
+    updateSessionComposerState();
+  }
+}
+
+async function openChildSession(childSessionId) {
+  const target = String(childSessionId || "").trim();
+  if (!target) return;
+  const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+  if (!cardId) return;
+  const from = currentSessionViewId();
+  if (from && from !== target) sessionViewStack.push(from);
+  viewedSessionId = target;
+  viewedSessionCardId = cardId;
+  updateSessionViewNav();
+  await loadSessionMessages(cardId);
+  const bodyEl = $("session-viewer-body");
+  if (bodyEl) bodyEl.scrollTop = 0;
+}
+
+async function backToParentSession() {
+  const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+  if (!cardId) return;
+  const previous = sessionViewStack.pop() || null;
+  const cardSessionId =
+    currentCard && currentCard.session_id ? String(currentCard.session_id) : "";
+  viewedSessionId = previous && previous !== cardSessionId ? previous : null;
+  viewedSessionCardId = cardId;
+  updateSessionViewNav();
+  await loadSessionMessages(cardId);
+  const bodyEl = $("session-viewer-body");
+  if (bodyEl) chatShellScrollToBottom(bodyEl);
 }
 
 function captureOpenDetails(container) {
@@ -4875,7 +5617,9 @@ function renderSessionTranscript(messages, container, card) {
 }
 
 function sessionMessagesRunning(messages) {
-  if (currentCard && currentCard.session_running) return true;
+  // In a child-session view the card's own running flag describes
+  // the parent session; only the viewed messages count there.
+  if (!viewedSessionId && currentCard && currentCard.session_running) return true;
   for (const msg of messages || []) {
     if (!msg || !Array.isArray(msg.content)) continue;
     for (const part of msg.content) {
@@ -4975,12 +5719,18 @@ function updateSessionComposerState() {
   const stopBtn = $("session-chat-stop-btn");
   if (sendBtn) {
     const hasText = input && input.value.trim();
+    // While viewing a child session the composer (which posts to
+    // the card's own session) is disabled; go back first.
     sendBtn.disabled =
-      sessionChatSendInFlight || (!hasText && pendingSessionAttachments.length === 0);
+      !!viewedSessionId ||
+      sessionChatSendInFlight ||
+      (!hasText && pendingSessionAttachments.length === 0);
     sendBtn.textContent = sessionChatSendInFlight ? "Sending…" : "Send";
   }
   if (stopBtn) {
-    stopBtn.hidden = !(sessionChatRunning || sessionChatSendInFlight);
+    // Stop interrupts the card's own session, so it is hidden while
+    // a child session is being viewed.
+    stopBtn.hidden = !!viewedSessionId || !(sessionChatRunning || sessionChatSendInFlight);
     stopBtn.disabled = sessionChatSendInFlight && !sessionChatRunning;
   }
   const streamingEl = $("session-streaming-indicator");
@@ -5054,6 +5804,10 @@ function appendOptimisticSessionMessage(text, files) {
 
 async function sendSessionChat() {
   if (!currentCard || sessionChatSendInFlight) return;
+  if (viewedSessionId) {
+    setMessage("Go back to the card session before sending a message.");
+    return;
+  }
   const inputEl = $("session-chat-input");
   const text = inputEl ? inputEl.value.trim() : "";
   const files = pendingSessionAttachments.slice();
@@ -5105,11 +5859,26 @@ function renderSessionQuestions(questions) {
   renderSessionInlineQuestions(questions);
 }
 
-async function loadSessionMessages(cardId) {
+async function loadSessionMessages(cardId, options) {
+  const opts = options || {};
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
   if (!id) return;
   const cardChanged = lastSessionCardId && String(lastSessionCardId) !== String(id);
   lastSessionCardId = id;
+  // Child-session view (subtask navigation): switching cards drops
+  // the child view; auto-refresh for the same card keeps it, so a
+  // poll never yanks the user back to the parent transcript.
+  if (viewedSessionCardId && String(viewedSessionCardId) !== String(id)) {
+    resetSessionViewNavigation();
+  }
+  if (opts.sessionId !== undefined) {
+    viewedSessionId = opts.sessionId ? String(opts.sessionId) : null;
+    viewedSessionCardId = id;
+  }
+  const viewingChildId =
+    viewedSessionCardId && String(viewedSessionCardId) === String(id)
+      ? viewedSessionId
+      : null;
   const viewer = $("session-viewer");
   if (viewer && !viewer.hidden) {
     const backdrop = $("session-chat-backdrop");
@@ -5123,7 +5892,9 @@ async function loadSessionMessages(cardId) {
   const cardForHeader = (currentCard && String(currentCard.id) === String(id)) ? currentCard : null;
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) {
-    sessionIdEl.textContent = cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
+    sessionIdEl.textContent = viewingChildId
+      ? String(viewingChildId)
+      : cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
   }
   const agentModelEl = $("session-viewer-agent-model");
   if (agentModelEl && cardForHeader) {
@@ -5142,7 +5913,10 @@ async function loadSessionMessages(cardId) {
   const bodyEl = $("session-viewer-body") || viewer;
   let messages = [];
   try {
-    const data = await fetchJson(`/api/cards/${id}/messages`);
+    const messagesUrl = viewingChildId
+      ? `/api/cards/${id}/sessions/${encodeURIComponent(viewingChildId)}/messages`
+      : `/api/cards/${id}/messages`;
+    const data = await fetchJson(messagesUrl);
     messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
     renderSessionTranscript(messages, bodyEl, cardForHeader || currentCard);
   } catch (e) {
@@ -5156,6 +5930,7 @@ async function loadSessionMessages(cardId) {
     }
     setMessage("Failed to load session messages: " + e.message);
   }
+  updateSessionViewNav();
   let sessionPermissions = [];
   try {
     const permissionData = await fetchJson(`/api/cards/${id}/session-permissions`);
@@ -5213,6 +5988,7 @@ function showSessionChatBackdrop() {
 
 function closeSessionViewer() {
   const viewer = $("session-viewer");
+  resetSessionViewNavigation();
   saveSessionDraft();
   if (viewer) viewer.hidden = true;
   const backdrop = $("session-chat-backdrop");
@@ -5232,6 +6008,8 @@ function openSessionViewer() {
   if (viewer) viewer.hidden = false;
   showSessionChatBackdrop();
   document.body.classList.add("chat-modal-open");
+  // A fresh open always starts at the card's own session.
+  resetSessionViewNavigation();
   lastSessionDraftCardId = String(currentCard.id);
   restoreSessionDraft();
   loadSessionMessages(currentCard.id);
@@ -7108,6 +7886,25 @@ function wireEvents() {
       if (chatShellNearBottom(sessionBodyEl)) {
         setChatJumpLatestVisible("session-viewer-jump-latest", false);
       }
+    });
+    // Subtask/task child-session links (delegated: transcript nodes
+    // are patched/replaced by polls, so per-node listeners would die).
+    sessionBodyEl.addEventListener("click", (event) => {
+      const target = event.target;
+      const btn = target && typeof target.closest === "function"
+        ? target.closest("[data-child-session-id]")
+        : null;
+      if (btn) {
+        event.preventDefault();
+        openChildSession(btn.dataset.childSessionId || btn.getAttribute("data-child-session-id"));
+      }
+    });
+  }
+
+  const sessionBackBtn = $("session-viewer-back-btn");
+  if (sessionBackBtn) {
+    sessionBackBtn.addEventListener("click", () => {
+      backToParentSession();
     });
   }
 

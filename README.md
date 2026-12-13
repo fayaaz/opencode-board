@@ -212,6 +212,22 @@ transcript rather than raw JSON: tool calls show their name, running/done/error
 status, structured inputs/outputs and file diffs (`+`/`-` lines); reasoning is
 collapsible; fenced code keeps its language; Markdown links open safely in a
 new tab; and user attachments render inline as thumbnails or filenames.
+The full OpenCode part taxonomy renders legibly too: `step-start` /
+`step-finish` boundaries show compactly with agent/model, duration and
+token/cost figures when upstream provides them (including the v2 forms
+carried on the assistant message itself); `todowrite` calls and `todo`
+parts render as a checklist with status/priority; `compaction`,
+`snapshot`/`patch`, `retry`, and agent/model switch markers render as
+compact rows; and genuinely unknown part types degrade to a labelled
+collapsed block showing only readable fields — never a raw JSON dump.
+Subtask delegations (`subtask` parts and the `task` tool, which carries
+the child session id in its metadata) render as **Open child session**
+links that swap the viewer into the child session's transcript
+(`GET /api/cards/{id}/sessions/{sessionID}/messages`, human auth only);
+a nav bar at the top of the transcript — **← Back to parent session** —
+returns, and the composer is disabled while viewing a child (it posts
+to the card's own session). Incremental patching, open-`<details>`
+capture/restore and scroll behaviour are unchanged in child views.
 Pending permissions appear inline at the end of the transcript with **Allow
 once / Always / Reject**, and pending agent questions appear there with their
 options plus a free-text answer. While one is pending, the session header and
