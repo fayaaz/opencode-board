@@ -244,6 +244,7 @@ async function init() {
   await loadDefaultModel();
   await loadOpencodeHealth();
   await loadPermissions();
+  await loadQuestions();
   if (me && me.is_admin) {
     await loadUsers();
   }
@@ -745,6 +746,17 @@ function renderCard(card) {
     badge.className = "badge warning";
     badge.textContent = card.warning;
     badge.title = card.warning;
+    meta.appendChild(badge);
+  }
+  if (card.last_error) {
+    // Blocked cards carry their reason here — most importantly a pending
+    // agent question, so it is visible on the board face, not just in
+    // the drawer after opening the card.
+    const isQuestion = /question/i.test(String(card.last_error));
+    const badge = document.createElement("span");
+    badge.className = "badge error-badge" + (isQuestion ? " question-badge" : "");
+    badge.textContent = (isQuestion ? "❓ " : "") + card.last_error;
+    badge.title = card.last_error;
     meta.appendChild(badge);
   }
   el.appendChild(meta);
@@ -1879,6 +1891,169 @@ function renderPermission(perm) {
   return box;
 }
 
+// ---------------------------------------------------------------- agent questions inbox
+
+async function loadQuestions() {
+  const listEl = $("questions-list");
+  if (!listEl) return;
+  let data;
+  try {
+    data = await fetchJson("/api/opencode/questions");
+  } catch (e) {
+    listEl.textContent = "Failed to load agent questions: " + e.message;
+    return;
+  }
+  const questions = asArray(data, ["questions", "forms"]);
+  listEl.innerHTML = "";
+  if (questions.length === 0) {
+    const empty = document.createElement("p");
+    empty.textContent = "No pending agent questions.";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const question of questions) {
+    listEl.appendChild(renderQuestion(question));
+  }
+}
+
+function renderQuestion(question) {
+  const box = document.createElement("div");
+  box.className = "agent-question question-request";
+  const sessionID = question.sessionID || question.sessionId || question.session_id || "";
+  const requestId = question.id || question.requestID || question.requestId || "";
+
+  const heading = document.createElement("div");
+  const genericTitle = !question.title || question.title === "Questions";
+  heading.textContent =
+    "Agent question" + (genericTitle ? "" : ": " + question.title);
+  box.appendChild(heading);
+  const meta = document.createElement("div");
+  meta.className = "badge question-badge";
+  meta.textContent = "session " + sessionID + " · request " + requestId;
+  box.appendChild(meta);
+
+  // Normalise v2 form fields and legacy question items to {key, title, text, options}.
+  const fields = [];
+  if (Array.isArray(question.fields)) {
+    for (const field of question.fields) {
+      fields.push({
+        key: field.key || "q" + fields.length,
+        title: field.title || "",
+        text: field.description || field.title || "",
+        options: field.options || [],
+      });
+    }
+  }
+  if (fields.length === 0 && Array.isArray(question.questions)) {
+    question.questions.forEach((q, i) => {
+      fields.push({
+        key: "q" + i,
+        title: q.header || "",
+        text: q.question || q.header || "",
+        options: q.options || [],
+      });
+    });
+  }
+  if (fields.length === 0 && (question.question || question.description)) {
+    fields.push({
+      key: "q0",
+      title: question.header || "",
+      text: question.question || question.description || "",
+      options: question.options || [],
+    });
+  }
+  if (fields.length === 0) {
+    fields.push({ key: "q0", title: "", text: question.title || "Pending question", options: [] });
+  }
+
+  const answerGetters = {};
+  for (const field of fields) {
+    const wrap = document.createElement("div");
+    wrap.className = "agent-question-field";
+    const label = document.createElement("div");
+    label.textContent = [field.title, field.text].filter(Boolean).join(": ") || "Answer";
+    wrap.appendChild(label);
+
+    const options = (field.options || [])
+      .map((o) =>
+        typeof o === "string"
+          ? { value: o, label: o }
+          : {
+              value: o.value || o.label || "",
+              label:
+                (o.label || o.value || "") +
+                (o.description ? " — " + o.description : ""),
+            }
+      )
+      .filter((o) => o.value);
+
+    let selector = null;
+    let customInput = null;
+    if (options.length > 0) {
+      selector = document.createElement("select");
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = "(choose…)";
+      selector.appendChild(emptyOpt);
+      for (const option of options) {
+        const opt = document.createElement("option");
+        opt.value = option.value;
+        opt.textContent = option.label;
+        selector.appendChild(opt);
+      }
+      wrap.appendChild(selector);
+      customInput = document.createElement("input");
+      customInput.type = "text";
+      customInput.placeholder = "Or type a custom answer…";
+      wrap.appendChild(customInput);
+    } else {
+      selector = document.createElement("input");
+      selector.type = "text";
+      wrap.appendChild(selector);
+    }
+    box.appendChild(wrap);
+    answerGetters[field.key] = () =>
+      customInput && customInput.value.trim()
+        ? customInput.value.trim()
+        : String(selector.value || "").trim();
+  }
+
+  const detail = document.createElement("pre");
+  detail.className = "output";
+  detail.textContent = JSON.stringify(question, null, 2);
+  box.appendChild(detail);
+
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const answerBtn = document.createElement("button");
+  answerBtn.type = "button";
+  answerBtn.className = "question-answer-btn";
+  answerBtn.textContent = "Answer";
+  answerBtn.addEventListener("click", async () => {
+    const answer = {};
+    for (const [key, getValue] of Object.entries(answerGetters)) {
+      const value = getValue();
+      if (value) answer[key] = value;
+    }
+    if (Object.keys(answer).length === 0) {
+      setMessage("Choose or type an answer to the agent question first.");
+      return;
+    }
+    try {
+      await fetchJson(`/api/opencode/questions/${sessionID}/${requestId}/reply`,
+        jsonOptions("POST", { answer: answer }));
+      setMessage("Answer sent to the agent.");
+      await loadQuestions();
+      if (currentProjectId) await loadBoard(currentProjectId);
+    } catch (e) {
+      setMessage("Failed to answer agent question: " + e.message);
+    }
+  });
+  actions.appendChild(answerBtn);
+  box.appendChild(actions);
+  return box;
+}
+
 // ---------------------------------------------------------------- users (admin)
 
 async function loadUsers() {
@@ -2067,6 +2242,7 @@ function wireEvents() {
   }
 
   $("refresh-permissions-btn").addEventListener("click", loadPermissions);
+  $("refresh-questions-btn").addEventListener("click", loadQuestions);
 
   $("toggle-agents-btn").addEventListener("click", () => {
     const panel = $("agents-panel");

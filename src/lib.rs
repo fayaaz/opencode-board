@@ -222,6 +222,32 @@ impl AppState {
             .map_err(|err| format!("opencode returned invalid JSON: {err}"))
     }
 
+    async fn oc_delete_value(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{}", self.opencode_url, path);
+        let mut request = self.oc_client.delete(&url);
+        if let Some(password) = &self.opencode_password {
+            request = request.basic_auth("opencode", Some(password.as_str()));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+    }
+
     async fn oc_get(&self, path: &str) -> Result<Value, (StatusCode, Json<Value>)> {
         self.oc_get_value(path).await.map_err(bad_gateway)
     }
@@ -2966,6 +2992,265 @@ fn parse_active_sessions(value: &Value) -> Option<HashSet<String>> {
     Some(set)
 }
 
+/// One pending agent question. In the v2 API the `question` tool creates
+/// a pending form (`GET /api/session/{id}/form`; each field carries the
+/// question text in `description`, a short header in `title`, and
+/// `options`). Older APIs expose question requests
+/// (`GET /api/question/request`; `questions[]` carry the text in
+/// `question` and a header in `header`). Both shapes parse into this.
+#[derive(Clone, Debug)]
+struct PendingQuestion {
+    id: String,
+    session_id: String,
+    /// One human-readable line per field/question, options included.
+    lines: Vec<String>,
+}
+
+fn pending_question_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn question_options_text(options: &Value) -> String {
+    let Some(items) = options.as_array() else {
+        return String::new();
+    };
+    let mut rendered: Vec<String> = Vec::new();
+    for item in items {
+        let label = if let Some(text) = item.as_str() {
+            text.trim().to_owned()
+        } else {
+            pending_question_str(item, &["label", "value", "title", "name"])
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if label.is_empty() {
+            continue;
+        }
+        let description =
+            pending_question_str(item, &["description"]).unwrap_or_default();
+        if !description.is_empty() && description != label {
+            rendered.push(format!("{label} — {description}"));
+        } else {
+            rendered.push(label);
+        }
+    }
+    rendered.join("; ")
+}
+
+fn question_field_line(field: &Value) -> Option<String> {
+    let header = pending_question_str(field, &["title", "header"]).unwrap_or_default();
+    let text = pending_question_str(field, &["description", "question", "text", "prompt"])
+        .unwrap_or_default();
+    let mut line = if !text.is_empty() {
+        text.to_owned()
+    } else if !header.is_empty() {
+        header.to_owned()
+    } else {
+        return None;
+    };
+    if !header.is_empty() && !text.is_empty() && header != text {
+        line = format!("{header}: {text}");
+    }
+    if let Some(options) = field.get("options") {
+        let options_text = question_options_text(options);
+        if !options_text.is_empty() {
+            line.push_str(&format!(" (Options: {options_text})"));
+        }
+    }
+    Some(line)
+}
+
+/// Items of a list-shaped upstream payload: a bare array, or `data` /
+/// `questions` / `forms` / `requests` arrays (`{location, data}` in v2).
+fn pending_question_items(value: &Value) -> Vec<Value> {
+    let items = value
+        .as_array()
+        .or_else(|| value.get("data").and_then(Value::as_array))
+        .or_else(|| value.get("questions").and_then(Value::as_array))
+        .or_else(|| value.get("forms").and_then(Value::as_array))
+        .or_else(|| value.get("requests").and_then(Value::as_array));
+    match items {
+        Some(items) => items.clone(),
+        None => Vec::new(),
+    }
+}
+
+fn parse_pending_questions(value: &Value) -> Vec<PendingQuestion> {
+    let mut questions = Vec::new();
+    for item in pending_question_items(value) {
+        if !item.is_object() {
+            continue;
+        }
+        // Settled forms (answered/cancelled) are not pending questions.
+        if let Some(status) = item
+            .get("state")
+            .and_then(|state| state.get("status"))
+            .and_then(Value::as_str)
+        {
+            if status != "pending" {
+                continue;
+            }
+        }
+        let id = pending_question_str(&item, &["id", "requestID", "requestId", "formID"])
+            .unwrap_or_default()
+            .to_owned();
+        let session_id =
+            pending_question_str(&item, &["sessionID", "sessionId", "session_id"])
+                .unwrap_or_default()
+                .to_owned();
+        let title =
+            pending_question_str(&item, &["title", "header"]).unwrap_or_default().to_owned();
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(fields) = item.get("fields").and_then(Value::as_array) {
+            for field in fields {
+                if let Some(line) = question_field_line(field) {
+                    lines.push(line);
+                }
+            }
+        }
+        if lines.is_empty() {
+            if let Some(sub) = item.get("questions").and_then(Value::as_array) {
+                for field in sub {
+                    if let Some(line) = question_field_line(field) {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        if lines.is_empty() {
+            if let Some(line) = question_field_line(&item) {
+                lines.push(line);
+            }
+        }
+        if lines.is_empty() {
+            // Still pending upstream, just in a shape we cannot summarise:
+            // surface its id/title rather than hide the question.
+            let fallback = if !title.is_empty() {
+                title.clone()
+            } else if !id.is_empty() {
+                format!("pending question {id}")
+            } else {
+                continue;
+            };
+            lines.push(fallback);
+        }
+        questions.push(PendingQuestion {
+            id,
+            session_id,
+            lines,
+        });
+    }
+    questions
+}
+
+/// `last_error` text for a question-blocked card.
+fn pending_questions_summary(questions: &[PendingQuestion]) -> String {
+    let joined = questions
+        .iter()
+        .flat_map(|q| q.lines.iter())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut summary: String = joined.chars().take(1000).collect();
+    if joined.chars().count() > 1000 {
+        summary.push('…');
+    }
+    format!("Agent has a question: {summary}")
+}
+
+/// Full question detail for the Coordinator outcome comment.
+fn pending_questions_detail(questions: &[PendingQuestion]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for question in questions {
+        for line in &question.lines {
+            lines.push(format!("- {line}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Pending questions from the global list endpoints, split by source:
+/// v2 forms (`/api/form`) and legacy question requests
+/// (`/api/question/request`). Failures yield empty lists: older
+/// fakes/servers may not implement either global route, and the
+/// per-session endpoint below is authoritative for v2 forms.
+async fn fetch_global_pending_questions(
+    state: &AppState,
+) -> (Vec<PendingQuestion>, Vec<PendingQuestion>) {
+    let forms = match state.oc_get_value("/api/form").await {
+        Ok(value) => parse_pending_questions(&value),
+        Err(_) => Vec::new(),
+    };
+    let legacy = match state.oc_get_value("/api/question/request").await {
+        Ok(value) => parse_pending_questions(&value),
+        Err(_) => Vec::new(),
+    };
+    (forms, legacy)
+}
+
+/// Pending questions for one session. For v2 forms the per-session list
+/// (`GET /api/session/{id}/form`) is authoritative when it answers —
+/// unlike the global list it is not scoped to the service's default
+/// location directory, and an empty answer really means "none pending"
+/// (a stale global snapshot must not resurrect an answered question);
+/// the global form list is only a fallback when that endpoint is
+/// unavailable. Legacy global questions always merge in (a v2 server
+/// has no such route, so the list is empty there).
+async fn fetch_pending_questions_for_session(
+    state: &AppState,
+    session_id: &str,
+    global_forms: &[PendingQuestion],
+    global_legacy: &[PendingQuestion],
+) -> Vec<PendingQuestion> {
+    let mut questions: Vec<PendingQuestion> = match state
+        .oc_get_value(&format!("/api/session/{session_id}/form"))
+        .await
+    {
+        Ok(value) => parse_pending_questions(&value),
+        Err(_) => global_forms
+            .iter()
+            .filter(|q| q.session_id == session_id)
+            .cloned()
+            .collect(),
+    };
+    for question in global_legacy
+        .iter()
+        .filter(|q| q.session_id == session_id)
+    {
+        if !questions
+            .iter()
+            .any(|q| !q.id.is_empty() && q.id == question.id)
+        {
+            questions.push(question.clone());
+        }
+    }
+    questions
+}
+
+/// Best-effort cancellation of a session's pending forms (used when a
+/// question-blocked card is retried into a fresh session, so the old
+/// paused session is not left hanging on an unanswered form).
+async fn cancel_pending_forms_best_effort(state: &AppState, session_id: &str) {
+    if let Ok(value) = state
+        .oc_get_value(&format!("/api/session/{session_id}/form"))
+        .await
+    {
+        for question in parse_pending_questions(&value) {
+            if !question.id.is_empty() {
+                let _ = state
+                    .oc_delete_value(&format!(
+                        "/api/session/{session_id}/form/{}",
+                        question.id
+                    ))
+                    .await;
+            }
+        }
+    }
+}
+
 fn copy_agent_files(
     project_directory: &str,
     worktree_directory: &str,
@@ -3169,6 +3454,76 @@ async fn coordinator_tick_inner(
         Ok(value) => parse_active_sessions(&value),
         Err(_) => None,
     };
+
+    // (0) Agents with a pending question. The `question` tool pauses the
+    // session awaiting a human reply, so the session stays "active"
+    // forever and the reconcile below would never surface it — the card
+    // would sit invisibly in In Progress. Move such cards (including
+    // Ready-pending ones not yet accepted) to Blocked with the question
+    // text visible in `last_error` and a Coordinator outcome comment.
+    // The session is paused, not dead: keep `session_id` (and the card's
+    // API token) so answering the question resumes the same session.
+    let (global_forms, global_legacy) = fetch_global_pending_questions(state).await;
+    let question_rows = sqlx::query(
+        "SELECT c.id AS id, c.session_id AS session_id, \
+         c.project_id AS project_id, c.agent_id AS agent_id, \
+         c.agent_slug AS agent_slug, c.attempts AS attempts \
+         FROM cards c JOIN lists l ON l.id = c.list_id \
+         WHERE c.session_id IS NOT NULL AND c.session_id != '' \
+         AND l.kind IN ('ready', 'in_progress') \
+         ORDER BY c.created_at ASC, c.rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    for row in &question_rows {
+        let card_id: String = row.get("id");
+        let session_id: String = row.get("session_id");
+        let project_id: String = row.get("project_id");
+        let pending = fetch_pending_questions_for_session(
+            state,
+            &session_id,
+            &global_forms,
+            &global_legacy,
+        )
+        .await;
+        if pending.is_empty() {
+            continue;
+        }
+        let Some(blocked_id) =
+            list_id_for_kind(&state.pool, &project_id, "blocked").await?
+        else {
+            continue;
+        };
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE cards SET list_id = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&blocked_id)
+        .bind(pending_questions_summary(&pending))
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        let agent_id: Option<String> = row.get("agent_id");
+        let agent_slug: Option<String> = row.get("agent_slug");
+        let attempts: i64 = row.get("attempts");
+        let label =
+            agent_label(&state.pool, agent_id.as_deref(), agent_slug.as_deref()).await;
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            &format!(
+                "Agent {label} has a question (session {session_id}, attempt {attempts}):\n{}",
+                pending_questions_detail(&pending)
+            ),
+        )
+        .await;
+        affected_project_ids.insert(project_id.clone());
+        failed += 1;
+    }
+
     if let Some(active) = active_set {
         // (a) Ready cards pending acceptance: dispatched (session_id set,
         // never seen active) but not yet accepted into in_progress.
@@ -3497,7 +3852,11 @@ async fn coordinator_tick_inner(
         prompt.push_str(&format!("\nPriority: {priority}\nLabels: {labels_text}\n"));
         prompt.push_str(
             "\nPlease complete this task. When you are done, report completion. \
-             If you are blocked, report that you are blocked and why.\n",
+             If you are blocked, report that you are blocked and why. \
+             If you need information only a human can provide, use the question tool \
+             to ask it instead of guessing: your card will move to Blocked with your \
+             question visible on the board until it is answered, and this session \
+             will then resume.\n",
         );
         prompt.push_str(&checklist_prompt_section(card_id, &description));
 
@@ -3794,6 +4153,290 @@ async fn reply_opencode_permission(
         )
         .await
         .map_err(bad_gateway)?;
+    if upstream.is_null() {
+        Ok(Json(json!({})))
+    } else {
+        Ok(Json(upstream))
+    }
+}
+
+fn push_question_item(
+    items: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+    item: Value,
+) {
+    let session_id =
+        pending_question_str(&item, &["sessionID", "sessionId", "session_id"])
+            .unwrap_or_default();
+    let id = pending_question_str(&item, &["id", "requestID", "requestId", "formID"])
+        .unwrap_or_default();
+    if seen.insert(format!("{session_id}\0{id}")) {
+        items.push(item);
+    }
+}
+
+/// List pending agent questions/forms, mirroring the permissions inbox:
+/// per-session v2 form lists for every card session on the board
+/// (authoritative; the global `/api/form` list is scoped to the
+/// service's default location), merged with the global v2 and legacy
+/// question lists. Individual upstream failures are ignored — a missing
+/// route on an older OpenCode must not 502 the inbox — so this returns
+/// `{"data": [...]}` (possibly empty) rather than the verbatim upstream
+/// payload the permissions proxy returns.
+async fn list_opencode_questions(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT session_id FROM cards \
+         WHERE session_id IS NOT NULL AND session_id != ''",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for session_id in &session_ids {
+        if let Ok(value) = state
+            .oc_get_value(&format!("/api/session/{session_id}/form"))
+            .await
+        {
+            for item in pending_question_items(&value) {
+                push_question_item(&mut items, &mut seen, item);
+            }
+        }
+    }
+    for path in ["/api/form", "/api/question/request"] {
+        if let Ok(value) = state.oc_get_value(path).await {
+            for item in pending_question_items(&value) {
+                push_question_item(&mut items, &mut seen, item);
+            }
+        }
+    }
+    Ok(Json(json!({ "data": items })))
+}
+
+/// Field keys (`q0`, …) of a pending form, fetched from the per-session
+/// list; empty when the form/routes are unavailable.
+async fn pending_form_field_keys(
+    state: &AppState,
+    session_id: &str,
+    request_id: &str,
+) -> Vec<String> {
+    let Ok(value) = state
+        .oc_get_value(&format!("/api/session/{session_id}/form"))
+        .await
+    else {
+        return Vec::new();
+    };
+    for item in pending_question_items(&value) {
+        if pending_question_str(&item, &["id", "requestID", "requestId", "formID"])
+            == Some(request_id)
+        {
+            if let Some(fields) = item.get("fields").and_then(Value::as_array) {
+                return fields
+                    .iter()
+                    .filter_map(|field| pending_question_str(field, &["key"]))
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn question_answer_value_to_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(question_answer_value_to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
+    }
+}
+
+/// Normalise a question reply payload into the v2 form-answer object
+/// (`{field_key: value}`). Accepts `{"answer": {...}}` verbatim, a plain
+/// string/number/boolean/array under `answer`/`answers`/`text` (wrapped
+/// under the form's field keys, in order), and `{"key", "answer"}` items.
+async fn question_answer_object(
+    state: &AppState,
+    session_id: &str,
+    request_id: &str,
+    payload: &Value,
+) -> Result<serde_json::Map<String, Value>, (StatusCode, Json<Value>)> {
+    let required = || bad_request("answer is required");
+    for key in ["answer", "answers", "text"] {
+        let Some(value) = payload.get(key) else {
+            continue;
+        };
+        match value {
+            Value::Object(map) => {
+                if map.is_empty() {
+                    return Err(required());
+                }
+                return Ok(map.clone());
+            }
+            Value::String(s) => {
+                let text = s.trim();
+                if text.is_empty() {
+                    return Err(required());
+                }
+                let field_keys =
+                    pending_form_field_keys(state, session_id, request_id).await;
+                let field_key = field_keys
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "q0".to_owned());
+                let mut map = serde_json::Map::new();
+                map.insert(field_key, json!(text));
+                return Ok(map);
+            }
+            Value::Array(values) => {
+                if values.is_empty() {
+                    return Err(required());
+                }
+                let field_keys =
+                    pending_form_field_keys(state, session_id, request_id).await;
+                let mut map = serde_json::Map::new();
+                for (index, entry) in values.iter().enumerate() {
+                    if let Some(obj) = entry.as_object() {
+                        if let Some(field_key) =
+                            obj.get("key").and_then(Value::as_str)
+                        {
+                            let answered = obj
+                                .get("answer")
+                                .or_else(|| obj.get("value"))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            if !answered.is_null() {
+                                map.insert(field_key.to_owned(), answered);
+                            }
+                            continue;
+                        }
+                        for (k, v) in obj {
+                            map.insert(k.clone(), v.clone());
+                        }
+                        continue;
+                    }
+                    let field_key = field_keys
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| format!("q{index}"));
+                    map.insert(field_key, entry.clone());
+                }
+                if map.is_empty() {
+                    return Err(required());
+                }
+                return Ok(map);
+            }
+            Value::Null => {
+                return Err(required());
+            }
+            other => {
+                let field_keys =
+                    pending_form_field_keys(state, session_id, request_id).await;
+                let field_key = field_keys
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "q0".to_owned());
+                let mut map = serde_json::Map::new();
+                map.insert(field_key, other.clone());
+                return Ok(map);
+            }
+        }
+    }
+    Err(required())
+}
+
+/// Reply to a pending agent question (v2 form reply), mirroring the
+/// permissions reply proxy. On success a card blocked by the question
+/// returns to In Progress (its paused session resumes on the answer);
+/// the card's `board` CLI token is intentionally left valid so the
+/// resumed agent can keep using it.
+async fn reply_opencode_question(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath((session_id, request_id)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let answer = question_answer_object(&state, &session_id, &request_id, &payload).await?;
+    let answer_summary = answer
+        .iter()
+        .map(|(key, value)| format!("{key}: {}", question_answer_value_to_string(value)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let upstream_result = state
+        .oc_post(
+            &format!("/api/session/{session_id}/form/{request_id}/reply"),
+            &json!({ "answer": answer.clone() }),
+        )
+        .await;
+    let upstream = match upstream_result {
+        Ok(value) => value,
+        Err(err) if err.contains("404") => {
+            // Legacy fallback for servers without the v2 form endpoints:
+            // POST /api/question/{requestID}/reply {"answers": [[...], ...]}.
+            let legacy_answers: Vec<Value> = answer
+                .values()
+                .map(|value| json!([question_answer_value_to_string(value)]))
+                .collect();
+            match state
+                .oc_post(
+                    &format!("/api/question/{request_id}/reply"),
+                    &json!({ "answers": legacy_answers }),
+                )
+                .await
+            {
+                Ok(value) => value,
+                Err(_) => return Err(bad_gateway(err)),
+            }
+        }
+        Err(err) => return Err(bad_gateway(err)),
+    };
+
+    // Resume the card this session belongs to, if it was blocked waiting
+    // for exactly this answer.
+    let card_row = sqlx::query(
+        "SELECT * FROM cards WHERE session_id = ? \
+         ORDER BY created_at ASC, rowid ASC LIMIT 1",
+    )
+    .bind(&session_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if let Some(card_row) = card_row {
+        let card_id: String = card_row.get("id");
+        let project_id: String = card_row.get("project_id");
+        let list_id: String = card_row.get("list_id");
+        if card_list_kind(&state.pool, &list_id).await?.as_deref() == Some("blocked") {
+            if let Some(in_progress_id) =
+                list_id_for_kind(&state.pool, &project_id, "in_progress").await?
+            {
+                let now = Utc::now().to_rfc3339();
+                sqlx::query(
+                    "UPDATE cards SET list_id = ?, last_error = NULL, \
+                     session_seen_active = 1, updated_at = ? WHERE id = ?",
+                )
+                .bind(&in_progress_id)
+                .bind(&now)
+                .bind(&card_id)
+                .execute(&state.pool)
+                .await
+                .map_err(internal_error)?;
+            }
+        }
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            &format!("Question answered by {}: {answer_summary}", user.name),
+        )
+        .await;
+        publish_board_changed(&state, &project_id, Some(&card_id));
+    }
+
     if upstream.is_null() {
         Ok(Json(json!({})))
     } else {
@@ -4133,6 +4776,16 @@ async fn retry_card(
     let list_id: String = row.get("list_id");
     if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("blocked") {
         return Err(bad_request("card is not blocked"));
+    }
+    // Retrying abandons the old session. When it was paused on an agent
+    // question, cancel the pending form upstream and kill its token so
+    // the orphaned session cannot linger (or act) after the retry.
+    let old_session_id: Option<String> = row.get("session_id");
+    if let Some(old_session_id) =
+        old_session_id.filter(|s| !s.trim().is_empty())
+    {
+        cancel_pending_forms_best_effort(&state, &old_session_id).await;
+        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
     }
     let ready_id = list_id_for_kind(&state.pool, &project_id, "ready")
         .await?
@@ -5428,6 +6081,16 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/opencode/permissions/{sessionID}/{requestID}/reply",
             post(reply_opencode_permission),
+        )
+        .route("/api/opencode/questions", get(list_opencode_questions))
+        .route(
+            "/api/opencode/questions/{sessionID}/{requestID}/reply",
+            post(reply_opencode_question),
+        )
+        .route("/api/opencode/forms", get(list_opencode_questions))
+        .route(
+            "/api/opencode/forms/{sessionID}/{requestID}/reply",
+            post(reply_opencode_question),
         )
         .with_state(state))
 }

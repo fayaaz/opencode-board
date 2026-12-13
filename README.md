@@ -146,7 +146,20 @@ Dispatch (`dispatch_to_opencode`) then:
 
 The card moves to **In Progress** with its session id, agent, worktree and
 branch recorded. A dispatch error moves it to **Blocked** with `last_error`
-set (Retry sends it back to Ready). **Review is a human gate:** nothing is
+set (Retry sends it back to Ready).
+
+**Agent questions.** When an agent uses the `question` tool, its session
+pauses waiting for a human answer (in the v2 API this is a pending form,
+`GET /api/session/{id}/form`) and would otherwise sit invisibly in
+**In Progress** forever. Each tick therefore also checks Ready/In Progress
+cards' sessions for pending questions/forms; a card with one moves to
+**Blocked** with the question text in `last_error` (shown as a ❓ badge on
+the card face) and in a Coordinator comment. The paused session is kept —
+answer from the sidebar's **Agent questions** inbox
+(`GET /api/opencode/questions`, `POST /api/opencode/questions/{sessionID}/{requestID}/reply`)
+and the card returns to **In Progress** as the session resumes. Retry from
+a question-blocked card instead abandons the paused session (cancelling
+its pending form upstream) and redispatches fresh. **Review is a human gate:** nothing is
 merged or marked done automatically — Approve moves the card to Done,
 Request changes sends your feedback as a new prompt to the same session and
 returns the card to In Progress. Interrupt stops the session and returns the
@@ -374,6 +387,14 @@ cargo run
 - **Card stuck in In Progress.** Its OpenCode session may still be active, or
   reconciliation was skipped because `/api/session/active` was unreachable.
   Check the session in OpenCode, or Interrupt the card to send it back to Ready.
+- **Agent has a question but the card is not Blocked.** The coordinator only
+  moves the card (on its next tick) when the session has a *pending*
+  question/form; an agent that merely ended its turn with a question in
+  prose lands in Review instead — read the session transcript there, then
+  Request changes or comment + Retry with your answer. If the session is
+  paused on the `question` tool, check the **Agent questions** inbox in the
+  sidebar (and run **Tick now**) — the card should appear in Blocked with a
+  ❓ badge carrying the question.
 - **Reset everything.** `docker compose down -v` deletes the `board-data`
   volume (all users/projects/cards). This is destructive; the next bootstrap
   will create a fresh admin. (Host project files and agent `.md` files are

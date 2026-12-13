@@ -65,6 +65,8 @@ button.danger { background: transparent; border-color: var(--danger); color: var
 .badge.kind { text-transform: uppercase; }
 .badge.label { color: var(--accent); }
 .badge.warning { color: var(--warn); border-color: var(--warn); }
+.badge.error-badge { color: var(--danger); border-color: var(--danger); }
+.badge.question-badge { color: var(--warn); border-color: var(--warn); }
 .quick-add { display: flex; gap: 6px; margin-top: 10px; }
 .quick-add input { flex: 1; }
 .checklist-progress { color: var(--accent); }
@@ -112,6 +114,9 @@ button.danger { background: transparent; border-color: var(--danger); color: var
 #opencode-health { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
 .permission-request, .user-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-bottom: 8px; }
 .permission-request .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.agent-question, .question-request { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-bottom: 8px; }
+.agent-question .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.agent-question-field { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 13px; }
 #coordinator-status { color: var(--muted); font-size: 13px; }
 .coordinator-chat-messages { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; max-height: 420px; overflow-y: auto; }
 .coordinator-chat-message { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
