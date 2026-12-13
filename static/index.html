@@ -116,7 +116,7 @@
         <div class="chat-shell-header coordinator-chat-header">
           <h2>Coordinator Chat</h2>
           <span id="coordinator-chat-status" class="chat-shell-status"></span>
-          <div id="coordinator-chat-model-controls" class="coordinator-chat-model-controls">
+          <div id="coordinator-chat-controls" class="chat-shell-controls">
             <label>Provider
               <select id="chat-provider-select"></select>
             </label>
@@ -149,6 +149,67 @@
           </form>
         </div>
       </section>
+
+      <!-- Shared chat-shell template (parity 2/6): mountChatShell() clones
+           this markup for coordinator chat and card-session surfaces. The
+           live surfaces above/below use the same chat-shell classes, ids and
+           helpers (renderChatMessages / patchChatMessageList). -->
+      <template id="chat-shell-template">
+        <div class="chat-shell" data-chat-shell>
+          <header class="chat-shell-header">
+            <div class="chat-shell-identity">
+              <h3 id="coordinator-chat-title" class="chat-shell-title">Coordinator Chat</h3>
+              <span id="coordinator-chat-subtitle" class="chat-shell-subtitle"></span>
+              <span id="coordinator-chat-status" class="chat-shell-status" role="status"></span>
+            </div>
+            <div id="coordinator-chat-controls" class="chat-shell-controls">
+              <label class="chat-shell-control">Agent
+                <select id="chat-agent-select" class="chat-shell-select" aria-label="Chat agent"></select>
+              </label>
+              <label class="chat-shell-control">Model
+                <select id="chat-model-select" class="chat-shell-select" aria-label="Chat model"></select>
+              </label>
+              <label class="chat-shell-control">Provider
+                <select id="chat-provider-select" class="chat-shell-select" aria-label="Chat model provider"></select>
+              </label>
+              <label class="chat-shell-control">Variant
+                <input id="chat-variant-input" class="chat-shell-text" type="text" aria-label="Chat model variant">
+              </label>
+              <button id="chat-model-save-btn" class="chat-shell-action" type="button">Save</button>
+              <span id="coordinator-chat-model-status" class="chat-shell-status" role="status"></span>
+            </div>
+            <div class="chat-shell-header-actions">
+              <button id="coordinator-chat-clear-btn" class="chat-shell-action" type="button">Clear chat</button>
+              <button id="coordinator-chat-toggle-btn" class="chat-shell-action" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
+            </div>
+          </header>
+          <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
+            <div class="chat-transcript-wrap">
+              <div id="coordinator-chat-messages" class="chat-shell-transcript coordinator-chat-messages" role="log" aria-live="polite"></div>
+              <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+              <button id="session-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+              <div id="session-streaming-indicator" class="session-streaming-indicator" hidden>Agent is working…</div>
+            </div>
+            <div id="session-permissions" class="chat-shell-permissions"></div>
+            <form id="coordinator-chat-form" class="chat-shell-composer">
+              <div id="chat-attach-chips" class="chat-shell-attachments chat-attach-chips"></div>
+              <div class="chat-shell-composer-row">
+                <textarea id="coordinator-chat-input" class="chat-shell-input" rows="2" placeholder="Ask the coordinator…"></textarea>
+                <div class="chat-shell-composer-actions">
+                  <label class="chat-shell-attach" title="Attach an image">Attach
+                    <input id="chat-attach-input" class="chat-shell-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
+                  </label>
+                  <span id="coordinator-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line</span>
+                  <button id="coordinator-chat-send-btn" class="chat-shell-send" type="submit">Send</button>
+                  <button id="coordinator-chat-interrupt-btn" class="chat-shell-stop" type="button" hidden>Stop</button>
+                </div>
+              </div>
+              <p id="coordinator-chat-error" class="chat-shell-error" role="alert" hidden></p>
+            </form>
+          </div>
+        </div>
+      </template>
+      <div id="coordinator-chat-host" class="chat-shell-host" hidden></div>
     </main>
 
     <aside id="agents-panel" hidden>
@@ -294,6 +355,7 @@
     <pre id="drawer-output" class="output"></pre>
   </aside>
 
+  <div id="session-chat-modal">
   <div id="session-chat-backdrop" class="session-chat-backdrop" hidden></div>
   <section id="session-viewer" class="session-viewer session-chat-modal chat-shell" role="dialog" aria-modal="true" aria-label="Session chat" hidden>
     <div class="session-viewer-header chat-shell-header">
@@ -327,6 +389,7 @@
       </div>
     </form>
   </section>
+  </div>
 </div>
 <script src="/app.js"></script>
 </body>

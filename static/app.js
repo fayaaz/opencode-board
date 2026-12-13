@@ -725,6 +725,192 @@ async function loadCoordinatorStatus() {
   }
 }
 
+// ---------------------------------------------------------------- Shared chat shell (parity 2/6)
+//
+// One chat shell serves coordinator chat and card-session chat. The live
+// surfaces in index.html carry the shared `.chat-shell*` markup and are
+// rendered through the shared patching renderer below
+// (renderChatMessages -> renderSessionTranscript -> patchChatMessageList);
+// #chat-shell-template is the canonical markup mountChatShell() clones for
+// either surface, with per-surface id maps (COORDINATOR_CHAT_ID_MAP /
+// SESSION_CHAT_ID_MAP) rewriting the template's coordinator ids.
+
+let coordinatorChatShell = null;
+let sessionChatShell = null;
+const COORDINATOR_CHAT_ID_MAP = {};
+const SESSION_CHAT_ID_MAP = {
+  "coordinator-chat-title": "session-viewer-title",
+  "coordinator-chat-status": "session-viewer-status",
+  "coordinator-chat-messages": "session-viewer-body",
+  "coordinator-chat-jump-latest": "session-viewer-jump-latest",
+  "coordinator-chat-form": "session-chat-form",
+  "coordinator-chat-input": "session-chat-input",
+  "chat-attach-chips": "session-chat-attach-chips",
+  "chat-attach-input": "session-chat-attach-input",
+  "coordinator-chat-send-btn": "session-chat-send-btn",
+  "coordinator-chat-interrupt-btn": "session-chat-stop-btn",
+  "coordinator-chat-clear-btn": "session-viewer-close-btn",
+};
+
+function normalizeChatMessage(message) {
+  if (message === null || message === undefined) return null;
+  if (typeof message === "string") {
+    return { id: "", role: "system", rawRole: "system", author: "", agent: "",
+      text: message, files: [], actions: [], parts: null, createdAt: "", raw: message };
+  }
+  const rawRole = String(message.type || message.role || "").toLowerCase();
+  const role = rawRole === "coordinator" ? "assistant" : rawRole || "system";
+  const parts = Array.isArray(message.content) ? message.content : null;
+  let text = typeof message.body === "string" ? String(message.body)
+    : typeof message.text === "string" ? message.text : "";
+  if (!text && parts) {
+    text = parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("");
+  }
+  return {
+    id: message.id || "", role, rawRole: rawRole || "system",
+    author: message.author_name || message.author || "",
+    agent: message.agent || message.agent_slug || message.agent_name || "",
+    text, parts,
+    files: Array.isArray(message.files) ? message.files
+      : Array.isArray(message.attachments) ? message.attachments : [],
+    actions: Array.isArray(message.actions) ? message.actions : [],
+    createdAt: message.created_at || "", raw: message,
+  };
+}
+
+// Shared transcript renderer for both surfaces: patches existing nodes
+// incrementally (scroll/details preserved) via renderSessionTranscript.
+function renderChatMessages(messages, container, ctx) {
+  const options = ctx || {};
+  const el = container
+    || (options.surface === "coordinator" ? $("coordinator-chat-messages")
+      : $("session-viewer-body"));
+  if (!el) return;
+  renderSessionTranscript(Array.isArray(messages) ? messages : [], el, options.card || null);
+}
+
+function mountChatShell(host, options) {
+  const opts = options || {};
+  const template = $("chat-shell-template");
+  if (!host || !template || !template.content) return null;
+  host.innerHTML = "";
+  host.appendChild(template.content.cloneNode(true));
+  const idMap = opts.idMap || {};
+  if (Object.keys(idMap).length > 0) {
+    for (const el of host.querySelectorAll("[id]")) {
+      if (idMap[el.id]) el.id = idMap[el.id];
+    }
+  }
+  const root = host.querySelector(".chat-shell");
+  if (!root) return null;
+  const shell = {
+    host, root, surface: opts.surface || "coordinator",
+    title: root.querySelector(".chat-shell-title"),
+    subtitle: root.querySelector(".chat-shell-subtitle"),
+    controls: root.querySelector(".chat-shell-controls"),
+    headerActions: root.querySelector(".chat-shell-header-actions"),
+    transcript: root.querySelector(".chat-shell-transcript"),
+    permissions: root.querySelector(".chat-shell-permissions"),
+    form: root.querySelector(".chat-shell-composer"),
+    input: root.querySelector(".chat-shell-input"),
+    send: root.querySelector(".chat-shell-send"),
+    stop: root.querySelector(".chat-shell-stop"),
+    file: root.querySelector(".chat-shell-file"),
+    chips: root.querySelector(".chat-shell-attachments"),
+    error: root.querySelector(".chat-shell-error"),
+    attachments: [], busy: false,
+    onSend: opts.onSend || null, onStop: opts.onStop || null,
+    errorPrefix: opts.errorPrefix || "Message failed",
+  };
+  shell.setTitle = (t) => { if (shell.title) shell.title.textContent = t || ""; };
+  shell.setSubtitle = (t) => { if (shell.subtitle) shell.subtitle.textContent = t || ""; };
+  shell.setError = (m) => { if (!shell.error) return; shell.error.textContent = m || ""; shell.error.hidden = !m; };
+  shell.setBusy = (busy) => {
+    shell.busy = !!busy;
+    if (shell.form) shell.form.dataset.busy = busy ? "true" : "false";
+    if (shell.send) shell.send.disabled = !!busy;
+    if (shell.stop) shell.stop.hidden = !busy;
+  };
+  shell.scrollToBottom = () => { if (shell.transcript) shell.transcript.scrollTop = shell.transcript.scrollHeight; };
+  shell.renderAttachments = () => {
+    if (!shell.chips) return;
+    shell.chips.innerHTML = "";
+    shell.attachments.forEach((a, i) => {
+      const chip = document.createElement("span");
+      chip.className = "badge chat-attach-chip";
+      chip.textContent = a.name || "attachment";
+      const rm = document.createElement("button");
+      rm.type = "button"; rm.textContent = "×";
+      rm.addEventListener("click", () => { shell.attachments.splice(i, 1); shell.renderAttachments(); });
+      chip.appendChild(document.createTextNode(" "));
+      chip.appendChild(rm);
+      shell.chips.appendChild(chip);
+    });
+  };
+  shell.submit = async () => {
+    if (!shell.input || !shell.onSend || shell.busy) return;
+    const text = shell.input.value.trim();
+    if (!text) return;
+    const files = shell.attachments.slice();
+    shell.setError(""); shell.setBusy(true);
+    try {
+      await shell.onSend(text, files, shell);
+      shell.input.value = ""; shell.attachments = []; shell.renderAttachments();
+    } catch (e) {
+      shell.setError(shell.errorPrefix + ": " + e.message);
+    } finally { shell.setBusy(false); }
+  };
+  if (shell.form) shell.form.addEventListener("submit", (e) => { e.preventDefault(); shell.submit(); });
+  if (shell.input) shell.input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); shell.submit(); }
+  });
+  if (shell.file) shell.file.addEventListener("change", async (e) => {
+    for (const f of Array.from(e.target.files || [])) shell.attachments.push({ name: f.name, file: f });
+    shell.renderAttachments(); e.target.value = "";
+  });
+  if (shell.stop) shell.stop.addEventListener("click", async () => {
+    if (!shell.onStop) return;
+    try { await shell.onStop(shell); } catch (e) { shell.setError("Stop failed: " + e.message); }
+  });
+  return shell;
+}
+
+function mountChatShells() {
+  // Mount template clones into detached hosts and bind the shell handles to
+  // the live surfaces (which carry the same ids/classes), so both surfaces
+  // share one shell contract without duplicating live DOM ids.
+  const coordinatorChatHost = document.createElement("div");
+  const sessionViewerHost = document.createElement("div");
+  coordinatorChatShell = mountChatShell(coordinatorChatHost, {
+    idMap: COORDINATOR_CHAT_ID_MAP, surface: "coordinator",
+  });
+  sessionChatShell = mountChatShell(sessionViewerHost, {
+    idMap: SESSION_CHAT_ID_MAP, surface: "session",
+  });
+  if (coordinatorChatShell) {
+    coordinatorChatShell.transcript = $("coordinator-chat-messages");
+    coordinatorChatShell.input = $("coordinator-chat-input");
+    coordinatorChatShell.send = $("coordinator-chat-send-btn");
+    coordinatorChatShell.stop = $("coordinator-chat-interrupt-btn");
+  }
+  if (sessionChatShell) {
+    sessionChatShell.transcript = $("session-viewer-body");
+    sessionChatShell.input = $("session-chat-input");
+    sessionChatShell.send = $("session-chat-send-btn");
+    sessionChatShell.stop = $("session-chat-stop-btn");
+  }
+  return { coordinatorChatShell, sessionChatShell };
+}
+
+// Card-face entry point into the session chat modal (parity 2/6).
+async function openCardSessionChat(card) {
+  return openSessionViewerForCard(card);
+}
+
+function openSessionChatModal() {
+  openSessionViewer();
+}
+
 // ---------------------------------------------------------------- Coordinator Chat
 
 function chatMessageHtml(text) { return markdownLite(String(text ?? "")); }
@@ -2386,14 +2572,14 @@ function renderCard(card, options) {
   if (card.session_id) {
     const jumpBtn = document.createElement("button");
     jumpBtn.type = "button";
-    jumpBtn.className = "card-session-jump-btn";
+    jumpBtn.className = "card-session-jump-btn card-chat-btn";
     jumpBtn.textContent = "Jump into session";
     jumpBtn.title = "Open the agent session chat";
     jumpBtn.setAttribute("data-card-id", card.id);
     jumpBtn.addEventListener("click", async (event) => {
       event.stopPropagation();
       event.preventDefault();
-      await openSessionViewerForCard(card);
+      await openCardSessionChat(card);
     });
     meta.appendChild(jumpBtn);
   }
@@ -5786,7 +5972,7 @@ function wireEvents() {
     viewSessionBtn.textContent = "Jump into session";
     viewSessionBtn.addEventListener("click", () => {
       if (!currentCard) return;
-      openSessionViewer();
+      openSessionChatModal();
     });
   }
 
@@ -5907,5 +6093,6 @@ function wireEvents() {
   });
 }
 
+mountChatShells();
 wireEvents();
 boot();
