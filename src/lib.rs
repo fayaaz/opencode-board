@@ -6562,8 +6562,28 @@ fn extract_assistant_texts(value: &Value) -> Vec<String> {
     } else {
         return Vec::new();
     };
+    // Real OpenCode lists messages newest-first (descending
+    // `time.created`); process oldest-first when timestamps are
+    // present so `texts[baseline..]` / `texts.last()` yield the newest
+    // assistant text. Legacy fakes without timestamps keep the
+    // original order; the sort is stable, so equal timestamps also
+    // keep their original relative order.
+    let created = |item: &Value| {
+        item.get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(Value::as_f64)
+    };
+    let mut ordered: Vec<&Value> = items.iter().collect();
+    if ordered.iter().any(|item| created(item).is_some()) {
+        ordered.sort_by(|a, b| match (created(a), created(b)) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    }
     let mut texts = Vec::new();
-    for item in items {
+    for item in ordered {
         if let Some(role) = item.get("role").and_then(Value::as_str) {
             if role != "assistant" {
                 continue;
