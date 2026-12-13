@@ -3999,6 +3999,60 @@ function sessionMessageElement(msg, effectiveCard) {
   return el;
 }
 
+// Incremental transcript state (parity 3/6): signatures/keys of the last
+// render per surface, so a poll can tell unchanged messages from new or
+// changed ones and patch only those (patchChatMessageList does the DOM
+// reconciliation; capture/restoreOpenDetails keeps expanded tool/reasoning
+// <details> open across a refresh).
+const sessionTranscriptState = { signatures: new Map(), keys: [] };
+const coordinatorChatState = { signatures: new Map(), keys: [] };
+
+function sessionMessageSignature(msg) {
+  return chatSigOf(msg);
+}
+
+function sessionMessageHtml(msg, effectiveCard) {
+  const el = sessionMessageElement(msg, effectiveCard || currentCard);
+  return el ? el.outerHTML : "";
+}
+
+function captureOpenDetails(container) {
+  const snapshot = [];
+  if (!container) return snapshot;
+  for (const child of Array.from(container.children)) {
+    if (!child.dataset || !child.dataset.chatKey) continue;
+    child.querySelectorAll("details").forEach((d, i) => {
+      snapshot.push({ key: child.dataset.chatKey, index: i, open: !!d.open });
+    });
+  }
+  return snapshot;
+}
+
+function restoreOpenDetails(container, snapshot) {
+  if (!container || !Array.isArray(snapshot)) return;
+  const byKey = new Map();
+  for (const child of Array.from(container.children)) {
+    if (child.dataset && child.dataset.chatKey) byKey.set(child.dataset.chatKey, child);
+  }
+  for (const entry of snapshot) {
+    const child = byKey.get(entry.key);
+    if (!child) continue;
+    const d = child.querySelectorAll("details")[entry.index];
+    if (d) d.open = !!entry.open;
+  }
+}
+
+function rememberChatState(state, nodes) {
+  state.signatures = new Map();
+  state.keys = [];
+  for (const node of nodes) {
+    const key = node.dataset ? (node.dataset.chatKey || "") : "";
+    if (!key) continue;
+    state.signatures.set(key, node.dataset.chatSig || "");
+    state.keys.push(key);
+  }
+}
+
 function renderSessionTranscript(messages, container, card) {
   let el = null;
   if (typeof container === "string") el = $(container);
@@ -4020,10 +4074,22 @@ function renderSessionTranscript(messages, container, card) {
       ? "coordinator-chat-jump-latest"
       : "session-viewer-jump-latest";
   const nodes = [];
+  const isCoordinator = el.id === "coordinator-chat-messages";
   for (const msg of list) {
     const node = sessionMessageElement(msg, effectiveCard);
-    if (node) nodes.push(node);
+    if (node) {
+      // Surface-specific key attributes (parity 3/6 incremental patching).
+      if (node.dataset && node.dataset.chatKey) {
+        node.setAttribute(
+          isCoordinator ? "data-coordinator-chat-key" : "data-session-key",
+          node.dataset.chatKey
+        );
+      }
+      nodes.push(node);
+    }
   }
+  const openDetails = captureOpenDetails(el);
+  rememberChatState(isCoordinator ? coordinatorChatState : sessionTranscriptState, nodes);
   if (nodes.length === 0) {
     const empty = document.createElement("p");
     empty.className = "sv-empty";
@@ -4031,12 +4097,27 @@ function renderSessionTranscript(messages, container, card) {
     empty.dataset.chatKey = "__empty__";
     empty.dataset.chatSig = "empty";
     patchChatMessageList(el, [empty], { jumpButtonId });
+    restoreOpenDetails(el, openDetails);
     return;
   }
   patchChatMessageList(el, nodes, {
     jumpButtonId,
     keepOptimistic: sessionChatSendInFlight || coordinatorChatSendInFlight,
   });
+  for (const child of Array.from(el.children)) {
+    if (child.dataset && child.dataset.chatKey) {
+      child.setAttribute(
+        isCoordinator ? "data-coordinator-chat-key" : "data-session-key",
+        child.dataset.chatKey
+      );
+    }
+  }
+  if (!isCoordinator) {
+    const jumpWrap = $("session-jump-latest");
+    const jumpBtn = $("session-viewer-jump-latest");
+    if (jumpWrap && jumpBtn) jumpWrap.hidden = jumpBtn.hidden;
+  }
+  restoreOpenDetails(el, openDetails);
 }
 
 function sessionMessagesRunning(messages) {
@@ -4147,6 +4228,10 @@ function updateSessionComposerState() {
   if (stopBtn) {
     stopBtn.hidden = !(sessionChatRunning || sessionChatSendInFlight);
     stopBtn.disabled = sessionChatSendInFlight && !sessionChatRunning;
+  }
+  const streamingEl = $("session-streaming-indicator");
+  if (streamingEl) {
+    streamingEl.hidden = !(sessionChatRunning || sessionChatSendInFlight);
   }
 }
 
