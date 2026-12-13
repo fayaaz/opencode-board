@@ -4229,6 +4229,11 @@ async fn create_agent(
         .get("max_concurrent")
         .and_then(Value::as_i64)
         .unwrap_or(3);
+    let enabled: i64 = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .map(|flag| if flag { 1 } else { 0 })
+        .unwrap_or(1);
 
     let file_path = Path::new(&directory)
         .join(".opencode")
@@ -4258,7 +4263,7 @@ async fn create_agent(
          (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
           system, permission_preset, color, steps, tags, max_concurrent, enabled, file_path, \
           created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&project_id)
@@ -4275,6 +4280,7 @@ async fn create_agent(
     .bind(steps)
     .bind(&tags_text)
     .bind(max_concurrent)
+    .bind(enabled)
     .bind(&file_path_str)
     .bind(&now)
     .bind(&now)
@@ -4538,9 +4544,16 @@ async fn patch_agent(
     AxumPath((project_id, agent_id)): AxumPath<(String, String)>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !state.project_exists(&project_id).await? {
+    let project_row = sqlx::query("SELECT id, directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
         return Err(not_found());
-    }
+    };
+    let directory: String = project_row.get("directory");
+
     let row = sqlx::query("SELECT * FROM agents WHERE id = ? AND project_id = ?")
         .bind(&agent_id)
         .bind(&project_id)
@@ -4550,8 +4563,18 @@ async fn patch_agent(
     let Some(row) = row else {
         return Err(not_found());
     };
+
+    // Slug decision: the slug is immutable through PATCH. It names the
+    // agent file (`<slug>.md`) and the OpenCode agent, so renaming an
+    // agent stays a clone-plus-delete; the sidebar edit form disables
+    // the slug input in edit mode. A differing `slug` in the payload is
+    // therefore ignored (never validated/applied), while a matching one
+    // is a no-op. All other profile fields below update in place on the
+    // same agent id, using the same absent=keep / null=clear semantics
+    // as clone.
+    let slug: String = row.get("slug");
+
     let mut name: String = row.get("name");
-    let mut description: String = row.get("description");
     let mut tags: String = row.get("tags");
     let mut max_concurrent: i64 = row.get("max_concurrent");
     let mut enabled: i64 = row.get("enabled");
@@ -4580,22 +4603,85 @@ async fn patch_agent(
             }
         }
     }
-    if let Some(value) = payload.get("description") {
-        if let Some(text) = value.as_str() {
-            description = text.to_owned();
-        }
+
+    let description =
+        cloned_string(&payload, "description", &row.get::<String, _>("description"));
+    let mode = cloned_nonempty_string(&payload, "mode", &row.get::<String, _>("mode"));
+    let provider_id = cloned_optional_string(&payload, "provider_id", &row.get("provider_id"));
+    let model_id = cloned_optional_string(&payload, "model_id", &row.get("model_id"));
+    let variant = cloned_optional_string(&payload, "variant", &row.get("variant"));
+    let system = cloned_string(&payload, "system", &row.get::<String, _>("system"));
+    let color = cloned_optional_string(&payload, "color", &row.get("color"));
+    let steps: Option<i64> = match payload.get("steps") {
+        None => row.get("steps"),
+        Some(Value::Null) => None,
+        Some(value) => value.as_i64().or_else(|| row.get("steps")),
+    };
+    let permission_preset = cloned_nonempty_string(
+        &payload,
+        "permission_preset",
+        &row.get::<String, _>("permission_preset"),
+    );
+    if !matches!(permission_preset.as_str(), "readonly" | "edit" | "full") {
+        return Err(bad_request("unknown permission_preset"));
     }
+
+    // Rewrite the agent file so the profile on disk (copied into ticket
+    // worktrees at dispatch) matches the edited record. Agents imported
+    // from OpenCode have no file_path yet; derive the conventional path
+    // for them instead of leaving them file-less.
+    let existing_file_path: Option<String> = row.get("file_path");
+    let file_path_str = existing_file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            Path::new(&directory)
+                .join(".opencode")
+                .join("agents")
+                .join(format!("{slug}.md"))
+                .display()
+                .to_string()
+        });
+    let content = render_agent_file(
+        &description,
+        &mode,
+        &provider_id,
+        &model_id,
+        &variant,
+        &color,
+        &steps,
+        &permission_preset,
+        &system,
+    );
+    let file_path = Path::new(&file_path_str);
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent).map_err(internal_error)?;
+    }
+    std::fs::write(file_path, &content).map_err(internal_error)?;
 
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE agents SET enabled = ?, max_concurrent = ?, tags = ?, name = ?, \
-         description = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+         description = ?, mode = ?, provider_id = ?, model_id = ?, variant = ?, \
+         system = ?, permission_preset = ?, color = ?, steps = ?, file_path = ?, \
+         updated_at = ? WHERE id = ? AND project_id = ?",
     )
     .bind(enabled)
     .bind(max_concurrent)
     .bind(&tags)
     .bind(&name)
     .bind(&description)
+    .bind(&mode)
+    .bind(&provider_id)
+    .bind(&model_id)
+    .bind(&variant)
+    .bind(&system)
+    .bind(&permission_preset)
+    .bind(&color)
+    .bind(steps)
+    .bind(&file_path_str)
     .bind(&now)
     .bind(&agent_id)
     .bind(&project_id)
