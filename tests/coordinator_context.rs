@@ -505,3 +505,150 @@ async fn no_change_followup_stays_compact_token_budget() {
         prompts[0].len()
     );
 }
+
+#[tokio::test]
+async fn primed_snapshot_omits_done_cards_and_reports_omitted_done_count() {
+    let s = setup().await;
+    let active = create_card_ok(&s, "Active backlog card").await;
+    let active_id = id_of(&active);
+    let done1 = create_card_ok(&s, "Finished card one").await;
+    let done1_id = id_of(&done1);
+    let done2 = create_card_ok(&s, "Finished card two").await;
+    let done2_id = id_of(&done2);
+
+    // Move two cards to Done before the first priming turn.
+    patch_card_ok(&s, &done1_id, &json!({ "list_kind": "done" })).await;
+    patch_card_ok(&s, &done2_id, &json!({ "list_kind": "done" })).await;
+
+    queue_replies(&s.fake, vec!["ack".to_owned()]);
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 1, "prompts: {prompts:?}");
+    let turn1 = &prompts[0];
+
+    // Non-done cards remain present (snapshot line shape preserved).
+    assert!(
+        turn1.contains(&active_id) && turn1.contains("Active backlog card"),
+        "active backlog card must remain in snapshot, got:\n{turn1}"
+    );
+    // Line should still be the normal card-line shape for a backlog card.
+    assert!(
+        turn1.contains("- [backlog]")
+            && turn1.contains(&format!("{active_id} \"Active backlog card\"")),
+        "active card line should keep its normal shape, got:\n{turn1}"
+    );
+
+    // Done cards are omitted entirely from the snapshot (no per-Done lines).
+    assert!(
+        !turn1.contains(&done1_id),
+        "done card 1 id must be omitted from the coordinator snapshot, got:\n{turn1}"
+    );
+    assert!(
+        !turn1.contains(&done2_id),
+        "done card 2 id must be omitted from the coordinator snapshot, got:\n{turn1}"
+    );
+    assert!(
+        !turn1.contains("Finished card one") && !turn1.contains("Finished card two"),
+        "done card titles must be omitted from the coordinator snapshot, got:\n{turn1}"
+    );
+    assert!(
+        !turn1.contains("- [done]"),
+        "snapshot must not emit per-card [done] lines, got:\n{turn1}"
+    );
+
+    // A single summary count replaces the omitted Done cards.
+    let lower = turn1.to_lowercase();
+    assert!(
+        lower.contains("omitted") && lower.contains("2") && lower.contains("done"),
+        "snapshot should include a done-omission summary count (e.g. '+2 done, omitted'), got:\n{turn1}"
+    );
+}
+
+#[tokio::test]
+async fn done_transition_drops_from_snapshot_without_full_reprime_and_reprime_does_not_resurrect_done(
+) {
+    let s = setup().await;
+    let moving = create_card_ok(&s, "Card moving to done").await;
+    let moving_id = id_of(&moving);
+    let anchor = create_card_ok(&s, "Anchor backlog card").await;
+    let anchor_id = id_of(&anchor);
+
+    queue_replies(
+        &s.fake,
+        vec![
+            "first reply".to_owned(),
+            "second reply".to_owned(),
+            "third reply".to_owned(),
+        ],
+    );
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    // Move the card to Done between turns (external/user action).
+    patch_card_ok(&s, &moving_id, &json!({ "list_kind": "done" })).await;
+
+    let (status, body) = post_chat(&s, "what changed?").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts after 2 turns: {prompts:?}");
+    let turn2 = &prompts[1];
+    let lower2 = turn2.to_lowercase();
+    // The transition turn must not trigger a spurious full re-prime.
+    assert!(
+        !turn2.contains("You are the board coordinator"),
+        "move-to-done follow-up must stay a delta (no full re-prime), got:\n{turn2}"
+    );
+    assert!(
+        lower2.contains("delta") || lower2.contains("since your last turn"),
+        "move-to-done follow-up should be framed as a delta, got:\n{turn2}"
+    );
+    // The delta should report completion/move-to-done, not a spurious deletion.
+    assert!(
+        !lower2.contains("deleted"),
+        "move-to-done must not be reported as a deletion, got:\n{turn2}"
+    );
+    assert!(
+        (lower2.contains("moved") && lower2.contains("done")) || lower2.contains("completed"),
+        "delta should report the card moved to done/completed, got:\n{turn2}"
+    );
+
+    // Force a full re-prime (simulates upstream compaction/reset).
+    s.fake.lock().expect("fake lock").messages.clear();
+    let (status, body) = post_chat(&s, "after compaction").await;
+    assert_eq!(status, StatusCode::OK, "third turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 3, "prompts after 3 turns: {prompts:?}");
+    let turn3 = &prompts[2];
+    let lower3 = turn3.to_lowercase();
+    assert!(
+        turn3.contains("You are the board coordinator"),
+        "after compaction the coordinator must be re-primed, got:\n{turn3}"
+    );
+    // Re-priming must not resurrect Done entries as active snapshot cards.
+    assert!(
+        !turn3.contains(&moving_id),
+        "re-prime must not resurrect the done card id, got:\n{turn3}"
+    );
+    assert!(
+        !turn3.contains("Card moving to done"),
+        "re-prime must not resurrect the done card title, got:\n{turn3}"
+    );
+    assert!(
+        !turn3.contains("- [done]"),
+        "re-prime must not emit per-card [done] lines, got:\n{turn3}"
+    );
+    // The done omission summary count should still be present.
+    assert!(
+        lower3.contains("omitted") && lower3.contains("1") && lower3.contains("done"),
+        "re-prime should include a done-omission summary count, got:\n{turn3}"
+    );
+    // Non-done cards remain present.
+    assert!(
+        turn3.contains(&anchor_id) && turn3.contains("Anchor backlog card"),
+        "active backlog card must remain present after re-prime, got:\n{turn3}"
+    );
+}

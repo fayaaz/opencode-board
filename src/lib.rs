@@ -14820,15 +14820,52 @@ struct CoordinatorCardSnap {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CoordinatorBoardSnapshot {
+    /// Actionable (non-Done) cards only. Done cards are excluded so the
+    /// priming snapshot does not grow (and burn context) without bound
+    /// as Done accumulates; Done cards stay addressable by id via the
+    /// board CLI / API.
     cards: Vec<CoordinatorCardSnap>,
     agents: Vec<String>,
+    /// Number of Done cards omitted from `cards` (rendered only as a
+    /// single `+N done, omitted` summary line).
+    done_count: usize,
+    /// Ids of the omitted Done cards, persisted (never rendered) so the
+    /// delta can tell "moved to Done" apart from "deleted" and ignore
+    /// already-Done cards already absent from `cards`.
+    done_ids: Vec<String>,
 }
 
 impl CoordinatorBoardSnapshot {
+    fn effective_done_ids(&self) -> Vec<String> {
+        let mut ids = self.done_ids.clone();
+        for card in &self.cards {
+            if card.kind == "done" && !ids.iter().any(|id| id == &card.id) {
+                ids.push(card.id.clone());
+            }
+        }
+        ids
+    }
+
+    fn effective_done_count(&self) -> usize {
+        // The union of persisted Done ids and any Done card still in
+        // `cards` already covers both of those sets, so its length alone
+        // (plus the persisted count) is the omission count.
+        self.done_count.max(self.effective_done_ids().len())
+    }
+
+    fn is_done_id(&self, id: &str) -> bool {
+        self.done_ids.iter().any(|done| done == id)
+            || self
+                .cards
+                .iter()
+                .any(|card| card.id == id && card.kind == "done")
+    }
+
     fn to_json(&self) -> String {
         let cards: Vec<Value> = self
             .cards
             .iter()
+            .filter(|card| card.kind != "done")
             .map(|card| {
                 json!({
                     "id": card.id,
@@ -14840,8 +14877,13 @@ impl CoordinatorBoardSnapshot {
                 })
             })
             .collect();
-        json!({ "cards": cards, "agents": self.agents })
-            .to_string()
+        json!({
+            "cards": cards,
+            "agents": self.agents,
+            "done_count": self.effective_done_count(),
+            "done_ids": self.effective_done_ids(),
+        })
+        .to_string()
     }
 
     fn from_json(text: &str) -> Option<Self> {
@@ -14888,7 +14930,41 @@ impl CoordinatorBoardSnapshot {
                     .collect()
             })
             .unwrap_or_default();
-        Some(Self { cards, agents })
+        // Done handling (additive fields, defaults for legacy JSON):
+        // `done_ids`/`done_count` persisted by newer snapshots, plus a
+        // legacy snapshot whose `cards` still contain Done entries —
+        // normalize those out of `cards` so they never render or churn
+        // the delta as spurious deletions.
+        let mut done_ids: Vec<String> = value
+            .get("done_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let parsed_done_count =
+            value.get("done_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let mut actionable_cards = Vec::new();
+        for card in cards {
+            if card.kind == "done" {
+                if !done_ids.iter().any(|id| id == &card.id) {
+                    done_ids.push(card.id.clone());
+                }
+            } else {
+                actionable_cards.push(card);
+            }
+        }
+        let done_count = parsed_done_count.max(done_ids.len());
+        Some(Self {
+            cards: actionable_cards,
+            agents,
+            done_count,
+            done_ids,
+        })
     }
 }
 
@@ -14912,12 +14988,45 @@ fn coordinator_card_line(card: &CoordinatorCardSnap, note: Option<&str>) -> Stri
     line
 }
 
-fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> String {
-    let mut out = String::from("Lists/cards:\n");
+/// A card line reporting a card's move into Done: the kind is rendered
+/// as `done` while the card's title/landing fields are preserved.
+fn coordinator_completed_line(card: &CoordinatorCardSnap, from_kind: &str) -> String {
+    let mut done_card = card.clone();
+    done_card.kind = "done".to_owned();
+    coordinator_card_line(
+        &done_card,
+        Some(&format!("moved {from_kind}->done (completed)")),
+    )
+}
+
+fn coordinator_done_omitted_line(snapshot: &CoordinatorBoardSnapshot) -> Option<String> {
+    let count = snapshot.effective_done_count();
+    (count > 0).then(|| format!("+{count} done, omitted"))
+}
+
+/// The per-card snapshot lines (no `Lists/cards:` header, no Agents
+/// line) shared by the full priming snapshot and the compact fresh
+/// snapshot sent when no stored snapshot exists. Done cards are never
+/// rendered per-card; a single omission count stands in for them.
+fn coordinator_snapshot_card_lines(snapshot: &CoordinatorBoardSnapshot) -> String {
+    let mut out = String::new();
     for card in &snapshot.cards {
+        if card.kind == "done" {
+            continue;
+        }
         out.push_str(&coordinator_card_line(card, None));
         out.push('\n');
     }
+    if let Some(line) = coordinator_done_omitted_line(snapshot) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> String {
+    let mut out = String::from("Lists/cards:\n");
+    out.push_str(&coordinator_snapshot_card_lines(snapshot));
     out.push_str(&format!("Agents: {}\n", snapshot.agents.join(", ")));
     out
 }
@@ -14931,17 +15040,37 @@ fn coordinator_board_delta_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for card in &current.cards {
-        let Some(old) = previous.cards.iter().find(|c| c.id == card.id) else {
-            lines.push(coordinator_card_line(card, Some("created")));
+        let Some(old) = previous
+            .cards
+            .iter()
+            .find(|c| c.id == card.id && c.kind != "done")
+        else {
+            if card.kind == "done" {
+                // Defensive: fetched snapshots exclude Done, so a Done
+                // card here (e.g. a hand-built snapshot) has no
+                // actionable predecessor to report against.
+                continue;
+            }
+            if previous.is_done_id(&card.id) {
+                lines.push(coordinator_card_line(
+                    card,
+                    Some(&format!("moved done->{}", card.kind)),
+                ));
+            } else {
+                lines.push(coordinator_card_line(card, Some("created")));
+            }
             continue;
         };
+        if card.kind == "done" {
+            // Defensive: fetched snapshots exclude Done, but a snapshot
+            // carrying a Done card (e.g. constructed by hand) reports
+            // the completion here rather than as a creation/deletion.
+            lines.push(coordinator_completed_line(card, &old.kind));
+            continue;
+        }
         let mut changes: Vec<String> = Vec::new();
         if old.kind != card.kind {
-            if card.kind == "done" {
-                changes.push(format!("moved {}->{} (completed)", old.kind, card.kind));
-            } else {
-                changes.push(format!("moved {}->{}", old.kind, card.kind));
-            }
+            changes.push(format!("moved {}->{}", old.kind, card.kind));
         }
         if old.title != card.title {
             changes.push("title changed".to_owned());
@@ -14963,7 +15092,22 @@ fn coordinator_board_delta_lines(
         }
     }
     for old in &previous.cards {
-        if !current.cards.iter().any(|c| c.id == old.id) {
+        if old.kind == "done" {
+            // Already Done in the previous snapshot: its absence from
+            // the actionable current list is expected, not a deletion
+            // (covers legacy snapshots that still listed Done cards).
+            continue;
+        }
+        if current.cards.iter().any(|c| c.id == old.id) {
+            continue;
+        }
+        if current.is_done_id(&old.id) {
+            // Moved to Done since the previous turn: report completion,
+            // not a deletion. Done ids are kept internally in the
+            // snapshot (never rendered in full snapshots) precisely so
+            // this stays distinguishable from a real deletion.
+            lines.push(coordinator_completed_line(old, &old.kind));
+        } else {
             lines.push(format!(
                 "- [deleted] {} \"{}\" (deleted)",
                 old.id, old.title
@@ -15006,10 +15150,20 @@ async fn fetch_coordinator_board_snapshot(
     .fetch_all(&state.pool)
     .await
     .map_err(internal_error)?;
-    let cards = card_rows
-        .iter()
-        .map(|row| CoordinatorCardSnap {
-            id: row.get::<String, _>("id"),
+    // Partition: actionable cards keep their full snapshot rows; Done
+    // cards contribute only their id + count (never rendered per-card),
+    // so the priming snapshot stays bounded as Done grows.
+    let mut cards: Vec<CoordinatorCardSnap> = Vec::new();
+    let mut done_ids: Vec<String> = Vec::new();
+    for row in &card_rows {
+        let kind: String = row.get("kind");
+        let id: String = row.get("id");
+        if kind == "done" {
+            done_ids.push(id);
+            continue;
+        }
+        cards.push(CoordinatorCardSnap {
+            id,
             title: row.get::<String, _>("title"),
             ticket_key: row
                 .try_get::<Option<String>, _>("ticket_key")
@@ -15026,9 +15180,10 @@ async fn fetch_coordinator_board_snapshot(
                 .ok()
                 .flatten()
                 .filter(|s| !s.trim().is_empty()),
-            kind: row.get::<String, _>("kind"),
-        })
-        .collect();
+            kind,
+        });
+    }
+    let done_count = done_ids.len();
     let agent_rows = sqlx::query(
         "SELECT slug FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
     )
@@ -15040,7 +15195,12 @@ async fn fetch_coordinator_board_snapshot(
         .iter()
         .map(|row| row.get::<String, _>("slug"))
         .collect();
-    Ok(CoordinatorBoardSnapshot { cards, agents })
+    Ok(CoordinatorBoardSnapshot {
+        cards,
+        agents,
+        done_count,
+        done_ids,
+    })
 }
 
 /// (role, body) pairs of the stored board-side transcript for one local
@@ -15690,10 +15850,7 @@ async fn post_coordinator_chat(
                     );
                     // Avoid the "Lists/cards:" full-snapshot header here:
                     // the lines below are the same compact card lines.
-                    for card in &board_snapshot.cards {
-                        followup_context.push_str(&coordinator_card_line(card, None));
-                        followup_context.push('\n');
-                    }
+                    followup_context.push_str(&coordinator_snapshot_card_lines(&board_snapshot));
                     followup_context.push_str(&format!(
                         "Agents: {}\n",
                         board_snapshot.agents.join(", ")
