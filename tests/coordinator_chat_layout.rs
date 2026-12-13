@@ -136,13 +136,27 @@ async fn coordinator_chat_frame_has_fixed_height_and_scrolling_transcript() {
         .trim_start_matches("height:")
         .trim()
         .trim_end_matches(';');
-    assert!(
-        height.ends_with("px") || height.ends_with("rem"),
-        "coordinator chat frame height should be an explicit fixed length, got {height:?}"
+    // Resizable frame (OPENCO-58): height comes from the
+    // `--coordinator-chat-height` custom property (set by the drag /
+    // keyboard resize handle in app.js and persisted in localStorage),
+    // falling back to the original explicit 360px default and clamped
+    // between a 200px floor and 85vh so it can never cover the board.
+    assert_eq!(
+        height, "var(--coordinator-chat-height, 360px)",
+        "coordinator chat frame height should be the resizable var with a 360px default, got {height:?}"
     );
     assert!(
-        !height.contains('%') && !height.contains("vh"),
-        "coordinator chat frame height should not be viewport-relative, got {height:?}"
+        has_declaration(section, "min-height", "200px"),
+        "resizable coordinator chat frame needs a minimum height; rule: {section}"
+    );
+    assert!(
+        has_declaration(section, "max-height", "85vh"),
+        "resizable coordinator chat frame needs a viewport-relative maximum height; rule: {section}"
+    );
+    let handle = css_rule(&css, ".coordinator-chat-resize-handle, .chat-resize-handle");
+    assert!(
+        has_declaration(handle, "cursor", "ns-resize"),
+        "the coordinator chat resize handle should invite vertical resizing; rule: {handle}"
     );
 
     let body_wrap = css_rule(&css, "#coordinator-chat-section .chat-shell-body-wrap");
