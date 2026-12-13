@@ -96,6 +96,23 @@ Then:
 To stop: `docker compose down` (keeps the `board-data` volume). To wipe all
 board state (users, projects, cards): `docker compose down -v`.
 
+## Board search, filters and All projects
+
+The board toolbar filters cards client-side (no reload): a text search over
+card titles, descriptions and labels, label filter chips (every selected
+label must match), and an assigned-agent filter (assigned/pinned agent, or
+**Unassigned**). **Clear filters** resets all three. Because a filtered
+board hides cards, starting a drag while filters are active announces and
+clears the filters first, so a drop cannot corrupt card ordering.
+
+**All projects** (sidebar) aggregates cards from every project into one
+board grouped by list kind, with the project shown on each card. Dragging
+is disabled in that view — open a project to move its cards between lists
+(the API also only allows moving a card between lists in its own project).
+The same aggregation is available as `GET /api/board`, and the board
+endpoints accept optional `?q=`, `?label=`/`?labels=` and `?agent_id=`
+query filters mirroring the client-side semantics.
+
 ## Configuration
 
 `docker-compose.yml` interpolates these variables; set them in your shell or

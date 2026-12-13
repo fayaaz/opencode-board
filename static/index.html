@@ -42,6 +42,7 @@
     <aside id="sidebar">
       <section>
         <h2>Projects</h2>
+        <button id="all-projects-btn" class="all-projects-btn" type="button">All projects</button>
         <ul id="projects-list"></ul>
         <button id="sync-projects-btn" type="button">Sync Projects</button>
       </section>
@@ -84,6 +85,21 @@
         <h2 id="board-title">Board</h2>
         <button id="toggle-agents-btn" type="button">Agents</button>
       </div>
+      <div id="board-filters" class="board-filters board-filter-bar" aria-label="Board filters">
+        <label class="board-filter-search-label">Search
+          <input id="board-search" class="board-search board-search-input search-input filter-search card-search-input" type="search" placeholder="Search title, description or labels…" aria-label="Search board cards by title, description or labels" autocomplete="off">
+        </label>
+        <label>Assigned agent
+          <select id="board-agent-filter" class="board-agent-filter agent-filter assigned-agent-filter filter-agent assigned-agent-filter-select" aria-label="Filter by assigned agent">
+            <option value="">All agents</option>
+            <option value="__unassigned__">Unassigned</option>
+          </select>
+        </label>
+        <div id="board-label-filters" class="board-label-filters label-filter-chips filter-chips" aria-label="Filter by label"></div>
+        <button id="clear-board-filters-btn" class="clear-board-filters-btn clear-filters-btn" type="button">Clear filters</button>
+        <span id="board-filters-status" class="board-filters-status board-filter-status board-filter-count" role="status"></span>
+      </div>
+      <div id="all-projects-notice" class="all-projects-notice" hidden>All projects view: cards from every project are grouped by status and each card shows its project. Dragging is disabled in this view — open a project to move cards between lists.</div>
       <div id="board-now-strip" class="board-now-strip" hidden></div>
       <div id="board" class="board">
         <div id="board-columns" class="board-columns"></div>
