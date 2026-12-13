@@ -6358,6 +6358,282 @@ async fn card_session_passthrough(
     ))
 }
 
+/// Built-in slash commands the board executes itself, mirroring the
+/// upstream WebUI palette actions (`command.session.compact` / `.undo` /
+/// `.redo`): each maps to a dedicated upstream session endpoint rather
+/// than the custom-command endpoint. `help` never leaves the board.
+const CHAT_BUILTIN_SLASH_COMMANDS: [(&str, &str); 4] = [
+    (
+        "compact",
+        "Summarize the session to reduce context size",
+    ),
+    ("undo", "Undo the last message"),
+    ("redo", "Redo the last undone message"),
+    ("help", "Explain the available slash commands"),
+];
+
+fn chat_builtin_slash_names() -> Vec<String> {
+    CHAT_BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect()
+}
+
+fn chat_slash_help_text(custom_names: &[String]) -> String {
+    let mut lines: Vec<String> = vec![
+        "Available slash commands:".to_owned(),
+        "  /compact — summarize the session to reduce context size".to_owned(),
+        "  /undo — undo the last user message".to_owned(),
+        "  /redo — redo the last undone message".to_owned(),
+        "  /help — explain the available slash commands".to_owned(),
+        "  /<name> [arguments] — run a custom OpenCode command".to_owned(),
+    ];
+    if !custom_names.is_empty() {
+        let custom: Vec<String> = custom_names.iter().map(|n| format!("/{n}")).collect();
+        lines.push(format!("Custom commands: {}", custom.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// Custom slash commands upstream advertises at `GET /api/command`
+/// (`{data:[{name,description}]}` tolerant: bare arrays and
+/// `{commands:[...]}` also work). Best-effort: an upstream failure yields
+/// the built-ins only, so the menu/`/help` still work offline.
+async fn upstream_custom_slash_commands(state: &AppState) -> Vec<Value> {
+    let Ok(upstream) = state.oc_get_value("/api/command").await else {
+        return Vec::new();
+    };
+    if let Some(array) = upstream.as_array() {
+        return array.clone();
+    }
+    for key in ["data", "commands", "items"] {
+        if let Some(array) = upstream.get(key).and_then(Value::as_array) {
+            return array.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// Optional prompt `delivery` shared by both composers: `steer` (default
+/// upstream behaviour — inject now) or `queue` (hold in the upstream
+/// session inbox until the current turn finishes). Anything else is a
+/// 400 before any upstream prompt is sent.
+fn validated_delivery(
+    payload: &Value,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    match payload.get("delivery") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_str() {
+            Some("queue") => Ok(Some("queue".to_owned())),
+            Some("steer") => Ok(Some("steer".to_owned())),
+            _ => Err(bad_request(
+                "delivery must be \"queue\" or \"steer\"",
+            )),
+        },
+    }
+}
+
+fn last_user_message_id(messages: &Value) -> Option<String> {
+    let items: &[Value] = if let Some(array) = messages.as_array() {
+        array
+    } else if let Some(array) = messages.get("data").and_then(Value::as_array) {
+        array
+    } else if let Some(array) = messages.get("messages").and_then(Value::as_array) {
+        array
+    } else {
+        messages.get("items").and_then(Value::as_array)?
+    };
+    items.iter().rev().find_map(|item| {
+        let kind = item
+            .get("type")
+            .or_else(|| item.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        if kind != "user" {
+            return None;
+        }
+        ["id", "messageID", "message_id"]
+            .iter()
+            .find_map(|key| item.get(*key).and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// Execute one slash command against an upstream session. Built-ins map
+/// to their upstream endpoints (`compact`, revert stage+commit for
+/// `undo`, clear revert for `redo`); custom names go to
+/// `POST /api/session/{id}/command`. Unknown names are rejected with an
+/// explanation listing what is available — never sent upstream blindly.
+async fn run_chat_slash_command(
+    state: &AppState,
+    session_id: &str,
+    name: &str,
+    text: &str,
+    files: &[Value],
+    delivery: Option<&str>,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let name = name.trim().trim_start_matches('/').trim();
+    if name.is_empty() {
+        return Err(bad_request("slash command name is required"));
+    }
+    let custom = upstream_custom_slash_commands(state).await;
+    let custom_names: Vec<String> = custom
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+
+    if name.eq_ignore_ascii_case("help") {
+        return Ok(json!({
+            "status": "ok",
+            "command": "help",
+            "help": chat_slash_help_text(&custom_names),
+        }));
+    }
+    if session_id.trim().is_empty() {
+        return Err(bad_request("no session to run the command against"));
+    }
+    let card_path = format!("/api/session/{session_id}");
+    if name.eq_ignore_ascii_case("compact") {
+        let mut body = serde_json::Map::new();
+        if let Some(delivery) = delivery {
+            body.insert("delivery".to_owned(), json!(delivery));
+        }
+        state
+            .oc_post(
+                &format!("{card_path}/compact"),
+                &Value::Object(body),
+            )
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": "compact" }));
+    }
+    if name.eq_ignore_ascii_case("undo") {
+        let messages = state
+            .oc_get_value(&format!("{card_path}/message"))
+            .await
+            .map_err(bad_gateway)?;
+        let Some(message_id) = last_user_message_id(&messages) else {
+            return Err(bad_request(
+                "nothing to undo: the session has no user message yet",
+            ));
+        };
+        state
+            .oc_post(
+                &format!("{card_path}/revert/stage"),
+                &json!({ "messageID": message_id }),
+            )
+            .await
+            .map_err(bad_gateway)?;
+        state
+            .oc_post(&format!("{card_path}/revert/commit"), &json!({}))
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": "undo" }));
+    }
+    if name.eq_ignore_ascii_case("redo") {
+        state
+            .oc_delete_value(&format!("{card_path}/revert"))
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": "redo" }));
+    }
+    if custom_names.iter().any(|n| n == name) {
+        let mut body = json!({ "name": name, "text": text });
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
+        if let Some(delivery) = delivery {
+            body["delivery"] = json!(delivery);
+        }
+        state
+            .oc_post(&format!("{card_path}/command"), &body)
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": name }));
+    }
+    let mut available = chat_builtin_slash_names();
+    available.extend(custom_names);
+    let message = format!(
+        "unknown slash command /{name}. Available commands: {}",
+        available
+            .iter()
+            .map(|n| format!("/{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Err(bad_request(&message))
+}
+
+/// `GET /api/opencode/commands`: the slash menu source for both
+/// composers — board built-ins merged with upstream custom commands.
+async fn list_opencode_commands(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let custom = upstream_custom_slash_commands(&state).await;
+    let mut commands: Vec<Value> = CHAT_BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|(name, description)| {
+            json!({ "name": name, "description": description, "builtin": true })
+        })
+        .collect();
+    let builtin_names = chat_builtin_slash_names();
+    for entry in &custom {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if builtin_names.iter().any(|b| b == name) {
+            continue;
+        }
+        commands.push(json!({
+            "name": name,
+            "description": entry.get("description").and_then(Value::as_str).unwrap_or_default(),
+            "builtin": false,
+        }));
+    }
+    Ok(Json(json!({ "commands": commands })))
+}
+
+#[derive(serde::Deserialize)]
+struct OpencodeFilesQuery {
+    q: Option<String>,
+}
+
+fn url_query_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `GET /api/projects/{id}/opencode/files?q=`: @-mention file suggestions,
+/// proxied to upstream `GET /api/fs/find`.
+async fn project_opencode_files(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<OpencodeFilesQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let q = query.q.unwrap_or_default();
+    let path = format!(
+        "/api/fs/find?query={}&limit=20",
+        url_query_escape(q.trim())
+    );
+    Ok(Json(state.oc_get(&path).await?))
+}
+
 async fn get_card_messages(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -6438,6 +6714,7 @@ async fn post_card_session_prompt(
     // coordinator chat, forwarded to the upstream prompt as `files`.
     // A files-only prompt (empty text) is allowed; neither is not.
     let prompt_files = validated_prompt_files(&payload)?;
+    let delivery = validated_delivery(&payload)?;
     if text.trim().is_empty() && prompt_files.is_empty() {
         return Err(bad_request("text must not be empty"));
     }
@@ -6476,6 +6753,9 @@ async fn post_card_session_prompt(
     if !prompt_files.is_empty() {
         prompt_body.insert("files".to_owned(), json!(prompt_files));
     }
+    if let Some(delivery) = delivery {
+        prompt_body.insert("delivery".to_owned(), json!(delivery));
+    }
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
@@ -6501,6 +6781,212 @@ async fn post_card_session_prompt(
     }
     publish_board_changed(&state, &project_id, Some(&card_id));
     Ok(Json(json!({ "status": "ok", "card_id": card_id })))
+}
+
+/// Slash commands for the card-session composer (WebUI parity): custom
+/// commands and the `compact`/`undo`/`redo` built-ins run against the
+/// card's upstream session via `run_chat_slash_command`; unknown names
+/// are explained, not sent.
+async fn post_card_session_command(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let card_id: String = row.get("id");
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let files = validated_prompt_files(&payload)?;
+    let delivery = validated_delivery(&payload)?;
+    if name.trim().eq_ignore_ascii_case("help") {
+        return Ok(Json(
+            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref())
+                .await?,
+        ));
+    }
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("no session for card"));
+    };
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    if matches!(kind.as_deref(), Some("done") | Some("blocked")) {
+        return Err(bad_request("session closed for card"));
+    }
+    let result = run_chat_slash_command(
+        &state,
+        &session_id,
+        &name,
+        &text,
+        &files,
+        delivery.as_deref(),
+    )
+    .await?;
+    // A custom command starts agent work like a prompt does: a card in
+    // Review returns to In Progress.
+    let ran_custom = result["command"].as_str() == Some(name.trim().trim_start_matches('/'));
+    if ran_custom && kind.as_deref() == Some("review") {
+        if let Some(in_progress_id) =
+            list_id_for_kind(&state.pool, &project_id, "in_progress").await?
+        {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+            )
+            .bind(&in_progress_id)
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+        }
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(result))
+}
+
+/// Slash commands for the coordinator composer (WebUI parity): the twin
+/// of `post_card_session_command`, resolved against the project's active
+/// coordinator session (created upstream on first use, like the first
+/// coordinator prompt).
+async fn post_coordinator_command(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let project_row = sqlx::query("SELECT id, name, directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
+        return Err(not_found());
+    };
+    let directory: String = project_row.get("directory");
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let files = validated_prompt_files(&payload)?;
+    let delivery = validated_delivery(&payload)?;
+    if name.trim().eq_ignore_ascii_case("help") {
+        return Ok(Json(
+            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref())
+                .await?,
+        ));
+    }
+    let local_session = ensure_active_coordinator_session(&state, &project_id).await?;
+    let local_session_id = local_session.id.clone();
+    let session_id = match local_session.session_id {
+        Some(existing) => existing,
+        None => {
+            let desired_agent = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT agent_slug FROM coordinator_sessions WHERE project_id = ?",
+            )
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "build".to_owned());
+            let resp = state
+                .oc_post(
+                    "/api/session",
+                    &json!({ "location": { "directory": directory } }),
+                )
+                .await
+                .map_err(bad_gateway)?;
+            let new_session_id = resp
+                .get("data")
+                .and_then(|data| data.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| resp.get("id").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| bad_gateway("opencode session response missing id".to_owned()))?
+                .to_owned();
+            state
+                .oc_post(
+                    &format!("/api/session/{new_session_id}/agent"),
+                    &json!({ "agent": desired_agent.as_str() }),
+                )
+                .await
+                .map_err(bad_gateway)?;
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE coordinator_chat_sessions SET session_id = ?, updated_at = ? \
+                 WHERE project_id = ? AND id = ?",
+            )
+            .bind(&new_session_id)
+            .bind(&now)
+            .bind(&project_id)
+            .bind(&local_session_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            sync_coordinator_active_pointer(&state, &project_id, Some(&new_session_id)).await?;
+            new_session_id
+        }
+    };
+    let result = run_chat_slash_command(
+        &state,
+        &session_id,
+        &name,
+        &text,
+        &files,
+        delivery.as_deref(),
+    )
+    .await?;
+    // Record the command invocation in the local transcript like a
+    // normal coordinator message, now that it succeeded upstream.
+    let label = format!("/{}", name.trim().trim_start_matches('/'));
+    let body = if text.trim().is_empty() {
+        label
+    } else {
+        format!("{label} {}", text.trim())
+    };
+    let user_message_id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO chat_messages \
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at) \
+         VALUES (?, ?, ?, 'user', ?, ?, ?, '[]', ?)",
+    )
+    .bind(&user_message_id)
+    .bind(&project_id)
+    .bind(&local_session_id)
+    .bind(&user.id)
+    .bind(&user.name)
+    .bind(&body)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(result))
 }
 
 /// Composer Stop (chat parity 5/6): interrupt the card's upstream session
@@ -14222,10 +14708,14 @@ async fn post_coordinator_chat(
     }
     prompt.push_str(&format!("\nUser message: {message}"));
 
+    let delivery = validated_delivery(&payload)?;
     let mut prompt_body = serde_json::Map::new();
     prompt_body.insert("text".to_owned(), json!(prompt));
     if !chat_files.is_empty() {
         prompt_body.insert("files".to_owned(), json!(chat_files));
+    }
+    if let Some(delivery) = delivery {
+        prompt_body.insert("delivery".to_owned(), json!(delivery));
     }
     // Durable turn FIRST: the pending row (ids + pre-prompt baseline)
     // exists before the upstream prompt, so a timed-out or disconnected
@@ -14738,6 +15228,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/auth/logout", post(logout))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/opencode/health", get(opencode_health))
+        .route("/api/opencode/commands", get(list_opencode_commands))
         .route("/api/opencode/default-model", get(opencode_default_model))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/sync", post(sync_projects))
@@ -14758,6 +15249,11 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/opencode/providers",
             get(project_opencode_providers),
+        )
+        .route("/api/projects/{id}/opencode/files", get(project_opencode_files))
+        .route(
+            "/api/projects/{id}/coordinator-command",
+            post(post_coordinator_command),
         )
         .route(
             "/api/projects/{id}/coordinator-chat",
@@ -14858,6 +15354,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/cards/{id}/session-prompt",
             post(post_card_session_prompt),
+        )
+        .route(
+            "/api/cards/{id}/session-command",
+            post(post_card_session_command),
         )
         .route(
             "/api/cards/{id}/session-interrupt",

@@ -128,6 +128,8 @@
           </div>
           <form id="coordinator-chat-form" class="chat-composer">
             <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
+            <div id="coordinator-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
+            <div id="coordinator-chat-queue" class="chat-queued-list chat-shell-queue" aria-label="Queued coordinator messages"></div>
             <div id="chat-attach-chips" class="chat-attach-chips"></div>
             <div class="chat-composer-row">
               <input id="chat-attach-input" type="file" multiple aria-label="Attach files">
@@ -206,12 +208,14 @@
             </div>
             <div id="session-permissions" class="chat-shell-permissions"></div>
             <form id="coordinator-chat-form" class="chat-shell-composer">
+              <div id="coordinator-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
+              <div id="coordinator-chat-queue" class="chat-queued-list chat-shell-queue"></div>
               <div id="chat-attach-chips" class="chat-shell-attachments chat-attach-chips"></div>
               <div class="chat-shell-composer-row">
                 <textarea id="coordinator-chat-input" class="chat-shell-input" rows="2" placeholder="Ask the coordinator…"></textarea>
                 <div class="chat-shell-composer-actions">
                   <label class="chat-shell-attach" title="Attach an image">Attach
-                    <input id="chat-attach-input" class="chat-shell-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
+                    <input id="chat-attach-input" class="chat-shell-file" type="file" multiple>
                   </label>
                   <span id="coordinator-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line</span>
                   <button id="coordinator-chat-send-btn" class="chat-shell-send" type="submit">Send</button>
@@ -423,6 +427,8 @@
     <form id="session-chat-form" class="session-chat-composer chat-composer">
       <label class="sr-only" for="session-chat-input">Message the session</label>
       <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
+      <div id="session-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
+      <div id="session-chat-queue" class="chat-queued-list chat-shell-queue" aria-label="Queued session messages"></div>
       <div id="session-attach-chips"><div id="session-chat-attach-chips" class="chat-attach-chips"></div></div>
       <p id="session-chat-waiting-note" class="chat-waiting-note" hidden></p>
       <div class="chat-composer-row">
