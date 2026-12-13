@@ -36,6 +36,7 @@ let sessionUpdateReloadTimer = null;
 // card session / coordinator project so switching cards never leaks or
 // loses composer text; they also persist in localStorage.
 const sessionChatDrafts = {};
+const sessionDrafts = sessionChatDrafts;
 let pendingSessionAttachments = [];
 let sessionChatSendInFlight = false;
 let sessionChatRunning = false;
@@ -5557,6 +5558,8 @@ function wireEvents() {
   const coordinatorChatInputEl = $("coordinator-chat-input");
   if (coordinatorChatInputEl) {
     bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); });
+    const coordinatorChatHint = $("coordinator-chat-hint");
+    if (coordinatorChatHint) coordinatorChatHint.textContent = "Enter to send · Shift+Enter for a new line";
     coordinatorChatInputEl.addEventListener("input", saveCoordinatorDraft);
     coordinatorChatInputEl.addEventListener("paste", async (event) => {
       const items = (event.clipboardData && event.clipboardData.items) || [];
@@ -6215,6 +6218,8 @@ function wireEvents() {
   const sessionChatInput = $("session-chat-input");
   if (sessionChatInput) {
     bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); });
+    const sessionChatHint = $("session-chat-hint");
+    if (sessionChatHint) sessionChatHint.textContent = "Enter to send · Shift+Enter for a new line";
     sessionChatInput.addEventListener("input", saveSessionDraft);
     sessionChatInput.addEventListener("paste", async (event) => {
       const items = (event.clipboardData && event.clipboardData.items) || [];
@@ -6228,7 +6233,7 @@ function wireEvents() {
     });
     updateSessionComposerState();
   }
-  const sessionChatAttachInput = $("session-chat-attach-input");
+  const sessionChatAttachInput = $("session-chat-attach-input") || $("session-attach-input");
   if (sessionChatAttachInput) {
     sessionChatAttachInput.addEventListener("change", async (event) => {
       await handleSessionAttachmentSelection(event.target.files);
