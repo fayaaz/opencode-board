@@ -14820,15 +14820,30 @@ struct CoordinatorCardSnap {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CoordinatorBoardSnapshot {
+    /// Cards as fetched. A freshly fetched snapshot transiently carries
+    /// `done` cards here so a delta can tell "moved to done" apart from
+    /// "deleted"; the formatted and persisted forms omit done cards
+    /// entirely (see `done_count`), keeping the snapshot bounded as the
+    /// done pile grows. Snapshots loaded from storage never carry done
+    /// cards (`from_json` strips any legacy ones).
     cards: Vec<CoordinatorCardSnap>,
+    /// Number of done cards omitted from the formatted/persisted
+    /// snapshot. Done cards stay addressable by id via the board CLI.
+    done_count: usize,
     agents: Vec<String>,
 }
 
 impl CoordinatorBoardSnapshot {
+    fn effective_done_count(&self) -> usize {
+        self.done_count
+            .max(self.cards.iter().filter(|c| c.kind == "done").count())
+    }
+
     fn to_json(&self) -> String {
         let cards: Vec<Value> = self
             .cards
             .iter()
+            .filter(|card| card.kind != "done")
             .map(|card| {
                 json!({
                     "id": card.id,
@@ -14840,8 +14855,12 @@ impl CoordinatorBoardSnapshot {
                 })
             })
             .collect();
-        json!({ "cards": cards, "agents": self.agents })
-            .to_string()
+        json!({
+            "cards": cards,
+            "agents": self.agents,
+            "done_count": self.effective_done_count(),
+        })
+        .to_string()
     }
 
     fn from_json(text: &str) -> Option<Self> {
@@ -14888,7 +14907,27 @@ impl CoordinatorBoardSnapshot {
                     .collect()
             })
             .unwrap_or_default();
-        Some(Self { cards, agents })
+        // Legacy snapshots (written before done cards were omitted) may
+        // carry done cards and no `done_count`: strip the done cards and
+        // fold their number into the count so they are never resurrected
+        // into a later snapshot or delta.
+        let legacy_done_count = cards.iter().filter(|c| c.kind == "done").count();
+        let cards: Vec<CoordinatorCardSnap> = cards
+            .into_iter()
+            .filter(|card| card.kind != "done")
+            .collect();
+        let stored_done_count = value
+            .get("done_count")
+            .and_then(Value::as_u64)
+            .map(|count| count as usize);
+        let done_count = stored_done_count
+            .map(|count| count.max(legacy_done_count))
+            .unwrap_or(legacy_done_count);
+        Some(Self {
+            cards,
+            done_count,
+            agents,
+        })
     }
 }
 
@@ -14912,57 +14951,99 @@ fn coordinator_card_line(card: &CoordinatorCardSnap, note: Option<&str>) -> Stri
     line
 }
 
-fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> String {
-    let mut out = String::from("Lists/cards:\n");
-    for card in &snapshot.cards {
+/// Snapshot card lines for actionable (non-done) cards only, plus a
+/// single `+N done, omitted` summary line when any done cards were
+/// omitted. Done cards are excluded entirely rather than capped: they
+/// need no coordinator action and stay addressable by id via the CLI.
+fn coordinator_snapshot_card_lines(snapshot: &CoordinatorBoardSnapshot) -> String {
+    let mut out = String::new();
+    for card in snapshot.cards.iter().filter(|c| c.kind != "done") {
         out.push_str(&coordinator_card_line(card, None));
         out.push('\n');
     }
+    let done_count = snapshot.effective_done_count();
+    if done_count > 0 {
+        out.push_str(&format!("+{done_count} done, omitted\n"));
+    }
+    out
+}
+
+fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> String {
+    let mut out = String::from("Lists/cards:\n");
+    out.push_str(&coordinator_snapshot_card_lines(snapshot));
     out.push_str(&format!("Agents: {}\n", snapshot.agents.join(", ")));
     out
+}
+
+/// Note fragments describing how `card` changed relative to `old`.
+fn coordinator_card_changes(old: &CoordinatorCardSnap, card: &CoordinatorCardSnap) -> Vec<String> {
+    let mut changes: Vec<String> = Vec::new();
+    if old.kind != card.kind {
+        if card.kind == "done" {
+            changes.push(format!("moved {}->{} (completed)", old.kind, card.kind));
+        } else {
+            changes.push(format!("moved {}->{}", old.kind, card.kind));
+        }
+    }
+    if old.title != card.title {
+        changes.push("title changed".to_owned());
+    }
+    if old.landing_status != card.landing_status {
+        changes.push(format!(
+            "landing_status={} (was {})",
+            card.landing_status.as_deref().unwrap_or("none"),
+            old.landing_status.as_deref().unwrap_or("none")
+        ));
+    } else if old.landing_commit != card.landing_commit {
+        changes.push(format!(
+            "landing_commit={}",
+            card.landing_commit.as_deref().unwrap_or("none")
+        ));
+    }
+    changes
 }
 
 /// Compact delta lines describing how `current` differs from the
 /// snapshot the coordinator last saw: created/deleted/moved/completed
 /// cards, retitles and landing changes, plus agent additions/removals.
+///
+/// `previous` is the persisted (done-omitted) snapshot, while `current`
+/// is freshly fetched and still carries its done cards transiently: a
+/// card that moved to done is reported once as completed here, and
+/// done cards the coordinator already knew about (or that were created
+/// directly in done) produce no line at all — the `+N done, omitted`
+/// count summary only appears on a full snapshot.
 fn coordinator_board_delta_lines(
     previous: &CoordinatorBoardSnapshot,
     current: &CoordinatorBoardSnapshot,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    for card in &current.cards {
+    for card in current.cards.iter().filter(|c| c.kind != "done") {
         let Some(old) = previous.cards.iter().find(|c| c.id == card.id) else {
             lines.push(coordinator_card_line(card, Some("created")));
             continue;
         };
-        let mut changes: Vec<String> = Vec::new();
-        if old.kind != card.kind {
-            if card.kind == "done" {
-                changes.push(format!("moved {}->{} (completed)", old.kind, card.kind));
-            } else {
-                changes.push(format!("moved {}->{}", old.kind, card.kind));
-            }
+        let changes = coordinator_card_changes(old, card);
+        if !changes.is_empty() {
+            lines.push(coordinator_card_line(card, Some(&changes.join("; "))));
         }
-        if old.title != card.title {
-            changes.push("title changed".to_owned());
+    }
+    for card in current.cards.iter().filter(|c| c.kind == "done") {
+        let Some(old) = previous.cards.iter().find(|c| c.id == card.id) else {
+            continue;
+        };
+        if old.kind == "done" {
+            continue;
         }
-        if old.landing_status != card.landing_status {
-            changes.push(format!(
-                "landing_status={} (was {})",
-                card.landing_status.as_deref().unwrap_or("none"),
-                old.landing_status.as_deref().unwrap_or("none")
-            ));
-        } else if old.landing_commit != card.landing_commit {
-            changes.push(format!(
-                "landing_commit={}",
-                card.landing_commit.as_deref().unwrap_or("none")
-            ));
-        }
+        let changes = coordinator_card_changes(old, card);
         if !changes.is_empty() {
             lines.push(coordinator_card_line(card, Some(&changes.join("; "))));
         }
     }
     for old in &previous.cards {
+        if old.kind == "done" {
+            continue;
+        }
         if !current.cards.iter().any(|c| c.id == old.id) {
             lines.push(format!(
                 "- [deleted] {} \"{}\" (deleted)",
@@ -15006,7 +15087,7 @@ async fn fetch_coordinator_board_snapshot(
     .fetch_all(&state.pool)
     .await
     .map_err(internal_error)?;
-    let cards = card_rows
+    let cards: Vec<CoordinatorCardSnap> = card_rows
         .iter()
         .map(|row| CoordinatorCardSnap {
             id: row.get::<String, _>("id"),
@@ -15040,7 +15121,12 @@ async fn fetch_coordinator_board_snapshot(
         .iter()
         .map(|row| row.get::<String, _>("slug"))
         .collect();
-    Ok(CoordinatorBoardSnapshot { cards, agents })
+    let done_count = cards.iter().filter(|c| c.kind == "done").count();
+    Ok(CoordinatorBoardSnapshot {
+        cards,
+        done_count,
+        agents,
+    })
 }
 
 /// (role, body) pairs of the stored board-side transcript for one local
@@ -15144,7 +15230,10 @@ async fn fetch_primed_coordinator_snapshot(
 
 /// Persist the board snapshot the coordinator has now seen (refreshed
 /// after its reply's actions were applied, so its own actions are not
-/// re-reported as external changes on the next turn). Best-effort.
+/// re-reported as external changes on the next turn). Done cards are
+/// omitted from the stored JSON (only their count is kept), so the
+/// stored snapshot stays bounded however many cards are done.
+/// Best-effort.
 async fn persist_primed_coordinator_snapshot(
     state: &AppState,
     project_id: &str,
@@ -15689,11 +15778,9 @@ async fn post_coordinator_chat(
                          earlier in this session are unchanged):\n",
                     );
                     // Avoid the "Lists/cards:" full-snapshot header here:
-                    // the lines below are the same compact card lines.
-                    for card in &board_snapshot.cards {
-                        followup_context.push_str(&coordinator_card_line(card, None));
-                        followup_context.push('\n');
-                    }
+                    // the lines below are the same compact card lines
+                    // (done cards omitted, with the count summary).
+                    followup_context.push_str(&coordinator_snapshot_card_lines(&board_snapshot));
                     followup_context.push_str(&format!(
                         "Agents: {}\n",
                         board_snapshot.agents.join(", ")
