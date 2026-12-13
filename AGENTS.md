@@ -145,7 +145,8 @@ whole UI while the backend still serves fine, so `tests/js_syntax.rs`
 any `app.js` edit.
 
 Chat has one frontend shell: `#chat-shell-template` in `index.html` is cloned
-by `mountChatShell()` for both the coordinator chat (below the board) and the
+by `mountChatShell()` for both the coordinator chat (at the top of the board
+area, in a fixed-height frame whose transcript scrolls) and the
 card-session modal (`#session-chat-modal`, opened from a card's **Chat** button
 or the drawer's **Jump into session**). Both surfaces therefore share the same
 transcript renderer (`renderChatMessages` / `renderChatMessageElement`) and
