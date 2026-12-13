@@ -48,6 +48,11 @@ let allProjects = [];
 let allProjectsBoard = null;
 let projectNameById = {};
 let agentsByProjectId = {};
+// Agent-clone mode for the create-agent form: while set, submitting the
+// form clones this existing agent (with the edited form values as
+// overrides) instead of creating a brand-new agent from scratch.
+let cloningAgentId = null;
+let cloningAgentSlug = null;
 let boardFilterText = "";
 let boardFilterLabels = new Set();
 let boardFilterAgentId = "";
@@ -3109,6 +3114,13 @@ function renderAgent(agent, projectId) {
   enabledToggle.addEventListener("change", () => applyEnabled(enabledToggle.checked));
   toggleBtn.addEventListener("click", () => applyEnabled(!agent.enabled));
 
+  const cloneBtn = document.createElement("button");
+  cloneBtn.type = "button";
+  cloneBtn.className = "agent-clone-btn";
+  cloneBtn.textContent = "Clone";
+  cloneBtn.title = "Clone this agent, pre-filling the form below so its settings (e.g. model) can be changed";
+  cloneBtn.addEventListener("click", () => startAgentClone(agent));
+
   const deleteBtn = document.createElement("button");
   deleteBtn.type = "button";
   deleteBtn.className = "danger";
@@ -3123,9 +3135,90 @@ function renderAgent(agent, projectId) {
     }
   });
 
-  actions.append(enabledLabel, toggleBtn, deleteBtn);
+  actions.append(enabledLabel, toggleBtn, cloneBtn, deleteBtn);
   box.appendChild(actions);
   return box;
+}
+
+function suggestedCloneSlug(slug) {
+  const base = String(slug || "").trim();
+  return base ? base + "-copy" : "agent-copy";
+}
+
+// Leave clone mode: back to plain "Create agent" submission.
+function clearAgentCloneMode() {
+  cloningAgentId = null;
+  cloningAgentSlug = null;
+  const titleEl = $("agent-form-title");
+  if (titleEl) titleEl.textContent = "Create agent";
+  const submitBtn = $("agent-form-submit-btn");
+  if (submitBtn) submitBtn.textContent = "Create agent";
+  const sourceEl = $("agent-clone-source");
+  if (sourceEl) {
+    sourceEl.hidden = true;
+    sourceEl.textContent = "";
+  }
+  const cancelBtn = $("agent-clone-cancel-btn");
+  if (cancelBtn) cancelBtn.hidden = true;
+}
+
+// Prepare a clone of `agent`: copy all of its settings into the
+// create-agent form (with a suggested `<slug>-copy` slug) so the user can
+// review and change them — e.g. pick a different model — before submitting.
+function startAgentClone(agent) {
+  if (!agent || !agent.id) return;
+  cloningAgentId = agent.id;
+  cloningAgentSlug = agent.slug || agent.name || agent.id;
+
+  const providerId = agent.provider_id || "";
+  const modelId = agent.model_id || "";
+  const tags = parseCommaList(labelsToText(agent.tags));
+
+  $("agent-slug").value = suggestedCloneSlug(agent.slug || agent.name);
+  $("agent-description").value = agent.description || "";
+  $("agent-provider").value = providerId;
+  $("agent-model").value = modelId;
+  // Populate the model select for the cloned provider, then re-apply the
+  // provider/model selections (populate* preserves the manual inputs too).
+  populateModelSelect(providerId);
+  if ($("agent-provider-select")) $("agent-provider-select").value = providerId;
+  if ($("agent-model-select")) $("agent-model-select").value = modelId;
+  $("agent-provider").value = providerId;
+  $("agent-model").value = modelId;
+  $("agent-variant").value = agent.variant || "";
+  $("agent-system").value = agent.system || "";
+  $("agent-permission-preset").value = agent.permission_preset || "edit";
+  $("agent-color").value = agent.color || "";
+  $("agent-max-concurrent").value =
+    agent.max_concurrent !== undefined && agent.max_concurrent !== null
+      ? String(agent.max_concurrent)
+      : "3";
+  $("agent-tags").value = tags.join(", ");
+  updateAgentModelPreview();
+
+  const titleEl = $("agent-form-title");
+  if (titleEl) titleEl.textContent = "Clone agent";
+  const submitBtn = $("agent-form-submit-btn");
+  if (submitBtn) submitBtn.textContent = "Create clone";
+  const sourceEl = $("agent-clone-source");
+  if (sourceEl) {
+    sourceEl.hidden = false;
+    sourceEl.textContent =
+      "Cloning " + cloningAgentSlug + " — change any settings (e.g. the model) and submit to create the copy.";
+  }
+  const cancelBtn = $("agent-clone-cancel-btn");
+  if (cancelBtn) cancelBtn.hidden = false;
+
+  const form = $("create-agent-form");
+  if (form && typeof form.scrollIntoView === "function") {
+    form.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  const slugEl = $("agent-slug");
+  if (slugEl) {
+    slugEl.focus();
+    if (typeof slugEl.select === "function") slugEl.select();
+  }
+  setMessage("Cloning agent " + cloningAgentSlug + ": review or change its settings below, then submit.");
 }
 
 async function loadProvidersAndModels(projectId) {
@@ -3775,6 +3868,18 @@ function wireEvents() {
   }
   updateAgentModelPreview();
 
+  const cloneCancelBtn = $("agent-clone-cancel-btn");
+  if (cloneCancelBtn) {
+    cloneCancelBtn.addEventListener("click", () => {
+      $("create-agent-form").reset();
+      $("agent-max-concurrent").value = "3";
+      clearAgentCloneMode();
+      populateModelSelect("");
+      updateAgentModelPreview();
+      setMessage("Clone cancelled.");
+    });
+  }
+
   $("create-agent-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!currentProjectId || isAllProjectsView) {
@@ -3798,14 +3903,26 @@ function wireEvents() {
       max_concurrent: Number.isFinite(maxConcurrent) ? maxConcurrent : 3,
       tags: parseCommaList($("agent-tags").value),
     };
+    const isClone = !!cloningAgentId;
+    const cloneSourceSlug = cloningAgentSlug;
     try {
-      await fetchJson(`/api/projects/${currentProjectId}/agents`, jsonOptions("POST", payload));
+      if (isClone) {
+        await fetchJson(
+          `/api/projects/${currentProjectId}/agents/${cloningAgentId}/clone`,
+          jsonOptions("POST", payload));
+      } else {
+        await fetchJson(`/api/projects/${currentProjectId}/agents`, jsonOptions("POST", payload));
+      }
       event.target.reset();
       $("agent-max-concurrent").value = "3";
+      clearAgentCloneMode();
       updateAgentModelPreview();
       await loadAgents(currentProjectId);
+      if (isClone) {
+        setMessage("Cloned agent " + (cloneSourceSlug || "") + " as " + payload.slug + ".");
+      }
     } catch (e) {
-      setMessage("Failed to create agent: " + e.message);
+      setMessage((isClone ? "Failed to clone agent: " : "Failed to create agent: ") + e.message);
     }
   });
 

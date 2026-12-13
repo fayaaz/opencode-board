@@ -3375,6 +3375,212 @@ async fn create_agent(
     Ok((StatusCode::CREATED, Json(agent_json(&row))))
 }
 
+/// Clone override for an optional string column: an absent key copies the
+/// source value, an explicit `null` (or empty string) clears it, and a
+/// string replaces it (trimmed).
+fn cloned_optional_string(payload: &Value, key: &str, source: &Option<String>) -> Option<String> {
+    match payload.get(key) {
+        None => source.clone(),
+        Some(Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(text) => {
+                let trimmed = text.trim().to_owned();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            }
+            None => source.clone(),
+        },
+    }
+}
+
+/// Clone override for a required string column: an absent key copies the
+/// source value, an explicit `null` clears it to "", and a string replaces
+/// it verbatim.
+fn cloned_string(payload: &Value, key: &str, source: &str) -> String {
+    match payload.get(key) {
+        None => source.to_owned(),
+        Some(Value::Null) => String::new(),
+        Some(value) => value
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| source.to_owned()),
+    }
+}
+
+/// Clone override for a non-empty string column (name/mode): an absent,
+/// null or blank value keeps the source value.
+fn cloned_nonempty_string(payload: &Value, key: &str, source: &str) -> String {
+    match payload.get(key) {
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| source.to_owned()),
+        None => source.to_owned(),
+    }
+}
+
+/// Copy an existing agent profile, applying any settings present in the
+/// payload as overrides (e.g. a different `model_id`/`provider_id`). Keys
+/// that are absent copy the source agent; explicit `null`s on optional
+/// fields clear them. The new slug defaults to `<source slug>-copy`.
+async fn clone_agent(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, agent_id)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let project_row = sqlx::query("SELECT id, directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
+        return Err(not_found());
+    };
+    let directory: String = project_row.get("directory");
+
+    let source = sqlx::query("SELECT * FROM agents WHERE id = ? AND project_id = ?")
+        .bind(&agent_id)
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(source) = source else {
+        return Err(not_found());
+    };
+
+    let source_slug: String = source.get("slug");
+    let slug = payload
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{source_slug}-copy"));
+    if !valid_slug(&slug) {
+        return Err(bad_request("invalid slug"));
+    }
+
+    let source_permission_preset: String = source.get("permission_preset");
+    let permission_preset =
+        cloned_nonempty_string(&payload, "permission_preset", &source_permission_preset);
+    if !matches!(permission_preset.as_str(), "readonly" | "edit" | "full") {
+        return Err(bad_request("unknown permission_preset"));
+    }
+
+    // Check for a duplicate before writing any file, so a rejected clone
+    // can never overwrite (or delete) the existing agent's file.
+    let duplicate: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(&project_id)
+            .bind(&slug)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    if duplicate > 0 {
+        return Err(conflict("agent slug already exists"));
+    }
+
+    let name = cloned_nonempty_string(&payload, "name", &source.get::<String, _>("name"));
+    let description =
+        cloned_string(&payload, "description", &source.get::<String, _>("description"));
+    let mode = cloned_nonempty_string(&payload, "mode", &source.get::<String, _>("mode"));
+    let provider_id = cloned_optional_string(&payload, "provider_id", &source.get("provider_id"));
+    let model_id = cloned_optional_string(&payload, "model_id", &source.get("model_id"));
+    let variant = cloned_optional_string(&payload, "variant", &source.get("variant"));
+    let system = cloned_string(&payload, "system", &source.get::<String, _>("system"));
+    let color = cloned_optional_string(&payload, "color", &source.get("color"));
+    let steps: Option<i64> = match payload.get("steps") {
+        None => source.get("steps"),
+        Some(Value::Null) => None,
+        Some(value) => value.as_i64().or_else(|| source.get("steps")),
+    };
+    let tags_text = match payload.get("tags") {
+        None => source.get::<String, _>("tags"),
+        Some(Value::Null) => "[]".to_owned(),
+        Some(value) if value.is_array() => value.to_string(),
+        Some(_) => source.get::<String, _>("tags"),
+    };
+    let max_concurrent: i64 = payload
+        .get("max_concurrent")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| source.get("max_concurrent"));
+    let enabled: i64 = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .map(|flag| if flag { 1 } else { 0 })
+        .unwrap_or_else(|| source.get("enabled"));
+
+    let file_path = Path::new(&directory)
+        .join(".opencode")
+        .join("agents")
+        .join(format!("{slug}.md"));
+    let file_path_str = file_path.display().to_string();
+    let content = render_agent_file(
+        &description,
+        &mode,
+        &provider_id,
+        &model_id,
+        &variant,
+        &color,
+        &steps,
+        &permission_preset,
+        &system,
+    );
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent).map_err(internal_error)?;
+    }
+    std::fs::write(&file_path, &content).map_err(internal_error)?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let result = sqlx::query(
+        "INSERT INTO agents \
+         (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
+          system, permission_preset, color, steps, tags, max_concurrent, enabled, file_path, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&project_id)
+    .bind(&slug)
+    .bind(&name)
+    .bind(&description)
+    .bind(&mode)
+    .bind(&provider_id)
+    .bind(&model_id)
+    .bind(&variant)
+    .bind(&system)
+    .bind(&permission_preset)
+    .bind(&color)
+    .bind(steps)
+    .bind(&tags_text)
+    .bind(max_concurrent)
+    .bind(enabled)
+    .bind(&file_path_str)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&file_path);
+        if err.to_string().contains("UNIQUE") {
+            return Err(conflict("agent slug already exists"));
+        }
+        return Err(internal_error(err));
+    }
+
+    let row = fetch_agent_row(&state.pool, &id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(internal_error("agent disappeared after insert"));
+    };
+    publish_board_changed(&state, &project_id, None);
+    Ok((StatusCode::CREATED, Json(agent_json(&row))))
+}
+
 async fn list_agents(
     State(state): State<AppState>,
     user: AuthUser,
@@ -8369,6 +8575,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/agents/from-opencode",
             post(import_opencode_agent),
+        )
+        .route(
+            "/api/projects/{id}/agents/{agentId}/clone",
+            post(clone_agent),
         )
         .route(
             "/api/projects/{id}/agents/{agentId}",

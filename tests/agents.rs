@@ -581,3 +581,226 @@ async fn create_agent_minimal_defaults_mode_all_and_steps_sane() {
         "steps should be >= 1 when provided, got: {profile2}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. Clone agent: copy settings, allow overrides (e.g. model)
+// ---------------------------------------------------------------------------
+
+async fn post_clone(
+    app: Router,
+    project_id: &str,
+    agent_id: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, Value) {
+    let (status, _h, body) = post_json(
+        app,
+        &format!("/api/projects/{project_id}/agents/{agent_id}/clone"),
+        payload,
+        cookie,
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn clone_agent_copies_settings_and_allows_model_override() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+    let source = create_agent_ok(app.clone(), &cookie, &project_id, &fast_coder_payload()).await;
+    let source_id = source["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("source agent should have a string id, got: {source}"))
+        .to_owned();
+
+    let (status, body) = post_clone(
+        app.clone(),
+        &project_id,
+        &source_id,
+        &json!({
+            "slug": "fast-coder-alt",
+            "provider_id": "other-provider",
+            "model_id": "other-model"
+        }),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CREATED, "clone should succeed, got: {body}");
+    assert_ne!(body["id"], json!(source_id), "clone must be a new agent: {body}");
+    assert_eq!(body["slug"], "fast-coder-alt", "body: {body}");
+    assert_eq!(body["provider_id"], "other-provider", "model/provider override: {body}");
+    assert_eq!(body["model_id"], "other-model", "model/provider override: {body}");
+    // Unspecified settings are copied from the source.
+    assert_eq!(body["variant"], "high", "variant should be copied: {body}");
+    assert_eq!(body["description"], "Fast coder", "body: {body}");
+    assert_eq!(body["system"], "Ship fast, run tests.", "body: {body}");
+    assert_eq!(body["permission_preset"], "edit", "body: {body}");
+    assert_eq!(body["color"], "#ff0000", "body: {body}");
+    assert_eq!(body["tags"], json!(["rust"]), "body: {body}");
+    assert_eq!(body["max_concurrent"], json!(2), "body: {body}");
+    assert_eq!(body["enabled"], json!(true), "body: {body}");
+    let file_path = body["file_path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("clone should have a string file_path, got: {body}"));
+    assert!(
+        file_path.replace('\\', "/").ends_with(".opencode/agents/fast-coder-alt.md"),
+        "file_path should end with .opencode/agents/fast-coder-alt.md, got: {file_path}"
+    );
+
+    // The clone's agent file is written with the overridden model, and the
+    // source profile/file are untouched.
+    let clone_path = agent_path(&dir, "fast-coder-alt");
+    assert!(clone_path.exists(), "clone file should exist at {}", clone_path.display());
+    let content = std::fs::read_to_string(&clone_path).expect("clone file should be readable");
+    assert!(
+        content.contains("model: other-provider/other-model#high"),
+        "clone file should contain the overridden model, got:\n{content}"
+    );
+    assert!(content.contains("Ship fast, run tests."), "clone file body: {content}");
+    let source_content =
+        std::fs::read_to_string(agent_path(&dir, "fast-coder")).expect("source file readable");
+    assert!(
+        source_content.contains("model: opencode-go/deepseek-v4.1-flash#high"),
+        "source file should be untouched, got:\n{source_content}"
+    );
+
+    // Both agents are listed.
+    let (status, _h, list) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {list}");
+    let agents = list["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.agents should be an array, got: {list}"));
+    for slug in ["fast-coder", "fast-coder-alt"] {
+        assert!(
+            agents.iter().any(|a| a["slug"] == slug),
+            "agents should contain {slug}, got: {list}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clone_agent_defaults_to_slug_copy_and_can_clear_settings() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+    let source = create_agent_ok(app.clone(), &cookie, &project_id, &fast_coder_payload()).await;
+    let source_id = source["id"].as_str().expect("source id").to_owned();
+
+    // No overrides at all: slug defaults to "<slug>-copy", everything copied.
+    let (status, body) = post_clone(
+        app.clone(),
+        &project_id,
+        &source_id,
+        &json!({}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "default clone should succeed, got: {body}");
+    assert_eq!(body["slug"], "fast-coder-copy", "body: {body}");
+    assert_eq!(body["model_id"], "deepseek-v4.1-flash", "body: {body}");
+
+    // Explicit nulls clear optional settings (e.g. back to the default model);
+    // other settings can be changed at the same time.
+    let (status, body) = post_clone(
+        app.clone(),
+        &project_id,
+        &source_id,
+        &json!({
+            "slug": "fast-coder-plain",
+            "provider_id": null,
+            "model_id": null,
+            "variant": null,
+            "permission_preset": "readonly",
+            "max_concurrent": 5,
+            "enabled": false,
+            "tags": []
+        }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "clone with overrides should succeed, got: {body}");
+    assert!(body["provider_id"].is_null(), "provider should be cleared: {body}");
+    assert!(body["model_id"].is_null(), "model should be cleared: {body}");
+    assert!(body["variant"].is_null(), "variant should be cleared: {body}");
+    assert_eq!(body["permission_preset"], "readonly", "body: {body}");
+    assert_eq!(body["max_concurrent"], json!(5), "body: {body}");
+    assert_eq!(body["enabled"], json!(false), "body: {body}");
+    assert_eq!(body["tags"], json!([]), "body: {body}");
+
+    let content = std::fs::read_to_string(agent_path(&dir, "fast-coder-plain"))
+        .expect("cleared clone file should be readable");
+    assert!(!content.contains("model:"), "cleared clone should have no model line: {content}");
+    assert!(content.contains("deny"), "readonly clone should deny edits: {content}");
+}
+
+#[tokio::test]
+async fn clone_agent_errors_unknown_duplicate_invalid_and_unauth() {
+    let (app, cookie, _root, _dir, project_id) = setup().await;
+    let source = create_agent_ok(app.clone(), &cookie, &project_id, &fast_coder_payload()).await;
+    let source_id = source["id"].as_str().expect("source id").to_owned();
+    let unknown_project = Uuid::new_v4().to_string();
+    let unknown_agent = Uuid::new_v4().to_string();
+
+    let (status, _body) = post_clone(
+        app.clone(),
+        &unknown_project,
+        &source_id,
+        &json!({ "slug": "x-copy" }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unknown project should be 404");
+
+    let (status, _body) = post_clone(
+        app.clone(),
+        &project_id,
+        &unknown_agent,
+        &json!({ "slug": "x-copy" }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unknown agent should be 404");
+
+    let (status, _body) = post_clone(
+        app.clone(),
+        &project_id,
+        &source_id,
+        &json!({ "slug": "fast-coder" }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "duplicate slug should be 409");
+
+    let (status, _body) = post_clone(
+        app.clone(),
+        &project_id,
+        &source_id,
+        &json!({ "slug": "Bad Slug!" }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "invalid slug should be 400");
+
+    let (status, _body) = post_clone(
+        app.clone(),
+        &project_id,
+        &source_id,
+        &json!({ "slug": "fine-copy", "permission_preset": "bogus" }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "bogus permission_preset should be 400");
+
+    let (status, _body) = post_clone(
+        app.clone(),
+        &project_id,
+        &source_id,
+        &json!({ "slug": "anon-copy" }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated clone should be 401");
+}
