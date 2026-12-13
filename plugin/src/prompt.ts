@@ -1,0 +1,131 @@
+// Prompt parsing and the per-session board credential cache.
+//
+// A board-dispatched session receives one prompt containing
+// `BOARD_TOKEN=<64-hex> BOARD_URL=<url>` (the same pair the `board` CLI
+// is invoked with). The prompt hook records that pair in memory, keyed by
+// sessionID; follow-up prompts from the board carry a rotated token and
+// replace the entry. Nothing is persisted and the token is never logged:
+// it exists only in this in-memory map and in Authorization headers.
+
+export interface BoardCredentials {
+  token: string;
+  url: string;
+}
+
+/** Normalize a board base URL: trim trailing whitespace/punctuation noise and trailing slashes. */
+export function normalizeBoardUrl(raw: string): string | undefined {
+  const trimmed = raw.trim().replace(/\\?["'`)\].,;]+$/, "").replace(/\/+$/, "");
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.origin + url.pathname.replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Extract the latest `BOARD_TOKEN=… BOARD_URL=…` pair from prompt text.
+ * The last token in the text wins (token rotation appends fresh pairs);
+ * the plugin `url` option is only a fallback when the text has no URL.
+ */
+export function parseBoardCredentials(text: string, fallbackUrl?: string): BoardCredentials | undefined {
+  if (!text) return undefined;
+  // Fresh global regexes per call: sharing them would leak lastIndex
+  // between scans and silently miss credentials in later messages.
+  const tokenPattern = /BOARD_TOKEN=([0-9a-fA-F]{64})(?![0-9a-fA-F])/g;
+  // Stop the URL at whitespace or JSON/string delimiters so serialized
+  // messages (`...BOARD_URL=http://host:8787"}`) still parse cleanly.
+  const urlPattern = /BOARD_URL=(https?:\/\/[^\s"'\\\]\)]+)/g;
+  let token: string | undefined;
+  for (const match of text.matchAll(tokenPattern)) token = match[1];
+  if (!token) return undefined;
+
+  let url: string | undefined;
+  for (const match of text.matchAll(urlPattern)) url = normalizeBoardUrl(match[1]) ?? url;
+  url ??= fallbackUrl ? normalizeBoardUrl(fallbackUrl) : undefined;
+  if (!url) return undefined;
+  return { token, url };
+}
+
+/** How many recent messages to scan on a cache miss (plugin reload, fork, …). */
+const RECENT_MESSAGE_LIMIT = 25;
+
+/**
+ * Find the latest credentials in a session's recent messages, tolerating
+ * the varied V2 message shapes (user `text`, content parts, nested parts).
+ * Serializing each message and scanning the text covers every shape the
+ * dispatch prompt can appear in without coupling to one schema version.
+ */
+export function extractCredentialsFromMessages(
+  messages: readonly unknown[],
+  fallbackUrl?: string,
+): BoardCredentials | undefined {
+  const recent = messages.slice(-RECENT_MESSAGE_LIMIT);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const message = recent[i];
+    const text =
+      typeof message === "string"
+        ? message
+        : (() => {
+            try {
+              return JSON.stringify(message) ?? "";
+            } catch {
+              return "";
+            }
+          })();
+    const found = parseBoardCredentials(text, fallbackUrl);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export class SessionCredentialCache {
+  readonly #bySession = new Map<string, BoardCredentials>();
+
+  get(sessionID: string): BoardCredentials | undefined {
+    return this.#bySession.get(sessionID);
+  }
+
+  set(sessionID: string, credentials: BoardCredentials): void {
+    this.#bySession.set(sessionID, credentials);
+  }
+
+  clear(sessionID: string): void {
+    this.#bySession.delete(sessionID);
+  }
+
+  /** Record credentials from an admitted prompt; returns them when found. */
+  observePrompt(sessionID: string, text: string, fallbackUrl?: string): BoardCredentials | undefined {
+    const found = parseBoardCredentials(text, fallbackUrl);
+    if (found) this.#bySession.set(sessionID, found);
+    return found;
+  }
+
+  /** Record credentials scanned from recent messages (cache-miss path). */
+  observeMessages(sessionID: string, messages: readonly unknown[], fallbackUrl?: string): BoardCredentials | undefined {
+    const found = extractCredentialsFromMessages(messages, fallbackUrl);
+    if (found) this.#bySession.set(sessionID, found);
+    return found;
+  }
+}
+
+/** The slice of the V2 prompt-hook event this plugin reads. */
+export interface SessionPromptEventLike {
+  sessionID: string;
+  prompt: { text: string };
+}
+
+/**
+ * Build the `ctx.session.hook("prompt", …)` callback: every admitted
+ * prompt is scanned for a (possibly rotated) board credential pair.
+ */
+export function createPromptHook(
+  cache: SessionCredentialCache,
+  fallbackUrl?: string,
+): (event: SessionPromptEventLike) => void {
+  return (event) => {
+    cache.observePrompt(String(event.sessionID), event.prompt?.text ?? "", fallbackUrl);
+  };
+}
