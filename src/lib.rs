@@ -1096,13 +1096,278 @@ fn landing_prompt_section(card_id: &str) -> String {
     )
 }
 
+/// A model picked for a single ticket (card), independent of any agent.
+/// Mirrors the agent/coordinator-chat model triple: provider + model are
+/// either both set or both unset; `variant` is optional and only meaningful
+/// alongside a provider/model pair.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CardModelSelection {
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+}
+
+impl CardModelSelection {
+    fn cleaned(provider_id: Option<String>, model_id: Option<String>, variant: Option<String>) -> Self {
+        fn clean(value: Option<String>) -> Option<String> {
+            value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        }
+        Self {
+            provider_id: clean(provider_id),
+            model_id: clean(model_id),
+            variant: clean(variant),
+        }
+    }
+
+    /// True when a usable provider/model pair is picked.
+    fn is_set(&self) -> bool {
+        self.provider_id.is_some() && self.model_id.is_some()
+    }
+
+}
+
+/// Read the ticket-picked model from a card row (columns added by
+/// migration 0017; `try_get` tolerates rows lacking them).
+fn card_model_from_row(row: &sqlx::sqlite::SqliteRow) -> CardModelSelection {
+    CardModelSelection::cleaned(
+        row.try_get::<Option<String>, _>("model_provider_id")
+            .ok()
+            .flatten()
+            .or_else(|| row.try_get::<Option<String>, _>("provider_id").ok().flatten()),
+        row.try_get::<Option<String>, _>("model_id").ok().flatten(),
+        row.try_get::<Option<String>, _>("model_variant")
+            .ok()
+            .flatten()
+            .or_else(|| row.try_get::<Option<String>, _>("variant").ok().flatten()),
+    )
+}
+
+/// One component of a not-yet-merged ticket-model update: the outer
+/// `Some` marks the field as present in the payload; the inner value is
+/// `None` for an explicit clear (null/empty string).
+#[derive(Clone, Debug, Default)]
+struct CardModelUpdate {
+    provider_id: Option<Option<String>>,
+    model_id: Option<Option<String>>,
+    variant: Option<Option<String>>,
+}
+
+impl CardModelUpdate {
+    fn touched(&self) -> bool {
+        self.provider_id.is_some() || self.model_id.is_some() || self.variant.is_some()
+    }
+
+    fn apply_to(&self, base: CardModelSelection) -> CardModelSelection {
+        CardModelSelection::cleaned(
+            match &self.provider_id {
+                Some(value) => value.clone(),
+                None => base.provider_id,
+            },
+            match &self.model_id {
+                Some(value) => value.clone(),
+                None => base.model_id,
+            },
+            match &self.variant {
+                Some(value) => value.clone(),
+                None => base.variant,
+            },
+        )
+    }
+}
+
+fn payload_model_component(
+    payload: &Value,
+    keys: &[&str],
+    field_name: &str,
+) -> Result<Option<Option<String>>, String> {
+    for key in keys {
+        if let Some(value) = payload.get(*key) {
+            return match value {
+                Value::Null => Ok(Some(None)),
+                Value::String(text) => Ok(Some(
+                    Some(text.trim().to_owned()).filter(|s| !s.is_empty()),
+                )),
+                _ => Err(format!("{field_name} must be a string or null")),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// Parse a ticket-model update out of a create/patch/chat-action payload.
+/// Accepts the individual fields (`model_provider_id`/`provider_id`/
+/// `pinned_provider_id`…, `model_id`/`pinned_model_id`…,
+/// `model_variant`/`variant`/`pinned_model_variant`…) or a combined
+/// `model`/`pinned_model` value (a `"provider/model#variant"` string or a
+/// `{"providerID"/"provider_id", "id"/"model_id", "variant"}` object).
+/// Returns `Ok(None)` when the payload does not mention a model at all.
+fn payload_card_model_update(payload: &Value) -> Result<Option<CardModelUpdate>, String> {
+    // Combined form takes precedence when present.
+    for key in [
+        "model",
+        "pinned_model",
+        "card_model",
+        "selected_model",
+        "ticket_model",
+    ] {
+        if let Some(value) = payload.get(key) {
+            return Ok(Some(match value {
+                Value::Null => CardModelUpdate {
+                    provider_id: Some(None),
+                    model_id: Some(None),
+                    variant: Some(None),
+                },
+                Value::String(text) => {
+                    if text.trim().is_empty() {
+                        CardModelUpdate {
+                            provider_id: Some(None),
+                            model_id: Some(None),
+                            variant: Some(None),
+                        }
+                    } else {
+                        let (provider_id, model_id, variant) =
+                            parse_agent_model(&json!({ "model": text }));
+                        CardModelUpdate {
+                            provider_id: Some(provider_id),
+                            model_id: Some(model_id),
+                            variant: Some(variant),
+                        }
+                    }
+                }
+                Value::Object(_) => {
+                    let (provider_id, model_id, variant) = parse_agent_model(&json!({ "model": value }));
+                    CardModelUpdate {
+                        provider_id: Some(provider_id),
+                        model_id: Some(model_id),
+                        variant: Some(variant),
+                    }
+                }
+                _ => return Err("model must be a string, object, or null".to_owned()),
+            }));
+        }
+    }
+    let update = CardModelUpdate {
+        provider_id: payload_model_component(
+            payload,
+            &[
+                "model_provider_id",
+                "pinned_model_provider_id",
+                "pinned_provider_id",
+                "card_provider_id",
+                "ticket_provider_id",
+                "provider_id",
+                "providerID",
+                "providerId",
+            ],
+            "provider_id",
+        )?,
+        model_id: payload_model_component(
+            payload,
+            &[
+                "model_id",
+                "pinned_model_id",
+                "card_model_id",
+                "ticket_model_id",
+                "selected_model_id",
+                "modelID",
+                "modelId",
+            ],
+            "model_id",
+        )?,
+        variant: payload_model_component(
+            payload,
+            &[
+                "model_variant",
+                "pinned_model_variant",
+                "pinned_variant",
+                "card_variant",
+                "ticket_variant",
+                "variant",
+            ],
+            "variant",
+        )?,
+    };
+    Ok(update.touched().then_some(update))
+}
+
+/// Validate a (merged) ticket-model selection: provider and model must be
+/// set together (or both be unset, which clears the pick); a variant
+/// without a provider/model pair is rejected.
+fn validate_card_model(selection: CardModelSelection) -> Result<CardModelSelection, String> {
+    let selection = CardModelSelection::cleaned(
+        selection.provider_id,
+        selection.model_id,
+        selection.variant,
+    );
+    match (&selection.provider_id, &selection.model_id) {
+        (Some(_), Some(_)) => Ok(selection),
+        (None, None) => {
+            if selection.variant.is_some() {
+                Err("model variant requires a model provider_id and model_id".to_owned())
+            } else {
+                Ok(CardModelSelection::default())
+            }
+        }
+        _ => Err("model provider_id and model_id must be set together".to_owned()),
+    }
+}
+
+/// Resolve the effective `CardModelSelection` for a payload against a base
+/// selection (empty for create, the stored pick for patch/update),
+/// applying and validating any model fields present in the payload.
+fn resolve_card_model(
+    payload: &Value,
+    base: CardModelSelection,
+) -> Result<CardModelSelection, String> {
+    match payload_card_model_update(payload)? {
+        Some(update) => validate_card_model(update.apply_to(base)),
+        None => Ok(base),
+    }
+}
+
 fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let labels_text: String = row.get::<String, _>("labels");
     let labels: Value = serde_json::from_str(&labels_text).unwrap_or_else(|_| json!([]));
     let description: String = row.get::<String, _>("description");
     let (checklist_done, checklist_total) = checklist_progress(&description);
     let checklist = checklist_json(&description);
-    json!({
+    // Ticket-picked model (migration 0017). `try_get` keeps this safe for
+    // rows selected before the migration existed. These are the raw picked
+    // values (null when the ticket picks no model); the *effective* model
+    // (ticket pick, else the agent's) is resolved in
+    // `card_json_with_agent`.
+    let ticket_model_provider_id: Option<String> =
+        row.try_get::<Option<String>, _>("model_provider_id")
+            .ok()
+            .flatten()
+            .or_else(|| row.try_get::<Option<String>, _>("provider_id").ok().flatten());
+    let ticket_model_id: Option<String> = row
+        .try_get::<Option<String>, _>("model_id")
+        .ok()
+        .flatten();
+    let ticket_model_variant: Option<String> = row
+        .try_get::<Option<String>, _>("model_variant")
+        .ok()
+        .flatten()
+        .or_else(|| row.try_get::<Option<String>, _>("variant").ok().flatten());
+    let ticket_model_label: Option<String> = match (
+        ticket_model_provider_id.as_deref(),
+        ticket_model_id.as_deref(),
+    ) {
+        (Some(provider), Some(model)) if !provider.is_empty() && !model.is_empty() => {
+            let mut label = format!("{provider}/{model}");
+            if let Some(variant) = ticket_model_variant
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+            {
+                label.push('#');
+                label.push_str(variant.trim());
+            }
+            Some(label)
+        }
+        _ => None,
+    };
+    let mut value = json!({
         "id": row.get::<String, _>("id"),
         "project_id": row.get::<String, _>("project_id"),
         "list_id": row.get::<String, _>("list_id"),
@@ -1126,6 +1391,13 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "agent_provider_id": Value::Null,
         "agent_model_id": Value::Null,
         "agent_variant": Value::Null,
+        // Ticket-picked model (raw; null when unset). Canonical keys are
+        // `model_provider_id`/`model_id`/`model_variant`; alias spellings
+        // and the effective-model keys are inserted below (keeping this
+        // macro small).
+        "model_provider_id": ticket_model_provider_id.clone(),
+        "model_id": ticket_model_id.clone(),
+        "model_variant": ticket_model_variant.clone(),
         "session_id": row.get::<Option<String>, _>("session_id"),
         "permission_pending": row
             .try_get::<Option<i64>, _>("permission_pending")
@@ -1167,7 +1439,45 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "created_by": row.get::<Option<String>, _>("created_by"),
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
-    })
+    });
+    // Alias spellings for the ticket-picked model, plus the effective
+    // model placeholder (the ticket pick when set, else filled in by
+    // `card_json_with_agent` from the assigned/pinned agent, else null
+    // for OpenCode's default model).
+    if let Some(obj) = value.as_object_mut() {
+        let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
+        obj.insert("provider_id".to_owned(), opt(&ticket_model_provider_id));
+        obj.insert(
+            "pinned_provider_id".to_owned(),
+            opt(&ticket_model_provider_id),
+        );
+        obj.insert(
+            "pinned_model_provider_id".to_owned(),
+            opt(&ticket_model_provider_id),
+        );
+        obj.insert("pinned_model_id".to_owned(), opt(&ticket_model_id));
+        obj.insert("variant".to_owned(), opt(&ticket_model_variant));
+        obj.insert("pinned_variant".to_owned(), opt(&ticket_model_variant));
+        obj.insert(
+            "pinned_model_variant".to_owned(),
+            opt(&ticket_model_variant),
+        );
+        obj.insert(
+            "pinned_model".to_owned(),
+            ticket_model_label.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "selected_model".to_owned(),
+            ticket_model_label.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "effective_provider_id".to_owned(),
+            opt(&ticket_model_provider_id),
+        );
+        obj.insert("effective_model_id".to_owned(), opt(&ticket_model_id));
+        obj.insert("effective_variant".to_owned(), opt(&ticket_model_variant));
+    }
+    value
 }
 
 async fn card_json_with_agent(
@@ -1202,38 +1512,87 @@ async fn card_json_with_agent(
     }
     let agent_id: Option<String> = row.get::<Option<String>, _>("agent_id");
     let pinned_agent_id: Option<String> = row.get::<Option<String>, _>("pinned_agent_id");
-    let mut candidates: Vec<String> = Vec::new();
-    for candidate in [agent_id, pinned_agent_id] {
-        if let Some(id) = candidate.filter(|s| !s.is_empty()) {
-            if !candidates.contains(&id) {
-                candidates.push(id);
-            }
+    // The agent's own model (assigned agent first, else pinned) and,
+    // separately, each agent's model under its own keys so a ticket-picked
+    // model does not hide where it came from.
+    let agent_model_of = |agent_row: &sqlx::sqlite::SqliteRow| {
+        CardModelSelection::cleaned(
+            agent_row.get::<Option<String>, _>("provider_id"),
+            agent_row.get::<Option<String>, _>("model_id"),
+            agent_row.get::<Option<String>, _>("variant"),
+        )
+    };
+    let mut assigned_agent_model = CardModelSelection::default();
+    let mut pinned_agent_model = CardModelSelection::default();
+    let mut has_assigned_agent = false;
+    if let Some(id) = agent_id.clone().filter(|s| !s.is_empty()) {
+        if let Some(agent_row) = fetch_agent_row(pool, &id).await.map_err(internal_error)? {
+            has_assigned_agent = true;
+            assigned_agent_model = agent_model_of(&agent_row);
         }
     }
-    for candidate in candidates {
-        let agent_row = fetch_agent_row(pool, &candidate)
-            .await
-            .map_err(internal_error)?;
-        if let Some(agent_row) = agent_row {
-            let provider_id: Option<String> = agent_row.get::<Option<String>, _>("provider_id");
-            let model_id: Option<String> = agent_row.get::<Option<String>, _>("model_id");
-            let variant: Option<String> = agent_row.get::<Option<String>, _>("variant");
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert(
-                    "agent_provider_id".to_owned(),
-                    provider_id.map(Value::String).unwrap_or(Value::Null),
-                );
-                obj.insert(
-                    "agent_model_id".to_owned(),
-                    model_id.map(Value::String).unwrap_or(Value::Null),
-                );
-                obj.insert(
-                    "agent_variant".to_owned(),
-                    variant.map(Value::String).unwrap_or(Value::Null),
-                );
-            }
-            break;
+    if let Some(id) = pinned_agent_id.clone().filter(|s| !s.is_empty()) {
+        if let Some(agent_row) = fetch_agent_row(pool, &id).await.map_err(internal_error)? {
+            pinned_agent_model = agent_model_of(&agent_row);
         }
+    }
+    // Assigned agent first (even when it carries no model), else pinned.
+    let agent_model = if has_assigned_agent {
+        assigned_agent_model.clone()
+    } else {
+        pinned_agent_model.clone()
+    };
+    // Effective model: a model picked for this ticket wins over the
+    // agent's model; with neither, OpenCode's default model applies
+    // (all null). `agent_*` mirrors the effective model (it is what the
+    // card face/session header displays as the model that will/has run);
+    // `assigned_agent_*`/`pinned_agent_*` keep each agent's own model.
+    let ticket_model = card_model_from_row(row);
+    let effective = if ticket_model.is_set() {
+        ticket_model
+    } else {
+        agent_model.clone()
+    };
+    let opt_string = |value: &Option<String>| -> Value {
+        value.clone().map(Value::String).unwrap_or(Value::Null)
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("agent_provider_id".to_owned(), opt_string(&effective.provider_id));
+        obj.insert("agent_model_id".to_owned(), opt_string(&effective.model_id));
+        obj.insert("agent_variant".to_owned(), opt_string(&effective.variant));
+        obj.insert(
+            "effective_provider_id".to_owned(),
+            opt_string(&effective.provider_id),
+        );
+        obj.insert(
+            "effective_model_id".to_owned(),
+            opt_string(&effective.model_id),
+        );
+        obj.insert("effective_variant".to_owned(), opt_string(&effective.variant));
+        obj.insert(
+            "assigned_agent_provider_id".to_owned(),
+            opt_string(&assigned_agent_model.provider_id),
+        );
+        obj.insert(
+            "assigned_agent_model_id".to_owned(),
+            opt_string(&assigned_agent_model.model_id),
+        );
+        obj.insert(
+            "assigned_agent_variant".to_owned(),
+            opt_string(&assigned_agent_model.variant),
+        );
+        obj.insert(
+            "pinned_agent_provider_id".to_owned(),
+            opt_string(&pinned_agent_model.provider_id),
+        );
+        obj.insert(
+            "pinned_agent_model_id".to_owned(),
+            opt_string(&pinned_agent_model.model_id),
+        );
+        obj.insert(
+            "pinned_agent_variant".to_owned(),
+            opt_string(&pinned_agent_model.variant),
+        );
     }
     Ok(value)
 }
@@ -1663,6 +2022,60 @@ async fn agent_label(
         .filter(|s| !s.is_empty())
         .unwrap_or("build");
     format!("{slug} (default model)")
+}
+
+/// Like [`agent_label`], but a model picked for the ticket itself wins
+/// over the agent's own model in the label (it is the model that
+/// actually ran). Falls back to [`agent_label`] when the card picks no
+/// model or cannot be read.
+async fn agent_label_for_card(
+    pool: &SqlitePool,
+    card_id: &str,
+    agent_id: Option<&str>,
+    agent_slug: Option<&str>,
+) -> String {
+    if let Ok(Some(row)) = sqlx::query(
+        "SELECT model_provider_id, model_id, model_variant FROM cards WHERE id = ?",
+    )
+    .bind(card_id)
+    .fetch_optional(pool)
+    .await
+    {
+        let ticket_model = card_model_from_row(&row);
+        if ticket_model.is_set() {
+            let slug = match agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(id) => match fetch_agent_row(pool, id).await {
+                    Ok(Some(agent_row)) => agent_row
+                        .get::<String, _>("slug")
+                        .trim()
+                        .to_owned(),
+                    _ => String::new(),
+                },
+                None => String::new(),
+            };
+            let slug = if !slug.is_empty() {
+                slug
+            } else {
+                agent_slug
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("build")
+                    .to_owned()
+            };
+            let mut label = format!(
+                "{slug} ({}/{})",
+                ticket_model.provider_id.as_deref().unwrap_or_default(),
+                ticket_model.model_id.as_deref().unwrap_or_default()
+            );
+            if let Some(variant) = ticket_model.variant.as_deref() {
+                label.push('#');
+                label.push_str(variant);
+            }
+            label.push(')');
+            return label;
+        }
+    }
+    agent_label(pool, agent_id, agent_slug).await
 }
 
 fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
@@ -2779,6 +3192,12 @@ async fn create_card(
 
     let source_session_id = payload_source_session_id(&payload);
     let source_card_id = payload_source_card_id(&payload);
+    // A model may be picked for the ticket itself, as well as (or instead
+    // of) pinning an agent: `provider_id`/`model_provider_id` +
+    // `model_id` (+ optional `variant`), or a combined `model` value.
+    // Provider and model must be set together (or both omitted).
+    let card_model = resolve_card_model(&payload, CardModelSelection::default())
+        .map_err(|message| bad_request(&message))?;
     let pinned_agent_id = payload_string_field(&payload, &["pinned_agent_id", "pinnedAgentId"]);
     if let Some(pinned) = pinned_agent_id.as_deref() {
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE id = ?")
@@ -2799,8 +3218,9 @@ async fn create_card(
         "INSERT INTO cards \
          (id, project_id, list_id, title, description, priority, labels, position, \
           pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
-          created_by, created_at, updated_at, source_session_id, source_card_id, ticket_seq, ticket_key) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
+          created_by, created_at, updated_at, source_session_id, source_card_id, ticket_seq, ticket_key, \
+          model_provider_id, model_id, model_variant) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&project_id)
@@ -2822,6 +3242,9 @@ async fn create_card(
     .bind(&source_card_id)
     .bind(ticket_seq)
     .bind(&ticket_key)
+    .bind(&card_model.provider_id)
+    .bind(&card_model.model_id)
+    .bind(&card_model.variant)
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
@@ -2880,6 +3303,15 @@ async fn patch_card(
     let mut pinned_agent_id: Option<String> = row.get("pinned_agent_id");
     let mut source_session_id: Option<String> = row.get("source_session_id");
     let mut source_card_id: Option<String> = row.get("source_card_id");
+    // Ticket-picked model: merged with the stored pick (so a payload may
+    // set just `model_id`/`variant`) and validated as a pair. Explicit
+    // nulls/empty strings clear components; clearing provider or model
+    // without the other is a 400, clearing both removes the pick.
+    let mut card_model = card_model_from_row(&row);
+    if let Some(update) = payload_card_model_update(&payload).map_err(|m| bad_request(&m))? {
+        card_model = validate_card_model(update.apply_to(card_model))
+            .map_err(|m| bad_request(&m))?;
+    }
 
     if let Some(value) = payload_source_session_id(&payload) {
         source_session_id = Some(value);
@@ -3063,7 +3495,8 @@ async fn patch_card(
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
          list_id = ?, position = ?, pinned_agent_id = ?, updated_at = ?, \
-         source_session_id = ?, source_card_id = ? WHERE id = ?",
+         source_session_id = ?, source_card_id = ?, \
+         model_provider_id = ?, model_id = ?, model_variant = ? WHERE id = ?",
     )
     .bind(&title)
     .bind(&description)
@@ -3075,6 +3508,9 @@ async fn patch_card(
     .bind(&now)
     .bind(&source_session_id)
     .bind(&source_card_id)
+    .bind(&card_model.provider_id)
+    .bind(&card_model.model_id)
+    .bind(&card_model.variant)
     .bind(&card_id)
     .execute(&state.pool)
     .await
@@ -4570,25 +5006,28 @@ async fn dispatch_to_opencode(
         )
         .await?;
 
-    if candidate.agent_id.is_some() {
-        if let (Some(provider_id), Some(model_id)) = (
-            candidate.provider_id.as_deref(),
-            candidate.model_id.as_deref(),
-        ) {
-            if !provider_id.is_empty() && !model_id.is_empty() {
-                let mut body = json!({
-                    "model": {
-                        "id": model_id,
-                        "providerID": provider_id,
-                    }
-                });
-                if let Some(variant) = candidate.variant.as_deref().filter(|v| !v.is_empty()) {
-                    body["model"]["variant"] = json!(variant);
+    // Apply the effective model whenever one is resolved: a custom
+    // agent's own model, or a model picked for the ticket itself (which
+    // may be set even when the built-in agent runs, i.e. with no custom
+    // `agent_id`). The coordinator substitutes the ticket pick into the
+    // candidate before dispatch, so this stays a single code path.
+    if let (Some(provider_id), Some(model_id)) = (
+        candidate.provider_id.as_deref(),
+        candidate.model_id.as_deref(),
+    ) {
+        if !provider_id.is_empty() && !model_id.is_empty() {
+            let mut body = json!({
+                "model": {
+                    "id": model_id,
+                    "providerID": provider_id,
                 }
-                state
-                    .oc_post(&format!("/api/session/{session_id}/model"), &body)
-                    .await?;
+            });
+            if let Some(variant) = candidate.variant.as_deref().filter(|v| !v.is_empty()) {
+                body["model"]["variant"] = json!(variant);
             }
+            state
+                .oc_post(&format!("/api/session/{session_id}/model"), &body)
+                .await?;
         }
     }
 
@@ -4674,7 +5113,7 @@ async fn coordinator_tick_inner(
         let agent_slug: Option<String> = row.get("agent_slug");
         let attempts: i64 = row.get("attempts");
         let label =
-            agent_label(&state.pool, agent_id.as_deref(), agent_slug.as_deref()).await;
+            agent_label_for_card(&state.pool, &card_id, agent_id.as_deref(), agent_slug.as_deref()).await;
         post_outcome_comment(
             &state.pool,
             &card_id,
@@ -4730,7 +5169,7 @@ async fn coordinator_tick_inner(
                     let agent_slug: Option<String> = row.get("agent_slug");
                     let attempts: i64 = row.get("attempts");
                     let label =
-                        agent_label(&state.pool, agent_id.as_deref(), agent_slug.as_deref()).await;
+                        agent_label_for_card(&state.pool, &card_id, agent_id.as_deref(), agent_slug.as_deref()).await;
                     post_outcome_comment(
                         &state.pool,
                         &card_id,
@@ -4781,8 +5220,9 @@ async fn coordinator_tick_inner(
                                     let agent_id: Option<String> = row.get("agent_id");
                                     let agent_slug: Option<String> = row.get("agent_slug");
                                     let attempts: i64 = row.get("attempts");
-                                    let label = agent_label(
+                                    let label = agent_label_for_card(
                                         &state.pool,
+                                        &card_id,
                                         agent_id.as_deref(),
                                         agent_slug.as_deref(),
                                     )
@@ -4820,8 +5260,9 @@ async fn coordinator_tick_inner(
                                 let agent_id: Option<String> = row.get("agent_id");
                                 let agent_slug: Option<String> = row.get("agent_slug");
                                 let attempts: i64 = row.get("attempts");
-                                let label = agent_label(
+                                let label = agent_label_for_card(
                                     &state.pool,
+                                    &card_id,
                                     agent_id.as_deref(),
                                     agent_slug.as_deref(),
                                 )
@@ -4914,7 +5355,7 @@ async fn coordinator_tick_inner(
                 let agent_slug: Option<String> = row.get("agent_slug");
                 let attempts: i64 = row.get("attempts");
                 let label =
-                    agent_label(&state.pool, agent_id.as_deref(), agent_slug.as_deref()).await;
+                    agent_label_for_card(&state.pool, &card_id, agent_id.as_deref(), agent_slug.as_deref()).await;
                 // Fetch the transcript first: a successful fetch with no
                 // assistant output is a failure (Blocked), while a failed
                 // fetch keeps the existing Review path (best-effort summary).
@@ -5134,6 +5575,7 @@ async fn coordinator_tick_inner(
         let priority: String = card_row.get("priority");
         let labels_text: String = card_row.get("labels");
         let pinned_agent_id: Option<String> = card_row.get("pinned_agent_id");
+        let ticket_model = card_model_from_row(&card_row);
 
         let project_row =
             sqlx::query("SELECT directory, opencode_project_id FROM projects WHERE id = ?")
@@ -5194,7 +5636,7 @@ async fn coordinator_tick_inner(
         // Builtin fallback is the candidate only when no enabled custom
         // agent exists for the project; when customs exist but all are at
         // cap the card stays Ready (concurrency cap).
-        let candidate: DispatchCandidate = if candidates.is_empty() {
+        let mut candidate: DispatchCandidate = if candidates.is_empty() {
             DispatchCandidate {
                 slug: "build".to_owned(),
                 agent_id: None,
@@ -5214,6 +5656,16 @@ async fn coordinator_tick_inner(
             };
             found
         };
+
+        // A model picked for this ticket overrides the chosen agent's
+        // model (and applies even for the built-in fallback agent).
+        // Agent selection itself (pinned first, then least-busy under
+        // cap) is unaffected by the ticket's model pick.
+        if ticket_model.is_set() {
+            candidate.provider_id = ticket_model.provider_id.clone();
+            candidate.model_id = ticket_model.model_id.clone();
+            candidate.variant = ticket_model.variant.clone();
+        }
 
         let mut prompt = format!("Please complete the following task.\n\nTitle: {title}\n");
         if !description.is_empty() {
@@ -8006,6 +8458,7 @@ async fn apply_create_card_action(
         Some(value) if !value.is_null() => value.to_string(),
         _ => "[]".to_owned(),
     };
+    let card_model = resolve_card_model(action, CardModelSelection::default())?;
     let position = chat_max_position(&state.pool, &list_id).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -8016,8 +8469,9 @@ async fn apply_create_card_action(
         "INSERT INTO cards \
          (id, project_id, list_id, title, description, priority, labels, position, \
           pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
-          created_by, created_at, updated_at, ticket_seq, ticket_key) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?)",
+          created_by, created_at, updated_at, ticket_seq, ticket_key, \
+          model_provider_id, model_id, model_variant) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(project_id)
@@ -8032,6 +8486,9 @@ async fn apply_create_card_action(
     .bind(&now)
     .bind(ticket_seq)
     .bind(&ticket_key)
+    .bind(&card_model.provider_id)
+    .bind(&card_model.model_id)
+    .bind(&card_model.variant)
     .execute(&state.pool)
     .await
     .map_err(|err| err.to_string())?;
@@ -8123,10 +8580,13 @@ async fn apply_update_card_action(
         }
     }
     let _ = position_dirty;
+    let card_model = resolve_card_model(action, card_model_from_row(&row))?;
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
-         list_id = ?, position = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+         list_id = ?, position = ?, updated_at = ?, \
+         model_provider_id = ?, model_id = ?, model_variant = ? \
+         WHERE id = ? AND project_id = ?",
     )
     .bind(&title)
     .bind(&description)
@@ -8135,6 +8595,9 @@ async fn apply_update_card_action(
     .bind(&list_id)
     .bind(position)
     .bind(&now)
+    .bind(&card_model.provider_id)
+    .bind(&card_model.model_id)
+    .bind(&card_model.variant)
     .bind(&card_id)
     .bind(project_id)
     .execute(&state.pool)
@@ -8253,6 +8716,49 @@ async fn apply_assign_agent_action(
     }))
 }
 
+/// Pick a model for a ticket (the chat counterpart of `assign_agent`):
+/// `assign_model{card_id, provider_id, model_id, variant?}` or
+/// `assign_model{card_id, model:"provider/model#variant"}`. Null/empty
+/// values clear the pick, falling back to the agent's model on dispatch.
+async fn apply_assign_model_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let row = fetch_card_in_project(&state.pool, project_id, &card_id)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let card_model = resolve_card_model(action, card_model_from_row(&row))?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET model_provider_id = ?, model_id = ?, model_variant = ?, \
+         updated_at = ? WHERE id = ? AND project_id = ?",
+    )
+    .bind(&card_model.provider_id)
+    .bind(&card_model.model_id)
+    .bind(&card_model.variant)
+    .bind(&now)
+    .bind(&card_id)
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "op": "assign_model",
+        "status": "ok",
+        "card_id": card_id,
+        "provider_id": card_model.provider_id,
+        "model_provider_id": card_model.provider_id,
+        "model_id": card_model.model_id,
+        "variant": card_model.variant,
+        "model_variant": card_model.variant,
+    }))
+}
+
 async fn apply_add_comment_action(
     state: &AppState,
     project_id: &str,
@@ -8349,6 +8855,9 @@ async fn apply_chat_actions(
             "assign_agent" => apply_assign_agent_action(state, project_id, action)
                 .await
                 .unwrap_or_else(|err| action_error("assign_agent", err)),
+            "assign_model" => apply_assign_model_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error("assign_model", err)),
             "add_comment" => apply_add_comment_action(state, project_id, user, action)
                 .await
                 .unwrap_or_else(|err| action_error("add_comment", err)),
@@ -8780,9 +9289,11 @@ async fn post_coordinator_chat(
         "You are the board coordinator. Help the user manage this board and respond naturally. \
          To create/update/move/assign/comment/delete cards include exactly one fenced block \
          ```board-actions\n{\"actions\":[...]}\n``` with ops: \
-         create_card{title,list_kind?,description?,priority?,labels?}, \
+         create_card{title,list_kind?,description?,priority?,labels?,provider_id?,model_id?,variant?}, \
          update_card{card_id,...}, move_card{card_id,to}, \
-         assign_agent{card_id,agent_slug}, add_comment{card_id,body}, \
+         assign_agent{card_id,agent_slug}, \
+         assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
+         add_comment{card_id,body}, \
          delete_card{card_id}. Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
     );
     prompt.push_str(&format!("Project: {project_name} ({directory})\n"));

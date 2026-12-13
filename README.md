@@ -85,8 +85,10 @@ Then:
 4. **Create an agent** for the project (Agents panel): pick a slug, model and
    permission preset. This writes `.opencode/agents/<slug>.md` into the
    project directory on the host (see [Agents](#agents)).
-5. **Create a card** and drag it into **Ready** (optionally pin an agent on
-   the card). The coordinator dispatches it within one interval — see
+5. **Create a card** and drag it into **Ready** (optionally pin an agent and/or
+   pick a model on the card — see
+   [Picking a model for a ticket](#picking-a-model-for-a-ticket)). The
+   coordinator dispatches it within one interval — see
    [How the coordinator works](#how-the-coordinator-works).
 6. When the agent finishes, the card lands in **Review**. Open the card to
    read the session messages/diff, then **Approve** (→ Done) or
@@ -156,8 +158,8 @@ Dispatch (`dispatch_to_opencode`) then:
   (skipped, falling back to the project directory, if the project has no
   OpenCode project id);
 - `POST /api/session` in that worktree/project directory;
-- `POST /api/session/{id}/agent` (and `/model` for custom agents with a
-  provider/model set);
+- `POST /api/session/{id}/agent` (and `/model` for the effective
+  provider/model — see below);
 - `POST /api/session/{id}/prompt` with the card title, description, priority
   and labels.
 
@@ -181,6 +183,31 @@ merged or marked done automatically — Approve moves the card to Done,
 Request changes sends your feedback as a new prompt to the same session and
 returns the card to In Progress. Interrupt stops the session and returns the
 card to Ready.
+
+### Picking a model for a ticket
+
+As well as pinning an agent, a ticket can pick its own model. In the card
+drawer, **Model provider** / **Model** / **Model variant** choose a
+provider/model for that ticket only. The same pick is available on the API
+(`POST`/`PATCH /api/cards…` with `model_provider_id` + `model_id` and an
+optional `model_variant` — the `provider_id`/`variant` and `pinned_model_*`
+spellings are accepted too, as is a combined `"model": "provider/model#variant"`
+value) and with the `board` CLI (`board create/update --model …`,
+`board assign-model <id> <provider/model>`; `--clear-model` removes the pick).
+
+Semantics mirror the coordinator-chat model settings: provider and model must
+be set together (or both be empty, which clears the pick), the variant is
+optional, and PATCH merges with the stored pick. At dispatch, the ticket's
+model **overrides the chosen agent's model** — and is applied even when the
+built-in `build` agent runs — via `POST /api/session/{id}/model`. With no
+ticket pick, the agent's own model applies (or OpenCode's default when the
+agent has none). Card JSON exposes the raw pick as
+`model_provider_id`/`model_id`/`model_variant` (plus aliases) and the resolved
+model as `effective_provider_id`/`effective_model_id`/`effective_variant`,
+mirrored into `agent_provider_id`/`agent_model_id`/`agent_variant`; the pinned
+agent's own model remains under `pinned_agent_*`. Changing a ticket's model
+after dispatch takes effect on the next dispatch (Retry / re-dispatch), just
+like re-pinning its agent.
 
 ### Markdown checklists in card descriptions
 
@@ -230,7 +257,7 @@ Rules (enforced server-side): PNG, JPEG, GIF and WebP only — the content
 type is verified against the file's magic bytes, so a renamed executable
 or an SVG is rejected (400) — up to 10 MiB per image (413 beyond that).
 Images are stored as BLOBs in the `card_attachments` table (migration
-`0015`), keyed to the card (deleted with it). Downloads are served as
+`0016`), keyed to the card (deleted with it). Downloads are served as
 attachments with `X-Content-Type-Options: nosniff` and a sandboxing
 `Content-Security-Policy`, so stored bytes cannot execute in the board
 origin. Agent (`board` CLI) tokens may upload/list/download within
@@ -328,11 +355,14 @@ board list                        # all cards in the token's project (JSON)
 board list --list-kind ready      # only cards in one list kind
 board get <card-id>
 board create --title "Follow-up" --list-kind backlog \
-             --priority high --labels cli,agents --description "..."
+             --priority high --labels cli,agents --description "..." \
+             --model anthropic/claude-sonnet-5#high
 board update <card-id> --title "..." --description "..." \
-             --priority medium --labels cli
+             --priority medium --labels cli --model provider/model
 board move <card-id> review       # backlog|ready|in_progress|review|done|blocked
 board assign <card-id> <agent-slug>
+board assign-model <card-id> <provider/model[#variant]>
+board assign-model <card-id> --clear-model   # back to the agent/default model
 board comment <card-id> "Outcome: ..."
 board upload <card-id> screenshot.png   # image attachments (alias: attach)
 board attachments <card-id>             # list a card's attachments
