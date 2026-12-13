@@ -282,6 +282,25 @@ input[type="checkbox"] { width: auto; }
   button { transition: none; }
   button:active:not(:disabled) { transform: none; }
 }
+/* Board search + label/agent filters and the All-projects view. */
+#board-filters, .board-filters, .board-filter-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 12px 0; padding: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+#board-filters label { flex: 0 1 220px; }
+#board-search, .board-search, .search-input, .filter-search { min-width: 180px; }
+.board-filter-search-label { flex: 1 1 240px; }
+#board-agent-filter, .board-agent-filter, .agent-filter, .assigned-agent-filter, .filter-agent { min-width: 160px; }
+#board-label-filters, .board-label-filters, .label-filter-chips, .filter-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; flex: 1 1 200px; }
+#board-label-filters:empty::after { content: "No labels on this board yet"; color: var(--muted); font-size: 12px; }
+.label-chip, .filter-chip, .label-filter-chip { font-size: 12px; padding: 4px 10px; border-radius: 999px; }
+.label-chip.active, .filter-chip.active, .label-filter-chip.active, .label-chip.selected, .filter-chip.selected, .label-filter-chip.selected { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+#clear-board-filters-btn, .clear-board-filters-btn, .clear-filters-btn { white-space: nowrap; }
+#board-filters-status, .board-filters-status, .board-filter-status, .board-filter-count { color: var(--muted); font-size: 12px; align-self: center; min-height: 1em; }
+#all-projects-btn, .all-projects-btn { width: 100%; text-align: left; margin-bottom: 10px; }
+#all-projects-btn.active, .all-projects-btn.active { background: var(--accent-strong); color: #fff; }
+.all-projects-notice, #all-projects-notice { margin: 0 0 12px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; color: var(--muted); font-size: 13px; }
+.badge.card-project, .card-project, .project-badge, .badge.project-badge, .badge.project { color: var(--accent); border-color: var(--accent); }
+.board-filter-empty, .filter-empty { color: var(--muted); font-size: 12px; padding: 6px 2px; }
+.card.drag-disabled, .card-filtered-drag-disabled { cursor: not-allowed; opacity: .75; }
+.card.all-projects-card { cursor: pointer; }
 @media (max-width: 900px) {
   #app-header { flex-wrap: wrap; height: auto; }
   #opencode-health { margin-left: 0; }

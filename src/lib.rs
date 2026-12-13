@@ -6,7 +6,7 @@ use std::str::FromStr;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path as AxumPath, State};
+use axum::extract::{FromRequestParts, Path as AxumPath, Query, State};
 use axum::http::header;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
@@ -16,6 +16,7 @@ use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use rand::RngCore;
 use rust_embed::RustEmbed;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -1760,11 +1761,338 @@ async fn create_project(
     ))
 }
 
+/// Canonical board column kinds, in display order. The All-projects board
+/// groups cards from every project by these kinds.
+const CANONICAL_LIST_KINDS: [(&str, &str); 6] = [
+    ("backlog", "Backlog"),
+    ("ready", "Ready"),
+    ("in_progress", "In Progress"),
+    ("review", "Review"),
+    ("done", "Done"),
+    ("blocked", "Blocked"),
+];
+
+/// Optional server-side board filters (the UI primarily filters client-side;
+/// these mirror the same search/label/agent semantics for API callers).
+/// All fields are optional: no query string means an unfiltered board.
+/// - `q` / `search` / `query`: case-insensitive terms matched against the
+///   card title, description and labels (every term must match).
+/// - `label` / `labels`: comma-separated label(s); every label must be
+///   present on the card (case-insensitive exact match).
+/// - `agent_id` / `agent` / `assigned_agent`: assigned (`agent_id`) or
+///   pinned (`pinned_agent_id`) agent id, or agent slug; the sentinel
+///   `__unassigned__` / `unassigned` matches cards with no agent.
+#[derive(Debug, Default, Deserialize)]
+struct BoardFilterParams {
+    q: Option<String>,
+    search: Option<String>,
+    query: Option<String>,
+    label: Option<String>,
+    labels: Option<String>,
+    agent_id: Option<String>,
+    agent: Option<String>,
+    assigned_agent: Option<String>,
+}
+
+impl BoardFilterParams {
+    fn text_query(&self) -> String {
+        for value in [&self.q, &self.search, &self.query] {
+            if let Some(raw) = (*value).as_deref() {
+                let text = raw.trim();
+                if !text.is_empty() {
+                    return text.to_owned();
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn requested_labels(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in [&self.label, &self.labels].into_iter().flatten() {
+            for part in raw.split(',') {
+                let label = part.trim().to_ascii_lowercase();
+                if !label.is_empty() && !out.contains(&label) {
+                    out.push(label);
+                }
+            }
+        }
+        out
+    }
+
+    fn requested_agent(&self) -> Option<String> {
+        for value in [&self.agent_id, &self.assigned_agent, &self.agent] {
+            if let Some(raw) = (*value).as_deref() {
+                let text = raw.trim();
+                if !text.is_empty() {
+                    return Some(text.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    fn is_unfiltered(&self) -> bool {
+        self.text_query().is_empty()
+            && self.requested_labels().is_empty()
+            && self.requested_agent().is_none()
+    }
+}
+
+/// Whether a `card_json` value matches the board filters. The text query is
+/// matched (term by term, case-insensitively) against title, description and
+/// labels; label filters require every requested label; the agent filter
+/// accepts the assigned or pinned agent id/slug.
+fn card_matches_board_filters(card: &Value, params: &BoardFilterParams) -> bool {
+    if params.is_unfiltered() {
+        return true;
+    }
+    let text_query = params.text_query();
+    if !text_query.is_empty() {
+        let labels_text = card
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let haystack = format!(
+            "{} {} {}",
+            card.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            card.get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            labels_text
+        )
+        .to_ascii_lowercase();
+        for term in text_query.to_ascii_lowercase().split_whitespace() {
+            if !haystack.contains(term) {
+                return false;
+            }
+        }
+    }
+    let requested_labels = params.requested_labels();
+    if !requested_labels.is_empty() {
+        let card_labels: Vec<String> = card
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|label| label.trim().to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for label in &requested_labels {
+            if !card_labels.contains(label) {
+                return false;
+            }
+        }
+    }
+    if let Some(agent) = params.requested_agent() {
+        let agent_id = card.get("agent_id").and_then(Value::as_str);
+        let pinned_agent_id = card.get("pinned_agent_id").and_then(Value::as_str);
+        let agent_slug = card
+            .get("agent_slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if agent == "__unassigned__" || agent.eq_ignore_ascii_case("unassigned") {
+            if agent_id.is_some() || pinned_agent_id.is_some() || agent_slug.is_some() {
+                return false;
+            }
+        } else {
+            let matches = [agent_id, pinned_agent_id].iter().any(|candidate| {
+                candidate
+                    .map(|candidate| candidate == agent)
+                    .unwrap_or(false)
+            }) || agent_slug
+                .map(|slug| slug.eq_ignore_ascii_case(&agent))
+                .unwrap_or(false);
+            if !matches {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Build the aggregated "All projects" board: cards from every project
+/// grouped into one list per canonical kind. Every card keeps its
+/// `project_id` and additionally carries `project_name` (and `list_kind`)
+/// so the UI can show the project on each card. The flat `cards` array and
+/// the per-project `boards` (real lists) are included alongside the grouped
+/// `lists` for API callers that prefer those shapes.
+async fn all_projects_board_response(
+    state: &AppState,
+    params: &BoardFilterParams,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let project_rows = sqlx::query(
+        "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+         FROM projects ORDER BY created_at ASC, rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let projects: Vec<Value> = project_rows.iter().map(project_json).collect();
+
+    let list_rows = sqlx::query(
+        "SELECT id, project_id, name, kind, position, created_at FROM lists \
+         ORDER BY project_id ASC, position ASC, created_at ASC, rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let card_rows = sqlx::query(
+        "SELECT c.*, l.kind AS list_kind, l.name AS list_name, p.name AS project_name \
+         FROM cards c \
+         JOIN lists l ON l.id = c.list_id \
+         JOIN projects p ON p.id = c.project_id \
+         ORDER BY p.created_at ASC, p.rowid ASC, c.position ASC, c.created_at ASC, c.rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+
+    let mut flat_cards: Vec<Value> = Vec::new();
+    for card_row in &card_rows {
+        let mut card = card_json_with_agent(&state.pool, card_row).await?;
+        let project_name: Option<String> = card_row.try_get("project_name").ok().flatten();
+        let list_kind: Option<String> = card_row.try_get("list_kind").ok().flatten();
+        if let Some(obj) = card.as_object_mut() {
+            obj.insert(
+                "project_name".to_owned(),
+                project_name.map(Value::String).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "list_kind".to_owned(),
+                list_kind.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "kind".to_owned(),
+                list_kind.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+        if card_matches_board_filters(&card, params) {
+            flat_cards.push(card);
+        }
+    }
+
+    // Grouped-by-kind lists (canonical order first, then any extra kinds in
+    // first-seen order from the real lists).
+    let mut kind_order: Vec<String> = CANONICAL_LIST_KINDS
+        .iter()
+        .map(|(kind, _name)| kind.to_string())
+        .collect();
+    let mut kind_names: std::collections::HashMap<String, String> = CANONICAL_LIST_KINDS
+        .iter()
+        .map(|(kind, name)| ((*kind).to_owned(), (*name).to_owned()))
+        .collect();
+    for list_row in &list_rows {
+        let kind: String = list_row.get("kind");
+        if !kind_order.contains(&kind) {
+            kind_order.push(kind.clone());
+        }
+        kind_names
+            .entry(kind)
+            .or_insert_with(|| list_row.get("name"));
+    }
+    let mut lists = Vec::new();
+    for kind in &kind_order {
+        let cards: Vec<Value> = flat_cards
+            .iter()
+            .filter(|card| {
+                card.get("list_kind")
+                    .and_then(Value::as_str)
+                    .map(|card_kind| card_kind == kind.as_str())
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        lists.push(json!({
+            "id": format!("all-{kind}"),
+            "project_id": Value::Null,
+            "name": kind_names.get(kind).cloned().unwrap_or_else(|| kind.clone()),
+            "kind": kind,
+            "position": kind_order.iter().position(|known| known == kind).unwrap_or(0) as f64,
+            "cards": cards,
+        }));
+    }
+
+    // Per-project boards with their real lists, for callers that want the
+    // flattened shape instead of the grouped-by-kind one.
+    let mut boards = Vec::new();
+    for (index, project_row) in project_rows.iter().enumerate() {
+        let project_id: String = project_row.get("id");
+        let project_lists: Vec<Value> = list_rows
+            .iter()
+            .filter(|list_row| list_row.get::<String, _>("project_id") == project_id)
+            .map(|list_row| {
+                let list_id: String = list_row.get("id");
+                let cards: Vec<Value> = flat_cards
+                    .iter()
+                    .filter(|card| {
+                        card.get("list_id").and_then(Value::as_str) == Some(list_id.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                json!({
+                    "id": list_id,
+                    "project_id": project_id,
+                    "name": list_row.get::<String, _>("name"),
+                    "kind": list_row.get::<String, _>("kind"),
+                    "position": list_row.get::<f64, _>("position"),
+                    "created_at": list_row.get::<String, _>("created_at"),
+                    "cards": cards,
+                })
+            })
+            .collect();
+        boards.push(json!({
+            "project": projects.get(index).cloned().unwrap_or(Value::Null),
+            "lists": project_lists,
+        }));
+    }
+
+    Ok(json!({
+        "project": Value::Null,
+        "all_projects": true,
+        "is_all_projects": true,
+        "view": "all-projects",
+        "projects": projects,
+        "lists": lists,
+        "cards": flat_cards,
+        "boards": boards,
+    }))
+}
+
+async fn get_all_projects_board(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Query(params): Query<BoardFilterParams>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    Ok(Json(all_projects_board_response(&state, &params).await?))
+}
+
 async fn get_board(
     State(state): State<AppState>,
     user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
+    Query(params): Query<BoardFilterParams>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Sentinel ids for the aggregated view, so `/api/projects/all/board`
+    // (and `all-projects`) returns every project's cards grouped by kind
+    // instead of looking up a project literally named "all".
+    if project_id == "all" || project_id == "all-projects" || project_id == "*" {
+        return Ok(Json(all_projects_board_response(&state, &params).await?));
+    }
     user.require_project_scope(&project_id)?;
     let project_row = sqlx::query(
         "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
@@ -1798,7 +2126,10 @@ async fn get_board(
             .map_err(internal_error)?;
         let mut cards = Vec::new();
         for card_row in &card_rows {
-            cards.push(card_json_with_agent(&state.pool, card_row).await?);
+            let card = card_json_with_agent(&state.pool, card_row).await?;
+            if card_matches_board_filters(&card, &params) {
+                cards.push(card);
+            }
         }
         lists.push(json!({
             "id": list_id,
@@ -6360,6 +6691,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/opencode/default-model", get(opencode_default_model))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/sync", post(sync_projects))
+        .route("/api/board", get(get_all_projects_board))
+        .route("/api/board/all", get(get_all_projects_board))
+        .route("/api/all-projects/board", get(get_all_projects_board))
+        .route("/api/projects/board", get(get_all_projects_board))
         .route("/api/projects/{id}/board", get(get_board))
         .route(
             "/api/projects/{id}/opencode/agents",

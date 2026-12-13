@@ -18,6 +18,32 @@ let liveDebounceTimer = null;
 let livePendingEvent = null;
 let liveIntentionalClose = false;
 
+// Board search / label / assigned-agent filters (client-side) and the
+// aggregated All-projects view. `currentBoard` always holds the unfiltered
+// board; filtering only affects what renderBoard() displays.
+const ALL_PROJECTS_ID = "all-projects";
+const ALL_PROJECTS_VIEW_ID = "all-projects";
+const UNASSIGNED_AGENT_FILTER = "__unassigned__";
+const BOARD_LIST_KINDS = [
+  { kind: "backlog", name: "Backlog" },
+  { kind: "ready", name: "Ready" },
+  { kind: "in_progress", name: "In Progress" },
+  { kind: "review", name: "Review" },
+  { kind: "done", name: "Done" },
+  { kind: "blocked", name: "Blocked" },
+];
+let isAllProjectsView = false;
+let boardViewMode = "project"; // "project" | "all-projects"
+let allProjects = [];
+let allProjectsBoard = null;
+let projectNameById = {};
+let agentsByProjectId = {};
+let boardFilterText = "";
+let boardFilterLabels = new Set();
+let boardFilterAgentId = "";
+let pendingFilterClearBeforeDrag = null;
+let filterText = ""; // mirror of boardFilterText, kept in sync by setBoardFilterText
+
 function $(id) { return document.getElementById(id); }
 
 function setMessage(text) {
@@ -186,7 +212,12 @@ function handleBoardChanged(event) {
     livePendingEvent = null;
     if (!evt) return;
     const projectId = evt.project_id;
-    if (!currentProjectId || !projectId || String(projectId) === String(currentProjectId)) {
+    if (
+      isAllProjectsView ||
+      !currentProjectId ||
+      !projectId ||
+      String(projectId) === String(currentProjectId)
+    ) {
       await loadBoard(currentProjectId);
       await loadCoordinatorStatus();
     }
@@ -308,6 +339,13 @@ async function loadProjects() {
     return;
   }
   const projects = asArray(data, ["projects"]);
+  allProjects = projects;
+  projectNameById = {};
+  for (const project of projects) {
+    if (project && project.id) {
+      projectNameById[String(project.id)] = project.name || project.directory || String(project.id);
+    }
+  }
   const list = $("projects-list");
   list.innerHTML = "";
   for (const project of projects) {
@@ -315,7 +353,9 @@ async function loadProjects() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = project.name || project.directory || project.id;
-    if (project.id === currentProjectId) btn.classList.add("active");
+    btn.dataset.projectId = project.id;
+    btn.setAttribute("data-project-id", project.id);
+    if (!isAllProjectsView && project.id === currentProjectId) btn.classList.add("active");
     btn.addEventListener("click", () => selectProject(project.id));
     li.appendChild(btn);
     if (project.is_git === false) {
@@ -326,34 +366,68 @@ async function loadProjects() {
     }
     list.appendChild(li);
   }
-  if (!currentProjectId && projects.length > 0) {
+  const allBtn = $("all-projects-btn");
+  if (allBtn) allBtn.classList.toggle("active", isAllProjectsView);
+  if (!currentProjectId && !isAllProjectsView && projects.length > 0) {
     await selectProject(projects[0].id);
-  } else if (currentProjectId) {
+  } else if (currentProjectId && !isAllProjectsView) {
     // Re-mark active after a reload.
     for (const btn of list.querySelectorAll("button")) {
-      if (btn.textContent === ((projects.find((p) => p.id === currentProjectId) || {}).name)) {
-        btn.classList.add("active");
-      }
+      btn.classList.toggle(
+        "active",
+        String(btn.dataset.projectId || "") === String(currentProjectId)
+      );
     }
   }
 }
 
 async function selectProject(projectId) {
+  isAllProjectsView = false;
+  boardViewMode = "project";
+  const notice = $("all-projects-notice");
+  if (notice) notice.hidden = true;
+  const allBtn = $("all-projects-btn");
+  if (allBtn) allBtn.classList.remove("active");
   currentProjectId = projectId;
   // Refresh active highlight.
   const raw = await fetchJson("/api/projects").catch(() => null);
   const projects = asArray(raw, ["projects"]);
+  if (projects.length) {
+    allProjects = projects;
+    projectNameById = {};
+    for (const project of projects) {
+      if (project && project.id) {
+        projectNameById[String(project.id)] =
+          project.name || project.directory || String(project.id);
+      }
+    }
+  }
   const current = projects.find((p) => p.id === projectId);
   $("board-title").textContent = current
     ? (current.name || "Board") + (current.is_git === false ? " — not a git repo" : "")
     : "Board";
   for (const btn of $("projects-list").querySelectorAll("button")) {
-    btn.classList.toggle("active", !!current && btn.textContent === current.name);
+    btn.classList.toggle(
+      "active",
+      String(btn.dataset.projectId || "") === String(projectId) ||
+        (!btn.dataset.projectId && !!current && btn.textContent === current.name)
+    );
   }
   await loadBoard(projectId);
   await loadAgents(projectId);
   await loadProvidersAndModels(projectId);
   await loadCoordinatorChat(projectId);
+}
+
+function projectNameForId(projectId) {
+  if (!projectId) return "";
+  return projectNameById[String(projectId)] || "";
+}
+
+function projectNameForCard(card) {
+  if (!card) return "";
+  if (card.project_name) return String(card.project_name);
+  return projectNameForId(card.project_id) || String(card.project_id || "");
 }
 
 async function loadCoordinatorStatus() {
@@ -541,9 +615,532 @@ async function loadDefaultModel() {
   }
 }
 
+// ---------------------------------------------------------------- board filters (client-side)
+// Text search (title/description/labels), label filter chips and the
+// assigned-agent filter operate on the already-loaded board. The unfiltered
+// board stays in `currentBoard`; renderBoard() shows only matching cards.
+
+function hasActiveBoardFilters() {
+  return !!(
+    (boardFilterText && boardFilterText.trim()) ||
+    (boardFilterLabels && boardFilterLabels.size > 0) ||
+    (boardFilterAgentId && String(boardFilterAgentId).trim())
+  );
+}
+
+function isBoardFilterActive() {
+  return hasActiveBoardFilters();
+}
+
+function activeBoardFilters() {
+  return {
+    text: boardFilterText || "",
+    labels: Array.from(boardFilterLabels || []),
+    agentId: boardFilterAgentId || "",
+  };
+}
+
+function describeActiveBoardFilters() {
+  const parts = [];
+  if (boardFilterText && boardFilterText.trim()) parts.push("search: " + boardFilterText.trim());
+  if (boardFilterLabels && boardFilterLabels.size > 0) {
+    parts.push("labels: " + Array.from(boardFilterLabels).join(", "));
+  }
+  if (boardFilterAgentId) {
+    parts.push(
+      "agent: " +
+        (String(boardFilterAgentId) === UNASSIGNED_AGENT_FILTER
+          ? "unassigned"
+          : boardFilterAgentId)
+    );
+  }
+  return parts.join("; ");
+}
+
+function cardLabelsList(card) {
+  if (!card) return [];
+  return parseCommaList(labelsToText(card.labels));
+}
+
+function cardMatchesFilters(card) {
+  if (!card || !hasActiveBoardFilters()) return true;
+  // Text search over title, description and labels (every term must match).
+  const text = (boardFilterText || "").trim().toLowerCase();
+  if (text) {
+    const haystack = [
+      card.title || "",
+      card.description || "",
+      cardLabelsList(card).join(" "),
+    ]
+      .join(" ")
+      .toLowerCase();
+    for (const term of text.split(/\s+/).filter(Boolean)) {
+      if (!haystack.includes(term)) return false;
+    }
+  }
+  // Label filter chips: every selected label must be on the card.
+  if (boardFilterLabels && boardFilterLabels.size > 0) {
+    const cardLabels = cardLabelsList(card).map((label) => label.toLowerCase());
+    for (const wanted of boardFilterLabels) {
+      if (!cardLabels.includes(String(wanted).toLowerCase())) return false;
+    }
+  }
+  // Assigned-agent filter: assigned agent, else pinned agent; the
+  // __unassigned__ sentinel matches cards with no agent at all.
+  if (boardFilterAgentId) {
+    const wanted = String(boardFilterAgentId);
+    if (wanted === UNASSIGNED_AGENT_FILTER) {
+      if (card.agent_id || card.pinned_agent_id || card.agent_slug) return false;
+    } else {
+      const slug = card.agent_slug ? String(card.agent_slug) : "";
+      const matches =
+        String(card.agent_id || "") === wanted ||
+        String(card.pinned_agent_id || "") === wanted ||
+        slug === wanted ||
+        slug.toLowerCase() === wanted.toLowerCase();
+      if (!matches) return false;
+    }
+  }
+  return true;
+}
+
+function matchesBoardFilters(card) {
+  return cardMatchesFilters(card);
+}
+
+function filterBoardCards(cards) {
+  return (Array.isArray(cards) ? cards : []).filter((card) => cardMatchesFilters(card));
+}
+
+function applyBoardFilters(board) {
+  const lists = boardLists(board);
+  return {
+    ...board,
+    lists: lists.map((list) => ({
+      ...list,
+      cards: filterBoardCards(Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"])),
+    })),
+  };
+}
+
+function setBoardFilterText(value) {
+  boardFilterText = value || "";
+  filterText = boardFilterText;
+}
+
+function allCardsOnBoard(board) {
+  const cards = [];
+  for (const list of boardLists(board || currentBoard)) {
+    const listCards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
+    for (const card of listCards) cards.push(card);
+  }
+  return cards;
+}
+
+function findCardOnBoard(cardId) {
+  if (!cardId) return null;
+  return allCardsOnBoard(currentBoard).find((card) => String(card.id) === String(cardId)) || null;
+}
+
+function findCardById(cardId) {
+  return findCardOnBoard(cardId);
+}
+
+// Distinct labels present on the current board, sorted case-insensitively.
+function availableBoardLabels(board) {
+  const seen = new Map();
+  for (const card of allCardsOnBoard(board || currentBoard)) {
+    for (const label of cardLabelsList(card)) {
+      const key = label.toLowerCase();
+      if (!seen.has(key)) seen.set(key, label);
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+}
+
+// Assigned/pinned agents present on the current board, plus any agents
+// already fetched for known projects. Each option value is the agent id
+// (falling back to the slug); labels are the slug.
+function availableBoardAgents(board) {
+  const byValue = new Map();
+  function offer(value, slug) {
+    const v = value ? String(value) : "";
+    if (!v || byValue.has(v)) return;
+    byValue.set(v, slug ? String(slug) : v);
+  }
+  for (const agents of Object.values(agentsByProjectId || {})) {
+    for (const agent of agents || []) {
+      offer(agent.id, agent.slug || agent.name || agent.id);
+    }
+  }
+  for (const card of allCardsOnBoard(board || currentBoard)) {
+    // The assigned agent is shown by slug when known; pinned counts too,
+    // since a pinned card with no assigned agent yet is still that agent's.
+    offer(card.agent_id, card.agent_slug || card.agent_id);
+    offer(card.pinned_agent_id, card.agent_slug || card.pinned_agent_id);
+    if (!card.agent_id && !card.pinned_agent_id && card.agent_slug) {
+      offer(card.agent_slug, card.agent_slug);
+    }
+  }
+  return Array.from(byValue.entries())
+    .map(([value, label]) => ({ value, label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+function renderLabelFilterChips() {
+  const container = $("board-label-filters");
+  if (!container) return;
+  container.innerHTML = "";
+  const labels = availableBoardLabels(currentBoard);
+  // Keep selected labels visible as chips even if no current card has them.
+  for (const selected of boardFilterLabels || []) {
+    if (!labels.some((label) => label.toLowerCase() === String(selected).toLowerCase())) {
+      labels.push(String(selected));
+    }
+  }
+  for (const label of labels) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "label-chip filter-chip label-filter-chip";
+    chip.dataset.label = label;
+    chip.setAttribute("data-label", label);
+    chip.textContent = label;
+    const active = Array.from(boardFilterLabels || []).some(
+      (selected) => String(selected).toLowerCase() === label.toLowerCase()
+    );
+    chip.classList.toggle("active", active);
+    chip.classList.toggle("selected", active);
+    chip.setAttribute("aria-pressed", active ? "true" : "false");
+    chip.title = active ? "Clear label filter: " + label : "Filter by label: " + label;
+    container.appendChild(chip);
+  }
+}
+
+function refreshBoardFilterControls() {
+  // Rebuild the agent <select> options from the current board/agents,
+  // preserving the current selection (and the Unassigned sentinel).
+  const select = $("board-agent-filter");
+  if (select) {
+    const previous = boardFilterAgentId || "";
+    select.innerHTML = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "All agents";
+    select.appendChild(allOpt);
+    const unassignedOpt = document.createElement("option");
+    unassignedOpt.value = UNASSIGNED_AGENT_FILTER;
+    unassignedOpt.textContent = "Unassigned";
+    select.appendChild(unassignedOpt);
+    const seen = new Set(["", UNASSIGNED_AGENT_FILTER]);
+    for (const agent of availableBoardAgents(currentBoard)) {
+      if (seen.has(agent.value)) continue;
+      seen.add(agent.value);
+      const opt = document.createElement("option");
+      opt.value = agent.value;
+      opt.textContent = agent.label;
+      select.appendChild(opt);
+    }
+    if (previous && !seen.has(previous)) {
+      const opt = document.createElement("option");
+      opt.value = previous;
+      opt.textContent = previous;
+      select.appendChild(opt);
+    }
+    select.value = previous;
+  }
+  renderLabelFilterChips();
+}
+
+function renderBoardFilters() {
+  refreshBoardFilterControls();
+}
+
+function updateBoardFiltersStatus(visibleCount, totalCount) {
+  const el = $("board-filters-status");
+  if (!el) return;
+  if (typeof visibleCount !== "number") {
+    const all = allCardsOnBoard(currentBoard);
+    totalCount = all.length;
+    visibleCount = all.filter((card) => cardMatchesFilters(card)).length;
+  }
+  if (hasActiveBoardFilters()) {
+    el.textContent =
+      "Showing " + visibleCount + " of " + totalCount + " cards — filters active (" +
+      describeActiveBoardFilters() + ")";
+  } else {
+    el.textContent = totalCount ? totalCount + " cards" : "";
+  }
+}
+
+function clearBoardFilters(options) {
+  const opts = options || {};
+  const hadFilters = hasActiveBoardFilters();
+  const description = describeActiveBoardFilters();
+  setBoardFilterText("");
+  boardFilterLabels = new Set();
+  boardFilterAgentId = "";
+  const searchEl = $("board-search");
+  if (searchEl) searchEl.value = "";
+  const agentEl = $("board-agent-filter");
+  if (agentEl) agentEl.value = "";
+  renderLabelFilterChips();
+  if (!opts.skipRender && currentBoard) {
+    renderBoard(currentBoard);
+  }
+  if (hadFilters && opts.announce) {
+    setMessage(
+      "Filters cleared (" + description +
+        ") so card ordering stays correct. Drag the card again to move it."
+    );
+  }
+  return hadFilters;
+}
+
+function clearFilters(options) {
+  return clearBoardFilters(options);
+}
+
+// Announce/clear filters before drag: a filtered board hides cards, so a
+// drop position computed against it could corrupt ordering. Filters are
+// cleared (and announced) before the dragged move is applied; the DOM
+// re-render is deferred until drop/dragend (see the drag handlers) so the
+// drag source element is not destroyed mid-drag.
+function announceAndClearFiltersBeforeDrag() {
+  if (!hasActiveBoardFilters()) return "";
+  const description = describeActiveBoardFilters();
+  clearBoardFilters({ skipRender: true });
+  pendingFilterClearBeforeDrag = description;
+  const message =
+    "Board filters were active (" + description +
+    "), so they were cleared before drag to keep card ordering correct.";
+  setMessage(message);
+  return message;
+}
+
+function clearFiltersBeforeDrag() {
+  return announceAndClearFiltersBeforeDrag();
+}
+
+function applyPendingFilterClearBeforeDrag() {
+  if (!pendingFilterClearBeforeDrag) return;
+  pendingFilterClearBeforeDrag = null;
+  if (currentBoard) renderBoard(currentBoard);
+}
+
+function cardMatchesBoardFilters(card) {
+  return cardMatchesFilters(card);
+}
+
+function onBoardSearchInput(value) {
+  setBoardFilterText(value);
+  if (currentBoard) renderBoard(currentBoard);
+}
+
+function setAgentFilter(value) {
+  boardFilterAgentId = value || "";
+  if (currentBoard) renderBoard(currentBoard);
+}
+
+function toggleLabelFilter(label) {
+  if (!label) return;
+  const existing = Array.from(boardFilterLabels).find(
+    (candidate) => String(candidate).toLowerCase() === String(label).toLowerCase()
+  );
+  if (existing) {
+    boardFilterLabels.delete(existing);
+  } else {
+    boardFilterLabels.add(String(label));
+  }
+  renderLabelFilterChips();
+  if (currentBoard) renderBoard(currentBoard);
+}
+
+function updateBoardFilters() {
+  refreshBoardFilterControls();
+  if (currentBoard) renderBoard(currentBoard);
+}
+
+// ---------------------------------------------------------------- All projects view
+// Aggregates cards across projects into one board grouped by list kind.
+// Cards already carry project_id; each card also shows its project badge
+// (project_name from the aggregated payload, else the projects lookup).
+// Dragging across projects is disabled in this view: cards are not
+// draggable and drops are refused with an explanation (see renderCard and
+// the column drop handler). Moving a card between projects would also be
+// rejected by the API, which requires a list in the card's own project.
+
+function canonicalKindName(kind) {
+  const found = BOARD_LIST_KINDS.find((entry) => entry.kind === kind);
+  if (found) return found.name;
+  return String(kind || "").replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function kindOrderIndex(kind) {
+  const index = BOARD_LIST_KINDS.findIndex((entry) => entry.kind === kind);
+  return index === -1 ? BOARD_LIST_KINDS.length : index;
+}
+
+// Merge per-project board payloads (each `{lists:[{kind,name,cards}]}`) into
+// a single board with one list per kind, cards keeping their project_id.
+function mergeBoardsByKind(boards) {
+  const byKind = new Map();
+  function bucket(kind, name) {
+    const key = kind || "backlog";
+    if (!byKind.has(key)) {
+      byKind.set(key, { id: "all-" + key, kind: key, name: name || canonicalKindName(key), cards: [] });
+    }
+    return byKind.get(key);
+  }
+  for (const entry of BOARD_LIST_KINDS) bucket(entry.kind, entry.name);
+  for (const board of boards || []) {
+    if (!board) continue;
+    for (const list of boardLists(board)) {
+      const target = bucket(list.kind, list.name);
+      const listCards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
+      for (const card of listCards) {
+        target.cards.push({
+          ...card,
+          project_name:
+            card.project_name || projectNameForId(card.project_id) || card.project_name || null,
+          list_kind: card.list_kind || list.kind || target.kind,
+        });
+      }
+    }
+  }
+  const lists = Array.from(byKind.values()).sort(
+    (a, b) => kindOrderIndex(a.kind) - kindOrderIndex(b.kind)
+  );
+  return { project: null, all_projects: true, is_all_projects: true, view: "all-projects", lists };
+}
+
+function aggregateBoardsByKind(boards) {
+  return mergeBoardsByKind(boards);
+}
+
+function groupCardsByKind(boards) {
+  return mergeBoardsByKind(boards);
+}
+
+async function loadAllProjectsBoard() {
+  // Refresh the project lookup so per-card project badges resolve.
+  try {
+    const data = await fetchJson("/api/projects");
+    const projects = asArray(data, ["projects"]);
+    if (projects.length) {
+      allProjects = projects;
+      projectNameById = {};
+      for (const project of projects) {
+        if (project && project.id) {
+          projectNameById[String(project.id)] =
+            project.name || project.directory || String(project.id);
+        }
+      }
+    }
+  } catch (e) { /* fall through: badges degrade to project_id */ }
+
+  let aggregated = null;
+  try {
+    // Preferred: the server-side aggregated board (GET /api/board). Its
+    // cards already carry project_id and project_name.
+    const data = await fetchJson("/api/board");
+    if (data && Array.isArray(data.lists)) {
+      aggregated = data;
+      if (Array.isArray(data.projects)) {
+        for (const project of data.projects) {
+          if (project && project.id) {
+            projectNameById[String(project.id)] =
+              project.name || project.directory || String(project.id);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    aggregated = null; // fall back to client-side aggregation below
+  }
+
+  if (aggregated) {
+    // Re-group client-side too, so flattened per-project lists (if a server
+    // returns those) still render as one column per kind.
+    currentBoard = mergeBoardsByKind([aggregated]);
+  } else {
+    // Client-side fallback: fetch every project's board and merge by kind.
+    const projects = allProjects && allProjects.length ? allProjects : [];
+    const boards = await Promise.all(
+      projects.map(async (project) => {
+        try {
+          return await fetchJson(`/api/projects/${project.id}/board`);
+        } catch (e) {
+          return null;
+        }
+      })
+    );
+    currentBoard = mergeBoardsByKind(boards.filter(Boolean));
+  }
+  allProjectsBoard = currentBoard;
+  renderBoard(currentBoard);
+  renderBoardNowStrip(currentBoard);
+  refreshBoardFilterControls();
+  return currentBoard;
+}
+
+async function selectAllProjects() {
+  isAllProjectsView = true;
+  boardViewMode = "all-projects";
+  $("board-title").textContent = "All projects";
+  const notice = $("all-projects-notice");
+  if (notice) notice.hidden = false;
+  const allBtn = $("all-projects-btn");
+  if (allBtn) allBtn.classList.add("active");
+  for (const btn of $("projects-list").querySelectorAll("button")) {
+    btn.classList.remove("active");
+  }
+  closeDrawer();
+  const agentsPanel = $("agents-panel");
+  if (agentsPanel) agentsPanel.hidden = true;
+  await loadAllProjectsBoard();
+}
+
+function showAllProjectsView() {
+  return selectAllProjects();
+}
+
+function enterAllProjectsView() {
+  return selectAllProjects();
+}
+
+function isAllProjectsBoard() {
+  return isAllProjectsView;
+}
+
+async function loadAllProjects() {
+  return loadAllProjectsBoard();
+}
+
+// Would dropping `card` on a list belonging to `targetProjectId` move it
+// across projects? Used to guard drops in the All-projects view (and,
+// defensively, in a single-project board).
+function wouldMoveAcrossProjects(card, targetProjectId) {
+  if (!card || !targetProjectId) return false;
+  return String(card.project_id || "") !== String(targetProjectId);
+}
+
+function confirmCrossProjectMove(card, targetProjectId) {
+  const from = projectNameForCard(card) || card.project_id || "its project";
+  const to = projectNameForId(targetProjectId) || targetProjectId;
+  return confirm(
+    "Move \"" + (card.title || "this card") + "\" from " + from + " to " + to +
+      "? Dragging across projects is disabled in the All projects view."
+  );
+}
+
 // ---------------------------------------------------------------- board
 
 async function loadBoard(projectId) {
+  // In the All-projects view every reload (WS events, drawer saves, quick
+  // adds, ticks) must refresh the aggregated board, not one project.
+  if (isAllProjectsView || projectId === ALL_PROJECTS_ID || projectId === "all") {
+    return loadAllProjectsBoard();
+  }
   const pid = projectId || currentProjectId;
   if (!pid) {
     renderBoardNowStrip(null);
@@ -559,6 +1156,7 @@ async function loadBoard(projectId) {
   currentBoard = boardData;
   renderBoard(boardData);
   renderBoardNowStrip(boardData);
+  refreshBoardFilterControls();
 }
 
 function boardLists(data) {
@@ -571,6 +1169,9 @@ function renderBoard(data) {
   const columnsEl = $("board-columns");
   columnsEl.innerHTML = "";
   const lists = boardLists(data);
+  const filtersActive = hasActiveBoardFilters();
+  let totalCount = 0;
+  let visibleCount = 0;
   for (const list of lists) {
     const column = document.createElement("section");
     column.className = "column";
@@ -578,6 +1179,11 @@ function renderBoard(data) {
     column.dataset.kind = list.kind || "";
     column.setAttribute("data-list-id", list.id);
     column.setAttribute("data-kind", list.kind || "");
+    const columnProjectId = list.project_id || (isAllProjectsView ? "" : currentProjectId || "");
+    if (columnProjectId) {
+      column.dataset.projectId = columnProjectId;
+      column.setAttribute("data-project-id", columnProjectId);
+    }
 
     const heading = document.createElement("h3");
     const nameSpan = document.createElement("span");
@@ -590,15 +1196,32 @@ function renderBoard(data) {
 
     const cardsEl = document.createElement("div");
     cardsEl.className = "cards";
-    const cards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
+    const allCards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
+    totalCount += allCards.length;
+    // Client-side filtering: only matching cards are rendered, but the
+    // underlying board data (and its ordering) is left untouched.
+    const cards = filtersActive ? filterBoardCards(allCards) : allCards;
+    visibleCount += cards.length;
     for (const card of cards) {
-      cardsEl.appendChild(renderCard(card));
+      cardsEl.appendChild(renderCard(card, { showProject: isAllProjectsView }));
+    }
+    if (filtersActive && cards.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "board-filter-empty filter-empty";
+      empty.textContent = "No cards match the current filters.";
+      cardsEl.appendChild(empty);
     }
     column.appendChild(cardsEl);
 
-    // Drag & drop: highlight on dragover, perform move on drop.
+    // Drag & drop: highlight on dragover, perform move on drop. Dragging is
+    // disabled in the All-projects view (a drop there could otherwise move
+    // a card across projects, which the API rejects); see renderCard.
     column.addEventListener("dragover", (event) => {
       event.preventDefault();
+      if (isAllProjectsView) {
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
+        return;
+      }
       column.classList.add("drag-over");
       if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
     });
@@ -611,6 +1234,32 @@ function renderBoard(data) {
       const cardId =
         (event.dataTransfer && event.dataTransfer.getData("text/plain")) || draggedCardId;
       if (!cardId) return;
+      const draggedCard = findCardOnBoard(cardId);
+      if (isAllProjectsView) {
+        // Explicitly refused rather than silently moving across projects.
+        setMessage(
+          "Dragging is disabled in the All projects view. Open the card's project to move it between lists."
+        );
+        return;
+      }
+      if (
+        draggedCard &&
+        columnProjectId &&
+        wouldMoveAcrossProjects(draggedCard, columnProjectId)
+      ) {
+        if (confirmCrossProjectMove(draggedCard, columnProjectId)) {
+          setMessage(
+            "Cross-project moves are disabled: a card can only move between lists in its own project."
+          );
+        }
+        return;
+      }
+      // Announce/clear filters before drag completes, so a move made from a
+      // filtered board cannot break card ordering (see dragstart handler).
+      if (hasActiveBoardFilters()) {
+        announceAndClearFiltersBeforeDrag();
+        pendingFilterClearBeforeDrag = null;
+      }
       try {
         await fetchJson(`/api/cards/${cardId}`, jsonOptions("PATCH", { list_id: list.id }));
         await loadBoard(currentProjectId);
@@ -619,9 +1268,11 @@ function renderBoard(data) {
       }
     });
 
-    // Per-column quick-add.
+    // Per-column quick-add. Hidden in the All-projects view: synthetic
+    // columns have no single project to create the card in.
     const quickAdd = document.createElement("div");
     quickAdd.className = "quick-add";
+    quickAdd.hidden = isAllProjectsView;
     const input = document.createElement("input");
     input.type = "text";
     input.placeholder = "New card title…";
@@ -630,7 +1281,7 @@ function renderBoard(data) {
     addBtn.textContent = "Add";
     async function submitQuickAdd() {
       const title = input.value.trim();
-      if (!title || !currentProjectId) return;
+      if (!title || !currentProjectId || isAllProjectsView) return;
       try {
         await fetchJson("/api/cards", jsonOptions("POST", {
           project_id: currentProjectId,
@@ -652,6 +1303,7 @@ function renderBoard(data) {
 
     columnsEl.appendChild(column);
   }
+  updateBoardFiltersStatus(visibleCount, totalCount);
 }
 
 function renderBoardNowStrip(board) {
@@ -725,12 +1377,27 @@ function renderBoardNowStrip(board) {
   }
 }
 
-function renderCard(card) {
+function renderCard(card, options) {
+  const opts = options || {};
+  const showProject = opts.showProject || isAllProjectsView || !!card.project_name;
   const el = document.createElement("article");
-  el.className = "card";
-  el.draggable = true;
+  el.className = "card" + (isAllProjectsView ? " all-projects-card" : "");
+  // Dragging is disabled in the All-projects view (moves across projects
+  // are refused there; see the column drop handler). In a single project
+  // cards stay draggable even when filtered: the dragstart handler below
+  // announces/clears filters before the drag is applied, so the first
+  // effect of starting a drag on a filtered board is clearing the filters.
+  el.draggable = !isAllProjectsView;
+  if (isAllProjectsView) el.classList.add("drag-disabled");
   el.dataset.cardId = card.id;
   el.setAttribute("data-card-id", card.id);
+  if (card.project_id) {
+    el.dataset.projectId = card.project_id;
+    el.setAttribute("data-project-id", card.project_id);
+  }
+  if (isAllProjectsView) {
+    el.title = "Dragging is disabled in the All projects view — open a project to move this card.";
+  }
 
   const title = document.createElement("div");
   title.className = "card-title";
@@ -739,6 +1406,15 @@ function renderCard(card) {
 
   const meta = document.createElement("div");
   meta.className = "card-meta";
+  if (showProject) {
+    // In the All-projects view every card shows its project.
+    const projectBadge = document.createElement("span");
+    projectBadge.className = "badge card-project project-badge project";
+    projectBadge.dataset.projectId = card.project_id || "";
+    projectBadge.setAttribute("data-project-id", card.project_id || "");
+    projectBadge.textContent = projectNameForCard(card) || card.project_id || "";
+    meta.appendChild(projectBadge);
+  }
   if (card.priority) {
     const badge = document.createElement("span");
     badge.className = "badge priority-" + card.priority;
@@ -818,13 +1494,33 @@ function renderCard(card) {
   }
 
   el.addEventListener("dragstart", (event) => {
+    if (isAllProjectsView) {
+      // Disabled: refuse the drag instead of letting it target another
+      // project's list (dragging across projects in this view).
+      event.preventDefault();
+      setMessage(
+        "Dragging is disabled in the All projects view. Open a project to move cards between lists."
+      );
+      return;
+    }
     draggedCardId = card.id;
+    // Announce/clear filters before drag: if filters are active, hidden
+    // cards could corrupt drop ordering. The filters are cleared now; the
+    // re-render is deferred to drop/dragend so this drag source survives.
+    if (hasActiveBoardFilters()) {
+      announceAndClearFiltersBeforeDrag();
+    }
     if (event.dataTransfer) {
       event.dataTransfer.setData("text/plain", card.id);
       event.dataTransfer.effectAllowed = "move";
     }
   });
-  el.addEventListener("dragend", () => { draggedCardId = null; });
+  el.addEventListener("dragend", () => {
+    draggedCardId = null;
+    // A drag that ends without a drop (e.g. cancelled) still clears the
+    // filters announced at dragstart once the drag is over.
+    applyPendingFilterClearBeforeDrag();
+  });
   el.addEventListener("click", () => openDrawer(card));
   return el;
 }
@@ -835,7 +1531,16 @@ function cardKindOf(card) {
   if (!currentBoard || !card) return null;
   const lists = boardLists(currentBoard);
   const found = lists.find((l) => l.id === card.list_id);
-  return found ? (found.kind || null) : null;
+  if (found) return found.kind || null;
+  // All-projects view: synthetic lists are keyed by kind ("all-<kind>"), so
+  // the card's real list_id does not appear; find the list holding the card.
+  const containing = lists.find((l) =>
+    (Array.isArray(l.cards) ? l.cards : asArray(l, ["cards"])).some(
+      (candidate) => String(candidate.id) === String(card.id)
+    )
+  );
+  if (containing) return containing.kind || null;
+  return card.list_kind || card.kind || null;
 }
 
 async function loadAgentsForDrawer(card) {
@@ -846,9 +1551,13 @@ async function loadAgentsForDrawer(card) {
   empty.textContent = "(no pinned agent)";
   select.appendChild(empty);
   let agents = [];
-  if (!currentProjectId) return agents;
+  // In the All-projects view the card may belong to another project than
+  // the currently selected one; its pinned-agent list comes from its own
+  // project (cards carry project_id).
+  const drawerProjectId = (card && card.project_id) || currentProjectId;
+  if (!drawerProjectId) return agents;
   try {
-    const data = await fetchJson(`/api/projects/${currentProjectId}/agents`);
+    const data = await fetchJson(`/api/projects/${drawerProjectId}/agents`);
     agents = asArray(data, ["agents"]);
     for (const agent of agents) {
       const opt = document.createElement("option");
@@ -1713,6 +2422,10 @@ async function loadAgents(projectId) {
     return;
   }
   const agents = asArray(data, ["agents"]);
+  // Remember this project's agents so the assigned-agent board filter can
+  // offer them even for cards that are not currently on screen.
+  agentsByProjectId[String(pid)] = agents;
+  refreshBoardFilterControls();
   const builtins = (data && Array.isArray(data.builtins)) ? data.builtins : asArray(data, ["builtins"]);
 
   const listEl = $("agents-list");
@@ -2267,6 +2980,10 @@ function wireEvents() {
     disconnectLive();
     currentUser = null;
     currentProjectId = null;
+    isAllProjectsView = false;
+    boardViewMode = "project";
+    allProjectsBoard = null;
+    clearBoardFilters({ skipRender: true });
     closeDrawer();
     await showAuthView();
   });
@@ -2298,7 +3015,7 @@ function wireEvents() {
     try {
       await fetchJson("/api/coordinator/tick", { method: "POST" });
       await loadCoordinatorStatus();
-      if (currentProjectId) await loadBoard(currentProjectId);
+      if (currentProjectId || isAllProjectsView) await loadBoard(currentProjectId);
     } catch (e) {
       setMessage("Coordinator tick failed: " + e.message);
     }
@@ -2308,8 +3025,8 @@ function wireEvents() {
   if (coordinatorChatForm) {
     coordinatorChatForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (!currentProjectId) {
-        setMessage("Select a project first.");
+      if (!currentProjectId || isAllProjectsView) {
+        setMessage("Select a project first (Coordinator Chat is per-project, not available in the All projects view).");
         return;
       }
       const input = $("coordinator-chat-input");
@@ -2366,7 +3083,7 @@ function wireEvents() {
   const chatModelSaveBtn = $("chat-model-save-btn");
   if (chatModelSaveBtn) {
     chatModelSaveBtn.addEventListener("click", async () => {
-      if (!currentProjectId) {
+      if (!currentProjectId || isAllProjectsView) {
         setMessage("Select a project first.");
         return;
       }
@@ -2400,7 +3117,59 @@ function wireEvents() {
   $("refresh-permissions-btn").addEventListener("click", loadPermissions);
   $("refresh-questions-btn").addEventListener("click", loadQuestions);
 
+  // Board search + label/agent filters (client-side).
+  const boardSearchEl = $("board-search");
+  if (boardSearchEl) {
+    boardSearchEl.addEventListener("input", (event) => {
+      onBoardSearchInput(event.target.value);
+    });
+    boardSearchEl.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.target.value = "";
+        setBoardFilterText("");
+        if (currentBoard) renderBoard(currentBoard);
+      }
+    });
+  }
+  const boardAgentFilterEl = $("board-agent-filter");
+  if (boardAgentFilterEl) {
+    boardAgentFilterEl.addEventListener("change", (event) => {
+      setAgentFilter(event.target.value || "");
+    });
+  }
+  const boardLabelFiltersEl = $("board-label-filters");
+  if (boardLabelFiltersEl) {
+    // Delegation: label chips are rebuilt by renderLabelFilterChips().
+    boardLabelFiltersEl.addEventListener("click", (event) => {
+      const chip =
+        event.target && event.target.closest ? event.target.closest("[data-label]") : null;
+      if (!chip) return;
+      const label = chip.getAttribute("data-label") || chip.dataset.label || "";
+      if (!label) return;
+      toggleLabelFilter(label);
+    });
+  }
+  const clearBoardFiltersBtn = $("clear-board-filters-btn");
+  if (clearBoardFiltersBtn) {
+    clearBoardFiltersBtn.addEventListener("click", () => {
+      if (clearBoardFilters()) {
+        setMessage("Filters cleared.");
+      }
+    });
+  }
+
+  const allProjectsBtn = $("all-projects-btn");
+  if (allProjectsBtn) {
+    allProjectsBtn.addEventListener("click", () => {
+      selectAllProjects();
+    });
+  }
+
   $("toggle-agents-btn").addEventListener("click", () => {
+    if (isAllProjectsView) {
+      setMessage("Select a project first — agents are managed per project, not in the All projects view.");
+      return;
+    }
     const panel = $("agents-panel");
     panel.hidden = !panel.hidden;
     if (!panel.hidden && currentProjectId) {
@@ -2449,7 +3218,7 @@ function wireEvents() {
 
   $("create-agent-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!currentProjectId) {
+    if (!currentProjectId || isAllProjectsView) {
       setMessage("Select a project first.");
       return;
     }
