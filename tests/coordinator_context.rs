@@ -505,3 +505,205 @@ async fn no_change_followup_stays_compact_token_budget() {
         prompts[0].len()
     );
 }
+
+/// All persisted `primed_snapshot_json` payloads for this project.
+async fn primed_snapshot_jsons(s: &Setup) -> Vec<String> {
+    use sqlx::Row as _;
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool connects");
+    let rows = sqlx::query(
+        "SELECT primed_snapshot_json FROM coordinator_chat_sessions \
+         WHERE project_id = ? AND primed_snapshot_json IS NOT NULL",
+    )
+    .bind(&s.project_id)
+    .fetch_all(&pool)
+    .await
+    .expect("primed snapshots load");
+    pool.close().await;
+    rows.iter()
+        .map(|row| row.get::<Option<String>, _>("primed_snapshot_json").unwrap_or_default())
+        .collect()
+}
+
+#[tokio::test]
+async fn priming_snapshot_omits_done_cards_with_count_summary() {
+    let s = setup().await;
+    let actionable = create_card_ok(&s, "Actionable priming card").await;
+    let actionable_id = id_of(&actionable);
+    let actionable_ticket_key = actionable["ticket_key"]
+        .as_str()
+        .expect("created card carries a ticket_key")
+        .to_owned();
+    patch_card_ok(
+        &s,
+        &actionable_id,
+        &json!({ "landing_status": "failed", "landing_commit": "abc123" }),
+    )
+    .await;
+    let done_one = create_card_ok(&s, "First finished priming card").await;
+    let done_one_id = id_of(&done_one);
+    patch_card_ok(&s, &done_one_id, &json!({ "list_kind": "done" })).await;
+    let done_two = create_card_ok(&s, "Second finished priming card").await;
+    let done_two_id = id_of(&done_two);
+    patch_card_ok(&s, &done_two_id, &json!({ "list_kind": "done" })).await;
+
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn1 = &prompts[0];
+    // Non-done snapshot lines stay byte-compatible (landing fields intact).
+    let expected_line = format!(
+        "- [backlog] {} {} \"Actionable priming card\" landing_status=failed landing_commit=abc123",
+        actionable_ticket_key, actionable_id
+    );
+    assert!(
+        turn1.contains(&expected_line),
+        "priming snapshot should keep the actionable card line byte-compatible, expected {expected_line:?} in:\n{turn1}"
+    );
+    // Done cards are omitted entirely except for a single count summary.
+    for (id, title) in [
+        (&done_one_id, "First finished priming card"),
+        (&done_two_id, "Second finished priming card"),
+    ] {
+        assert!(
+            !turn1.contains(id.as_str()) && !turn1.contains(title),
+            "priming snapshot must omit done card {title} ({id}), got:\n{turn1}"
+        );
+    }
+    assert!(
+        turn1.contains("+2 done, omitted"),
+        "priming snapshot should carry a single done count summary, got:\n{turn1}"
+    );
+
+    // The persisted primed snapshot must not grow with done cards either.
+    let snapshots = primed_snapshot_jsons(&s).await;
+    assert!(!snapshots.is_empty(), "a primed snapshot should be persisted");
+    for snapshot in &snapshots {
+        assert!(
+            !snapshot.contains(&done_one_id) && !snapshot.contains("First finished priming card"),
+            "persisted primed snapshot must omit done cards, got: {snapshot}"
+        );
+        assert!(
+            !snapshot.contains(&done_two_id) && !snapshot.contains("Second finished priming card"),
+            "persisted primed snapshot must omit done cards, got: {snapshot}"
+        );
+        assert!(
+            snapshot.contains(&actionable_id),
+            "persisted primed snapshot should keep actionable cards, got: {snapshot}"
+        );
+    }
+
+    // A no-change follow-up stays a compact (empty) delta: the done count
+    // must not churn into a delta line or a spurious full re-prime.
+    let (status, body) = post_chat(&s, "second turn").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn2 = &prompts[1];
+    assert!(
+        !turn2.contains("Lists/cards:") && !turn2.contains("You are the board coordinator"),
+        "no-change follow-up must not re-prime, got:\n{turn2}"
+    );
+    assert!(
+        !turn2.contains("+2 done, omitted")
+            && !turn2.contains(&done_one_id)
+            && !turn2.contains("First finished priming card"),
+        "no-change follow-up must not repeat the done count summary or done cards, got:\n{turn2}"
+    );
+}
+
+#[tokio::test]
+async fn moving_card_to_done_drops_from_snapshot_as_completed_delta() {
+    let s = setup().await;
+    let soon_done = create_card_ok(&s, "Soon done card").await;
+    let soon_done_id = id_of(&soon_done);
+    let untouched = create_card_ok(&s, "Still actionable card").await;
+    let untouched_id = id_of(&untouched);
+
+    queue_replies(
+        &s.fake,
+        vec![
+            "first reply".to_owned(),
+            "second reply".to_owned(),
+            "third reply".to_owned(),
+            "re-primed reply".to_owned(),
+        ],
+    );
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    patch_card_ok(
+        &s,
+        &soon_done_id,
+        &json!({
+            "list_kind": "done",
+            "landing_status": "landed",
+            "landing_commit": "def456",
+        }),
+    )
+    .await;
+
+    let (status, body) = post_chat(&s, "what changed?").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn2 = &prompts[1];
+    let lower = turn2.to_lowercase();
+    assert!(
+        lower.contains("delta") || lower.contains("since your last turn"),
+        "moving to done should surface as a delta, not a full re-prime, got:\n{turn2}"
+    );
+    assert!(
+        !turn2.contains("Lists/cards:") && !turn2.contains("You are the board coordinator"),
+        "moving to done must not trigger a spurious full re-prime, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains(&soon_done_id) && lower.contains("completed"),
+        "delta should report the card as completed into done, got:\n{turn2}"
+    );
+    assert!(
+        !lower.contains("deleted"),
+        "a card moving to done must not be reported as deleted, got:\n{turn2}"
+    );
+
+    // Next turn: the done card is gone from the snapshot machinery entirely.
+    let (status, body) = post_chat(&s, "third turn").await;
+    assert_eq!(status, StatusCode::OK, "third turn: {body}");
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn3 = &prompts[2];
+    assert!(
+        !turn3.contains(&soon_done_id) && !turn3.contains("Soon done card"),
+        "done card must drop out of later turns, got:\n{turn3}"
+    );
+    assert!(
+        !turn3.contains("Lists/cards:"),
+        "done card dropping out must not re-prime, got:\n{turn3}"
+    );
+
+    // A forced re-prime (upstream compaction) must not resurrect it.
+    s.fake.lock().expect("fake lock").messages.clear();
+    let (status, body) = post_chat(&s, "after compaction").await;
+    assert_eq!(status, StatusCode::OK, "re-primed turn: {body}");
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn4 = &prompts[3];
+    assert!(
+        turn4.contains("You are the board coordinator") && turn4.contains("Lists/cards:"),
+        "compaction should trigger a full re-prime, got:\n{turn4}"
+    );
+    assert!(
+        !turn4.contains(&soon_done_id) && !turn4.contains("Soon done card"),
+        "re-prime must not resurrect done cards, got:\n{turn4}"
+    );
+    assert!(
+        turn4.contains("+1 done, omitted"),
+        "re-prime should summarise omitted done cards as a count, got:\n{turn4}"
+    );
+    assert!(
+        turn4.contains(&untouched_id),
+        "re-prime should still list actionable cards, got:\n{turn4}"
+    );
+}
