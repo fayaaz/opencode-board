@@ -40,6 +40,17 @@ let coordinatorChatBuiltins = [];
 let coordinatorChatOpencodeAgents = [];
 let nearBottom = true;
 let sessionUpdateReloadTimer = null;
+// Live per-part chat streaming (both chat surfaces). Each surface keeps
+// its last full transcript plus the pure-reducer stream state; the
+// coordinator surface additionally tracks the upstream session id so an
+// event only ever merges into the transcript whose session it belongs to.
+let sessionTranscriptMessages = [];
+let sessionStreamState = chatStreamStateInit("");
+let coordinatorTranscriptMessages = [];
+let coordinatorStreamState = chatStreamStateInit("");
+let coordinatorUpstreamSessionId = "";
+let liveHasConnected = false;
+let sessionGatesRefreshTimer = null;
 // Chat parity (OPENCO-18): shared chat-shell state. Drafts are keyed per
 // card session / coordinator project so switching cards never leaks or
 // loses composer text; they also persist in localStorage.
@@ -48,6 +59,10 @@ const sessionDrafts = sessionChatDrafts;
 let pendingSessionAttachments = [];
 let sessionChatSendInFlight = false;
 let sessionChatRunning = false;
+// WebUI composer parity: messages sent while the agent is busy queue
+// here (visible + removable) and flush in order once idle.
+let sessionChatQueue = [];
+let sessionChatSendDepth = 0;
 let sessionModalReturnFocusEl = null;
 let lastSessionDraftCardId = null;
 
@@ -211,10 +226,11 @@ function fadeInNewChatMessages(container, selector) {
 // ---------------------------------------------------------------------------
 // Shared chat shell helpers (chat parity 2/6 + 3/6): one incremental
 // patching/scroll/composer behaviour for coordinator chat and card
-// sessions. Live updates arrive via the board WebSocket
-// (`session_update` / `chat_partial`, debounced reloads) with the 5s poll
-// as a fallback; patching preserves scroll position and open <details>
-// state so refreshes never steal the user's place.
+// sessions. The fast live path merges per-part `session_event`s into each
+// surface's transcript; `session_update` / `chat_partial`, gap/epoch resyncs
+// and the slow safety-net poll only reconcile the full history. Patching
+// preserves scroll position and open <details> state so refreshes never
+// steal the user's place.
 
 function chatShellNearBottom(el) {
   if (!el) return true;
@@ -241,6 +257,91 @@ function setChatJumpLatestVisible(buttonId, visible) {
   if (btn) btn.hidden = !visible;
 }
 
+// Keyboard access for the scrollable transcript regions on both surfaces:
+// End jumps to the latest message, Home returns to the top, and native
+// <details>/<summary> keeps expand/collapse reachable with Enter/Space.
+function bindTranscriptKeyboard(el, jumpButtonId) {
+  if (!el || el.dataset.transcriptKeysBound) return;
+  el.dataset.transcriptKeysBound = "1";
+  el.addEventListener("keydown", (event) => {
+    const target = event.target;
+    if (
+      target && target.closest &&
+      target.closest("input, textarea, select, [contenteditable='true']")
+    ) return;
+    if (event.key === "End") {
+      event.preventDefault();
+      chatShellScrollToBottom(el);
+      setChatJumpLatestVisible(jumpButtonId, false);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      el.scrollTop = 0;
+    }
+  });
+}
+
+// Clipboard helper for code-block copy buttons (navigator.clipboard with a
+// hidden-textarea fallback for insecure LAN HTTP contexts).
+function copyTextToClipboard(text) {
+  const value = String(text == null ? "" : text);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(value);
+  }
+  return new Promise((resolve, reject) => {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "readonly");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      const ok = document.execCommand("copy");
+      area.remove();
+      if (ok) resolve();
+      else reject(new Error("copy command failed"));
+    } catch (e) {
+      area.remove();
+      reject(e);
+    }
+  });
+}
+
+// chat-pure:patch:start
+// Pure decision step for incremental transcript patching: given the current
+// (key, signature) pairs and the desired ones, say which desired entries are
+// reused untouched, which change in place, which are new, and which stale
+// entries disappear. No DOM access, so the long-transcript guard test can
+// prove a poll never re-renders unchanged messages.
+function chatPatchDecisions(existingPairs, desiredPairs) {
+  const existing = new Map();
+  for (const pair of existingPairs || []) {
+    if (!pair || !pair.key) continue;
+    if (!existing.has(pair.key)) existing.set(pair.key, pair.sig || "");
+  }
+  const decisions = [];
+  for (const pair of desiredPairs || []) {
+    const key = pair && pair.key ? pair.key : "";
+    const sig = pair && pair.sig ? pair.sig : "";
+    if (!key || !existing.has(key)) decisions.push({ key, action: "add" });
+    else if (existing.get(key) !== sig) decisions.push({ key, action: "update" });
+    else decisions.push({ key, action: "reuse" });
+  }
+  const desiredKeys = new Set();
+  for (const pair of desiredPairs || []) if (pair && pair.key) desiredKeys.add(pair.key);
+  const remove = [];
+  for (const key of existing.keys()) if (!desiredKeys.has(key)) remove.push(key);
+  return { decisions, remove };
+}
+
+// A message node can be left exactly as-is when its rendered signature still
+// matches: no Markdown re-render, no innerHTML parse, no DOM work.
+function chatNodeReusable(existingSig, desiredSig) {
+  const existing = String(existingSig || "");
+  return existing !== "" && existing === String(desiredSig || "");
+}
+// chat-pure:patch:end
+
 // Incrementally reconcile `container`'s message children with
 // `desiredNodes` (elements carrying dataset.chatKey/chatSig): unchanged
 // nodes are left untouched, changed nodes update in place (open
@@ -250,25 +351,48 @@ function setChatJumpLatestVisible(buttonId, visible) {
 // already near the bottom; otherwise a jump-to-latest affordance shows.
 function patchChatMessageList(container, desiredNodes, options) {
   const opts = options || {};
-  if (!container) return { added: 0, changed: [], wasNearBottom: true };
+  if (!container) return { added: 0, updated: 0, reused: 0, removed: 0, changed: [], wasNearBottom: true };
   const wasNearBottom = chatShellNearBottom(container);
   const desired = (desiredNodes || []).filter(Boolean);
-  const desiredKeys = new Set(desired.map((n) => n.dataset.chatKey || ""));
   const existingByKey = new Map();
+  const existingPairs = [];
   for (const child of Array.from(container.children)) {
     const key = child.dataset ? child.dataset.chatKey : null;
-    if (key && !existingByKey.has(key)) existingByKey.set(key, child);
+    if (!key || child.hasAttribute("data-chat-preserve")) continue;
+    if (existingByKey.has(key)) continue;
+    existingByKey.set(key, child);
+    existingPairs.push({ key, sig: child.dataset.chatSig || "" });
   }
+  const desiredPairs = desired.map((node) => ({
+    key: node.dataset.chatKey || "",
+    sig: node.dataset.chatSig || "",
+  }));
+  const plan = chatPatchDecisions(existingPairs, desiredPairs);
   const anchor = container.querySelector(":scope > [data-chat-preserve]") || null;
+  // Common case: the current messages are already a prefix of the desired
+  // order (steady-state poll or an append). Then reuse/update in place and
+  // only insert the new tail before the preserve slot -- no node moves.
+  const existingKeys = existingPairs.map((pair) => pair.key);
+  const removalIsHarmless = (key) => {
+    const child = existingByKey.get(key);
+    return !child || child.hasAttribute("data-chat-preserve") ||
+      (opts.keepOptimistic && child.hasAttribute("data-chat-optimistic"));
+  };
+  const orderedPrefix =
+    plan.remove.every(removalIsHarmless) &&
+    existingKeys.length <= desired.length &&
+    existingKeys.every((key, index) => (desired[index].dataset.chatKey || "") === key);
   let insertCursor = anchor;
   let added = 0;
+  let updated = 0;
+  let reused = 0;
   const changed = [];
-  for (const node of desired) {
+  desired.forEach((node, index) => {
+    const decision = plan.decisions[index] || { action: "add" };
     const key = node.dataset.chatKey || "";
     const existing = key ? existingByKey.get(key) : null;
-    let placed = null;
     if (existing) {
-      if ((existing.dataset.chatSig || "") !== (node.dataset.chatSig || "")) {
+      if (decision.action === "update") {
         const openIndexes = [];
         existing.querySelectorAll("details").forEach((d, i) => { if (d.open) openIndexes.push(i); });
         existing.innerHTML = node.innerHTML;
@@ -276,34 +400,33 @@ function patchChatMessageList(container, desiredNodes, options) {
         const details = existing.querySelectorAll("details");
         openIndexes.forEach((i) => { if (details[i]) details[i].open = true; });
         existing.dataset.chatSig = node.dataset.chatSig || "";
+        updated += 1;
         changed.push(existing);
+      } else {
+        reused += 1;
       }
-      placed = existing;
-    } else {
-      placed = node;
-      added += 1;
-      if (opts.enterClass) placed.classList.add(opts.enterClass);
+      if (!orderedPrefix) {
+        container.insertBefore(existing, insertCursor);
+        insertCursor = existing.nextSibling;
+      }
+      return;
     }
-    if (insertCursor) container.insertBefore(placed, insertCursor);
-    else container.appendChild(placed);
-    insertCursor = placed.nextSibling;
-    // Never insert a following message before a preserve slot that was
-    // originally after the placed node: insertCursor tracking above (the
-    // placed node's next sibling) already respects DOM order.
-    if (insertCursor && insertCursor.dataset && insertCursor.hasAttribute("data-chat-preserve")) {
-      // keep anchor at the preserve slot for subsequent inserts
-      insertCursor = insertCursor;
-    }
-  }
+    added += 1;
+    if (opts.enterClass) node.classList.add(opts.enterClass);
+    container.insertBefore(node, insertCursor);
+    insertCursor = node.nextSibling;
+  });
   // Remove stale message nodes (not desired, not preserved). Optimistic
   // nodes survive while a send is in flight so they are not flickered
   // away by a poll that lands before the server echo.
-  for (const child of Array.from(container.children)) {
-    if (!child.dataset || !child.dataset.chatKey) continue;
-    if (desiredKeys.has(child.dataset.chatKey)) continue;
+  let removed = 0;
+  for (const key of plan.remove) {
+    const child = existingByKey.get(key);
+    if (!child) continue;
     if (child.hasAttribute("data-chat-preserve")) continue;
     if (opts.keepOptimistic && child.hasAttribute("data-chat-optimistic")) continue;
     child.remove();
+    removed += 1;
   }
   if (container.id === "coordinator-chat-messages") {
     nearBottom = chatShellNearBottom(container);
@@ -314,7 +437,7 @@ function patchChatMessageList(container, desiredNodes, options) {
   } else if (added > 0 && opts.jumpButtonId) {
     setChatJumpLatestVisible(opts.jumpButtonId, true);
   }
-  return { added, changed, wasNearBottom };
+  return { added, updated, reused, removed, changed, wasNearBottom };
 }
 
 // Message/code copy affordances (transcript UX): one clipboard helper with
@@ -545,15 +668,370 @@ function bindChatFind(rootId, prefix) {
 
 // Enter sends, Shift+Enter inserts a newline (chat parity 5/6). Bound
 // once per textarea; `onSend` is invoked directly (no form submit race).
-function bindChatComposerKeys(inputEl, onSend) {
+// `onMenuKey` (slash/@-mention menus) gets first refusal of every key:
+// when it consumes the event (arrows/Enter/Escape on an open menu) the
+// send path never sees it.
+function bindChatComposerKeys(inputEl, onSend, onMenuKey) {
   if (!inputEl || inputEl.dataset.chatKeysBound) return;
   inputEl.dataset.chatKeysBound = "1";
   inputEl.addEventListener("keydown", (event) => {
+    if (onMenuKey && onMenuKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       onSend();
     }
   });
+}
+
+// ------------------------------------------------------------------
+// WebUI composer parity: slash-command menu, @-mention menu, file
+// drag-and-drop, visible send queue and edit/retry — shared by the
+// coordinator composer and the card-session composer.
+// ------------------------------------------------------------------
+
+// Built-ins the board executes itself (mirrors the upstream WebUI
+// palette actions); custom commands come from the server, which merges
+// them with upstream's `GET /api/command` list.
+const CHAT_BUILTIN_SLASH_COMMANDS = [
+  { name: "compact", description: "Summarize the session to reduce context size", builtin: true },
+  { name: "undo", description: "Undo the last message", builtin: true },
+  { name: "redo", description: "Redo the last undone message", builtin: true },
+  { name: "help", description: "Explain the available slash commands", builtin: true },
+];
+let chatSlashCommands = CHAT_BUILTIN_SLASH_COMMANDS.slice();
+let chatSlashCommandsLoaded = false;
+
+async function loadChatSlashCommands() {
+  if (chatSlashCommandsLoaded) return chatSlashCommands;
+  try {
+    const data = await fetchJson("/api/opencode/commands");
+    const list = asArray(data, ["commands"]);
+    if (list.length > 0) chatSlashCommands = list;
+  } catch (e) { /* built-ins still work offline */ }
+  chatSlashCommandsLoaded = true;
+  return chatSlashCommands;
+}
+
+function parseChatSlashCommand(text) {
+  const m = String(text || "").trim().match(/^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return null;
+  return { name: m[1], text: (m[2] || "").trim() };
+}
+
+const chatComposerMenus = {
+  coordinator: { items: [], index: 0, kind: null },
+  session: { items: [], index: 0, kind: null },
+};
+const chatMentionRequestSeq = { coordinator: 0, session: 0 };
+
+function chatComposerInputEl(surface) {
+  return surface === "session" ? $("session-chat-input") : $("coordinator-chat-input");
+}
+function chatComposerMenuEl(surface) {
+  return surface === "session"
+    ? $("session-chat-composer-menu")
+    : $("coordinator-chat-composer-menu");
+}
+
+function hideChatComposerMenu(surface) {
+  const menu = chatComposerMenus[surface];
+  if (menu) { menu.items = []; menu.index = 0; menu.kind = null; }
+  const el = chatComposerMenuEl(surface);
+  if (el) { el.hidden = true; el.innerHTML = ""; }
+}
+
+function renderChatComposerMenu(surface) {
+  const el = chatComposerMenuEl(surface);
+  const menu = chatComposerMenus[surface];
+  if (!el || !menu || menu.items.length === 0) { hideChatComposerMenu(surface); return; }
+  el.innerHTML = "";
+  el.hidden = false;
+  menu.items.forEach((item, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-composer-menu-item" + (i === menu.index ? " is-active" : "");
+    btn.setAttribute("role", "option");
+    const label = document.createElement("span");
+    label.className = "chat-composer-menu-label";
+    label.textContent = item.label;
+    btn.appendChild(label);
+    if (item.description) {
+      const desc = document.createElement("span");
+      desc.className = "chat-composer-menu-desc";
+      desc.textContent = item.description;
+      btn.appendChild(desc);
+    }
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("click", () => selectChatComposerMenuItem(surface, i));
+    el.appendChild(btn);
+  });
+}
+
+function selectChatComposerMenuItem(surface, index) {
+  const menu = chatComposerMenus[surface];
+  const input = chatComposerInputEl(surface);
+  if (!menu || !input) return;
+  const item = menu.items[index];
+  if (!item) return;
+  const value = input.value;
+  const caret = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+  const before = value.slice(0, caret);
+  let start = 0;
+  if (menu.kind === "mention") {
+    const m = before.match(/(^|[\s])@([^\s@]*)$/);
+    start = m ? before.length - m[2].length - 1 : caret;
+  }
+  // Slash items replace the whole `/query` typed so far (it starts the
+  // composer); mentions replace just the `@query` token.
+  input.value = value.slice(0, start) + item.value + value.slice(caret);
+  const pos = start + item.value.length;
+  hideChatComposerMenu(surface);
+  input.focus();
+  try { input.setSelectionRange(pos, pos); } catch (e) { /* noop */ }
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function handleChatComposerMenuKeydown(surface, event) {
+  const el = chatComposerMenuEl(surface);
+  const menu = chatComposerMenus[surface];
+  if (!el || el.hidden || !menu || menu.items.length === 0) return false;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    menu.index = (menu.index + delta + menu.items.length) % menu.items.length;
+    renderChatComposerMenu(surface);
+    return true;
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    selectChatComposerMenuItem(surface, menu.index);
+    return true;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    hideChatComposerMenu(surface);
+    return true;
+  }
+  return false;
+}
+
+async function chatMentionItems(surface, query) {
+  const items = [];
+  const q = String(query || "").toLowerCase();
+  // Agents first (built-in + this project's agents): `@slug` mentions.
+  const agentSeen = new Set();
+  const pushAgent = (slug, label) => {
+    const s = String(slug || "").trim();
+    if (!s || agentSeen.has(s)) return;
+    if (q && !s.toLowerCase().includes(q) && !String(label || "").toLowerCase().includes(q)) return;
+    agentSeen.add(s);
+    items.push({ label: "@" + s, value: "@" + s + " ", description: label || "agent", kind: "agent" });
+  };
+  for (const a of coordinatorChatOpencodeAgents || []) pushAgent(a.id || a.slug, a.name || a.description || "");
+  const pid = surface === "session"
+    ? (currentCard ? currentCard.project_id : currentProjectId)
+    : currentProjectId;
+  for (const a of (pid && agentsByProjectId[String(pid)]) || []) pushAgent(a.slug || a.id, a.name || "");
+  if (pid) {
+    try {
+      const data = await fetchJson(`/api/projects/${pid}/opencode/files?q=${encodeURIComponent(query || "")}`);
+      for (const f of asArray(data, ["data", "files"])) {
+        const path = f.path || f.name || "";
+        if (!path) continue;
+        items.push({ label: "@" + path, value: "@" + path + " ", description: f.type || "file", kind: "file" });
+      }
+    } catch (e) { /* agents still offered */ }
+  }
+  return items.slice(0, 12);
+}
+
+async function updateChatComposerMenu(surface) {
+  const input = chatComposerInputEl(surface);
+  if (!input) return;
+  const seq = ++chatMentionRequestSeq[surface];
+  const value = input.value;
+  const caret = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+  const before = value.slice(0, caret);
+  const slash = before.match(/^\/(\S*)$/);
+  if (slash) {
+    const commands = await loadChatSlashCommands();
+    if (seq !== chatMentionRequestSeq[surface]) return;
+    const q = slash[1].toLowerCase();
+    const menu = chatComposerMenus[surface];
+    menu.kind = "slash";
+    menu.items = commands
+      .filter((c) => String(c.name || "").toLowerCase().includes(q))
+      .map((c) => ({
+        label: "/" + c.name,
+        value: "/" + c.name + " ",
+        description: c.description || (c.builtin ? "built-in" : "custom command"),
+        kind: "slash",
+        name: c.name,
+      }));
+    menu.index = 0;
+    renderChatComposerMenu(surface);
+    return;
+  }
+  const mention = before.match(/(^|[\s])@([^\s@]*)$/);
+  if (mention) {
+    await updateChatMentionMenu(surface, mention[2], seq);
+    return;
+  }
+  hideChatComposerMenu(surface);
+}
+
+// @-mention menu: file suggestions (upstream /api/fs/find via the board
+// proxy) plus agent mentions for the composer's project.
+async function updateChatMentionMenu(surface, query, seq) {
+  const items = await chatMentionItems(surface, query);
+  if (seq !== chatMentionRequestSeq[surface]) return;
+  const menu = chatComposerMenus[surface];
+  menu.kind = "mention";
+  menu.items = items;
+  menu.index = 0;
+  renderChatComposerMenu(surface);
+}
+
+// Route a parsed slash command to its board endpoint. Unknown names are
+// explained locally and the composer text is kept; `/help` renders the
+// server's explanation. Returns true when the command was dispatched.
+async function submitChatSlashCommand(surface, slash, files) {
+  const commands = await loadChatSlashCommands();
+  const known = commands.some((c) => String(c.name || "").toLowerCase() === slash.name.toLowerCase());
+  if (!known) {
+    const available = commands.map((c) => "/" + c.name).join(", ");
+    setMessage(`Unknown slash command /${slash.name}. Available commands: ${available}. Try /help for details.`);
+    return false;
+  }
+  const input = chatComposerInputEl(surface);
+  const busy = surface === "session"
+    ? (sessionChatSendInFlight || sessionChatRunning)
+    : coordinatorChatSendInFlight;
+  const url = surface === "session"
+    ? `/api/cards/${currentCard.id}/session-command`
+    : `/api/projects/${currentProjectId}/coordinator-command`;
+  const payload = { name: slash.name, text: slash.text || "" };
+  if (files && files.length) payload.files = files;
+  if (busy) payload.delivery = "queue";
+  if (input) input.value = "";
+  hideChatComposerMenu(surface);
+  try {
+    const result = await fetchJson(url, jsonOptions("POST", payload));
+    if (result && result.help) {
+      setMessage(result.help);
+    } else if (surface === "coordinator") {
+      await loadCoordinatorChat(currentProjectId).catch(() => {});
+      await loadBoard(currentProjectId).catch(() => {});
+    } else {
+      await loadSessionMessages(currentCard.id).catch(() => {});
+    }
+    return true;
+  } catch (e) {
+    setMessage(`Slash command /${slash.name} failed: ${e.message}`);
+    if (input && !input.value) {
+      input.value = "/" + slash.name + (slash.text ? " " + slash.text : "");
+      input.focus();
+    }
+    return false;
+  }
+}
+
+// Drag-and-drop file attachment onto a composer form: dropped files go
+// through the same pick/paste path (chips + removable) as picker input.
+function bindChatComposerDrop(dropEl, onFiles) {
+  if (!dropEl || dropEl.dataset.chatDropBound) return;
+  dropEl.dataset.chatDropBound = "1";
+  for (const type of ["dragenter", "dragover"]) {
+    dropEl.addEventListener(type, (event) => {
+      event.preventDefault();
+      dropEl.classList.add("chat-composer-drop-ready");
+    });
+  }
+  dropEl.addEventListener("dragleave", () => dropEl.classList.remove("chat-composer-drop-ready"));
+  dropEl.addEventListener("drop", async (event) => {
+    event.preventDefault();
+    dropEl.classList.remove("chat-composer-drop-ready");
+    const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+    if (files.length > 0) await onFiles(files);
+  });
+}
+
+// Visible, removable queued-message lists (queue-while-busy).
+function renderChatQueuedList(containerId, entries, onRemove) {
+  const container = $(containerId);
+  if (!container) return;
+  container.innerHTML = "";
+  (entries || []).forEach((entry, i) => {
+    const chip = document.createElement("span");
+    chip.className = "chat-queued-chip";
+    const label = document.createElement("span");
+    label.className = "chat-queued-text";
+    label.textContent = entry.label;
+    chip.appendChild(label);
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.setAttribute("aria-label", "Remove queued message: " + entry.label);
+    rm.addEventListener("click", () => onRemove(i));
+    chip.appendChild(rm);
+    container.appendChild(chip);
+  });
+}
+
+function queuedEntryLabel(text, files) {
+  const t = String(text || "").trim();
+  const n = (files || []).length;
+  const base = t ? (t.length > 60 ? t.slice(0, 57) + "…" : t) : "(attachments only)";
+  return n ? `${base} (+${n} file${n === 1 ? "" : "s"})` : base;
+}
+
+function renderCoordinatorChatQueue() {
+  renderChatQueuedList(
+    "coordinator-chat-queue",
+    coordinatorChatQueue.map((q) => ({ label: queuedEntryLabel(q.message, q.files) })),
+    (i) => { coordinatorChatQueue.splice(i, 1); renderCoordinatorChatQueue(); }
+  );
+}
+
+function renderSessionChatQueue() {
+  const visible = sessionChatQueue
+    .map((q, i) => ({ q, i }))
+    .filter(({ q }) => !currentCard || !q.cardId || String(q.cardId) === String(currentCard.id));
+  renderChatQueuedList(
+    "session-chat-queue",
+    visible.map(({ q }) => ({ label: queuedEntryLabel(q.text, q.files) })),
+    (vi) => {
+      const entry = visible[vi];
+      if (entry) sessionChatQueue.splice(entry.i, 1);
+      renderSessionChatQueue();
+    }
+  );
+}
+
+function removeQueuedSessionMessage(index) {
+  sessionChatQueue.splice(index, 1);
+  renderSessionChatQueue();
+}
+
+// Edit: load a previous own user message back into its composer for
+// editing (the upstream WebUI edit affordance); Retry resends it.
+function editChatMessage(surface, text) {
+  const input = chatComposerInputEl(surface);
+  if (!input) return;
+  input.value = String(text || "");
+  hideChatComposerMenu(surface);
+  if (surface === "session") saveSessionDraft(); else saveCoordinatorDraft();
+  input.focus();
+}
+
+function retrySessionChatMessage(text) {
+  const t = String(text || "").trim();
+  if (!t || !currentCard) return Promise.resolve(false);
+  if (sessionChatSendInFlight || sessionChatRunning) {
+    queueSessionChatMessage(t, [], currentCard.id);
+    return Promise.resolve(true);
+  }
+  return sendSessionChatWith(t, [], currentCard.id);
 }
 
 // Strip internal ```board-actions``` blocks from transcript text so the
@@ -754,7 +1232,9 @@ function handleSessionUpdate(data) {
   sessionUpdateReloadTimer = setTimeout(async () => {
     sessionUpdateReloadTimer = null;
     await loadSessionMessages(targetCardId).catch(() => {});
-  }, 300);
+    // Slow fallback only: live per-part session_event merges drive the
+    // fast path, so a bare session_update just reconciles eventually.
+  }, chatStreamFallbackDelayMs());
 }
 
 function connectLive() {
@@ -773,6 +1253,10 @@ function connectLive() {
   socket.onopen = () => {
     liveReconnectDelayMs = 1000;
     setLiveIndicator("Live");
+    // Missed events during a drop are unrecoverable: resync the open
+    // chat surfaces on reconnect only (first connect has nothing cached).
+    if (liveHasConnected) resyncOpenChatSurfaces();
+    liveHasConnected = true;
   };
   socket.onmessage = (event) => {
     let data = null;
@@ -785,6 +1269,10 @@ function connectLive() {
       handleCoordinatorChatPartial(data);
     } else if (data && data.type === "chat_message") {
       handleCoordinatorChatMessageEvent(data);
+    } else if (data && data.type === "session_event") {
+      handleSessionStreamEvent(data);
+    } else if (data && data.type === "stream_reset") {
+      handleStreamReset();
     } else if (data && data.type === "session_update") {
       handleSessionUpdate(data);
     } else if (data && data.type === "board_changed") {
@@ -1015,6 +1503,322 @@ const SESSION_CHAT_ID_MAP = {
   "coordinator-chat-clear-btn": "session-viewer-close-btn",
 };
 
+// BEGIN chat-stream-pure
+// Pure, DOM-free reducer for live per-part chat streaming. It is kept
+// deliberately self-contained (no references to globals defined outside
+// this block) so tests/stream_logic.rs can extract and exercise it under
+// gjs/node without a browser. All functions are plain global declarations
+// for that harness.
+function chatStreamStateInit(epoch) {
+  return { epoch: String(epoch || ""), lastSeq: 0, maxSeq: 0, versions: {} };
+}
+
+function chatStreamStateObserve(state, event) {
+  var current = state || chatStreamStateInit("");
+  if (!event || typeof event !== "object") {
+    return { kind: "ignore", state: current };
+  }
+  var seq = Number(event.seq);
+  if (!isFinite(seq) || seq <= 0) {
+    return { kind: "ignore", state: current };
+  }
+  var eventEpoch = String(event.epoch || "");
+  if (!current.epoch) {
+    var adopted = chatStreamStateInit(eventEpoch);
+    adopted.lastSeq = seq - 1;
+    adopted.maxSeq = Math.max(0, seq - 1);
+    current = adopted;
+  } else if (eventEpoch && eventEpoch !== String(current.epoch)) {
+    return { kind: "epoch", state: chatStreamStateInit(eventEpoch) };
+  }
+  if (seq <= current.lastSeq) {
+    return { kind: "duplicate", state: current };
+  }
+  if (seq === current.lastSeq + 1) {
+    current.lastSeq = seq;
+    current.maxSeq = Math.max(current.maxSeq, seq);
+    return { kind: "apply", state: current };
+  }
+  current.maxSeq = Math.max(current.maxSeq, seq);
+  return { kind: "gap", state: current };
+}
+
+function chatStreamStateResync(state, maxSeq) {
+  var current = state || chatStreamStateInit("");
+  var target = Number(maxSeq);
+  if (!isFinite(target) || target < 0) target = 0;
+  current.lastSeq = Math.max(current.lastSeq, target);
+  current.maxSeq = Math.max(current.maxSeq, current.lastSeq);
+  return current;
+}
+
+function chatStreamCompareVersion(a, b) {
+  if (a === undefined || a === null || b === undefined || b === null) {
+    return a === b ? 0 : null;
+  }
+  var na = Number(a);
+  var nb = Number(b);
+  if (isFinite(na) && isFinite(nb) && String(a) !== "" && String(b) !== "") {
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return 0;
+  }
+  if (String(a) === String(b)) return 0;
+  return null;
+}
+
+function chatStreamAcceptPart(state, event) {
+  if (!state || !event) return true;
+  if (!state.versions || typeof state.versions !== "object") state.versions = {};
+  var key = String(event.message_id) + "|" + String(event.part_id);
+  var incoming = event.version;
+  var hasVersion = incoming !== undefined && incoming !== null;
+  if (Object.prototype.hasOwnProperty.call(state.versions, key)) {
+    var cmp = chatStreamCompareVersion(incoming, state.versions[key]);
+    if (cmp !== null && cmp <= 0) return false;
+  }
+  if (hasVersion) state.versions[key] = incoming;
+  return true;
+}
+
+function chatStreamMergePart(messages, event, state) {
+  if (!Array.isArray(messages) || !event || typeof event !== "object") return false;
+  var messageId = event.message_id;
+  var partId = event.part_id;
+  if (messageId === undefined || messageId === null || String(messageId) === "") return false;
+  if (partId === undefined || partId === null || String(partId) === "") return false;
+  // Validate the payload before mutating anything: status-only events (no
+  // part and no delta) must not create an empty message or record a version
+  // that could suppress a later real part update.
+  var hasPart = !!(event.part && typeof event.part === "object" && !Array.isArray(event.part));
+  var hasDelta = typeof event.delta === "string" && !!event.delta;
+  if (!hasPart && !hasDelta) return false;
+  if (state && !chatStreamAcceptPart(state, event)) return false;
+  var messageKey = String(messageId);
+  var partKey = String(partId);
+  var message = null;
+  for (var i = 0; i < messages.length; i += 1) {
+    if (messages[i] && String(messages[i].id) === messageKey) {
+      message = messages[i];
+      break;
+    }
+  }
+  if (!message) {
+    message = { id: messageKey, role: "assistant", content: [] };
+    messages.push(message);
+  }
+  if (!Array.isArray(message.content)) message.content = [];
+  var index = -1;
+  for (var j = 0; j < message.content.length; j += 1) {
+    if (message.content[j] && String(message.content[j].id) === partKey) {
+      index = j;
+      break;
+    }
+  }
+  var part;
+  if (hasPart) {
+    part = event.part;
+    if (part.id === undefined || part.id === null) part.id = partKey;
+  } else {
+    if (index >= 0) {
+      part = message.content[index];
+      part.text = (typeof part.text === "string" ? part.text : "") + event.delta;
+    } else {
+      part = {
+        id: partKey,
+        messageID: messageKey,
+        type: event.part_type || "text",
+        text: event.delta,
+      };
+    }
+  }
+  if (index >= 0) message.content[index] = part;
+  else message.content.push(part);
+  return true;
+}
+
+function chatStreamStepLabel(event) {
+  if (!event || typeof event !== "object") return "";
+  var part = event.part && typeof event.part === "object" ? event.part : null;
+  var tool = (part && (part.tool || part.name)) || "tool";
+  switch (String(event.status || "")) {
+    case "thinking": return "Thinking…";
+    case "responding": return "Responding…";
+    case "tool-pending": return "Preparing " + tool + "…";
+    case "tool-running": return "Running " + tool + "…";
+    case "tool-completed": return tool + " finished";
+    case "tool-error": return tool + " failed";
+    case "waiting-permission": return "Waiting for permission";
+    case "waiting-answer": return "Waiting for your answer";
+    case "running": return "Working…";
+    default: return "";
+  }
+}
+
+function chatStreamMatchesSession(event, sessionId) {
+  if (!event || !sessionId) return false;
+  var id = event.session_id;
+  if (id === undefined || id === null) return false;
+  var target = String(sessionId);
+  if (target === "") return false;
+  return String(id) === target;
+}
+
+function chatStreamStopDisabled(opts) {
+  var options = opts || {};
+  return !!options.sendInFlight && !options.running;
+}
+
+function chatStreamFallbackDelayMs() {
+  return 30000;
+}
+
+function chatStreamResyncKind(kind) {
+  return kind === "gap" || kind === "epoch";
+}
+// END chat-stream-pure
+
+// ----------------------------------------------------- live chat streaming
+// Wiring around the pure reducer above: WS `session_event` messages drive
+// incremental per-part merges into the card-session and coordinator-chat
+// transcripts; full refetches stay as a slow fallback and on gap/epoch.
+
+// Clear the cached live stream state for one surface ("session",
+// "coordinator" or "all"). Called when the session modal closes and when
+// the coordinator-chat project switches so no transcript from one card or
+// project can leak into another.
+function resetChatStreamCaches(surface) {
+  const scope = surface || "all";
+  if (scope === "session" || scope === "all") {
+    sessionTranscriptMessages = [];
+    sessionStreamState = chatStreamStateInit("");
+  }
+  if (scope === "coordinator" || scope === "all") {
+    coordinatorTranscriptMessages = [];
+    coordinatorStreamState = chatStreamStateInit("");
+    coordinatorUpstreamSessionId = "";
+  }
+}
+
+// Reconnect hygiene: after a WS drop the missed events are unrecoverable,
+// so a reconnect does one full refetch of whichever chat surfaces are
+// open. The first connect is unchanged (nothing to resync yet).
+function resyncOpenChatSurfaces() {
+  const viewer = $("session-viewer");
+  if (viewer && !viewer.hidden && lastSessionCardId) {
+    loadSessionMessages(lastSessionCardId).catch(() => {});
+  }
+  if (currentProjectId && !isAllProjectsView) {
+    loadCoordinatorChat(currentProjectId).catch(() => {});
+  }
+}
+
+function handleStreamReset() {
+  resetChatStreamCaches("all");
+  resyncOpenChatSurfaces();
+}
+
+function scheduleSessionGatesRefresh(cardId) {
+  if (!cardId) return;
+  if (sessionGatesRefreshTimer) clearTimeout(sessionGatesRefreshTimer);
+  sessionGatesRefreshTimer = setTimeout(async () => {
+    sessionGatesRefreshTimer = null;
+    const viewer = $("session-viewer");
+    if (!viewer || viewer.hidden) return;
+    const cardForHeader =
+      currentCard && String(currentCard.id) === String(cardId) ? currentCard : null;
+    await loadSessionGates(cardId, cardForHeader).catch(() => {});
+  }, 250);
+}
+
+function handleSessionStreamEvent(data) {
+  if (!data || data.type !== "session_event") return;
+  // Card session surface: only the modal, and only for the exact
+  // session id it is showing.
+  const viewer = $("session-viewer");
+  const currentSessionId = currentCard ? currentCard.session_id : "";
+  if (viewer && !viewer.hidden && chatStreamMatchesSession(data, currentSessionId)) {
+    const observed = chatStreamStateObserve(sessionStreamState, data);
+    sessionStreamState = observed.state;
+    if (observed.kind === "apply") {
+      // A live part makes a pending full refetch redundant (and would
+      // clobber the incremental merge), so cancel it.
+      if (sessionUpdateReloadTimer) {
+        clearTimeout(sessionUpdateReloadTimer);
+        sessionUpdateReloadTimer = null;
+      }
+      chatStreamMergePart(sessionTranscriptMessages, data, sessionStreamState);
+      renderSessionTranscript(
+        sessionTranscriptMessages,
+        $("session-viewer-body"),
+        currentCard
+      );
+      const stepLabel = chatStreamStepLabel(data);
+      updateSessionChatStatus({
+        running: data.status !== "idle",
+        waitingPermission: data.status === "waiting-permission",
+        waitingQuestion: data.status === "waiting-answer",
+        step: stepLabel,
+      });
+      if (
+        data.status === "waiting-permission" ||
+        data.status === "waiting-answer"
+      ) {
+        scheduleSessionGatesRefresh(currentCard && currentCard.id);
+      }
+    }
+    if (chatStreamResyncKind(observed.kind)) {
+      const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+      if (cardId) {
+        if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+        sessionUpdateReloadTimer = setTimeout(async () => {
+          sessionUpdateReloadTimer = null;
+          await loadSessionMessages(cardId).catch(() => {});
+        }, 300);
+      }
+    }
+  }
+  // Coordinator chat surface: only when the event belongs to the
+  // transcript currently on screen (explicit upstream session id match).
+  if (
+    coordinatorUpstreamSessionId &&
+    chatStreamMatchesSession(data, coordinatorUpstreamSessionId)
+  ) {
+    const observed = chatStreamStateObserve(coordinatorStreamState, data);
+    coordinatorStreamState = observed.state;
+    if (observed.kind === "apply") {
+      chatStreamMergePart(
+        coordinatorTranscriptMessages,
+        data,
+        coordinatorStreamState
+      );
+      renderSessionTranscript(
+        coordinatorTranscriptMessages,
+        $("coordinator-chat-messages"),
+        { session_id: coordinatorUpstreamSessionId }
+      );
+      setCoordinatorChatStatus(data.status !== "idle", chatStreamStepLabel(data));
+      if (
+        data.status === "waiting-permission" ||
+        data.status === "waiting-answer"
+      ) {
+        loadPermissions();
+        loadQuestions();
+      }
+    }
+    if (chatStreamResyncKind(observed.kind)) {
+      const pid = currentProjectId;
+      if (pid && !isAllProjectsView) {
+        if (coordinatorChatReloadTimer) clearTimeout(coordinatorChatReloadTimer);
+        coordinatorChatReloadTimer = setTimeout(async () => {
+          coordinatorChatReloadTimer = null;
+          await loadCoordinatorChat(pid).catch(() => {});
+        }, 300);
+      }
+    }
+  }
+}
+
 function normalizeChatMessage(message) {
   if (message === null || message === undefined) return null;
   if (typeof message === "string") {
@@ -1023,7 +1827,8 @@ function normalizeChatMessage(message) {
   }
   const rawRole = String(message.type || message.role || "").toLowerCase();
   const role = rawRole === "coordinator" ? "assistant" : rawRole || "system";
-  const parts = Array.isArray(message.content) ? message.content : null;
+  const parts = Array.isArray(message.parts) ? message.parts
+    : Array.isArray(message.content) ? message.content : null;
   let text = typeof message.body === "string" ? String(message.body)
     : typeof message.text === "string" ? message.text : "";
   if (!text && parts) {
@@ -1189,12 +1994,33 @@ function renderCoordinatorChatMessage(message) {
   el.appendChild(meta);
   const body = document.createElement("div");
   body.className = "coordinator-chat-body";
-  body.innerHTML = chatMessageHtml(message.body || "");
+  // Stored turns carry their full upstream parts: render them through
+  // the shared session message renderer (tool/reasoning/step parts)
+  // so the fallback history matches the live transcript even when
+  // the upstream transcript fetch fails.
+  const storedParts = Array.isArray(message.parts) ? message.parts : null;
+  if (storedParts && storedParts.length && message.role !== "user") {
+    const rendered = sessionMessageElement(
+      { type: "assistant", content: storedParts },
+      null
+    );
+    body.innerHTML = rendered ? rendered.innerHTML : chatMessageHtml(message.body || "");
+  } else {
+    body.innerHTML = chatMessageHtml(message.body || "");
+  }
   el.appendChild(body);
   if (message.role === "user") {
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "coordinator-chat-edit-btn chat-message-edit-btn";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => {
+      editChatMessage("coordinator", message.body || "");
+    });
+    el.appendChild(editBtn);
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
-    retryBtn.className = "coordinator-chat-retry-btn";
+    retryBtn.className = "coordinator-chat-retry-btn chat-message-retry-btn";
     retryBtn.textContent = "Retry";
     retryBtn.addEventListener("click", () => {
       resendChatMessage(message.body || "");
@@ -1255,10 +2081,11 @@ function updateChatNearBottom(listEl) {
   return nearBottom;
 }
 
-function setCoordinatorChatStatus(running) {
+function setCoordinatorChatStatus(running, label) {
   const el = $("coordinator-chat-status");
   if (!el) return;
-  el.textContent = running ? "● running" : "";
+  const text = running ? "● " + (label || "running") : "";
+  el.textContent = text;
   el.className = "chat-shell-status" + (running ? " is-running" : "");
 }
 
@@ -1306,7 +2133,7 @@ function clearCoordinatorChatProvisional() {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
   listEl
-    .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic")
+    .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic, .coordinator-chat-live-transcript")
     .forEach((el) => el.remove());
 }
 
@@ -1325,6 +2152,7 @@ function queueChatMessage(message, files, target) {
     projectId: captured.projectId,
     coordinatorSessionId: captured.coordinatorSessionId || null,
   });
+  renderCoordinatorChatQueue();
 }
 
 async function sendCoordinatorChatMessage(message, files, target) {
@@ -1388,6 +2216,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
   // to ITS captured target.
   if (coordinatorChatQueue.length > 0) {
     const next = coordinatorChatQueue.shift();
+    renderCoordinatorChatQueue();
     await sendCoordinatorChatMessage(next.message, next.files, next);
   }
   return ok;
@@ -1399,7 +2228,8 @@ function updateCoordinatorComposerState() {
   if (sendBtn) {
     const hasText = input && input.value.trim();
     sendBtn.disabled = !hasText && pendingChatAttachments.length === 0;
-    sendBtn.textContent = coordinatorChatSendInFlight ? "Sending…" : "Send";
+    // While busy the button queues instead of refusing to send.
+    sendBtn.textContent = coordinatorChatSendInFlight ? "Queue" : "Send";
   }
 }
 
@@ -1435,6 +2265,19 @@ async function submitCoordinatorChatForm() {
   const message = input ? input.value.trim() : "";
   if (!message) return;
   const files = pendingChatAttachments.slice();
+  // Slash commands route to the command endpoint (known names only);
+  // unknown ones are explained and the draft is kept.
+  const slash = parseChatSlashCommand(message);
+  if (slash) {
+    const dispatched = await submitChatSlashCommand("coordinator", slash, files);
+    if (dispatched) {
+      pendingChatAttachments = [];
+      renderChatAttachmentChips();
+      saveCoordinatorDraft();
+      updateCoordinatorComposerState();
+    }
+    return;
+  }
   if (input) input.value = "";
   pendingChatAttachments = [];
   renderChatAttachmentChips();
@@ -1583,6 +2426,32 @@ function handleCoordinatorChatPartial(data) {
   }
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
+  // Live tool/reasoning/step progress: render the streamed new
+  // assistant items through the shared session transcript renderer
+  // into a live holder after the optimistic user bubble (history
+  // above is untouched). Falls back to the text typing bubble only
+  // for legacy partials with no parts/messages.
+  const liveItems = Array.isArray(data.messages) && data.messages.length ? data.messages : null;
+  const liveParts = Array.isArray(data.parts) && data.parts.length ? data.parts : null;
+  if (liveItems || liveParts) {
+    const stickToBottom = updateChatNearBottom(listEl);
+    listEl
+      .querySelectorAll(":scope > .coordinator-chat-typing")
+      .forEach((el) => el.remove());
+    let liveEl = listEl.querySelector(":scope > .coordinator-chat-live-transcript");
+    if (!liveEl) {
+      liveEl = document.createElement("div");
+      liveEl.className = "coordinator-chat-live-transcript";
+      liveEl.setAttribute("data-chat-preserve", "true");
+      liveEl.dataset.liveCoordinatorTranscript = "true";
+      listEl.appendChild(liveEl);
+    }
+    const items = liveItems || [{ id: "live-partial", type: "assistant", content: liveParts }];
+    renderChatMessages(items, liveEl, { surface: "coordinator" });
+    setCoordinatorChatStatus(true);
+    if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
+    return;
+  }
   showCoordinatorChatTyping(data.text || "");
 }
 
@@ -1672,6 +2541,10 @@ function beginCoordinatorChatProjectSwitch() {
   }
   activeCoordinatorSessionId = null;
   coordinatorChatSessions = [];
+  // Drop the coordinator surface's live stream cache (transcript, reducer
+  // state and upstream session id) so no event from the old project can
+  // merge into the new project's transcript.
+  resetChatStreamCaches("coordinator");
   const select = $("coordinator-chat-session-select");
   if (select) select.innerHTML = "";
   const listEl = $("coordinator-chat-messages");
@@ -1752,12 +2625,19 @@ async function loadCoordinatorChat(projectId) {
   // chips are appended to that one conversation; when no transcript is
   // available yet (no coordinator session), fall back to stored messages.
   let renderedTranscript = false;
+  // A live holder from streamed partials must not duplicate the full
+  // transcript/fallback render below.
+  listEl
+    .querySelectorAll(":scope > .coordinator-chat-live-transcript")
+    .forEach((el) => el.remove());
   try {
     const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
     if (!isCurrent()) return;
     const transcriptMessages = Array.isArray(transcript)
       ? transcript
       : asArray(transcript, ["messages", "data"]);
+    coordinatorTranscriptMessages = transcriptMessages;
+    coordinatorUpstreamSessionId = chatSessionId;
     if (transcriptMessages.length > 0) {
       renderSessionTranscript(transcriptMessages, listEl, {
         session_id: chatSessionId,
@@ -1765,6 +2645,12 @@ async function loadCoordinatorChat(projectId) {
       appendCoordinatorActionChips(listEl, storedMessages);
       renderedTranscript = true;
     }
+    // A full fetch reconciles the reducer: events up to its max seq are
+    // already reflected in what we just stored.
+    coordinatorStreamState = chatStreamStateResync(
+      coordinatorStreamState,
+      coordinatorStreamState.maxSeq
+    );
   } catch (e) {
     if (!isCurrent()) return;
     renderedTranscript = false;
@@ -1804,9 +2690,82 @@ function appendCoordinatorActionChips(listEl, storedMessages) {
   listEl
     .querySelectorAll(":scope > .coordinator-chat-actions")
     .forEach((el) => el.remove());
+  // Chips belong next to the message that produced them, interleaved
+  // in the transcript — not collected at the end of the whole list.
+  // Walk the stored messages in order against the rendered nodes: a
+  // user message advances past its user node; a coordinator message
+  // consumes the assistant window up to the next user node, and its
+  // chips anchor after that window's matching (last-line) assistant
+  // node, or its last assistant node when no line matches.
+  const rendered = Array.from(listEl.children).filter(
+    (el) =>
+      el.dataset &&
+      el.dataset.chatKey &&
+      !el.hasAttribute("data-chat-preserve") &&
+      !el.classList.contains("sv-empty")
+  );
+  const isUserNode = (el) =>
+    el.classList.contains("sv-user") ||
+    el.classList.contains("coordinator-chat-message-user");
+  const isAssistantNode = (el) =>
+    el.classList.contains("sv-assistant") ||
+    el.classList.contains("coordinator-chat-message-coordinator");
+  let cursor = 0;
+  const insertedByAnchor = new Map();
   for (const message of storedMessages || []) {
+    const role = String((message && (message.role || message.type)) || "").toLowerCase();
+    if (role === "user") {
+      const excerpt = String(message.body || message.text || "").trim();
+      let found = -1;
+      for (let i = cursor; i < rendered.length; i++) {
+        if (
+          isUserNode(rendered[i]) &&
+          excerpt &&
+          (rendered[i].textContent || "").includes(excerpt)
+        ) {
+          found = i;
+          break;
+        }
+      }
+      cursor = found >= 0 ? found + 1 : Math.min(cursor + 1, rendered.length);
+      continue;
+    }
+    let windowEnd = rendered.length;
+    for (let i = cursor; i < rendered.length; i++) {
+      if (isUserNode(rendered[i])) {
+        windowEnd = i;
+        break;
+      }
+    }
+    let anchor = null;
+    let anchorIndex = -1;
+    const lines = String(message.body || message.text || "")
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const lastLine = lines.length ? lines[lines.length - 1] : "";
+    for (let i = cursor; i < windowEnd; i++) {
+      if (lastLine && (rendered[i].textContent || "").includes(lastLine)) {
+        anchor = rendered[i];
+        anchorIndex = i;
+      }
+    }
+    if (!anchor) {
+      for (let i = windowEnd - 1; i >= cursor; i--) {
+        if (isAssistantNode(rendered[i])) {
+          anchor = rendered[i];
+          anchorIndex = i;
+          break;
+        }
+      }
+    }
+    if (!anchor && windowEnd > cursor) {
+      anchor = rendered[windowEnd - 1];
+      anchorIndex = windowEnd - 1;
+    }
+    if (anchorIndex >= 0) cursor = anchorIndex + 1;
     const actions = message && Array.isArray(message.actions) ? message.actions : [];
-    if (!actions.length) continue;
+    if (!actions.length || !anchor) continue;
     const chips = document.createElement("div");
     chips.className = "coordinator-chat-actions";
     chips.setAttribute("data-chat-preserve", "true");
@@ -1820,7 +2779,10 @@ function appendCoordinatorActionChips(listEl, storedMessages) {
       if (action.error) chip.title = action.error;
       chips.appendChild(chip);
     }
-    listEl.appendChild(chips);
+    const previous = insertedByAnchor.get(anchor);
+    if (previous) previous.after(chips);
+    else anchor.after(chips);
+    insertedByAnchor.set(anchor, chips);
   }
 }
 
@@ -3885,9 +4847,11 @@ function sessionTextOf(msg) {
   if (!msg) return "";
   if (typeof msg === "string") return msg;
   if (typeof msg.text === "string" && msg.text) return msg.text;
-  if (Array.isArray(msg.content)) {
+  const textParts = Array.isArray(msg.content) ? msg.content
+    : Array.isArray(msg.parts) ? msg.parts : null;
+  if (textParts) {
     const parts = [];
-    for (const part of msg.content) {
+    for (const part of textParts) {
       if (typeof part === "string") parts.push(part);
       else if (part && typeof part.text === "string") parts.push(part.text);
       else if (part && typeof part.content === "string") parts.push(part.content);
@@ -4017,6 +4981,7 @@ function toggleChecklistItemInMarkdown(markdown, index) {
   return setChecklistItemChecked(markdown, index, !item.checked);
 }
 
+// chat-pure:markdown:start
 function markdownLiteSafeUrl(url) {
   const u = String(url == null ? "" : url).trim().replace(/&amp;/g, "&");
   if (!u) return null;
@@ -4025,54 +4990,291 @@ function markdownLiteSafeUrl(url) {
   return null;
 }
 
-function markdownLite(text, options) {
-  const opts = options || {};
-  // Always escape HTML first; every transform below works on the escaped
-  // text, so user-authored markup can never become live HTML.
-  let html = escapeHtml(text == null ? "" : text);
-  const codeBlocks = [];
-  html = html.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (match, lang, code) => {
-    codeBlocks.push({ lang: lang || "", code });
-    return "\u0000" + (codeBlocks.length - 1) + "\u0000";
-  });
-  html = html.replace(/^#{1,6}\s+([^\n]+)$/gm, "<h4>$1</h4>");
-  // Task-list items before generic bullets. In the description preview
-  // (opts.interactiveChecklist) these are clickable checkboxes carrying
-  // data-checklist-index; elsewhere (session viewer) they render disabled.
-  let checklistIndex = 0;
-  html = html.replace(
-    /^([ \t]*)(?:[-*+])[ \t]+\[([ xX])\][ \t]?([^\n]*)$/gm,
-    (match, indent, mark, itemText) => {
-      const idx = checklistIndex;
-      checklistIndex += 1;
-      const checked = mark === "x" || mark === "X";
-      return (
-        '<div class="task-list-item checklist-item' +
-        (checked ? " is-done done" : "") +
-        '" data-checklist-index="' + idx + '" data-checked="' + checked + '">' +
-        '<input type="checkbox" class="checklist-checkbox task-list-checkbox"' +
-        ' data-checklist-index="' + idx + '"' +
-        (checked ? " checked" : "") +
-        (opts.interactiveChecklist ? "" : " disabled") +
-        "> " +
-        '<span class="task-list-text">' + (itemText || "") + "</span></div>"
-      );
+// Lightweight syntax highlighting for fenced code. Rules are sticky regexes
+// applied left to right exactly once per character, so highlighting is
+// linear in the code length, and every token is escaped before it becomes
+// markup. Unknown languages render as plain escaped code.
+const CODE_KEYWORDS = {
+  js: "async await break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static super switch this throw try typeof var void while yield",
+  ts: "abstract any as async await boolean break case catch class const continue declare default delete do else enum export extends finally for from function if implements import in instanceof interface let namespace new number of private protected public readonly return static string super switch this throw try type typeof var void while yield",
+  rust: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+  python: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield",
+  go: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
+  bash: "if then else elif fi for while do done case esac function in return local export echo cd",
+  sh: "if then else elif fi for while do done case esac function in return local export echo cd",
+  sql: "select from where insert into values update set delete create table drop alter add index join left right inner outer on group by order having limit offset as and or not null is distinct union all",
+};
+
+const CODE_GRAMMAR_CACHE = new Map();
+
+function codeWordPattern(words) {
+  return String(words || "").trim().split(/\s+/).filter(Boolean).join("|");
+}
+
+function codeStickyRule(pattern, cls) {
+  return { re: new RegExp(pattern, "y"), cls };
+}
+
+function codeGrammar(lang) {
+  const language = String(lang || "").toLowerCase();
+  if (CODE_GRAMMAR_CACHE.has(language)) return CODE_GRAMMAR_CACHE.get(language);
+  const rules = [];
+  const words = CODE_KEYWORDS[language] || "";
+  const hashComments = ["python", "bash", "sh", "yaml", "yml", "toml", "ruby"].includes(language);
+  const markup = ["html", "xml", "svg", "vue"].includes(language);
+  if (markup) {
+    rules.push(codeStickyRule("<!--[\\s\\S]*?-->", "tok-comment"));
+    rules.push(codeStickyRule("</?[a-zA-Z][a-zA-Z0-9-]*", "tok-tag"));
+    rules.push(codeStickyRule("\"(?:[^\"\\\\]|\\\\.)*\"", "tok-string"));
+    rules.push(codeStickyRule("'(?:[^'\\\\]|\\\\.)*'", "tok-string"));
+    rules.push(codeStickyRule("[a-zA-Z-]+(?=\\s*=)", "tok-attr"));
+  } else {
+    if (hashComments) rules.push(codeStickyRule("#[^\\n]*", "tok-comment"));
+    else if (language === "sql") rules.push(codeStickyRule("--[^\\n]*", "tok-comment"));
+    else if (language !== "json") {
+      rules.push(codeStickyRule("//[^\\n]*", "tok-comment"));
+      rules.push(codeStickyRule("/\\*[\\s\\S]*?\\*/", "tok-comment"));
     }
-  );
-  html = html.replace(/^\s*[-*]\s+([^\n]+)$/gm, "• $1");
-  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
+    if (language === "json") {
+      rules.push(codeStickyRule("\"(?:[^\"\\\\]|\\\\.)*\"(?=\\s*:)", "tok-key"));
+      rules.push(codeStickyRule("\\b(?:true|false|null)\\b", "tok-bool"));
+    }
+    rules.push(codeStickyRule("\"(?:[^\"\\\\\\n]|\\\\.)*\"", "tok-string"));
+    rules.push(codeStickyRule("'(?:[^'\\\\\\n]|\\\\.)*'", "tok-string"));
+    rules.push(codeStickyRule("`(?:[^`\\\\]|\\\\.)*`", "tok-string"));
+    rules.push(codeStickyRule("\\b\\d+(?:\\.\\d+)?\\b", "tok-number"));
+    if (words) rules.push(codeStickyRule("\\b(?:" + codeWordPattern(words) + ")\\b", "tok-keyword"));
+  }
+  CODE_GRAMMAR_CACHE.set(language, rules);
+  return rules;
+}
+
+function highlightCode(code, lang) {
+  const source = String(code == null ? "" : code);
+  const rules = codeGrammar(lang);
+  if (!rules.length) return escapeHtml(source);
+  let out = "";
+  let plain = "";
+  let i = 0;
+  while (i < source.length) {
+    let matched = null;
+    for (const rule of rules) {
+      rule.re.lastIndex = i;
+      const m = rule.re.exec(source);
+      if (m && m.index === i && m[0].length > 0) { matched = { rule, text: m[0] }; break; }
+    }
+    if (matched) {
+      if (plain) { out += escapeHtml(plain); plain = ""; }
+      out += '<span class="' + matched.rule.cls + '">' + escapeHtml(matched.text) + "</span>";
+      i += matched.text.length;
+    } else {
+      plain += source[i];
+      i += 1;
+    }
+  }
+  if (plain) out += escapeHtml(plain);
+  return out;
+}
+
+// Inline formatting for already-escaped text. Code spans are pulled out
+// first so emphasis/link rules never rewrite their contents.
+function markdownInline(html) {
+  const codeSpans = [];
+  let out = String(html == null ? "" : html).replace(/`([^`\n]+)`/g, (match, code) => {
+    codeSpans.push(code);
+    return "\u0001" + (codeSpans.length - 1) + "\u0001";
+  });
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
     const safe = markdownLiteSafeUrl(url);
     if (!safe) return match;
     return '<a class="sv-link" href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
   });
-  html = html.replace(/\u0000(\d+)\u0000/g, (match, idx) => {
-    const block = codeBlocks[Number(idx)] || { lang: "", code: "" };
-    return '<pre class="sv-code" data-lang="' + escapeHtml(block.lang) + '">' + block.code + "</pre>";
-  });
-  return html;
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+  out = out.replace(/\u0001(\d+)\u0001/g, (match, index) => "<code>" + (codeSpans[Number(index)] || "") + "</code>");
+  return out;
 }
+
+function markdownTableCells(line) {
+  let text = String(line == null ? "" : line).trim();
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|")) text = text.slice(0, -1);
+  return text.split("|").map((cell) => cell.trim());
+}
+
+function markdownTableAlign(cell) {
+  const value = String(cell || "").trim();
+  if (!/^:?-+:?$/.test(value)) return "";
+  if (value.startsWith(":") && value.endsWith(":")) return "center";
+  if (value.endsWith(":")) return "right";
+  if (value.startsWith(":")) return "left";
+  return "";
+}
+
+function markdownTableHtml(headerLine, alignLine, bodyLines) {
+  const headers = markdownTableCells(headerLine);
+  const aligns = markdownTableCells(alignLine).map(markdownTableAlign);
+  const row = (cells, tag) =>
+    "<tr>" +
+    headers
+      .map((_, index) => {
+        const align = aligns[index] ? ' style="text-align:' + aligns[index] + '"' : "";
+        return "<" + tag + align + ">" + markdownInline(cells[index] || "") + "</" + tag + ">";
+      })
+      .join("") +
+    "</tr>";
+  let html = '<div class="sv-table-wrap"><table class="sv-table"><thead>' + row(headers, "th") + "</thead><tbody>";
+  for (const line of bodyLines) html += row(markdownTableCells(line), "td");
+  return html + "</tbody></table></div>";
+}
+
+const MD_LARGE_CODE_CHARS = 4000;
+
+function markdownCodeBlockHtml(lang, code) {
+  const language = String(lang || "").trim().toLowerCase();
+  const label = language || "text";
+  const value = String(code == null ? "" : code);
+  const body = '<pre class="sv-code"><code>' + highlightCode(value, language) + "</code></pre>";
+  const large = value.length >= MD_LARGE_CODE_CHARS;
+  return (
+    '<div class="sv-code-block" data-lang="' + escapeHtml(language) + '">' +
+    '<div class="sv-code-head"><span class="sv-code-lang">' + escapeHtml(label) + "</span>" +
+    '<button type="button" class="sv-code-copy" aria-label="Copy code">Copy</button></div>' +
+    (large
+      ? '<details class="sv-code-details"><summary>' +
+        value.split("\n").length + " lines · " + Math.round(value.length / 1024) +
+        " KB · expand</summary>" + body + "</details>"
+      : body) +
+    "</div>"
+  );
+}
+
+function markdownLite(text, options) {
+  const opts = options || {};
+  const source = String(text == null ? "" : text);
+  const codeBlocks = [];
+  // Pull fenced code out before anything else, so block/inline rules never
+  // touch its contents (it is escaped by the code renderer instead).
+  let html = source.replace(/```([a-zA-Z0-9_+-]*)[^\n]*\n?([\s\S]*?)```/g, (match, lang, code) => {
+    codeBlocks.push({ lang: lang || "", code: code });
+    return "\n\u0000CB" + (codeBlocks.length - 1) + "\u0000\n";
+  });
+  // Always escape HTML before producing markup; every rule below works on
+  // the escaped text, so user-authored markup can never become live HTML.
+  html = escapeHtml(html);
+
+  const lines = html.split("\n");
+  const out = [];
+  let paragraph = [];
+  let listTag = "";
+  let listItems = [];
+  let quote = [];
+  let checklistIndex = 0;
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    out.push(paragraph.map(markdownInline).join("<br>"));
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!listItems.length) return;
+    const tag = listTag || "ul";
+    out.push(
+      "<" + tag + ">" +
+      listItems.map((item) => "<li>" + markdownInline(item) + "</li>").join("") +
+      "</" + tag + ">"
+    );
+    listItems = [];
+    listTag = "";
+  };
+  const flushQuote = () => {
+    if (!quote.length) return;
+    out.push("<blockquote>" + quote.map(markdownInline).join("<br>") + "</blockquote>");
+    quote = [];
+  };
+  const flushAll = () => { flushParagraph(); flushList(); flushQuote(); };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) { flushAll(); continue; }
+    if (/^\u0000CB\d+\u0000$/.test(trimmed)) { flushAll(); out.push(trimmed); continue; }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed);
+    if (heading) {
+      flushAll();
+      const level = heading[1].length;
+      if (level <= 3) {
+        out.push("<h4>" + markdownInline(heading[2]) + "</h4>");
+      } else {
+        out.push("<h" + level + ">" + markdownInline(heading[2]) + "</h" + level + ">");
+      }
+      continue;
+    }
+    if (/^(?:---|\*\*\*|___)$/.test(trimmed)) { flushAll(); out.push("<hr>"); continue; }
+    // Task-list items before generic bullets. In the description preview
+    // (opts.interactiveChecklist) these are clickable checkboxes carrying
+    // data-checklist-index; elsewhere (session viewer) they render disabled.
+    const checklist = /^([ \t]*)(?:[-*+])[ \t]+\[([ xX])\][ \t]?([^\n]*)$/.exec(line);
+    if (checklist) {
+      flushAll();
+      const index = checklistIndex;
+      checklistIndex += 1;
+      const checked = checklist[2] === "x" || checklist[2] === "X";
+      out.push(
+        '<div class="task-list-item checklist-item' +
+        (checked ? " is-done done" : "") +
+        '" data-checklist-index="' + index + '" data-checked="' + checked + '">' +
+        '<input type="checkbox" class="checklist-checkbox task-list-checkbox"' +
+        ' data-checklist-index="' + index + '"' +
+        (checked ? " checked" : "") +
+        (opts.interactiveChecklist ? "" : " disabled") +
+        "> " +
+        '<span class="task-list-text">' + (checklist[3] || "") + "</span></div>"
+      );
+      continue;
+    }
+    if (
+      trimmed.includes("|") && i + 1 < lines.length &&
+      /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[i + 1])
+    ) {
+      flushAll();
+      const body = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes("|")) {
+        body.push(lines[j]);
+        j += 1;
+      }
+      out.push(markdownTableHtml(line, lines[i + 1], body));
+      i = j - 1;
+      continue;
+    }
+    if (/^\s*&gt;\s?/.test(line)) {
+      flushParagraph(); flushList();
+      quote.push(line.replace(/^\s*&gt;\s?/, ""));
+      continue;
+    }
+    const ordered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (ordered || bullet) {
+      flushParagraph(); flushQuote();
+      const tag = ordered ? "ol" : "ul";
+      if (listTag && listTag !== tag) flushList();
+      listTag = tag;
+      listItems.push((ordered ? ordered[1] : bullet[1]) || "");
+      continue;
+    }
+    flushList(); flushQuote();
+    paragraph.push(line);
+  }
+  flushAll();
+
+  return out.join("\n").replace(/\u0000CB(\d+)\u0000/g, (match, index) => {
+    const block = codeBlocks[Number(index)] || { lang: "", code: "" };
+    return markdownCodeBlockHtml(block.lang, block.code);
+  });
+}
+// chat-pure:markdown:end
 
 // ---------------------------------------------------------------------------
 // Description editor: Write / Preview tabs + clickable checklist preview
@@ -4351,7 +5553,25 @@ function sessionDiffLines(diff) {
   return lines;
 }
 
-function sessionDiffHtml(diff, fallbackFile) {
+// Very large tool payloads stay collapsed behind <details> so a long session
+// never lays out megabytes of diff/output inline; expanding is on demand.
+const LARGE_TOOL_OUTPUT_CHARS = 4000;
+const LARGE_TOOL_OUTPUT_LINES = 80;
+const LARGE_DIFF_LINES = 120;
+
+function toolOutputIsLarge(text) {
+  const value = String(text == null ? "" : text);
+  return value.length >= LARGE_TOOL_OUTPUT_CHARS || value.split("\n").length >= LARGE_TOOL_OUTPUT_LINES;
+}
+
+function toolOutputSizeLabel(text) {
+  const value = String(text == null ? "" : text);
+  const lines = value ? value.split("\n").length : 0;
+  const kb = value.length / 1024;
+  return lines + " lines · " + (kb >= 10 ? Math.round(kb) : kb.toFixed(1)) + " KB";
+}
+
+function sessionDiffHtml(diff, fallbackFile, options) {
   const d = diff && typeof diff === "object" ? diff : {};
   const file =
     d.file || d.filePath || d.path || d.filename || fallbackFile || "diff";
@@ -4368,7 +5588,11 @@ function sessionDiffHtml(diff, fallbackFile) {
     html += '<span class="' + cls + '">' + escapeHtml(line.text || " ") + "</span>";
   }
   html += "</pre></div>";
-  return html;
+  const opts = options || {};
+  if (opts.collapse === false || lines.length < LARGE_DIFF_LINES) return html;
+  return '<details class="sv-diff-details"><summary>Diff · ' + escapeHtml(String(file)) +
+    ' · <span class="sv-diff-add">+' + additions + '</span> <span class="sv-diff-del">-' +
+    deletions + "</span> · " + lines.length + " lines (expand)</summary>" + html + "</details>";
 }
 
 function sessionDiffCandidate(part, state, input) {
@@ -4489,6 +5713,19 @@ function sessionToolHtml(part) {
   if (summary && !title) html += ' <span class="sv-tool-summary">' + escapeHtml(summary) + "</span>";
   html += "</div>";
   html += '<div class="sv-tool-body">';
+  // todowrite/todoread tools render as a legible todo list instead of
+  // a raw input JSON dump; task (and other delegating) tools carry
+  // the child session id in state.metadata.sessionId (task.ts) and
+  // get a navigable link into that child transcript.
+  const todoList = sessionTodosFromToolPart(part, input, state);
+  const childSessionId = sessionSubtaskChildId(part, part.sessionID || "");
+  if (todoList) {
+    html += sessionTodoListHtml(todoList);
+  }
+  if (childSessionId) {
+    html += '<div class="sv-tool-child-actions">' +
+      sessionChildSessionLinkHtml(childSessionId) + "</div>";
+  }
   // Rich diff first when the tool carries one (metadata/input/output).
   const diffCandidate = sessionDiffCandidate(part, state, input);
   const outputText = sessionToolOutputText(state);
@@ -4511,12 +5748,22 @@ function sessionToolHtml(part) {
     html += sessionDiffHtml({ patch: outputText, file: summary || "diff" });
     renderedDiff = true;
   }
-  if (input !== undefined) {
+  if (input !== undefined && !todoList) {
     html += sessionToolInputHtml(input);
   }
-  if (outputText && !renderedDiff) {
-    html += "<details" + (statusLower === "error" ? " open" : "") + "><summary>Output</summary><pre>" +
-      escapeHtml(outputText) + "</pre></details>";
+  const outputIsTodoJson = !!(
+    todoList && outputText &&
+    (outputText.trim().startsWith("{") || outputText.trim().startsWith("["))
+  );
+  if (outputText && !renderedDiff && !outputIsTodoJson) {
+    const largeOutput = toolOutputIsLarge(outputText);
+    const openAttr = statusLower === "error" && !largeOutput ? " open" : "";
+    html += '<details class="sv-tool-output' + (largeOutput ? " sv-tool-output-large" : "") + '"' + openAttr + ">" +
+      "<summary>Output" +
+      (largeOutput
+        ? ' <span class="sv-tool-output-size">' + escapeHtml(toolOutputSizeLabel(outputText)) + "</span> · expand"
+        : "") +
+      "</summary><pre>" + escapeHtml(outputText) + "</pre></details>";
   }
   if (state.error) {
     const errorText = typeof state.error === "string" ? state.error : (() => { try { return JSON.stringify(state.error, null, 2); } catch (e) { return String(state.error); } })();
@@ -4528,6 +5775,538 @@ function sessionToolHtml(part) {
   return html;
 }
 
+// ---------------------------------------------------------------------------
+// Rich OpenCode part types (webui parity): step boundaries, subtasks,
+// todos, compaction, snapshots/patches, retries and agent/model
+// switches. Real shapes are the v1 SessionV1.Part union (parts carry
+// id/sessionID/messageID) and the v2 message-level fields documented
+// in tests/session_part_types.rs. Every renderer below is tolerant
+// of the spelling variants producers use and escapes all text.
+
+function sessionPartType(part) {
+  if (!part || typeof part !== "object") return "";
+  return String(part.type || "").toLowerCase().replace(/_/g, "-");
+}
+
+function sessionNumericMs(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function sessionCountLabel(value) {
+  const n = sessionNumericMs(value);
+  if (n === null) return "";
+  const digits = String(Math.trunc(Math.abs(n)));
+  const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return (n < 0 ? "-" : "") + grouped;
+}
+
+function sessionTokenUsageLabel(tokens) {
+  if (!tokens || typeof tokens !== "object") return "";
+  const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : {};
+  const pick = (...vals) => {
+    for (const v of vals) {
+      const n = sessionNumericMs(v);
+      if (n !== null) return n;
+    }
+    return null;
+  };
+  const parts = [];
+  const add = (label, n) => {
+    if (n !== null && n !== 0) parts.push(sessionCountLabel(n) + " " + label);
+  };
+  add("in", pick(tokens.input, tokens.input_tokens, tokens.inputTokens, tokens.prompt));
+  add("out", pick(tokens.output, tokens.output_tokens, tokens.outputTokens, tokens.completion));
+  add("reasoning", pick(tokens.reasoning, tokens.reasoning_tokens, tokens.reasoningTokens));
+  add("cache read", pick(cache.read, cache.read_tokens, tokens.cacheRead));
+  add("cache write", pick(cache.write, cache.write_tokens, tokens.cacheWrite));
+  if (parts.length === 0) {
+    const total = pick(tokens.total, tokens.total_tokens, tokens.totalTokens);
+    if (total !== null && total !== 0) parts.push(sessionCountLabel(total) + " total");
+  }
+  return parts.join(" · ");
+}
+
+function sessionCostLabel(cost) {
+  if (cost === null || cost === undefined || cost === "") return "";
+  const n = sessionNumericMs(cost);
+  if (n === null) return "";
+  if (n === 0) return "$0";
+  const fixed = n.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  return "$" + fixed;
+}
+
+function sessionDurationLabel(ms) {
+  const n = sessionNumericMs(ms);
+  if (n === null || n < 0) return "";
+  if (n < 1000) return Math.round(n) + "ms";
+  const seconds = n / 1000;
+  if (seconds < 60) return String(Math.round(seconds * 10) / 10) + "s";
+  const minutes = Math.floor(seconds / 60);
+  return minutes + "m " + Math.round(seconds - minutes * 60) + "s";
+}
+
+function sessionPartTimeValue(part, keys) {
+  const t = part && part.time && typeof part.time === "object" ? part.time : {};
+  for (const key of keys) {
+    if (t[key] !== undefined) return t[key];
+    if (part && part[key] !== undefined) return part[key];
+  }
+  return undefined;
+}
+
+function sessionPartStartMs(part) {
+  return sessionNumericMs(sessionPartTimeValue(part, ["start", "created", "startedAt", "at"]));
+}
+
+function sessionPartEndMs(part) {
+  return sessionNumericMs(sessionPartTimeValue(part, ["end", "completed", "finishedAt"]));
+}
+
+function sessionStepDurationMs(part, fallbackStartMs) {
+  if (!part || typeof part !== "object") return null;
+  const direct = sessionNumericMs(
+    part.durationMs !== undefined ? part.durationMs
+      : part.duration_ms !== undefined ? part.duration_ms
+      : part.elapsedMs !== undefined ? part.elapsedMs
+      : typeof part.duration === "number" ? part.duration
+      : undefined
+  );
+  if (direct !== null) return direct;
+  const start = sessionPartStartMs(part);
+  const end = sessionPartEndMs(part);
+  if (start !== null && end !== null && end >= start) return end - start;
+  const fallback = sessionNumericMs(fallbackStartMs);
+  if (fallback !== null && end !== null && end >= fallback) return end - fallback;
+  return null;
+}
+
+function sessionErrorText(error) {
+  if (error === null || error === undefined) return "";
+  if (typeof error === "string") return error.trim();
+  if (typeof error !== "object") return "";
+  const data = error.data && typeof error.data === "object" ? error.data : {};
+  const message = error.message || data.message || "";
+  const name = error.name || error.type || "";
+  const status =
+    error.status !== undefined ? error.status
+      : error.statusCode !== undefined ? error.statusCode
+      : data.status !== undefined ? data.status
+      : data.statusCode;
+  let text = "";
+  if (name && message && String(name) !== String(message)) {
+    text = String(name) + ": " + String(message);
+  } else {
+    text = String(message || name || "");
+  }
+  if (status !== undefined && status !== null && status !== "") {
+    text += " (" + String(status) + ")";
+  }
+  if (!text) {
+    const body = data.responseBody || error.responseBody || data.body || error.body;
+    if (typeof body === "string" && body.trim()) text = body.trim().slice(0, 240);
+  }
+  return text.trim();
+}
+
+function sessionModelRefValue(model) {
+  if (model === null || model === undefined || model === "") return "";
+  if (typeof model === "string") return model;
+  try {
+    return sessionModelRef({ model: model }, null) || "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function sessionStepMetaBits(part, context) {
+  const bits = [];
+  const agent =
+    (part && (part.agent || part.mode)) || (context && context.agent) || "";
+  if (agent) bits.push(String(agent));
+  let modelRef = "";
+  try {
+    modelRef = sessionModelRef(part, null);
+  } catch (e) {
+    modelRef = "";
+  }
+  if (!modelRef && context) modelRef = context.modelRef || "";
+  if (modelRef) bits.push(String(modelRef));
+  return bits;
+}
+
+function sessionSnapshotIdOf(part) {
+  if (!part || typeof part !== "object") return "";
+  const snap = part.snapshot;
+  if (typeof snap === "string") return snap;
+  if (snap && typeof snap === "object") return String(snap.end || snap.start || "");
+  return String(part.snapshotID || part.snapshotId || "");
+}
+
+function sessionShortId(id) {
+  const s = String(id || "");
+  return s.length > 20 ? s.slice(0, 20) + "…" : s;
+}
+
+function sessionStepSnapshotHtml(part) {
+  const snapshotId = sessionSnapshotIdOf(part);
+  if (!snapshotId) return "";
+  return ' <span class="sv-step-snapshot" title="' + escapeHtml(snapshotId) +
+    '">snapshot ' + escapeHtml(sessionShortId(snapshotId)) + "</span>";
+}
+
+function sessionStepStartHtml(part, context) {
+  const p = part && typeof part === "object" ? part : {};
+  const bits = sessionStepMetaBits(p, context);
+  let html = '<div class="sv-step sv-step-start"><span class="sv-step-label">Step start</span>';
+  if (bits.length > 0) {
+    html += ' <span class="sv-step-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += sessionStepSnapshotHtml(p);
+  html += "</div>";
+  return html;
+}
+
+function sessionStepFinishHtml(part, context) {
+  const p = part && typeof part === "object" ? part : {};
+  const bits = [];
+  const reason = p.reason || p.finish || p.rawFinish || "";
+  if (reason) bits.push(String(reason));
+  const tokensLabel = sessionTokenUsageLabel(p.tokens);
+  if (tokensLabel) bits.push(tokensLabel);
+  const costLabel = sessionCostLabel(p.cost !== undefined ? p.cost : p.costUsd);
+  if (costLabel) bits.push(costLabel);
+  const durationMs =
+    context && context.durationMs !== undefined && context.durationMs !== null
+      ? sessionNumericMs(context.durationMs)
+      : sessionStepDurationMs(p, null);
+  const durationLabel = sessionDurationLabel(durationMs);
+  if (durationLabel) bits.push(durationLabel);
+  for (const bit of sessionStepMetaBits(p, context)) bits.push(bit);
+  let html = '<div class="sv-step sv-step-finish"><span class="sv-step-label">Step finish</span>';
+  if (bits.length > 0) {
+    html += ' <span class="sv-step-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += sessionStepSnapshotHtml(p);
+  html += "</div>";
+  return html;
+}
+
+function sessionChildIdCandidate(value, owning) {
+  if (typeof value !== "string") return "";
+  const v = value.trim();
+  if (!v || v === owning) return "";
+  return v;
+}
+
+function sessionSubtaskChildId(part, owningSessionId) {
+  if (!part || typeof part !== "object") return "";
+  const owning = String(owningSessionId || part.sessionID || "");
+  const directKeys = [
+    "childSessionID", "childSessionId", "child_session_id",
+    "subtaskSessionID", "subtaskSessionId", "subtask_session_id",
+    "delegateSessionID", "delegateSessionId",
+  ];
+  for (const key of directKeys) {
+    const found = sessionChildIdCandidate(part[key], owning);
+    if (found) return found;
+  }
+  // task.ts stores the child as state.metadata.sessionId on the
+  // spawning tool part; tolerant producers put the same fields on
+  // the subtask part's own metadata. Bare part.sessionID is the
+  // *owning* session (v1 partBase) and is deliberately not a child
+  // candidate; camelCase sessionId only counts when it differs.
+  const containers = [
+    part.metadata,
+    part.state && typeof part.state === "object" ? part.state.metadata : null,
+    part.state && typeof part.state === "object" ? part.state : null,
+  ];
+  const metaKeys = [
+    "childSessionID", "childSessionId", "child_session_id",
+    "sessionId", "sessionID",
+  ];
+  for (const container of containers) {
+    if (!container || typeof container !== "object") continue;
+    for (const key of metaKeys) {
+      const found = sessionChildIdCandidate(container[key], owning);
+      if (found) return found;
+    }
+  }
+  return sessionChildIdCandidate(part.sessionId, owning);
+}
+
+function sessionChildSessionLinkHtml(childSessionId, label) {
+  const id = String(childSessionId || "").trim();
+  if (!id) return "";
+  return '<button type="button" class="sv-child-session-link sv-subtask-link" data-child-session-id="' +
+    escapeHtml(id) + '" data-session-id="' + escapeHtml(id) + '">' +
+    escapeHtml(label || "Open child session") + "</button>";
+}
+
+function sessionSubtaskHtml(part, owningSessionId) {
+  const p = part && typeof part === "object" ? part : {};
+  const agent = p.agent || p.subagent_type || p.agentType || p.agentName || "";
+  const description = p.description || p.title || p.name || "";
+  const prompt = p.prompt || p.text || (typeof p.content === "string" ? p.content : "");
+  let modelRef = "";
+  try {
+    modelRef = sessionModelRef(p, null) || sessionModelRefValue(p.model);
+  } catch (e) {
+    modelRef = "";
+  }
+  const childSessionId = sessionSubtaskChildId(p, owningSessionId);
+  let html = '<div class="sv-subtask">';
+  html += '<div class="sv-subtask-header"><span class="sv-subtask-icon">⑂</span> ' +
+    '<span class="sv-subtask-label">Subtask</span>';
+  if (agent) {
+    html += ' <span class="badge sv-subtask-agent">' + escapeHtml(String(agent)) + "</span>";
+  }
+  if (modelRef) {
+    html += ' <span class="sv-subtask-model">' + escapeHtml(String(modelRef)) + "</span>";
+  }
+  html += "</div>";
+  if (description) {
+    html += '<div class="sv-subtask-description">' + escapeHtml(String(description)) + "</div>";
+  }
+  if (prompt) {
+    html += '<div class="sv-subtask-prompt sv-text">' + markdownLite(String(prompt)) + "</div>";
+  }
+  if (p.command) {
+    html += '<div class="sv-subtask-command"><code>' + escapeHtml(String(p.command)) + "</code></div>";
+  }
+  if (childSessionId) {
+    html += '<div class="sv-subtask-actions">' +
+      sessionChildSessionLinkHtml(childSessionId) + "</div>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionTodoStatusIcon(status) {
+  const key = String(status || "").toLowerCase();
+  if (key === "completed" || key === "done" || key === "complete") return "✓";
+  if (key === "in_progress" || key === "inprogress" || key === "running") return "▶";
+  if (key === "cancelled" || key === "canceled" || key === "error") return "✗";
+  return "○";
+}
+
+function sessionTodoListHtml(todos) {
+  if (!Array.isArray(todos) || todos.length === 0) return "";
+  const items = [];
+  let done = 0;
+  for (const todo of todos) {
+    let content = "";
+    let status = "";
+    let priority = "";
+    if (typeof todo === "string") {
+      content = todo;
+    } else if (todo && typeof todo === "object") {
+      content = todo.content || todo.text || todo.title || todo.name || "";
+      status = todo.status || todo.state || "";
+      priority = todo.priority || "";
+    }
+    if (!String(content).trim()) continue;
+    const statusNorm = String(status || "pending").toLowerCase().replace(/[^a-z0-9-]/g, "") || "pending";
+    if (statusNorm === "completed" || statusNorm === "done") done += 1;
+    let item = '<li class="sv-todo sv-todo-' + escapeHtml(statusNorm) + '">' +
+      '<span class="sv-todo-icon">' + escapeHtml(sessionTodoStatusIcon(status)) + "</span> " +
+      '<span class="sv-todo-content">' + escapeHtml(String(content)) + "</span>";
+    if (status) {
+      item += ' <span class="sv-todo-status">' + escapeHtml(String(status)) + "</span>";
+    }
+    if (priority) {
+      const prioNorm = String(priority).toLowerCase().replace(/[^a-z0-9-]/g, "");
+      item += ' <span class="sv-todo-priority sv-todo-priority-' + escapeHtml(prioNorm) + '">' +
+        escapeHtml(String(priority)) + "</span>";
+    }
+    item += "</li>";
+    items.push(item);
+  }
+  if (items.length === 0) return "";
+  return '<div class="sv-todo-wrap"><div class="sv-todos-label">Todos · ' +
+    done + "/" + items.length + '</div><ul class="sv-todos">' + items.join("") + "</ul></div>";
+}
+
+function sessionTodoHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  let todos = null;
+  if (Array.isArray(p.todos)) todos = p.todos;
+  else if (Array.isArray(p.todo)) todos = p.todo;
+  else if (Array.isArray(p.items)) todos = p.items;
+  else if (Array.isArray(p.content)) todos = p.content;
+  else if (p.content || p.text || p.title) todos = [p];
+  return sessionTodoListHtml(todos);
+}
+
+function sessionTodosFromToolPart(part, input, state) {
+  const name = String((part && (part.name || part.tool)) || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+  if (name !== "todowrite" && name !== "todoread" && name !== "todo" && name !== "todos") {
+    return null;
+  }
+  const candidates = [
+    input && typeof input === "object" && !Array.isArray(input) ? input.todos : null,
+    Array.isArray(input) ? input : null,
+    state && state.metadata && typeof state.metadata === "object" ? state.metadata.todos : null,
+    part && part.metadata && typeof part.metadata === "object" ? part.metadata.todos : null,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate;
+  }
+  const outputText = typeof sessionToolOutputText === "function"
+    ? sessionToolOutputText(state || {})
+    : "";
+  const trimmed = String(outputText || "").trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && Array.isArray(parsed.todos)) return parsed.todos;
+      if (Array.isArray(parsed)) return parsed;
+    } catch (e) { /* not JSON: not a todo list we can render */ }
+  }
+  return null;
+}
+
+function sessionCompactionHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const bits = [];
+  if (p.status) bits.push(String(p.status));
+  const reason = p.reason || (p.auto === true ? "auto" : p.auto === false ? "manual" : "");
+  if (reason) bits.push(String(reason));
+  if (p.overflow) bits.push("overflow");
+  const modelRef = sessionModelRefValue(p.model) || (() => {
+    try { return sessionModelRef(p, null); } catch (e) { return ""; }
+  })();
+  if (modelRef) bits.push(String(modelRef));
+  const tokensLabel = sessionTokenUsageLabel(p.tokens);
+  if (tokensLabel) bits.push(tokensLabel);
+  const costLabel = sessionCostLabel(p.cost);
+  if (costLabel) bits.push(costLabel);
+  const errText = sessionErrorText(p.error);
+  if (errText) bits.push(errText);
+  let html = '<div class="sv-compaction"><span class="sv-compaction-label">Compaction</span>';
+  if (bits.length > 0) {
+    html += ' <span class="sv-compaction-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += "</div>";
+  const summary = p.summary || (typeof p.text === "string" && p.type === "compaction" ? p.text : "");
+  if (summary) {
+    html += '<div class="sv-compaction-summary">' + markdownLite(String(summary)) + "</div>";
+  }
+  return html;
+}
+
+function sessionSnapshotHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const snapshotId = sessionSnapshotIdOf(p);
+  let files = null;
+  if (Array.isArray(p.files)) files = p.files;
+  else if (p.snapshot && typeof p.snapshot === "object" && Array.isArray(p.snapshot.files)) {
+    files = p.snapshot.files;
+  }
+  if (!snapshotId && (!files || files.length === 0)) return "";
+  let html = '<div class="sv-snapshot"><span class="sv-snapshot-label">Snapshot</span>';
+  if (snapshotId) {
+    html += ' <code class="sv-snapshot-id" title="' + escapeHtml(snapshotId) + '">' +
+      escapeHtml(sessionShortId(snapshotId)) + "</code>";
+  }
+  if (files && files.length > 0) {
+    html += ' <span class="sv-snapshot-files">' +
+      escapeHtml(files.length + (files.length === 1 ? " file: " : " files: ") + files.join(", ")) +
+      "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionPatchHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const hash = String(p.hash || "");
+  const files = Array.isArray(p.files) ? p.files : [];
+  if (!hash && files.length === 0) return "";
+  let html = '<div class="sv-patch"><span class="sv-patch-label">Patch</span>';
+  if (hash) {
+    html += ' <code class="sv-patch-hash">' + escapeHtml(hash) + "</code>";
+  }
+  if (files.length > 0) {
+    html += ' <span class="sv-patch-files">' +
+      escapeHtml(files.length + (files.length === 1 ? " file: " : " files: ") + files.join(", ")) +
+      "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionRetryHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const attempt = sessionNumericMs(p.attempt);
+  const bits = [];
+  const errText = sessionErrorText(p.error) || sessionErrorText(p.message);
+  if (errText) bits.push(errText);
+  const retryAfterRaw =
+    p.retryAfterMs !== undefined ? p.retryAfterMs
+      : p.error && typeof p.error === "object" ? p.error.retryAfterMs
+      : undefined;
+  const retryAfterLabel = sessionDurationLabel(retryAfterRaw);
+  if (retryAfterLabel) bits.push("retry in " + retryAfterLabel);
+  let html = '<div class="sv-retry"><span class="sv-retry-label">Retry' +
+    (attempt !== null ? " attempt " + attempt : "") + "</span>";
+  if (bits.length > 0) {
+    html += ' <span class="sv-retry-meta">' + escapeHtml(bits.join(" · ")) + "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionAgentSwitchHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const type = sessionPartType(p);
+  const agent = p.agent || p.name || p.agentName || "";
+  const previous = p.previous || p.from || p.prev || "";
+  const main = previous && agent ? String(previous) + " → " + String(agent) : String(agent || previous || "");
+  if (!main) return "";
+  const label = type === "agent-switched" ? "Agent switched" : "Agent";
+  return '<div class="sv-agent-switch"><span class="sv-agent-switch-label">' +
+    escapeHtml(label) + '</span> <span class="sv-agent-switch-name">' +
+    escapeHtml(main) + "</span></div>";
+}
+
+function sessionModelSwitchHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const model = sessionModelRefValue(p.model) || sessionModelRefValue(p.modelID);
+  const previous = sessionModelRefValue(p.previous) || sessionModelRefValue(p.from);
+  const main = previous && model ? previous + " → " + model : model || previous;
+  if (!main) return "";
+  return '<div class="sv-model-switch"><span class="sv-model-switch-label">Model switched</span> ' +
+    '<span class="sv-model-switch-name">' + escapeHtml(main) + "</span></div>";
+}
+
+function sessionUnknownPartHtml(part, partType) {
+  const p = part && typeof part === "object" ? part : {};
+  const label = String(partType || sessionPartType(p) || "part");
+  const skip = new Set([
+    "type", "id", "sessionID", "sessionId", "messageID", "messageId",
+    "callID", "callId",
+  ]);
+  const picked = [];
+  for (const key of Object.keys(p)) {
+    if (skip.has(key)) continue;
+    const v = p[key];
+    if (typeof v === "string" && v.trim()) {
+      picked.push(key + ": " + (v.length > 240 ? v.slice(0, 240) + "…" : v));
+    } else if (typeof v === "number" || typeof v === "boolean") {
+      picked.push(key + ": " + String(v));
+    }
+  }
+  const body = picked.length > 0
+    ? picked.map((line) => '<div class="sv-unknown-field">' + escapeHtml(line) + "</div>").join("")
+    : '<div class="sv-unknown-empty">No readable fields</div>';
+  return '<details class="sv-unknown"><summary><span class="sv-unknown-label">' +
+    escapeHtml(label) + '</span></summary><div class="sv-unknown-body">' + body + "</div></details>";
+}
+
 function sessionMessageKey(msg) {
   if (msg && msg.id) return "s:" + msg.id;
   const kind = String((msg && (msg.type || msg.role)) || "").toLowerCase();
@@ -4537,7 +6316,10 @@ function sessionMessageKey(msg) {
 
 function sessionMessageElement(msg, effectiveCard) {
   if (!msg) return null;
-  const kind = String(msg.type || msg.role || "").toLowerCase();
+  const rawKind = String(msg.type || msg.role || "").toLowerCase();
+  // Stored coordinator messages (role "coordinator", body + parts)
+  // render exactly like upstream assistant items.
+  const kind = rawKind === "coordinator" ? "assistant" : rawKind;
   // Terminal "idle" markers are session plumbing, not conversation.
   if (kind === "idle") return null;
   const key = sessionMessageKey(msg);
@@ -4549,6 +6331,31 @@ function sessionMessageElement(msg, effectiveCard) {
     const files = sessionFileParts(msg);
     if (files.length > 0) {
       html += '<div class="sv-user-files">' + sessionFilesHtml(files) + "</div>";
+    }
+    // Non-text content parts on v1-shaped user messages (subtask
+    // delegations, agent mentions) render like their assistant-side
+    // counterparts instead of being dropped with the text join.
+    if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (!part || typeof part !== "object") continue;
+        const userPartType = sessionPartType(part);
+        if (userPartType === "subtask") {
+          html += sessionSubtaskHtml(part, msg.sessionID || msg.sessionId || part.sessionID || "");
+        } else if (userPartType === "agent" || userPartType === "agent-switched") {
+          html += sessionAgentSwitchHtml(part);
+        }
+      }
+    }
+    if (Array.isArray(msg.agents)) {
+      for (const agentRef of msg.agents) {
+        const agentName =
+          typeof agentRef === "string"
+            ? agentRef
+            : (agentRef && (agentRef.name || agentRef.agent)) || "";
+        if (agentName) {
+          html += sessionAgentSwitchHtml({ type: "agent", name: String(agentName) });
+        }
+      }
     }
     const meta = sessionMetaSpan("sv-meta-agent", sessionAgentLabel(msg)) +
       sessionMetaSpan("sv-meta-model", sessionModelRef(msg, effectiveCard)) +
@@ -4563,14 +6370,25 @@ function sessionMessageElement(msg, effectiveCard) {
       sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
       sessionMetaSpan("sv-meta-usage", sessionUsageLabel(msg));
     if (meta) html += '<div class="sv-meta">' + meta + "</div>";
-    if (Array.isArray(msg.content)) {
-      for (const part of msg.content) {
+    const agent = sessionAgentLabel(msg) || "";
+    const modelRef = sessionModelRef(msg, effectiveCard);
+    const stepContext = {
+      agent: agent,
+      modelRef: modelRef,
+      sessionId: msg.sessionID || msg.sessionId || "",
+    };
+    let lastStepStartMs = null;
+    let hadStepFinishPart = false;
+    const contentParts = Array.isArray(msg.content) ? msg.content
+      : Array.isArray(msg.parts) ? msg.parts : null;
+    if (contentParts) {
+      for (const part of contentParts) {
         if (typeof part === "string") {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part)) + "</div>";
           continue;
         }
         if (!part || typeof part !== "object") continue;
-        const partType = String(part.type || "").toLowerCase();
+        const partType = sessionPartType(part);
         if (partType === "text") {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text || part.content || "")) + "</div>";
         } else if (partType === "reasoning") {
@@ -4582,22 +6400,98 @@ function sessionMessageElement(msg, effectiveCard) {
           html += sessionDiffHtml(part);
         } else if (partType === "file") {
           html += sessionFilesHtml([part]);
+        } else if (partType === "step-start") {
+          html += sessionStepStartHtml(part, stepContext);
+          const stepStartMs = sessionPartStartMs(part);
+          if (stepStartMs !== null) lastStepStartMs = stepStartMs;
+        } else if (partType === "step-finish") {
+          hadStepFinishPart = true;
+          html += sessionStepFinishHtml(part, {
+            agent: stepContext.agent,
+            modelRef: stepContext.modelRef,
+            sessionId: stepContext.sessionId,
+            durationMs: sessionStepDurationMs(part, lastStepStartMs),
+          });
+        } else if (partType === "subtask") {
+          html += sessionSubtaskHtml(
+            part,
+            msg.sessionID || msg.sessionId || stepContext.sessionId || part.sessionID || ""
+          );
+        } else if (partType === "todo") {
+          html += sessionTodoHtml(part);
+        } else if (partType === "compaction") {
+          html += sessionCompactionHtml(part);
+        } else if (partType === "snapshot") {
+          html += sessionSnapshotHtml(part);
+        } else if (partType === "patch") {
+          html += sessionPatchHtml(part);
+        } else if (partType === "retry") {
+          html += sessionRetryHtml(part);
+        } else if (partType === "agent" || partType === "agent-switched") {
+          html += sessionAgentSwitchHtml(part);
+        } else if (partType === "model-switched") {
+          html += sessionModelSwitchHtml(part);
         } else if (typeof part.text === "string" && part.text) {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text)) + "</div>";
         } else if (typeof part.content === "string" && part.content) {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.content)) + "</div>";
         } else {
-          let raw = "";
-          try { raw = JSON.stringify(part, null, 2); } catch (e) { raw = String(part); }
-          html += '<details class="sv-unknown"><summary>' + escapeHtml(partType || "part") +
-            '</summary><pre>' + escapeHtml(raw) + "</pre></details>";
+          // Genuinely unknown/future part types degrade to a
+          // labelled collapsed block with readable scalar fields —
+          // never a raw JSON dump by default.
+          html += sessionUnknownPartHtml(part, partType);
         }
       }
     } else {
       const text = sessionTextOf(msg);
       if (text) html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(text)) + "</div>";
     }
+    if (msg.error) {
+      const errText = sessionErrorText(msg.error);
+      if (errText) {
+        html += '<div class="sv-message-error"><span class="sv-message-error-label">Error</span> ' +
+          escapeHtml(errText) + "</div>";
+      }
+    }
+    // v2 assistant messages carry the step summary at message level
+    // (finish/cost/tokens + time.created/completed) instead of a
+    // step-finish part; render it compactly when no part did.
+    if (
+      !hadStepFinishPart &&
+      (msg.tokens !== undefined || msg.cost !== undefined || msg.finish || msg.rawFinish)
+    ) {
+      html += sessionStepFinishHtml(
+        {
+          type: "step-finish",
+          reason: msg.finish || msg.rawFinish || "",
+          cost: msg.cost,
+          tokens: msg.tokens,
+          time: msg.time,
+        },
+        {
+          agent: stepContext.agent,
+          modelRef: stepContext.modelRef,
+          sessionId: stepContext.sessionId,
+          durationMs: sessionStepDurationMs({ time: msg.time }, null),
+        }
+      );
+    }
+    if (msg.retry) {
+      html += sessionRetryHtml(msg.retry);
+    }
+    if (msg.snapshot) {
+      html += sessionSnapshotHtml({ snapshot: msg.snapshot });
+    }
     html += "</div>";
+  } else if (kind === "compaction") {
+    html = '<div class="sv-compaction-wrap' + msgEnter(key) + '">' +
+      sessionCompactionHtml(msg) + "</div>";
+  } else if (kind === "agent-switched") {
+    html = '<div class="sv-agent-switch-wrap' + msgEnter(key) + '">' +
+      sessionAgentSwitchHtml(msg) + "</div>";
+  } else if (kind === "model-switched") {
+    html = '<div class="sv-model-switch-wrap' + msgEnter(key) + '">' +
+      sessionModelSwitchHtml(msg) + "</div>";
   } else {
     const label = kind || "message";
     const otherText = sessionTextOf(msg);
@@ -4610,6 +6504,31 @@ function sessionMessageElement(msg, effectiveCard) {
   if (!el) return null;
   el.dataset.chatKey = key;
   el.dataset.chatSig = chatSigOf(msg);
+  if (kind === "user") {
+    // Edit/retry of own user messages (both surfaces render user
+    // messages through here; the open surface decides the target).
+    const text = sessionTextOf(msg);
+    const inSession = !($("session-viewer") && $("session-viewer").hidden);
+    const surface = inSession ? "session" : "coordinator";
+    const actions = document.createElement("div");
+    actions.className = "sv-user-actions";
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = (surface === "session" ? "session-chat-edit-btn" : "coordinator-chat-edit-btn") + " chat-message-edit-btn";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => editChatMessage(surface, text));
+    actions.appendChild(editBtn);
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = (surface === "session" ? "session-chat-retry-btn" : "coordinator-chat-retry-btn") + " chat-message-retry-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", () => {
+      if (surface === "session") retrySessionChatMessage(text);
+      else resendChatMessage(text);
+    });
+    actions.appendChild(retryBtn);
+    el.appendChild(actions);
+  }
   const copyText = sessionTextOf(msg);
   if (copyText) el.appendChild(chatCopyButton(copyText));
   decorateCodeBlocks(el);
@@ -4631,6 +6550,89 @@ function sessionMessageSignature(msg) {
 function sessionMessageHtml(msg, effectiveCard) {
   const el = sessionMessageElement(msg, effectiveCard || currentCard);
   return el ? el.outerHTML : "";
+}
+
+// Child-session navigation (webui parity): subtask/task parts carry
+// a child session id; clicking through swaps the card-session
+// transcript to that child (rendered through the same incremental
+// patcher, so capture/restore, patching and scroll behaviour are
+// unchanged) and a nav bar offers the way back. While a child is
+// viewed the composer is disabled — it posts to the card's own
+// session, not the child.
+let viewedSessionId = null;
+let viewedSessionCardId = null;
+const sessionViewStack = [];
+
+function resetSessionViewNavigation() {
+  viewedSessionId = null;
+  viewedSessionCardId = null;
+  sessionViewStack.length = 0;
+  updateSessionViewNav();
+}
+
+function currentSessionViewId() {
+  return (
+    viewedSessionId ||
+    (currentCard && currentCard.session_id ? String(currentCard.session_id) : "") ||
+    ""
+  );
+}
+
+function updateSessionViewNav() {
+  const viewingChildId = viewedSessionId;
+  const nav = $("session-viewer-nav");
+  const backBtn = $("session-viewer-back-btn");
+  const navTitle = $("session-viewer-nav-title");
+  const viewer = $("session-viewer");
+  if (nav) nav.hidden = !viewingChildId;
+  if (backBtn) backBtn.disabled = sessionViewStack.length === 0 && !viewingChildId;
+  if (navTitle) {
+    navTitle.textContent = viewingChildId
+      ? "Viewing child session " + viewingChildId
+      : "";
+  }
+  if (viewer && viewer.classList) {
+    viewer.classList.toggle("viewing-child-session", !!viewingChildId);
+  }
+  const inputEl = $("session-chat-input");
+  if (inputEl) {
+    inputEl.disabled = !!viewingChildId;
+    inputEl.placeholder = viewingChildId
+      ? "You are viewing a child session — go back to message the card session…"
+      : "Message the session...";
+  }
+  if (typeof updateSessionComposerState === "function") {
+    updateSessionComposerState();
+  }
+}
+
+async function openChildSession(childSessionId) {
+  const target = String(childSessionId || "").trim();
+  if (!target) return;
+  const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+  if (!cardId) return;
+  const from = currentSessionViewId();
+  if (from && from !== target) sessionViewStack.push(from);
+  viewedSessionId = target;
+  viewedSessionCardId = cardId;
+  updateSessionViewNav();
+  await loadSessionMessages(cardId);
+  const bodyEl = $("session-viewer-body");
+  if (bodyEl) bodyEl.scrollTop = 0;
+}
+
+async function backToParentSession() {
+  const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+  if (!cardId) return;
+  const previous = sessionViewStack.pop() || null;
+  const cardSessionId =
+    currentCard && currentCard.session_id ? String(currentCard.session_id) : "";
+  viewedSessionId = previous && previous !== cardSessionId ? previous : null;
+  viewedSessionCardId = cardId;
+  updateSessionViewNav();
+  await loadSessionMessages(cardId);
+  const bodyEl = $("session-viewer-body");
+  if (bodyEl) chatShellScrollToBottom(bodyEl);
 }
 
 function captureOpenDetails(container) {
@@ -4688,13 +6690,29 @@ function renderSessionTranscript(messages, container, card) {
     }
     return 0;
   });
+  const isLiveCoordinatorHolder =
+    !!(el.dataset && el.dataset.liveCoordinatorTranscript === "true");
   const jumpButtonId =
-    el.id === "coordinator-chat-messages"
+    el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder
       ? "coordinator-chat-jump-latest"
       : "session-viewer-jump-latest";
-  const nodes = [];
-  const isCoordinator = el.id === "coordinator-chat-messages";
+  const isCoordinator = el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder;
+  const existingByKey = new Map();
+  for (const child of Array.from(el.children)) {
+    const key = child.dataset ? child.dataset.chatKey : "";
+    if (key && !child.hasAttribute("data-chat-preserve")) existingByKey.set(key, child);
+  }
+    const nodes = [];
   for (const msg of list) {
+    const key = sessionMessageKey(msg);
+    const sig = sessionMessageSignature(msg);
+    const existing = existingByKey.get(key);
+    if (existing && chatNodeReusable(existing.dataset.chatSig, sig)) {
+      // Unchanged message: reuse the live node instead of re-rendering its
+      // Markdown and re-parsing its HTML on every poll.
+      nodes.push(existing);
+      continue;
+    }
     const node = sessionMessageElement(msg, effectiveCard);
     if (node) {
       // Surface-specific key attributes (parity 3/6 incremental patching).
@@ -4745,7 +6763,9 @@ function renderSessionTranscript(messages, container, card) {
 }
 
 function sessionMessagesRunning(messages) {
-  if (currentCard && currentCard.session_running) return true;
+  // In a child-session view the card's own running flag describes
+  // the parent session; only the viewed messages count there.
+  if (!viewedSessionId && currentCard && currentCard.session_running) return true;
   for (const msg of messages || []) {
     if (!msg || !Array.isArray(msg.content)) continue;
     for (const part of msg.content) {
@@ -4845,13 +6865,26 @@ function updateSessionComposerState() {
   const stopBtn = $("session-chat-stop-btn");
   if (sendBtn) {
     const hasText = input && input.value.trim();
-    sendBtn.disabled =
-      sessionChatSendInFlight || (!hasText && pendingSessionAttachments.length === 0);
-    sendBtn.textContent = sessionChatSendInFlight ? "Sending…" : "Send";
+      // While viewing a child session the composer (which posts to
+      // the card's own session) is disabled; go back first. While
+      // merely busy the button queues the follow-up instead of
+      // hard-disabling.
+      sendBtn.disabled =
+        !!viewedSessionId ||
+        (!hasText && pendingSessionAttachments.length === 0);
+      sendBtn.textContent =
+        sessionChatSendInFlight || sessionChatRunning ? "Queue" : "Send";
   }
   if (stopBtn) {
-    stopBtn.hidden = !(sessionChatRunning || sessionChatSendInFlight);
-    stopBtn.disabled = sessionChatSendInFlight && !sessionChatRunning;
+      // Stop interrupts the card's own session, so it is hidden while
+      // a child session is being viewed. It stays usable mid-tool-call
+      // (running without a send in flight); only a send that has not
+      // yet started the run disables it.
+      stopBtn.hidden = !!viewedSessionId || !(sessionChatRunning || sessionChatSendInFlight);
+      stopBtn.disabled = chatStreamStopDisabled({
+        sendInFlight: sessionChatSendInFlight,
+        running: sessionChatRunning,
+      });
   }
   const streamingEl = $("session-streaming-indicator");
   if (streamingEl) {
@@ -4887,7 +6920,11 @@ function updateSessionChatStatus(state) {
   const waitingPermission = !!opts.waitingPermission;
   const waitingQuestion = !!opts.waitingQuestion;
   const waiting = waitingPermission || waitingQuestion;
-  let text = opts.running ? "● running" : "idle";
+  // Live stream events carry a real step label ("Running bash…", etc.);
+  // waiting states still win over the running step.
+  const stepLabel =
+    typeof opts.step === "string" ? opts.step : chatStreamStepLabel(opts.step);
+  let text = opts.running ? (stepLabel ? "● " + stepLabel : "● running") : "idle";
   if (waitingPermission) text = "Waiting for permission";
   else if (waitingQuestion) text = "Waiting for your answer";
   if (statusEl) {
@@ -4899,9 +6936,11 @@ function updateSessionChatStatus(state) {
   updateSessionWaitingState(opts);
   if (typingEl) {
     typingEl.hidden = !(opts.running && !waiting);
-    typingEl.textContent = "Agent is working…";
+    typingEl.textContent = stepLabel || "Agent is working…";
   }
   updateSessionComposerState();
+  // The turn finished: deliver the oldest queued follow-up, in order.
+  if (!opts.running && !waiting) flushSessionChatQueue();
 }
 
 function appendOptimisticSessionMessage(text, files) {
@@ -4922,40 +6961,111 @@ function appendOptimisticSessionMessage(text, files) {
   return el;
 }
 
+function queueSessionChatMessage(text, files, cardId) {
+  sessionChatQueue.push({
+    text: String(text || ""),
+    files: (files || []).slice(),
+    cardId: cardId || (currentCard ? currentCard.id : null),
+  });
+  renderSessionChatQueue();
+}
+
+async function flushSessionChatQueue() {
+  // Depth guard: a status poll landing inside an in-flight send must not
+  // flush (that send's finally would clobber the flushed send's flag);
+  // the send itself flushes from its finally once depth reaches zero.
+  if (sessionChatSendDepth > 0 || sessionChatSendInFlight || sessionChatRunning || sessionChatQueue.length === 0) return;
+  const next = sessionChatQueue[0];
+  // Only flush the queue of the card currently open; another card's
+  // queued follow-ups wait until its session is opened again.
+  if (!currentCard || !next.cardId || String(next.cardId) !== String(currentCard.id)) return;
+  sessionChatQueue.shift();
+  renderSessionChatQueue();
+  await sendSessionChatWith(next.text, next.files, next.cardId);
+}
+
 async function sendSessionChat() {
-  if (!currentCard || sessionChatSendInFlight) return;
+  if (!currentCard) return;
+  if (viewedSessionId) {
+    setMessage("Go back to the card session before sending a message.");
+    return;
+  }
   const inputEl = $("session-chat-input");
   const text = inputEl ? inputEl.value.trim() : "";
   const files = pendingSessionAttachments.slice();
   if (!text && files.length === 0) return;
   const cardId = currentCard.id;
+  // Slash commands route to the command endpoint (known names only);
+  // unknown ones are explained and the draft is kept.
+  const slash = parseChatSlashCommand(text);
+  if (slash) {
+    const dispatched = await submitChatSlashCommand("session", slash, files);
+    if (dispatched) {
+      pendingSessionAttachments = [];
+      renderSessionAttachmentChips();
+      clearChatDraft(sessionDraftKey(cardId));
+      saveSessionDraft();
+      updateSessionComposerState();
+    }
+    return;
+  }
+  // Queue-while-busy: instead of refusing, queue visibly and deliver in
+  // order after the current turn (see flushSessionChatQueue).
+  if (sessionChatSendInFlight || sessionChatRunning) {
+    queueSessionChatMessage(text, files, cardId);
+    if (inputEl) inputEl.value = "";
+    pendingSessionAttachments = [];
+    renderSessionAttachmentChips();
+    saveSessionDraft();
+    hideChatComposerMenu("session");
+    updateSessionComposerState();
+    if (inputEl) inputEl.focus();
+    return;
+  }
+  await sendSessionChatWith(text, files, cardId, true);
+}
+
+async function sendSessionChatWith(text, files, cardId, clearComposer) {
+  if (!cardId || sessionChatSendInFlight || sessionChatSendDepth > 0) return false;
+  const inputEl = $("session-chat-input");
+  sessionChatSendDepth += 1;
   sessionChatSendInFlight = true;
   sessionChatRunning = true;
   updateSessionComposerState();
   appendOptimisticSessionMessage(text, files);
+  let ok = false;
   try {
     const payload = { text };
     if (files.length) payload.files = files;
     await fetchJson(`/api/cards/${cardId}/session-prompt`, jsonOptions("POST", payload));
-    if (inputEl) inputEl.value = "";
-    pendingSessionAttachments = [];
-    renderSessionAttachmentChips();
+    ok = true;
+    if (clearComposer && inputEl && String(cardId) === String(currentCard ? currentCard.id : "")) inputEl.value = "";
+    if (clearComposer && String(cardId) === String(currentCard ? currentCard.id : "")) {
+      pendingSessionAttachments = [];
+      renderSessionAttachmentChips();
+    }
     clearChatDraft(sessionDraftKey(cardId));
     await loadSessionMessages(cardId);
     const bodyEl = $("session-viewer-body");
     if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
   } catch (e) {
     // Failed sends restore the draft (text + attachments) and show the error.
-    if (inputEl && !inputEl.value) inputEl.value = text;
-    pendingSessionAttachments = files;
+    if (inputEl && !inputEl.value && String(cardId) === String(currentCard ? currentCard.id : "")) {
+      inputEl.value = text;
+    }
+    if (pendingSessionAttachments.length === 0) pendingSessionAttachments = files;
     renderSessionAttachmentChips();
     saveSessionDraft();
     setMessage("Failed to send session message: " + e.message);
     if (inputEl) inputEl.focus();
   } finally {
-    sessionChatSendInFlight = false;
+    sessionChatSendDepth = Math.max(0, sessionChatSendDepth - 1);
+    sessionChatSendInFlight = sessionChatSendDepth > 0;
     updateSessionComposerState();
   }
+  // Deliver the next queued follow-up once this turn is idle.
+  if (!sessionChatRunning) await flushSessionChatQueue();
+  return ok;
 }
 
 function renderSessionInlineQuestions(questions) {
@@ -4975,11 +7085,60 @@ function renderSessionQuestions(questions) {
   renderSessionInlineQuestions(questions);
 }
 
-async function loadSessionMessages(cardId) {
+async function loadSessionGates(cardId, cardForHeader) {
+  const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
+  if (!id) return { sessionPermissions: [], sessionQuestions: [] };
+  const card =
+    cardForHeader ||
+    (currentCard && String(currentCard.id) === String(id) ? currentCard : null);
+  let sessionPermissions = [];
+  try {
+    const permissionData = await fetchJson(`/api/cards/${id}/session-permissions`);
+    sessionPermissions = Array.isArray(permissionData)
+      ? permissionData
+      : asArray(permissionData, ["permissions", "data"]);
+  } catch (e) {
+    sessionPermissions = [];
+  }
+  renderSessionPermissions(sessionPermissions, id);
+  // Inline agent questions for this session (chat parity 4/6); the
+  // sidebar inbox keeps working from the same endpoint.
+  let sessionQuestions = [];
+  try {
+    const questionData = await fetchJson("/api/opencode/questions");
+    const allQuestions = asArray(questionData, ["questions", "forms"]);
+    const sid = card && card.session_id ? String(card.session_id) : "";
+    sessionQuestions = allQuestions.filter((q) => {
+      const qsid = String(q.sessionID || q.sessionId || q.session_id || "");
+      return !sid || !qsid || qsid === sid;
+    });
+  } catch (e) {
+    sessionQuestions = [];
+  }
+  renderSessionQuestions(sessionQuestions);
+  return { sessionPermissions, sessionQuestions };
+}
+
+async function loadSessionMessages(cardId, options) {
+  const opts = options || {};
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
   if (!id) return;
   const cardChanged = lastSessionCardId && String(lastSessionCardId) !== String(id);
   lastSessionCardId = id;
+  // Child-session view (subtask navigation): switching cards drops
+  // the child view; auto-refresh for the same card keeps it, so a
+  // poll never yanks the user back to the parent transcript.
+  if (viewedSessionCardId && String(viewedSessionCardId) !== String(id)) {
+    resetSessionViewNavigation();
+  }
+  if (opts.sessionId !== undefined) {
+    viewedSessionId = opts.sessionId ? String(opts.sessionId) : null;
+    viewedSessionCardId = id;
+  }
+  const viewingChildId =
+    viewedSessionCardId && String(viewedSessionCardId) === String(id)
+      ? viewedSessionId
+      : null;
   const viewer = $("session-viewer");
   if (viewer && !viewer.hidden) {
     const backdrop = $("session-chat-backdrop");
@@ -4993,7 +7152,9 @@ async function loadSessionMessages(cardId) {
   const cardForHeader = (currentCard && String(currentCard.id) === String(id)) ? currentCard : null;
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) {
-    sessionIdEl.textContent = cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
+    sessionIdEl.textContent = viewingChildId
+      ? String(viewingChildId)
+      : cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
   }
   const agentModelEl = $("session-viewer-agent-model");
   if (agentModelEl && cardForHeader) {
@@ -5012,9 +7173,19 @@ async function loadSessionMessages(cardId) {
   const bodyEl = $("session-viewer-body") || viewer;
   let messages = [];
   try {
-    const data = await fetchJson(`/api/cards/${id}/messages`);
+    const messagesUrl = viewingChildId
+      ? `/api/cards/${id}/sessions/${encodeURIComponent(viewingChildId)}/messages`
+      : `/api/cards/${id}/messages`;
+    const data = await fetchJson(messagesUrl);
     messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
-    renderSessionTranscript(messages, bodyEl, cardForHeader || currentCard);
+    // Shared live-stream cache: part events merge into this same array.
+    sessionTranscriptMessages = messages;
+    renderSessionTranscript(sessionTranscriptMessages, bodyEl, cardForHeader || currentCard);
+    // A full fetch reconciles the reducer up to the highest seq seen.
+    sessionStreamState = chatStreamStateResync(
+      sessionStreamState,
+      sessionStreamState.maxSeq
+    );
   } catch (e) {
     if (bodyEl) {
       const err = document.createElement("div");
@@ -5026,31 +7197,12 @@ async function loadSessionMessages(cardId) {
     }
     setMessage("Failed to load session messages: " + e.message);
   }
-  let sessionPermissions = [];
-  try {
-    const permissionData = await fetchJson(`/api/cards/${id}/session-permissions`);
-    sessionPermissions = Array.isArray(permissionData)
-      ? permissionData
-      : asArray(permissionData, ["permissions", "data"]);
-  } catch (e) {
-    sessionPermissions = [];
-  }
-  renderSessionPermissions(sessionPermissions, id);
-  // Inline agent questions for this session (chat parity 4/6); the
-  // sidebar inbox keeps working from the same endpoint.
-  let sessionQuestions = [];
-  try {
-    const questionData = await fetchJson("/api/opencode/questions");
-    const allQuestions = asArray(questionData, ["questions", "forms"]);
-    const sid = cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
-    sessionQuestions = allQuestions.filter((q) => {
-      const qsid = String(q.sessionID || q.sessionId || q.session_id || "");
-      return !sid || !qsid || qsid === sid;
-    });
-  } catch (e) {
-    sessionQuestions = [];
-  }
-  renderSessionQuestions(sessionQuestions);
+  updateSessionViewNav();
+  // Gates load even when the transcript fetch failed: a pending
+  // permission/question is exactly what the user needs to see.
+  const gates = await loadSessionGates(id, cardForHeader);
+  const sessionPermissions = gates.sessionPermissions || [];
+  const sessionQuestions = gates.sessionQuestions || [];
   updateSessionChatStatus({
     running: sessionMessagesRunning(messages),
     waitingPermission: sessionPermissions.length > 0,
@@ -5073,7 +7225,9 @@ function startSessionViewerAutoRefresh() {
     if (!lastSessionCardId) return;
     if (currentCard && String(currentCard.id) !== String(lastSessionCardId)) return;
     loadSessionMessages(lastSessionCardId);
-  }, 5000);
+    // Slow safety-net poll: live per-part session_event merges drive the
+    // fast path, so this only guards against missed events.
+  }, chatStreamFallbackDelayMs());
 }
 
 function showSessionChatBackdrop() {
@@ -5083,12 +7237,23 @@ function showSessionChatBackdrop() {
 
 function closeSessionViewer() {
   const viewer = $("session-viewer");
+  resetSessionViewNavigation();
   saveSessionDraft();
   if (viewer) viewer.hidden = true;
   const backdrop = $("session-chat-backdrop");
   if (backdrop) backdrop.hidden = true;
   document.body.classList.remove("chat-modal-open");
   stopSessionViewerAutoRefresh();
+  if (sessionUpdateReloadTimer) {
+    clearTimeout(sessionUpdateReloadTimer);
+    sessionUpdateReloadTimer = null;
+  }
+  if (sessionGatesRefreshTimer) {
+    clearTimeout(sessionGatesRefreshTimer);
+    sessionGatesRefreshTimer = null;
+  }
+  // Nothing from this card's live stream may leak into the next modal.
+  resetChatStreamCaches("session");
   if (sessionModalReturnFocusEl && document.contains(sessionModalReturnFocusEl)) {
     try { sessionModalReturnFocusEl.focus(); } catch (e) { /* ignore */ }
   }
@@ -5102,6 +7267,8 @@ function openSessionViewer() {
   if (viewer) viewer.hidden = false;
   showSessionChatBackdrop();
   document.body.classList.add("chat-modal-open");
+  // A fresh open always starts at the card's own session.
+  resetSessionViewNavigation();
   lastSessionDraftCardId = String(currentCard.id);
   restoreSessionDraft();
   loadSessionMessages(currentCard.id);
@@ -6206,20 +8373,24 @@ function wireEvents() {
   }
   const coordinatorChatInputEl = $("coordinator-chat-input");
   if (coordinatorChatInputEl) {
-    bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); });
+    bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); }, (e) => handleChatComposerMenuKeydown("coordinator", e));
     const coordinatorChatHint = $("coordinator-chat-hint");
     if (coordinatorChatHint) coordinatorChatHint.textContent = "Enter to send · Shift+Enter for a new line";
     coordinatorChatInputEl.addEventListener("input", saveCoordinatorDraft);
+    coordinatorChatInputEl.addEventListener("input", () => { updateChatComposerMenu("coordinator"); });
+    coordinatorChatInputEl.addEventListener("blur", () => hideChatComposerMenu("coordinator"));
     coordinatorChatInputEl.addEventListener("paste", async (event) => {
       const items = (event.clipboardData && event.clipboardData.items) || [];
-      const imageFiles = Array.from(items)
-        .filter((item) => item.type && item.type.startsWith("image/"))
+      const pastedFiles = Array.from(items)
+        .filter((item) => item.kind === "file")
         .map((item) => item.getAsFile())
         .filter(Boolean);
-      if (imageFiles.length === 0) return;
+      if (pastedFiles.length === 0) return;
       event.preventDefault();
-      await handleChatAttachmentSelection(imageFiles);
+      await handleChatAttachmentSelection(pastedFiles);
     });
+    if (coordinatorChatForm) bindChatComposerDrop(coordinatorChatForm, handleChatAttachmentSelection);
+    renderCoordinatorChatQueue();
     updateCoordinatorComposerState();
   }
 
@@ -6362,7 +8533,25 @@ function wireEvents() {
         80;
       if (nearBottom) setChatJumpLatestVisible("coordinator-chat-jump-latest", false);
     });
+    bindTranscriptKeyboard(coordinatorChatMessagesEl, "coordinator-chat-jump-latest");
   }
+
+  // Copy buttons on fenced code blocks (delegated: transcripts re-render).
+  document.addEventListener("click", async (event) => {
+    const target = event.target;
+    const btn = target && target.closest ? target.closest(".sv-code-copy") : null;
+    if (!btn) return;
+    const block = btn.closest(".sv-code-block");
+    const codeEl = block ? block.querySelector("pre.sv-code code") : null;
+    const original = btn.textContent || "Copy";
+    try {
+      await copyTextToClipboard(codeEl ? codeEl.textContent : "");
+      btn.textContent = "Copied";
+    } catch (e) {
+      btn.textContent = "Copy failed";
+    }
+    setTimeout(() => { btn.textContent = original; }, 1200);
+  });
 
   const coordinatorChatSessionSelect = $("coordinator-chat-session-select");
   if (coordinatorChatSessionSelect) {
@@ -7055,6 +9244,26 @@ function wireEvents() {
         setChatJumpLatestVisible("session-viewer-jump-latest", false);
       }
     });
+    // Subtask/task child-session links (delegated: transcript nodes
+    // are patched/replaced by polls, so per-node listeners would die).
+    sessionBodyEl.addEventListener("click", (event) => {
+      const target = event.target;
+      const btn = target && typeof target.closest === "function"
+        ? target.closest("[data-child-session-id]")
+        : null;
+      if (btn) {
+        event.preventDefault();
+        openChildSession(btn.dataset.childSessionId || btn.getAttribute("data-child-session-id"));
+      }
+    });
+    bindTranscriptKeyboard(sessionBodyEl, "session-viewer-jump-latest");
+  }
+
+  const sessionBackBtn = $("session-viewer-back-btn");
+  if (sessionBackBtn) {
+    sessionBackBtn.addEventListener("click", () => {
+      backToParentSession();
+    });
   }
 
   const sessionChatForm = $("session-chat-form");
@@ -7066,20 +9275,24 @@ function wireEvents() {
   }
   const sessionChatInput = $("session-chat-input");
   if (sessionChatInput) {
-    bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); });
+    bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); }, (e) => handleChatComposerMenuKeydown("session", e));
     const sessionChatHint = $("session-chat-hint");
     if (sessionChatHint) sessionChatHint.textContent = "Enter to send · Shift+Enter for a new line";
     sessionChatInput.addEventListener("input", saveSessionDraft);
+    sessionChatInput.addEventListener("input", () => { updateChatComposerMenu("session"); });
+    sessionChatInput.addEventListener("blur", () => hideChatComposerMenu("session"));
     sessionChatInput.addEventListener("paste", async (event) => {
       const items = (event.clipboardData && event.clipboardData.items) || [];
-      const imageFiles = Array.from(items)
-        .filter((item) => item.type && item.type.startsWith("image/"))
+      const pastedFiles = Array.from(items)
+        .filter((item) => item.kind === "file")
         .map((item) => item.getAsFile())
         .filter(Boolean);
-      if (imageFiles.length === 0) return;
+      if (pastedFiles.length === 0) return;
       event.preventDefault();
-      await handleSessionAttachmentSelection(imageFiles);
+      await handleSessionAttachmentSelection(pastedFiles);
     });
+    if (sessionChatForm) bindChatComposerDrop(sessionChatForm, handleSessionAttachmentSelection);
+    renderSessionChatQueue();
     updateSessionComposerState();
   }
   const sessionChatAttachInput = $("session-chat-attach-input") || $("session-attach-input");

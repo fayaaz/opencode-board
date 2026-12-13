@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -168,14 +168,54 @@ fn extract_session_id_from_value(value: &Value) -> Option<String> {
     None
 }
 
-fn session_id_for_event_line(line: &str) -> Option<String> {
+/// The JSON payload of an upstream SSE `data:` line, if any.
+fn sse_event_value(line: &str) -> Option<Value> {
     let payload = line.trim().strip_prefix("data:")?.trim();
     if payload.is_empty() || payload == "[DONE]" {
         return None;
     }
-    let value: Value = serde_json::from_str(payload).ok()?;
-    let sid = extract_session_id_from_value(&value)?;
-    let event_type = value
+    serde_json::from_str(payload).ok()
+}
+
+/// Session id for the legacy `session_update` message, preserving the
+/// original "session-ish" gate (any event carrying a non-empty id qualifies).
+fn session_id_for_event_value(value: &Value) -> Option<String> {
+    let sid = extract_session_id_from_value(value)?;
+    let event_type = event_type_of(value);
+    let sessionish =
+        event_type.starts_with("session.") || event_type == "permission.asked" || !sid.is_empty();
+    sessionish.then_some(sid)
+}
+
+/// First non-empty string field named by `keys` on `value`, its `data` or its
+/// `properties` object (real OpenCode payload shapes vary).
+fn lookup_event_string(value: &Value, keys: &[&str]) -> Option<String> {
+    for obj in [Some(value), value.get("data"), value.get("properties")]
+        .into_iter()
+        .flatten()
+    {
+        for key in keys {
+            if let Some(text) = obj.get(*key).and_then(Value::as_str) {
+                if !text.is_empty() {
+                    return Some(text.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The full part of an upstream event, under `part`, `data.part` or
+/// `properties.part`.
+fn event_part(value: &Value) -> Option<&Value> {
+    value
+        .get("part")
+        .or_else(|| value.get("data").and_then(|data| data.get("part")))
+        .or_else(|| value.get("properties").and_then(|props| props.get("part")))
+}
+
+fn event_type_of(value: &Value) -> &str {
+    value
         .get("type")
         .and_then(Value::as_str)
         .or_else(|| {
@@ -184,15 +224,192 @@ fn session_id_for_event_line(line: &str) -> Option<String> {
                 .and_then(|data| data.get("type"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or("");
-    // Session-ish events: `session.*`, `permission.asked`, or any event
-    // carrying a session id (the tolerant fallback real shapes need).
-    let sessionish =
-        event_type.starts_with("session.") || event_type == "permission.asked" || !sid.is_empty();
-    if sessionish {
-        Some(sid)
-    } else {
-        None
+        .unwrap_or("")
+}
+
+/// Normalize a raw version into something with a useful ordering: numeric
+/// strings become numbers, everything else is compared by value (equal means
+/// duplicate).
+fn version_value(raw: &Value) -> Value {
+    match raw {
+        Value::String(text) => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| raw.clone()),
+        _ => raw.clone(),
+    }
+}
+
+/// A part's version: `time.updated`, else `state.time.end`, else
+/// `state.time.start`, else its serialized content.
+fn part_version(part: &Value) -> Value {
+    let state_time = part.get("state").and_then(|state| state.get("time"));
+    let raw = [
+        part.get("time").and_then(|time| time.get("updated")),
+        state_time.and_then(|time| time.get("end")),
+        state_time.and_then(|time| time.get("start")),
+    ]
+    .into_iter()
+    .flatten()
+    .next();
+    match raw {
+        Some(raw) => version_value(raw),
+        None => Value::String(serde_json::to_string(part).unwrap_or_default()),
+    }
+}
+
+fn version_is_newer(previous: &Value, next: &Value) -> bool {
+    match (previous.as_f64(), next.as_f64()) {
+        (Some(previous), Some(next)) => next > previous,
+        _ => previous != next,
+    }
+}
+
+/// Derived per-part status for the board WS.
+fn status_of_event(
+    value: &Value,
+    part: Option<&Value>,
+    event_type: &str,
+    part_type: Option<&str>,
+) -> Option<&'static str> {
+    match event_type {
+        "permission.asked" => return Some("waiting-permission"),
+        "session.idle" => return Some("idle"),
+        "session.status" => {
+            let status = [Some(value), value.get("data"), value.get("properties")]
+                .into_iter()
+                .flatten()
+                .find_map(|obj| obj.get("status"));
+            let busy = status.and_then(Value::as_str) == Some("busy")
+                || status
+                    .and_then(|status| status.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("busy");
+            return busy.then_some("running");
+        }
+        _ => {}
+    }
+    if event_type.contains("question") {
+        return Some("waiting-answer");
+    }
+    if part_type == Some("tool") {
+        let tool_status = part
+            .and_then(|part| part.get("state"))
+            .and_then(|state| state.get("status"))
+            .and_then(Value::as_str);
+        return match tool_status {
+            Some("pending") => Some("tool-pending"),
+            Some("running") => Some("tool-running"),
+            Some("completed") => Some("tool-completed"),
+            Some("error") => Some("tool-error"),
+            _ => None,
+        };
+    }
+    match part_type {
+        Some("reasoning") => Some("thinking"),
+        Some("text") => Some("responding"),
+        _ => None,
+    }
+}
+
+/// Normalizes upstream OpenCode SSE events into per-part board WS messages,
+/// with a per-connection epoch, per-session sequence numbers and
+/// duplicate/stale part suppression.
+struct StreamEventNormalizer {
+    epoch: String,
+    seq: HashMap<String, u64>,
+    versions: HashMap<(String, String, String), Value>,
+}
+
+impl StreamEventNormalizer {
+    fn new() -> Self {
+        Self {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            seq: HashMap::new(),
+            versions: HashMap::new(),
+        }
+    }
+
+    fn observe(&mut self, value: &Value) -> Option<Value> {
+        let part = event_part(value);
+        let session_id = extract_session_id_from_value(value).or_else(|| {
+            part.and_then(|part| {
+                lookup_event_string(part, &["sessionID", "sessionId", "session_id"])
+            })
+        })?;
+        let event_type = event_type_of(value).to_owned();
+        let part_id = part
+            .and_then(|part| lookup_event_string(part, &["id", "partID", "partId", "part_id"]))
+            .or_else(|| lookup_event_string(value, &["partID", "partId", "part_id"]));
+        let message_id = part
+            .and_then(|part| lookup_event_string(part, &["messageID", "messageId", "message_id"]))
+            .or_else(|| lookup_event_string(value, &["messageID", "messageId", "message_id"]));
+        let part_type = part
+            .and_then(|part| part.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let delta = lookup_event_string(value, &["delta"]);
+
+        // Only full part updates carry a version; delta events always emit.
+        let version = match (part, &part_id) {
+            (Some(part), Some(part_id)) => {
+                let version = part_version(part);
+                let key = (
+                    session_id.clone(),
+                    message_id.clone().unwrap_or_default(),
+                    part_id.clone(),
+                );
+                if self
+                    .versions
+                    .get(&key)
+                    .is_some_and(|previous| !version_is_newer(previous, &version))
+                {
+                    return None;
+                }
+                self.versions.insert(key, version.clone());
+                Some(version)
+            }
+            _ => None,
+        };
+
+        let seq = {
+            let next = self.seq.entry(session_id.clone()).or_insert(0);
+            *next += 1;
+            *next
+        };
+        let status = status_of_event(value, part, &event_type, part_type.as_deref());
+
+        let mut event = json!({
+            "type": "session_event",
+            "epoch": self.epoch,
+            "seq": seq,
+            "session_id": session_id,
+            "event_type": event_type,
+        });
+        if let Some(message_id) = message_id {
+            event["message_id"] = Value::String(message_id);
+        }
+        if let Some(part_id) = part_id {
+            event["part_id"] = Value::String(part_id);
+        }
+        if let Some(part_type) = part_type {
+            event["part_type"] = Value::String(part_type);
+        }
+        if let Some(version) = version {
+            event["version"] = version;
+        }
+        if let Some(part) = part {
+            event["part"] = part.clone();
+        }
+        if let Some(delta) = delta {
+            event["delta"] = Value::String(delta);
+        }
+        if let Some(status) = status {
+            event["status"] = Value::String(status.to_owned());
+        }
+        Some(event)
     }
 }
 
@@ -209,6 +426,9 @@ async fn relay_opencode_events(state: AppState) {
             Ok(response) if response.status().is_success() => {
                 let mut stream = response.bytes_stream();
                 let mut buffer = String::new();
+                // A fresh epoch (and seq/version state) per upstream
+                // connection, so clients can detect a relay reconnect.
+                let mut normalizer = StreamEventNormalizer::new();
                 while let Some(chunk) = stream.next().await {
                     let bytes = match chunk {
                         Ok(bytes) => bytes,
@@ -218,11 +438,18 @@ async fn relay_opencode_events(state: AppState) {
                     while let Some(pos) = buffer.find('\n') {
                         let line: String = buffer[..pos].trim_end_matches('\r').to_owned();
                         buffer.drain(..=pos);
-                        if let Some(sid) = session_id_for_event_line(&line) {
-                            publish_json(
-                                &state,
-                                json!({ "type": "session_update", "session_id": sid }),
-                            );
+                        if let Some(payload) = sse_event_value(&line) {
+                            // Legacy message first, so existing WS consumers
+                            // see the same update before the normalized one.
+                            if let Some(sid) = session_id_for_event_value(&payload) {
+                                publish_json(
+                                    &state,
+                                    json!({ "type": "session_update", "session_id": sid }),
+                                );
+                            }
+                            if let Some(event) = normalizer.observe(&payload) {
+                                publish_json(&state, event);
+                            }
                         }
                     }
                 }
@@ -6358,12 +6585,330 @@ async fn card_session_passthrough(
     ))
 }
 
+/// Built-in slash commands the board executes itself, mirroring the
+/// upstream WebUI palette actions (`command.session.compact` / `.undo` /
+/// `.redo`): each maps to a dedicated upstream session endpoint rather
+/// than the custom-command endpoint. `help` never leaves the board.
+const CHAT_BUILTIN_SLASH_COMMANDS: [(&str, &str); 4] = [
+    (
+        "compact",
+        "Summarize the session to reduce context size",
+    ),
+    ("undo", "Undo the last message"),
+    ("redo", "Redo the last undone message"),
+    ("help", "Explain the available slash commands"),
+];
+
+fn chat_builtin_slash_names() -> Vec<String> {
+    CHAT_BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect()
+}
+
+fn chat_slash_help_text(custom_names: &[String]) -> String {
+    let mut lines: Vec<String> = vec![
+        "Available slash commands:".to_owned(),
+        "  /compact — summarize the session to reduce context size".to_owned(),
+        "  /undo — undo the last user message".to_owned(),
+        "  /redo — redo the last undone message".to_owned(),
+        "  /help — explain the available slash commands".to_owned(),
+        "  /<name> [arguments] — run a custom OpenCode command".to_owned(),
+    ];
+    if !custom_names.is_empty() {
+        let custom: Vec<String> = custom_names.iter().map(|n| format!("/{n}")).collect();
+        lines.push(format!("Custom commands: {}", custom.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// Custom slash commands upstream advertises at `GET /api/command`
+/// (`{data:[{name,description}]}` tolerant: bare arrays and
+/// `{commands:[...]}` also work). Best-effort: an upstream failure yields
+/// the built-ins only, so the menu/`/help` still work offline.
+async fn upstream_custom_slash_commands(state: &AppState) -> Vec<Value> {
+    let Ok(upstream) = state.oc_get_value("/api/command").await else {
+        return Vec::new();
+    };
+    if let Some(array) = upstream.as_array() {
+        return array.clone();
+    }
+    for key in ["data", "commands", "items"] {
+        if let Some(array) = upstream.get(key).and_then(Value::as_array) {
+            return array.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// Optional prompt `delivery` shared by both composers: `steer` (default
+/// upstream behaviour — inject now) or `queue` (hold in the upstream
+/// session inbox until the current turn finishes). Anything else is a
+/// 400 before any upstream prompt is sent.
+fn validated_delivery(
+    payload: &Value,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    match payload.get("delivery") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_str() {
+            Some("queue") => Ok(Some("queue".to_owned())),
+            Some("steer") => Ok(Some("steer".to_owned())),
+            _ => Err(bad_request(
+                "delivery must be \"queue\" or \"steer\"",
+            )),
+        },
+    }
+}
+
+fn last_user_message_id(messages: &Value) -> Option<String> {
+    let items: &[Value] = if let Some(array) = messages.as_array() {
+        array
+    } else if let Some(array) = messages.get("data").and_then(Value::as_array) {
+        array
+    } else if let Some(array) = messages.get("messages").and_then(Value::as_array) {
+        array
+    } else {
+        messages.get("items").and_then(Value::as_array)?
+    };
+    items.iter().rev().find_map(|item| {
+        let kind = item
+            .get("type")
+            .or_else(|| item.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        if kind != "user" {
+            return None;
+        }
+        ["id", "messageID", "message_id"]
+            .iter()
+            .find_map(|key| item.get(*key).and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// Execute one slash command against an upstream session. Built-ins map
+/// to their upstream endpoints (`compact`, revert stage+commit for
+/// `undo`, clear revert for `redo`); custom names go to
+/// `POST /api/session/{id}/command`. Unknown names are rejected with an
+/// explanation listing what is available — never sent upstream blindly.
+async fn run_chat_slash_command(
+    state: &AppState,
+    session_id: &str,
+    name: &str,
+    text: &str,
+    files: &[Value],
+    delivery: Option<&str>,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let name = name.trim().trim_start_matches('/').trim();
+    if name.is_empty() {
+        return Err(bad_request("slash command name is required"));
+    }
+    let custom = upstream_custom_slash_commands(state).await;
+    let custom_names: Vec<String> = custom
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+
+    if name.eq_ignore_ascii_case("help") {
+        return Ok(json!({
+            "status": "ok",
+            "command": "help",
+            "help": chat_slash_help_text(&custom_names),
+        }));
+    }
+    if session_id.trim().is_empty() {
+        return Err(bad_request("no session to run the command against"));
+    }
+    let card_path = format!("/api/session/{session_id}");
+    if name.eq_ignore_ascii_case("compact") {
+        let mut body = serde_json::Map::new();
+        if let Some(delivery) = delivery {
+            body.insert("delivery".to_owned(), json!(delivery));
+        }
+        state
+            .oc_post(
+                &format!("{card_path}/compact"),
+                &Value::Object(body),
+            )
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": "compact" }));
+    }
+    if name.eq_ignore_ascii_case("undo") {
+        let messages = state
+            .oc_get_value(&format!("{card_path}/message"))
+            .await
+            .map_err(bad_gateway)?;
+        let Some(message_id) = last_user_message_id(&messages) else {
+            return Err(bad_request(
+                "nothing to undo: the session has no user message yet",
+            ));
+        };
+        state
+            .oc_post(
+                &format!("{card_path}/revert/stage"),
+                &json!({ "messageID": message_id }),
+            )
+            .await
+            .map_err(bad_gateway)?;
+        state
+            .oc_post(&format!("{card_path}/revert/commit"), &json!({}))
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": "undo" }));
+    }
+    if name.eq_ignore_ascii_case("redo") {
+        state
+            .oc_delete_value(&format!("{card_path}/revert"))
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": "redo" }));
+    }
+    if custom_names.iter().any(|n| n == name) {
+        let mut body = json!({ "name": name, "text": text });
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
+        if let Some(delivery) = delivery {
+            body["delivery"] = json!(delivery);
+        }
+        state
+            .oc_post(&format!("{card_path}/command"), &body)
+            .await
+            .map_err(bad_gateway)?;
+        return Ok(json!({ "status": "ok", "command": name }));
+    }
+    let mut available = chat_builtin_slash_names();
+    available.extend(custom_names);
+    let message = format!(
+        "unknown slash command /{name}. Available commands: {}",
+        available
+            .iter()
+            .map(|n| format!("/{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Err(bad_request(&message))
+}
+
+/// `GET /api/opencode/commands`: the slash menu source for both
+/// composers — board built-ins merged with upstream custom commands.
+async fn list_opencode_commands(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let custom = upstream_custom_slash_commands(&state).await;
+    let mut commands: Vec<Value> = CHAT_BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|(name, description)| {
+            json!({ "name": name, "description": description, "builtin": true })
+        })
+        .collect();
+    let builtin_names = chat_builtin_slash_names();
+    for entry in &custom {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if builtin_names.iter().any(|b| b == name) {
+            continue;
+        }
+        commands.push(json!({
+            "name": name,
+            "description": entry.get("description").and_then(Value::as_str).unwrap_or_default(),
+            "builtin": false,
+        }));
+    }
+    Ok(Json(json!({ "commands": commands })))
+}
+
+#[derive(serde::Deserialize)]
+struct OpencodeFilesQuery {
+    q: Option<String>,
+}
+
+fn url_query_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `GET /api/projects/{id}/opencode/files?q=`: @-mention file suggestions,
+/// proxied to upstream `GET /api/fs/find`.
+async fn project_opencode_files(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<OpencodeFilesQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let q = query.q.unwrap_or_default();
+    let path = format!(
+        "/api/fs/find?query={}&limit=20",
+        url_query_escape(q.trim())
+    );
+    Ok(Json(state.oc_get(&path).await?))
+}
+
 async fn get_card_messages(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     card_session_passthrough(&state, &card_id, "message").await
+}
+
+/// A session id that may be interpolated into an upstream OpenCode
+/// path: OpenCode session ids are URL-safe tokens (`ses_…`). Reject
+/// anything else (path separators, `..`, whitespace/control chars)
+/// so a board user cannot steer the proxy at arbitrary upstream
+/// paths through this route.
+fn is_valid_child_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 200
+        && session_id != "."
+        && !session_id.contains("..")
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Child-session transcript for subtask navigation from a card's
+/// session viewer: `GET /api/cards/{id}/sessions/{sessionID}/messages`
+/// proxies the upstream `GET /api/session/{sessionID}/message`
+/// unchanged. Human (cookie) auth only — the route is not in
+/// `api_token_route_allowed`, so Bearer `board` CLI tokens get 403
+/// before this handler runs.
+async fn get_card_child_session_messages(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((card_id, session_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !is_valid_child_session_id(&session_id) {
+        return Err(bad_request("invalid session id"));
+    }
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    if row.is_none() {
+        return Err(not_found());
+    }
+    Ok(Json(
+        state
+            .oc_get(&format!("/api/session/{session_id}/message"))
+            .await?,
+    ))
 }
 
 async fn get_card_session_diff(
@@ -6396,6 +6941,7 @@ async fn post_card_session_prompt(
     // coordinator chat, forwarded to the upstream prompt as `files`.
     // A files-only prompt (empty text) is allowed; neither is not.
     let prompt_files = validated_prompt_files(&payload)?;
+    let delivery = validated_delivery(&payload)?;
     if text.trim().is_empty() && prompt_files.is_empty() {
         return Err(bad_request("text must not be empty"));
     }
@@ -6434,6 +6980,9 @@ async fn post_card_session_prompt(
     if !prompt_files.is_empty() {
         prompt_body.insert("files".to_owned(), json!(prompt_files));
     }
+    if let Some(delivery) = delivery {
+        prompt_body.insert("delivery".to_owned(), json!(delivery));
+    }
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
@@ -6459,6 +7008,212 @@ async fn post_card_session_prompt(
     }
     publish_board_changed(&state, &project_id, Some(&card_id));
     Ok(Json(json!({ "status": "ok", "card_id": card_id })))
+}
+
+/// Slash commands for the card-session composer (WebUI parity): custom
+/// commands and the `compact`/`undo`/`redo` built-ins run against the
+/// card's upstream session via `run_chat_slash_command`; unknown names
+/// are explained, not sent.
+async fn post_card_session_command(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let card_id: String = row.get("id");
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let files = validated_prompt_files(&payload)?;
+    let delivery = validated_delivery(&payload)?;
+    if name.trim().eq_ignore_ascii_case("help") {
+        return Ok(Json(
+            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref())
+                .await?,
+        ));
+    }
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("no session for card"));
+    };
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    if matches!(kind.as_deref(), Some("done") | Some("blocked")) {
+        return Err(bad_request("session closed for card"));
+    }
+    let result = run_chat_slash_command(
+        &state,
+        &session_id,
+        &name,
+        &text,
+        &files,
+        delivery.as_deref(),
+    )
+    .await?;
+    // A custom command starts agent work like a prompt does: a card in
+    // Review returns to In Progress.
+    let ran_custom = result["command"].as_str() == Some(name.trim().trim_start_matches('/'));
+    if ran_custom && kind.as_deref() == Some("review") {
+        if let Some(in_progress_id) =
+            list_id_for_kind(&state.pool, &project_id, "in_progress").await?
+        {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+            )
+            .bind(&in_progress_id)
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+        }
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(result))
+}
+
+/// Slash commands for the coordinator composer (WebUI parity): the twin
+/// of `post_card_session_command`, resolved against the project's active
+/// coordinator session (created upstream on first use, like the first
+/// coordinator prompt).
+async fn post_coordinator_command(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let project_row = sqlx::query("SELECT id, name, directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
+        return Err(not_found());
+    };
+    let directory: String = project_row.get("directory");
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let files = validated_prompt_files(&payload)?;
+    let delivery = validated_delivery(&payload)?;
+    if name.trim().eq_ignore_ascii_case("help") {
+        return Ok(Json(
+            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref())
+                .await?,
+        ));
+    }
+    let local_session = ensure_active_coordinator_session(&state, &project_id).await?;
+    let local_session_id = local_session.id.clone();
+    let session_id = match local_session.session_id {
+        Some(existing) => existing,
+        None => {
+            let desired_agent = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT agent_slug FROM coordinator_sessions WHERE project_id = ?",
+            )
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "build".to_owned());
+            let resp = state
+                .oc_post(
+                    "/api/session",
+                    &json!({ "location": { "directory": directory } }),
+                )
+                .await
+                .map_err(bad_gateway)?;
+            let new_session_id = resp
+                .get("data")
+                .and_then(|data| data.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| resp.get("id").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| bad_gateway("opencode session response missing id".to_owned()))?
+                .to_owned();
+            state
+                .oc_post(
+                    &format!("/api/session/{new_session_id}/agent"),
+                    &json!({ "agent": desired_agent.as_str() }),
+                )
+                .await
+                .map_err(bad_gateway)?;
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE coordinator_chat_sessions SET session_id = ?, updated_at = ? \
+                 WHERE project_id = ? AND id = ?",
+            )
+            .bind(&new_session_id)
+            .bind(&now)
+            .bind(&project_id)
+            .bind(&local_session_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            sync_coordinator_active_pointer(&state, &project_id, Some(&new_session_id)).await?;
+            new_session_id
+        }
+    };
+    let result = run_chat_slash_command(
+        &state,
+        &session_id,
+        &name,
+        &text,
+        &files,
+        delivery.as_deref(),
+    )
+    .await?;
+    // Record the command invocation in the local transcript like a
+    // normal coordinator message, now that it succeeded upstream.
+    let label = format!("/{}", name.trim().trim_start_matches('/'));
+    let body = if text.trim().is_empty() {
+        label
+    } else {
+        format!("{label} {}", text.trim())
+    };
+    let user_message_id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO chat_messages \
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at) \
+         VALUES (?, ?, ?, 'user', ?, ?, ?, '[]', ?)",
+    )
+    .bind(&user_message_id)
+    .bind(&project_id)
+    .bind(&local_session_id)
+    .bind(&user.id)
+    .bind(&user.name)
+    .bind(&body)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(result))
 }
 
 /// Composer Stop (chat parity 5/6): interrupt the card's upstream session
@@ -10836,6 +11591,62 @@ fn assistant_texts_since(value: &Value, baseline: &ReplyBaseline) -> Vec<String>
     }
 }
 
+/// Full assistant items belonging to the current turn (cloned
+/// verbatim), in the same oldest-first order and baseline semantics
+/// as `assistant_texts_since` — but NOT filtered to text-bearing
+/// items, so tool-only steps are included. Anchored baselines use
+/// item identity/timestamps; legacy timestamp-less upstreams fall
+/// back to position relative to the baseline text count.
+fn assistant_items_since(value: &Value, baseline: &ReplyBaseline) -> Vec<Value> {
+    let mut items = Vec::new();
+    if baseline.anchored() {
+        for item in sorted_message_items(value) {
+            if item_is_assistant(item) && item_is_new(item, baseline) {
+                items.push(item.clone());
+            }
+        }
+    } else {
+        let mut texts_seen = 0usize;
+        for item in sorted_message_items(value) {
+            if !item_is_assistant(item) {
+                continue;
+            }
+            if texts_seen >= baseline.assistant_texts {
+                items.push(item.clone());
+            }
+            if assistant_text_from_item(item).is_some_and(|t| !t.trim().is_empty()) {
+                texts_seen += 1;
+            }
+        }
+    }
+    items
+}
+
+/// Every upstream part of the current turn, flattened in order
+/// across its assistant items: text, reasoning, tool (with state:
+/// status/input/output/error/diffs) and step parts are preserved
+/// verbatim. Items carrying only a top-level text (legacy shapes
+/// with no `content`/`parts` array) synthesize a single text part so
+/// persisted history is never emptier than the captured reply text.
+fn assistant_parts_since(value: &Value, baseline: &ReplyBaseline) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for item in assistant_items_since(value, baseline) {
+        let item_parts = assistant_item_parts(&item);
+        if item_parts.is_empty() {
+            if let Some(text) = assistant_text_from_item(&item) {
+                if !text.trim().is_empty() {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+            }
+        } else {
+            for part in item_parts {
+                parts.push(part.clone());
+            }
+        }
+    }
+    parts
+}
+
 fn has_new_idle_item(value: &Value, baseline: &ReplyBaseline) -> bool {
     if baseline.anchored() {
         message_items(value).into_iter().any(|item| {
@@ -12059,6 +12870,7 @@ async fn finalize_coordinator_turn(
     turn_id: &str,
     raw_reply: &str,
     complete: bool,
+    parts: &[Value],
 ) -> Result<Option<FinalizedTurn>, (StatusCode, Json<Value>)> {
     let now_dt = Utc::now();
     let now = now_dt.to_rfc3339();
@@ -12159,18 +12971,21 @@ async fn finalize_coordinator_turn(
     // One coordinator message per turn: a later reconcile updates the
     // SAME message (same id/created_at) instead of duplicating it.
     let message_id = uuid::Uuid::new_v4().to_string();
+    let parts_json = serde_json::to_string(&parts).unwrap_or_else(|_| "[]".to_owned());
     sqlx::query(
         "INSERT INTO chat_messages \
-         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at, turn_id) \
-         VALUES (?, ?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?, ?) \
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, parts_json, created_at, turn_id) \
+         VALUES (?, ?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?, ?, ?) \
          ON CONFLICT(turn_id) DO UPDATE SET \
-           body = excluded.body, actions_json = excluded.actions_json",
+           body = excluded.body, actions_json = excluded.actions_json, \
+           parts_json = excluded.parts_json",
     )
     .bind(&message_id)
     .bind(&turn.project_id)
     .bind(&turn.coordinator_session_id)
     .bind(&reply_text)
     .bind(&actions_json)
+    .bind(&parts_json)
     .bind(&now)
     .bind(turn_id)
     .execute(&state.pool)
@@ -12293,7 +13108,9 @@ async fn reconcile_coordinator_turns(state: &AppState) -> u64 {
             &turn.upstream_session_id,
         );
         if terminal {
-            match finalize_coordinator_turn(state, &turn.id, &joined, true).await {
+            let captured_parts = assistant_parts_since(&value, &turn.baseline);
+            match finalize_coordinator_turn(state, &turn.id, &joined, true, &captured_parts).await
+            {
                 Ok(Some(_)) => finalized += 1,
                 Ok(None) => {}
                 Err(err) => {
@@ -12334,6 +13151,8 @@ async fn reconcile_coordinator_turns(state: &AppState) -> u64 {
                 "session_id": turn.upstream_session_id,
                 "coordinator_session_id": turn.coordinator_session_id,
                 "text": joined,
+                "parts": assistant_parts_since(&value, &turn.baseline),
+                "messages": assistant_items_since(&value, &turn.baseline),
             }),
         );
     }
@@ -12844,7 +13663,7 @@ async fn get_coordinator_chat_messages(
         None => active.clone(),
     };
     let rows = sqlx::query(
-        "SELECT id, role, author_name, body, actions_json, created_at, turn_id \
+        "SELECT id, role, author_name, body, actions_json, parts_json, created_at, turn_id \
          FROM chat_messages WHERE project_id = ? AND coordinator_session_id = ? \
          ORDER BY created_at ASC, rowid ASC",
     )
@@ -12861,12 +13680,22 @@ async fn get_coordinator_chat_messages(
                 .ok()
                 .filter(|v: &Value| v.is_array())
                 .unwrap_or_else(|| json!([]));
+            let parts_text: Option<String> = row
+                .try_get::<Option<String>, _>("parts_json")
+                .ok()
+                .flatten();
+            let parts: Value = parts_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                .filter(|v: &Value| v.is_array())
+                .unwrap_or_else(|| json!([]));
             json!({
                 "id": row.get::<String, _>("id"),
                 "role": row.get::<String, _>("role"),
                 "author_name": row.get::<String, _>("author_name"),
                 "body": row.get::<String, _>("body"),
                 "actions": actions,
+                "parts": parts,
                 "created_at": row.get::<String, _>("created_at"),
                 "turn_id": row.get::<Option<String>, _>("turn_id"),
                 "coordinator_session_id": target.id,
@@ -14106,10 +14935,14 @@ async fn post_coordinator_chat(
     }
     prompt.push_str(&format!("\nUser message: {message}"));
 
+    let delivery = validated_delivery(&payload)?;
     let mut prompt_body = serde_json::Map::new();
     prompt_body.insert("text".to_owned(), json!(prompt));
     if !chat_files.is_empty() {
         prompt_body.insert("files".to_owned(), json!(chat_files));
+    }
+    if let Some(delivery) = delivery {
+        prompt_body.insert("delivery".to_owned(), json!(delivery));
     }
     // Durable turn FIRST: the pending row (ids + pre-prompt baseline)
     // exists before the upstream prompt, so a timed-out or disconnected
@@ -14231,6 +15064,12 @@ async fn post_coordinator_chat(
         tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
     let mut reply_raw: Option<String> = None;
     let mut last_partial = String::new();
+    // Full upstream parts/items of the turn as last seen: streamed
+    // live via `chat_partial` and persisted (parts_json) with the
+    // coordinator message so reloads render tool/reasoning/step
+    // history without depending on the upstream transcript fetch.
+    let mut captured_parts: Vec<Value> = Vec::new();
+    let mut last_partial_signature = String::new();
     let mut previous_snapshot: Option<String> = None;
     let mut unchanged_polls: usize = 0;
     loop {
@@ -14247,33 +15086,56 @@ async fn post_coordinator_chat(
             // count: the upstream window drops old items while a long
             // multi-step reply streams (see `ReplyBaseline`).
             let new_texts = assistant_texts_since(&value, &baseline);
-            if !new_texts.is_empty() {
-                let joined = new_texts.join("\n");
-                if joined != last_partial {
-                    publish_json(
-                        &state,
-                        json!({
-                            "type": "chat_partial",
-                            "project_id": project_id,
-                            "session_id": session_id,
-                            "coordinator_session_id": local_session_id,
-                            "text": joined,
-                        }),
-                    );
-                    // Durable progress: a reload (or the background
-                    // reconciler after a restart) sees the turn moving.
+            // Capture the full parts/items of this turn from the same
+            // snapshot (no extra upstream fetch) and stream them live
+            // whenever they change — including tool/reasoning progress
+            // that arrives before, or without, any new text. `text`
+            // stays for backwards compatibility.
+            let new_items = assistant_items_since(&value, &baseline);
+            let new_parts = assistant_parts_since(&value, &baseline);
+            if !new_parts.is_empty() {
+                captured_parts = new_parts.clone();
+            }
+            let joined_text = new_texts.join("\n");
+            let partial_signature = format!(
+                "{joined_text}\n{}",
+                serde_json::to_string(&new_parts).unwrap_or_default()
+            );
+            if (!new_parts.is_empty() || !new_texts.is_empty())
+                && partial_signature != last_partial_signature
+            {
+                publish_json(
+                    &state,
+                    json!({
+                        "type": "chat_partial",
+                        "project_id": project_id,
+                        "session_id": session_id,
+                        "coordinator_session_id": local_session_id,
+                        "text": joined_text,
+                        "parts": new_parts,
+                        "messages": new_items,
+                    }),
+                );
+                last_partial_signature = partial_signature;
+                if !joined_text.is_empty() {
+                    // Durable progress (OPENCO-51): a reload (or the
+                    // background reconciler after a restart) sees the
+                    // turn moving; parts ride along in chat_partial above.
                     let progress_now = Utc::now().to_rfc3339();
                     let _ = sqlx::query(
                         "UPDATE coordinator_turns SET reply_text = ?, updated_at = ? \
                          WHERE id = ?",
                     )
-                    .bind(&joined)
+                    .bind(&joined_text)
                     .bind(&progress_now)
                     .bind(&turn_id)
                     .execute(&state.pool)
                     .await;
-                    last_partial = joined.clone();
+                    last_partial = joined_text.clone();
                 }
+            }
+            if !new_texts.is_empty() {
+                let joined = joined_text;
                 let snapshot = chat_messages_snapshot(&value, &joined);
                 if !new_texts.is_empty() && previous_snapshot.as_ref() == Some(&snapshot) {
                     unchanged_polls += 1;
@@ -14362,6 +15224,12 @@ async fn post_coordinator_chat(
             .await
             {
                 let final_texts = assistant_texts_since(&value, &baseline);
+                // Refresh captured parts from the final snapshot so a
+                // timed-out turn persists the latest tool/step history.
+                let final_parts = assistant_parts_since(&value, &baseline);
+                if !final_parts.is_empty() {
+                    captured_parts = final_parts;
+                }
                 if !final_texts.is_empty() {
                     captured = final_texts.join("\n");
                     let newest_step = sorted_assistant_items(&value).last().copied();
@@ -14410,7 +15278,7 @@ async fn post_coordinator_chat(
     };
 
     let finalized =
-        finalize_coordinator_turn(&state, &turn_id, &reply_raw, !capture_timed_out).await?;
+        finalize_coordinator_turn(&state, &turn_id, &reply_raw, !capture_timed_out, &captured_parts).await?;
     let (reply_text, actions_applied) = match finalized {
         Some(finalized) => (finalized.reply_text, finalized.actions),
         None => {
@@ -14466,6 +15334,7 @@ async fn post_coordinator_chat(
         StatusCode::OK,
         Json(json!({
             "reply": reply_text,
+            "parts": captured_parts,
             "actions_applied": actions_applied,
             "session_id": session_id,
             "coordinator_session_id": local_session_id,
@@ -14586,6 +15455,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/auth/logout", post(logout))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/opencode/health", get(opencode_health))
+        .route("/api/opencode/commands", get(list_opencode_commands))
         .route("/api/opencode/default-model", get(opencode_default_model))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/sync", post(sync_projects))
@@ -14606,6 +15476,11 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/opencode/providers",
             get(project_opencode_providers),
+        )
+        .route("/api/projects/{id}/opencode/files", get(project_opencode_files))
+        .route(
+            "/api/projects/{id}/coordinator-command",
+            post(post_coordinator_command),
         )
         .route(
             "/api/projects/{id}/coordinator-chat",
@@ -14696,12 +15571,20 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/coordinator/status", get(coordinator_status))
         .route("/api/cards/{id}/messages", get(get_card_messages))
         .route(
+            "/api/cards/{id}/sessions/{sessionID}/messages",
+            get(get_card_child_session_messages),
+        )
+        .route(
             "/api/cards/{id}/session-permissions",
             get(get_card_session_permissions),
         )
         .route(
             "/api/cards/{id}/session-prompt",
             post(post_card_session_prompt),
+        )
+        .route(
+            "/api/cards/{id}/session-command",
+            post(post_card_session_command),
         )
         .route(
             "/api/cards/{id}/session-interrupt",
