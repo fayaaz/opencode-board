@@ -1077,11 +1077,80 @@ async fn finish_to_review(s: &Setup, project_id: &str, card_id: &str, session_id
     );
 }
 
+/// Git commit with a per-invocation identity (child-process env only,
+/// never persisted), so the no-configured-identity test still works.
+fn git_commit_with_identity(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap_or_else(|err| panic!("git {args:?} in {} should run: {err}", dir.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} should succeed, got status {} stdout: {} stderr: {}",
+        dir.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Drive a fresh Ready card all the way to Review.
+///
+/// Since OPENCO-68 the reconcile finish loop gates Review on git
+/// evidence, so — like a real agent following the dispatch prompt —
+/// this simulates the agent committing its work on the ticket branch
+/// (`board/<cardid8>`) in the ticket worktree before finishing.
+/// Landing tests then add their scenario-specific commits on top.
 async fn drive_to_review(s: &Setup, project_id: &str, card_id: &str) {
     let session_id = dispatch_pending(s, project_id, card_id).await;
     accept_pending(s, project_id, card_id).await;
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, card_id).await;
+    if let Some(worktree) = card["worktree_dir"].as_str() {
+        let worktree = PathBuf::from(worktree);
+        if worktree.join(".git").exists() {
+            let branch = format!("board/{}", card_id8(card_id));
+            git_ok(&worktree, &["checkout", "-b", &branch]);
+            std::fs::write(worktree.join("agent-work.txt"), "agent work\n")
+                .expect("agent-work.txt should be writable");
+            git_commit_with_identity(&worktree, &["add", "agent-work.txt"]);
+            git_commit_with_identity(&worktree, &["commit", "-m", "agent work"]);
+        }
+    }
     finish_to_review(s, project_id, card_id, &session_id).await;
+}
+
+/// Drive a card to Review by manual PATCH, bypassing the reconcile
+/// finish loop. For landing-preflight tests whose precondition (e.g.
+/// a ticket branch with no new commits) the git-evidence gate now
+/// keeps out of Review via the coordinator.
+async fn drive_to_review_manually(s: &Setup, project_id: &str, card_id: &str) {
+    let _session_id = dispatch_pending(s, project_id, card_id).await;
+    accept_pending(s, project_id, card_id).await;
+    let board = get_board_ok(s.app.clone(), &s.cookie, project_id).await;
+    let review_id = list_id_by_kind(&board, "review");
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": review_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "manual move to Review should succeed, got: {body}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
+        "review",
+        "card should be in Review after manual move"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2208,7 +2277,9 @@ async fn clean_ticket_branch_with_no_new_commits_fails_clearly() {
         "Forgets to commit anything in the worktree",
     )
     .await;
-    drive_to_review(s, &env.project_id, &card_id).await;
+    // The reconcile gate keeps zero-commit work out of Review, so
+    // reach Review manually to exercise landing's own preflight.
+    drive_to_review_manually(s, &env.project_id, &card_id).await;
     let main_head_before = git_head(&env.main_dir);
 
     let (status, body) = approve_card(s, &card_id).await;

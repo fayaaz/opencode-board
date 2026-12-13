@@ -157,9 +157,17 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
 `POST /api/coordinator/tick`) one tick does two things:
 
 1. **Reconcile In Progress.** It fetches OpenCode's active sessions
-   (`GET /api/session/active`). A card whose session has been seen active and
-   is now gone is considered finished and moves to **Review**. (If the active
-   list cannot be fetched, reconciliation is skipped for that tick.)
+   (`GET /api/session/active`). A card whose session has been seen active in
+   this In Progress residency and is now gone is considered finished — subject
+   to liveness (no still-running tool/subagent part in the transcript) and,
+   for git projects with a ticket worktree, git evidence: HEAD on the ticket
+   branch (not detached), a clean worktree, and at least one commit ahead of
+   the merge-base with the project base branch. Failing any gate (or producing
+   no assistant output) moves the card to **Blocked** with the failing gate
+   and remedy in `last_error` instead of **Review**; a failed transcript
+   fetch does not bypass the git gate. Non-git projects keep the
+   output-based Review. (If the active list cannot be fetched,
+   reconciliation is skipped for that tick.)
 2. **Dispatch Ready cards**, in creation order. For each card it picks an
    agent: the card's pinned agent first, otherwise the enabled custom agent
    with the fewest In Progress cards that is under its `max_concurrent` cap.

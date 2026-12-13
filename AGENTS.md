@@ -67,8 +67,20 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
    and a fresh API token, plus checklist/landing/comment prompt sections when
    relevant. Agent definition files (`.opencode/agents/<slug>.md` in the
    project) are copied into the new worktree.
-3. **Reconcile** (each tick): a session seen active and now gone finishes the
-   card → **Review**. A card with a pending `question` tool call/form →
+3. **Reconcile** (each tick): a session seen active in this In Progress
+   residency and now gone finishes the card → **Review** — but only after
+   stage-0 liveness (no still-running tool/subagent part in the transcript;
+   descendant-session liveness is OPENCO-69) and, for cards with a ticket
+   worktree in a git project, the git-evidence gate: HEAD on the ticket
+   branch (not detached), a clean worktree, and at least one commit ahead
+   of the merge-base with the project base branch. Any failing gate (or a
+   transcript with no assistant output) moves the card to **Blocked** with
+   the failing gate and remedy in `last_error` instead — including when
+   the transcript fetch fails. Non-git projects with no worktree keep the
+   output-based Review. `session_seen_active` resets whenever a card
+   enters or leaves In Progress, so a manually moved-back card is not
+   instantly reconciled before its session is seen active again. A card
+   with a pending `question` tool call/form →
    **Blocked** with the question in `last_error` (the session is paused, not
    dead; answering from the UI's Agent questions inbox returns it to
    In Progress). Dispatch errors → **Blocked** with `Retry` back to Ready.

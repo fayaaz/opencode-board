@@ -3688,6 +3688,10 @@ async fn patch_card(
         .try_get::<Option<String>, _>("permission_request_id")
         .ok()
         .flatten();
+    // Seen-active is per in_progress residency: entering or leaving
+    // In Progress resets it (computed against the final list below),
+    // so a manually moved-back card is not instantly reconciled.
+    let mut session_seen_active: i64 = old_session_seen_active;
     if landing_present {
         if let Some(scope) = &user.api_token {
             if scope.card_id.is_some() {
@@ -3976,6 +3980,11 @@ async fn patch_card(
     // ticket model on a Ready-pending-acceptance / Blocked card, or a
     // manual Blocked -> Ready move (drag retry). Mirrors retry_card.
     let new_list_kind = card_list_kind(&state.pool, &list_id).await?;
+    if (old_list_kind.as_deref() == Some("in_progress"))
+        != (new_list_kind.as_deref() == Some("in_progress"))
+    {
+        session_seen_active = 0;
+    }
     let pin_changed = pinned_agent_id != old_pinned_agent_id;
     let model_changed = card_model != old_card_model;
     let pending_acceptance = old_list_kind.as_deref() == Some("ready")
@@ -4012,7 +4021,8 @@ async fn patch_card(
          source_session_id = ?, source_card_id = ?, \
          model_provider_id = ?, model_id = ?, model_variant = ?, \
          landing_status = ?, landing_commit = ?, landing_branch = ?, \
-         permission_pending = ?, permission_request_id = ? WHERE id = ?",
+         permission_pending = ?, permission_request_id = ?, \
+         session_seen_active = ? WHERE id = ?",
     )
     .bind(&title)
     .bind(&description)
@@ -4032,6 +4042,7 @@ async fn patch_card(
     .bind(&landing_branch)
     .bind(permission_pending)
     .bind(&permission_request_id)
+    .bind(session_seen_active)
     .bind(&card_id)
     .execute(&state.pool)
     .await
@@ -5526,6 +5537,180 @@ async fn dispatch_to_opencode(
     Ok((session_id, worktree_dir, branch, warning))
 }
 
+/// Stage-0 liveness (transcript part): true when any tool/subagent
+/// part in the transcript is still `running`/`pending`. The card's own
+/// session being out of the active set is not enough to finish while
+/// such a part shows the agent still working (OPENCO-64/65 shape);
+/// descendant-session liveness (OPENCO-69) slots in alongside this
+/// check, before any finish transition is considered.
+fn transcript_has_running_tool(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("tool") {
+                let status = map
+                    .get("state")
+                    .and_then(|state| state.get("status"))
+                    .and_then(Value::as_str);
+                if matches!(status, Some("running") | Some("pending")) {
+                    return true;
+                }
+            }
+            map.values().any(transcript_has_running_tool)
+        }
+        Value::Array(items) => items.iter().any(transcript_has_running_tool),
+        _ => false,
+    }
+}
+
+/// Git-evidence gate for the finish transition (OPENCO-68): when the
+/// card has a ticket worktree in a git project, Review must be earned
+/// by evidence in that worktree — HEAD on a ticket branch (not
+/// detached), a clean tree, and at least one commit ahead of the
+/// branch's merge-base with the project base branch. Returns
+/// `Some(last_error)` naming the failing gate and its remedy, or
+/// `None` when the evidence passes or the gate does not apply
+/// (non-git project / no worktree / fake non-git fixture worktree).
+/// A transcript fetch failure never bypasses this gate: callers run
+/// it for both the output and fetch-failure outcomes.
+async fn ticket_worktree_git_failure(
+    project_directory: &str,
+    worktree_dir: &str,
+    card_id: &str,
+) -> Option<String> {
+    let worktree = worktree_dir.trim();
+    if worktree.is_empty() || project_directory.trim().is_empty() {
+        return None;
+    }
+    let (project_real_git, _) = run_git(project_directory, &["rev-parse", "--git-dir"]).await;
+    if !project_real_git && !is_git_dir(project_directory) {
+        // Non-git project: legacy output-based behaviour.
+        return None;
+    }
+    let worktree_git_entry = Path::new(worktree).join(".git").exists();
+    if !worktree_git_entry && !project_real_git {
+        // Fake fixture (`.git` placeholder project + plain mkdir
+        // worktree): no real git evidence exists to judge.
+        return None;
+    }
+
+    let expected_branch = format!("board/{}", card_id8(card_id));
+
+    // (1) HEAD must be on the ticket branch, not detached.
+    let (ok, out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    if !ok {
+        return Some(format!(
+            "could not verify ticket worktree evidence in {worktree}: {} — check that the \
+             ticket worktree exists and is a git worktree on the ticket branch \
+             {expected_branch}, then Retry",
+            out.trim()
+        ));
+    }
+    let current_branch = out.trim().to_owned();
+    if current_branch == "HEAD" || current_branch.is_empty() {
+        return Some(format!(
+            "ticket worktree is in detached HEAD state (not on the ticket branch \
+             {expected_branch}) — check out {expected_branch} in the ticket worktree, \
+             commit all work there and leave the worktree clean, then Retry"
+        ));
+    }
+
+    // (2) The worktree must be clean.
+    let (ok, out) = run_git(worktree, &["status", "--porcelain"]).await;
+    if !ok {
+        return Some(format!(
+            "could not verify ticket worktree is clean in {worktree}: {} — check that the \
+             ticket worktree exists and is still a git worktree, then Retry",
+            out.trim()
+        ));
+    }
+    if !out.trim().is_empty() {
+        let files: Vec<String> = out
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let path = line.get(3..).unwrap_or(line).trim();
+                match path.rsplit_once(" -> ") {
+                    Some((_, renamed)) => renamed.trim().to_owned(),
+                    None => path.to_owned(),
+                }
+            })
+            .collect();
+        return Some(format!(
+            "ticket worktree is dirty: {} — commit all work on the ticket branch \
+             {expected_branch} and leave the worktree clean, then Retry",
+            files.join(", ")
+        ));
+    }
+
+    // (3) The ticket branch must carry at least one commit ahead of
+    // its merge-base with the project base branch.
+    let base_ref = project_base_ref(project_directory, worktree).await;
+    let Some(base_ref) = base_ref else {
+        return Some(format!(
+            "could not determine the project base branch for ticket worktree {worktree} — \
+             check that the main checkout is a git checkout on a branch, then Retry"
+        ));
+    };
+    let (ok, out) = run_git(worktree, &["merge-base", &base_ref, "HEAD"]).await;
+    if !ok || out.trim().is_empty() {
+        return Some(format!(
+            "could not determine the merge-base of {current_branch} and the project base \
+             branch {base_ref}: {} — check that the ticket branch shares history with \
+             {base_ref}, commit all work on the ticket branch and leave the worktree \
+             clean, then Retry",
+            out.trim()
+        ));
+    }
+    let merge_base = out.trim().to_owned();
+    let ahead_arg = format!("{merge_base}..HEAD");
+    let (ok, out) = run_git(worktree, &["rev-list", "--count", &ahead_arg]).await;
+    if !ok {
+        return Some(format!(
+            "could not count commits on {current_branch} ahead of its merge-base: {} — \
+             check that the ticket worktree is still a git worktree, then Retry",
+            out.trim()
+        ));
+    }
+    let ahead: i64 = out.trim().parse().unwrap_or(0);
+    if ahead == 0 {
+        return Some(format!(
+            "session ended before any commit on {expected_branch}: branch \
+             {current_branch} has no commits ahead of its merge-base with the project \
+             base branch {base_ref} (zero commits ahead) — commit all work on the \
+             ticket branch {expected_branch} in the ticket worktree and leave it \
+             clean, then Retry"
+        ));
+    }
+    None
+}
+
+/// The project base ref for the git-evidence gate: the main checkout's
+/// current branch, its HEAD when detached, else `main`/`master` when
+/// either exists in the shared repository.
+async fn project_base_ref(project_directory: &str, worktree: &str) -> Option<String> {
+    let (ok, out) = run_git(project_directory, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    if ok {
+        let branch = out.trim().to_owned();
+        if !branch.is_empty() && branch != "HEAD" {
+            return Some(branch);
+        }
+        let (ok, out) = run_git(project_directory, &["rev-parse", "HEAD"]).await;
+        if ok && !out.trim().is_empty() {
+            return Some(out.trim().to_owned());
+        }
+    }
+    for candidate in ["main", "master"] {
+        let verify = format!("refs/heads/{candidate}");
+        if run_git(worktree, &["rev-parse", "--verify", &verify])
+            .await
+            .0
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
 async fn coordinator_tick_inner(
     state: &AppState,
 ) -> Result<(u64, u64, u64, u64), (StatusCode, Json<Value>)> {
@@ -5585,7 +5770,8 @@ async fn coordinator_tick_inner(
         };
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE cards SET list_id = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            "UPDATE cards SET list_id = ?, last_error = ?, session_seen_active = 0, \
+             updated_at = ? WHERE id = ?",
         )
         .bind(&blocked_id)
         .bind(pending_questions_summary(&pending))
@@ -5864,8 +6050,11 @@ async fn coordinator_tick_inner(
         let rows = sqlx::query(
             "SELECT c.id AS id, c.session_id AS session_id, \
              c.session_seen_active AS session_seen_active, c.project_id AS project_id, \
-             c.agent_id AS agent_id, c.agent_slug AS agent_slug, c.attempts AS attempts \
+             c.agent_id AS agent_id, c.agent_slug AS agent_slug, c.attempts AS attempts, \
+             c.worktree_dir AS worktree_dir, \
+             COALESCE(p.directory, '') AS project_directory \
              FROM cards c JOIN lists l ON l.id = c.list_id \
+             LEFT JOIN projects p ON p.id = c.project_id \
              WHERE l.kind = 'in_progress' AND c.session_id IS NOT NULL \
              ORDER BY c.created_at ASC, c.rowid ASC",
         )
@@ -5905,11 +6094,36 @@ async fn coordinator_tick_inner(
                 // Fetch the transcript first: a successful fetch with no
                 // assistant output is a failure (Blocked), while a failed
                 // fetch keeps the existing Review path (best-effort summary).
-                let transcript_texts = state
+                let transcript_value = state
                     .oc_get_value(&format!("/api/session/{session_id}/message"))
-                    .await
-                    .map(|value| extract_assistant_texts(&value));
+                    .await;
+                // Stage 0 (liveness): the card's own session is idle
+                // (checked above via the active set), but a still-running
+                // tool/subagent part in the transcript means the agent is
+                // working — skip the finish transition entirely this tick.
+                // Descendant-session liveness (OPENCO-69) joins this stage
+                // before the git-evidence gate below.
+                if matches!(&transcript_value, Ok(value) if transcript_has_running_tool(value))
+                {
+                    continue;
+                }
+                let transcript_texts =
+                    transcript_value.map(|value| extract_assistant_texts(&value));
                 let no_output = matches!(&transcript_texts, Ok(texts) if texts.is_empty());
+                // Git-evidence gate (stage 1, OPENCO-68): runs for both
+                // the output and fetch-failure outcomes — a failed
+                // transcript fetch must not bypass a failing gate.
+                let git_failure = if no_output {
+                    None
+                } else {
+                    let worktree_dir: String = row
+                        .get::<Option<String>, _>("worktree_dir")
+                        .unwrap_or_default();
+                    let project_directory: String = row
+                        .get::<Option<String>, _>("project_directory")
+                        .unwrap_or_default();
+                    ticket_worktree_git_failure(&project_directory, &worktree_dir, &card_id).await
+                };
                 if no_output {
                     if let Some(blocked_id) =
                         list_id_for_kind(&state.pool, &project_id, "blocked").await?
@@ -5917,6 +6131,7 @@ async fn coordinator_tick_inner(
                         let err_msg = "agent produced no output (session ended without any assistant response)";
                         sqlx::query(
                             "UPDATE cards SET list_id = ?, last_error = ?, \
+                             session_seen_active = 0, \
                              permission_pending = 0, permission_request_id = NULL, \
                              updated_at = ? WHERE id = ?",
                         )
@@ -5937,11 +6152,39 @@ async fn coordinator_tick_inner(
                         affected_project_ids.insert(project_id.clone());
                         failed += 1;
                     }
+                } else if let Some(err_msg) = git_failure {
+                    if let Some(blocked_id) =
+                        list_id_for_kind(&state.pool, &project_id, "blocked").await?
+                    {
+                        sqlx::query(
+                            "UPDATE cards SET list_id = ?, last_error = ?, \
+                             session_seen_active = 0, \
+                             permission_pending = 0, permission_request_id = NULL, \
+                             updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&blocked_id)
+                        .bind(&err_msg)
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+                        post_outcome_comment(
+                            &state.pool,
+                            &card_id,
+                            &format!("Agent {label} failed: {err_msg} (attempt {attempts})."),
+                        )
+                        .await;
+                        affected_project_ids.insert(project_id.clone());
+                        failed += 1;
+                    }
                 } else if let Some(review_id) =
                     list_id_for_kind(&state.pool, &project_id, "review").await?
                 {
                     sqlx::query(
-                        "UPDATE cards SET list_id = ?, permission_pending = 0, \
+                        "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+                         permission_pending = 0, \
                          permission_request_id = NULL, updated_at = ? WHERE id = ?",
                     )
                         .bind(&review_id)
@@ -5966,16 +6209,12 @@ async fn coordinator_tick_inner(
                     affected_project_ids.insert(project_id.clone());
                     completed += 1;
                 }
-            } else {
-                sqlx::query(
-                    "UPDATE cards SET session_seen_active = 1, updated_at = ? WHERE id = ?",
-                )
-                .bind(&now)
-                .bind(&card_id)
-                .execute(&state.pool)
-                .await
-                .map_err(internal_error)?;
             }
+            // Otherwise (not active, never seen active in this residency):
+            // stay in_progress. `session_seen_active` is only set when
+            // the session is actually observed active above, so a card
+            // manually moved back into in_progress is not primed into a
+            // finish transition on the following tick.
         }
 
         // Permission reconcile: fetch pending requests once; any failure
@@ -12064,6 +12303,12 @@ async fn apply_update_card_action(
     let mut priority: String = row.get("priority");
     let mut labels: String = row.get("labels");
     let mut list_id: String = row.get("list_id");
+    let old_list_id = list_id.clone();
+    let old_session_seen_active: i64 = row
+        .try_get::<Option<i64>, _>("session_seen_active")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
     let mut position: f64 = row.get("position");
     let mut position_dirty = false;
 
@@ -12213,13 +12458,37 @@ async fn apply_update_card_action(
         permission_request_id = None;
     }
 
+    // Seen-active is per in_progress residency (see update_card):
+    // entering/leaving In Progress resets it.
+    let kind_of = |pool: &sqlx::SqlitePool, id: &str| {
+        let pool = pool.clone();
+        let id = id.to_owned();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT kind FROM lists WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(|err| err.to_string())
+        }
+    };
+    let old_kind = kind_of(&state.pool, &old_list_id).await?;
+    let new_kind = kind_of(&state.pool, &list_id).await?;
+    let session_seen_active = if (old_kind.as_deref() == Some("in_progress"))
+        != (new_kind.as_deref() == Some("in_progress"))
+    {
+        0
+    } else {
+        old_session_seen_active
+    };
+
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
          list_id = ?, position = ?, updated_at = ?, \
          model_provider_id = ?, model_id = ?, model_variant = ?, \
          landing_status = ?, landing_commit = ?, landing_branch = ?, \
-         permission_pending = ?, permission_request_id = ? \
+         permission_pending = ?, permission_request_id = ?, \
+         session_seen_active = ? \
          WHERE id = ? AND project_id = ?",
     )
     .bind(&title)
@@ -12237,6 +12506,7 @@ async fn apply_update_card_action(
     .bind(&landing_branch)
     .bind(permission_pending)
     .bind(&permission_request_id)
+    .bind(session_seen_active)
     .bind(&card_id)
     .bind(project_id)
     .execute(&state.pool)
@@ -12293,12 +12563,26 @@ async fn apply_move_card_action(
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "list not found".to_owned())?;
     let position = chat_max_position(&state.pool, &list_id).await?;
+    // Seen-active is per in_progress residency: entering/leaving
+    // In Progress via a coordinator move resets it.
+    let old_list_id: String = _row.get("list_id");
+    let old_kind: Option<String> =
+        sqlx::query_scalar::<_, String>("SELECT kind FROM lists WHERE id = ?")
+            .bind(&old_list_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| err.to_string())?;
+    let reset_seen_active: i64 =
+        i64::from((old_kind.as_deref() == Some("in_progress")) != (kind.as_str() == "in_progress"));
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE cards SET list_id = ?, position = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+        "UPDATE cards SET list_id = ?, position = ?, \
+         session_seen_active = CASE WHEN ? != 0 THEN 0 ELSE session_seen_active END, \
+         updated_at = ? WHERE id = ? AND project_id = ?",
     )
     .bind(&list_id)
     .bind(position)
+    .bind(reset_seen_active)
     .bind(&now)
     .bind(&card_id)
     .bind(project_id)
