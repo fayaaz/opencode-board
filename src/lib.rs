@@ -7431,6 +7431,49 @@ async fn post_coordinator_chat(
         .map_err(bad_gateway)?;
     let baseline = extract_assistant_texts(&baseline_value).len();
 
+    // Rotate the coordinator session's board-CLI token: revoke any prior
+    // unrevoked tokens for this session, then mint a fresh project-scoped
+    // token (card_id=NULL) for inclusion in the prompt. Best-effort: on
+    // failure, warn and omit the CLI section rather than failing chat.
+    let coordinator_cli_token: Option<String> = {
+        let now = Utc::now().to_rfc3339();
+        let revoke_result = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = ? \
+             WHERE session_id = ? AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(&session_id)
+        .execute(&state.pool)
+        .await;
+        match revoke_result {
+            Ok(_) => {
+                match mint_api_token(
+                    &state.pool,
+                    &project_id,
+                    None,
+                    Some(&session_id),
+                    None,
+                )
+                .await
+                {
+                    Ok(token) => Some(token),
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to mint coordinator CLI token for session {session_id}: {err}"
+                        );
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "failed to revoke prior coordinator CLI tokens for session {session_id}: {err}"
+                );
+                None
+            }
+        }
+    };
+
     // Build prompt with board context.
     let mut prompt = String::new();
     prompt.push_str(
@@ -7488,6 +7531,13 @@ async fn post_coordinator_chat(
     prompt.push_str(&format!(
         "Board URL: http://{host}/ — share this link with the user when they ask for a link to the board.\n"
     ));
+    if let Some(cli_token) = &coordinator_cli_token {
+        prompt.push_str(&format!(
+            "You can also manage cards directly with the board CLI: \
+             BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
+             (also board get/list/create/update/assign/comment/wait).\n"
+        ));
+    }
     prompt.push_str(&format!("\nUser message: {message}"));
 
     state
