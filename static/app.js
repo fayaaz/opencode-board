@@ -3523,14 +3523,22 @@ function toggleChecklistItemInMarkdown(markdown, index) {
   return setChecklistItemChecked(markdown, index, !item.checked);
 }
 
+function markdownLiteSafeUrl(url) {
+  const u = String(url == null ? "" : url).trim().replace(/&amp;/g, "&");
+  if (!u) return null;
+  if (/^(https?:\/\/|mailto:)/i.test(u)) return u;
+  if (u.startsWith("#") || u.startsWith("/")) return u;
+  return null;
+}
+
 function markdownLite(text, options) {
   const opts = options || {};
   // Always escape HTML first; every transform below works on the escaped
   // text, so user-authored markup can never become live HTML.
   let html = escapeHtml(text == null ? "" : text);
   const codeBlocks = [];
-  html = html.replace(/```[^\n]*\n?([\s\S]*?)```/g, (match, code) => {
-    codeBlocks.push(code);
+  html = html.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (match, lang, code) => {
+    codeBlocks.push({ lang: lang || "", code });
     return "\u0000" + (codeBlocks.length - 1) + "\u0000";
   });
   html = html.replace(/^#{1,6}\s+([^\n]+)$/gm, "<h4>$1</h4>");
@@ -3560,7 +3568,15 @@ function markdownLite(text, options) {
   html = html.replace(/^\s*[-*]\s+([^\n]+)$/gm, "• $1");
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  html = html.replace(/\u0000(\d+)\u0000/g, (match, idx) => '<pre class="sv-code">' + codeBlocks[Number(idx)] + "</pre>");
+  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
+    const safe = markdownLiteSafeUrl(url);
+    if (!safe) return match;
+    return '<a class="sv-link" href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
+  });
+  html = html.replace(/\u0000(\d+)\u0000/g, (match, idx) => {
+    const block = codeBlocks[Number(idx)] || { lang: "", code: "" };
+    return '<pre class="sv-code" data-lang="' + escapeHtml(block.lang) + '">' + block.code + "</pre>";
+  });
   return html;
 }
 
@@ -3750,15 +3766,15 @@ function looksLikeDiff(text) {
 // Render a diff (before/after pair or a unified patch) OpenCode-style:
 // file header plus per-line +/-/context rows. Line-diff uses the common
 // prefix/suffix trim, which covers the single-hunk edits tools emit.
-function sessionDiffHtml(diff, fallbackFile) {
+function sessionDiffLines(diff) {
   const d = diff && typeof diff === "object" ? diff : {};
-  const file =
-    d.file || d.filePath || d.path || d.filename || fallbackFile || "diff";
-  let lines = []; // {kind: "add"|"del"|"ctx", text}
+  let lines = []; // {kind: "add"|"del"|"ctx"|"hunk", text}
   const patch = typeof d.patch === "string" ? d.patch : typeof d.diff === "string" ? d.diff : "";
   if (patch) {
     for (const raw of patch.split("\n")) {
-      if (/^@@/.test(raw) || /^\+\+\+/.test(raw) || /^---/.test(raw)) {
+      if (/^@@/.test(raw)) {
+        lines.push({ kind: "hunk", text: raw });
+      } else if (/^\+\+\+/.test(raw) || /^---/.test(raw)) {
         lines.push({ kind: "ctx", text: raw });
       } else if (raw.startsWith("+")) {
         lines.push({ kind: "add", text: raw });
@@ -3787,9 +3803,23 @@ function sessionDiffHtml(diff, fallbackFile) {
     for (let i = start; i < endAfter; i++) lines.push({ kind: "add", text: "+" + after[i] });
     for (let i = endBefore; i < before.length; i++) lines.push({ kind: "ctx", text: " " + before[i] });
   }
-  let html = '<div class="sv-diff"><div class="sv-diff-file">' + escapeHtml(String(file)) + "</div><pre>";
+  return lines;
+}
+
+function sessionDiffHtml(diff, fallbackFile) {
+  const d = diff && typeof diff === "object" ? diff : {};
+  const file =
+    d.file || d.filePath || d.path || d.filename || fallbackFile || "diff";
+  const lines = sessionDiffLines(d);
+  const additions = lines.filter((l) => l.kind === "add").length;
+  const deletions = lines.filter((l) => l.kind === "del").length;
+  let html = '<div class="sv-diff"><div class="sv-diff-file">' + escapeHtml(String(file)) +
+    ' <span class="sv-diff-add">+' + additions + ' additions</span>' +
+    ' <span class="sv-diff-del">-' + deletions + ' deletions</span></div><pre>';
   for (const line of lines) {
-    const cls = line.kind === "add" ? "diff-add" : line.kind === "del" ? "diff-del" : "diff-line";
+    const cls = line.kind === "add" ? "diff-add sv-diff-add"
+      : line.kind === "del" ? "diff-del sv-diff-del"
+      : line.kind === "hunk" ? "diff-line sv-diff-hunk" : "diff-line";
     html += '<span class="' + cls + '">' + escapeHtml(line.text || " ") + "</span>";
   }
   html += "</pre></div>";
@@ -3830,26 +3860,74 @@ function sessionFileHtml(file) {
     if (data.startsWith("data:")) url = data;
     else if (String(mime).startsWith("image/")) url = "data:" + mime + ";base64," + data;
   }
-  let html = '<div class="sv-file">';
+  let html = '<div class="sv-file sv-attachment">';
   if (url && (String(mime).startsWith("image/") || /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(url)))) {
     html += '<img class="sv-attachment-thumb" src="' + escapeHtml(String(url)) + '" alt="' + escapeHtml(String(name)) + '">';
   }
-  html += '<span class="badge sv-file-chip">' + escapeHtml(String(name)) +
+  html += '<span class="badge sv-file-chip sv-attachment-name">' + escapeHtml(String(name)) +
     (mime ? " · " + escapeHtml(String(mime)) : "") + "</span></div>";
   return html;
 }
 
+function sessionAttachmentHtml(file) {
+  return sessionFileHtml(file);
+}
+
+function sessionFileParts(msg) {
+  const parts = [];
+  if (!msg || typeof msg !== "object") return parts;
+  for (const f of Array.isArray(msg.files) ? msg.files
+    : Array.isArray(msg.attachments) ? msg.attachments : []) parts.push(f);
+  if (Array.isArray(msg.content)) {
+    for (const part of msg.content) {
+      if (part && typeof part === "object" && String(part.type || "").toLowerCase() === "file") {
+        parts.push(part);
+      }
+    }
+  }
+  return parts;
+}
+
 function sessionFilesHtml(files) {
   if (!Array.isArray(files) || files.length === 0) return "";
-  return '<div class="sv-files">' + files.map(sessionFileHtml).join("") + "</div>";
+  return '<div class="sv-files">' + files.map(sessionAttachmentHtml).join("") + "</div>";
+}
+
+function sessionToolIcon(status) {
+  const icons = { completed: "✓", done: "✓", error: "✗", running: "▶", streaming: "…", pending: "…" };
+  const key = String(status || "").toLowerCase();
+  return icons[key] || (key ? "…" : "");
+}
+
+function sessionToolInputHtml(input) {
+  let inputText = "";
+  try { inputText = JSON.stringify(input, null, 2); } catch (e) { inputText = String(input); }
+  return '<details class="sv-tool-input sv-tool-section"><summary>Input</summary><pre>' +
+    escapeHtml(inputText) + "</pre></details>";
+}
+
+function sessionToolDiffHtml(part, state, summary) {
+  const metadata = (state && typeof state.metadata === "object" && state.metadata) || {};
+  const metadataFiles = metadata.files;
+  if (Array.isArray(metadataFiles)) {
+    for (const f of metadataFiles) {
+      if (f && typeof f === "object" && (f.patch || f.diff || f.before !== undefined || f.after !== undefined)) {
+        return sessionDiffHtml(
+          { file: f.file || f.path || f.filename, patch: f.patch || f.diff, before: f.before, after: f.after },
+          summary
+        );
+      }
+    }
+  }
+  const candidate = sessionDiffCandidate(part, state, null);
+  return candidate ? sessionDiffHtml(candidate, summary) : "";
 }
 
 function sessionToolHtml(part) {
   const state = (part && typeof part.state === "object" && part.state) || {};
   const status = String(state.status || part.status || "").trim();
   const statusLower = status.toLowerCase();
-  const icons = { completed: "✓", error: "✗", running: "▶", streaming: "…", pending: "…" };
-  const icon = icons[statusLower] || (statusLower ? "…" : "");
+  const icon = sessionToolIcon(statusLower);
   const toolName = part.name || part.tool || "tool";
   const metadata = (state.metadata && typeof state.metadata === "object") ? state.metadata : {};
   const title = metadata.title || part.title || "";
@@ -3857,10 +3935,10 @@ function sessionToolHtml(part) {
     (statusLower === "error" ? " sv-tool-error" : "") +
     (statusLower ? " sv-tool-" + statusLower.replace(/[^a-z0-9-]/g, "") : "");
   let html = '<div class="' + escapeHtml(toolClass) + '" data-status="' + escapeHtml(status) + '">';
-  html += '<div class="sv-tool-header"><span class="sv-tool-status">' +
-    escapeHtml(icon + (status ? " " + status : "")) +
-    '</span> <strong>' + escapeHtml(toolName) + "</strong>";
-  if (title) html += ' <span>' + escapeHtml(title) + "</span>";
+  html += '<div class="sv-tool-header"><span class="sv-tool-icon">' + escapeHtml(icon) + "</span> " +
+    '<span class="sv-tool-name">' + escapeHtml(toolName) + "</span>" +
+    (status ? ' <span class="sv-tool-status">' + escapeHtml(status) + "</span>" : "");
+  if (title) html += ' <span class="sv-tool-title">' + escapeHtml(title) + "</span>";
   const input = state.input !== undefined ? state.input : part.input;
   const summary = sessionToolSummary(input);
   if (summary && !title) html += ' <span class="sv-tool-summary">' + escapeHtml(summary) + "</span>";
@@ -3874,8 +3952,12 @@ function sessionToolHtml(part) {
     (p) => p && typeof p === "object" && String(p.type || "").toLowerCase() === "diff"
   );
   let renderedDiff = false;
+  const toolDiffHtml = sessionToolDiffHtml(part, state, summary);
   if (outputDiffPart) {
     html += sessionDiffHtml(outputDiffPart, summary);
+    renderedDiff = true;
+  } else if (toolDiffHtml) {
+    html += toolDiffHtml;
     renderedDiff = true;
   } else if (diffCandidate) {
     html += sessionDiffHtml(diffCandidate, summary);
@@ -3884,14 +3966,8 @@ function sessionToolHtml(part) {
     html += sessionDiffHtml({ patch: outputText, file: summary || "diff" });
     renderedDiff = true;
   }
-  if (input !== undefined && !renderedDiff) {
-    let inputText = "";
-    try { inputText = JSON.stringify(input, null, 2); } catch (e) { inputText = String(input); }
-    html += '<details class="sv-tool-input"><summary>Input</summary><pre>' + escapeHtml(inputText) + "</pre></details>";
-  } else if (input !== undefined && renderedDiff) {
-    let inputText = "";
-    try { inputText = JSON.stringify(input, null, 2); } catch (e) { inputText = String(input); }
-    html += '<details class="sv-tool-input"><summary>Input</summary><pre>' + escapeHtml(inputText) + "</pre></details>";
+  if (input !== undefined) {
+    html += sessionToolInputHtml(input);
   }
   if (outputText && !renderedDiff) {
     html += "<details" + (statusLower === "error" ? " open" : "") + "><summary>Output</summary><pre>" +
@@ -3925,16 +4001,9 @@ function sessionMessageElement(msg, effectiveCard) {
     const text = sessionTextOf(msg);
     html = '<div class="sv-user' + msgEnter(key) + '"><div class="sv-user-bubble"><div class="sv-text">' +
       markdownLite(text) + "</div>";
-    const files = Array.isArray(msg.files) ? msg.files : (Array.isArray(msg.attachments) ? msg.attachments : []);
+    const files = sessionFileParts(msg);
     if (files.length > 0) {
       html += '<div class="sv-user-files">' + sessionFilesHtml(files) + "</div>";
-    }
-    if (Array.isArray(msg.content)) {
-      for (const part of msg.content) {
-        if (part && typeof part === "object" && String(part.type || "").toLowerCase() === "file") {
-          html += sessionFilesHtml([part]);
-        }
-      }
     }
     html += "</div></div>";
   } else if (kind === "assistant") {
@@ -3960,8 +4029,8 @@ function sessionMessageElement(msg, effectiveCard) {
         if (partType === "text") {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text || part.content || "")) + "</div>";
         } else if (partType === "reasoning") {
-          html += '<details class="sv-reasoning"><summary>Reasoning</summary><pre>' +
-            escapeHtml(part.text || part.content || "") + "</pre></details>";
+          html += '<details class="sv-reasoning"><summary>Reasoning</summary><div class="sv-reasoning-body">' +
+            markdownLite(part.text || part.content || "") + "</div></details>";
         } else if (partType === "tool") {
           html += sessionToolHtml(part);
         } else if (partType === "diff") {
@@ -4152,7 +4221,7 @@ function renderSessionPermissions(list, cardId) {
     const requestId =
       perm.id || perm.requestID || perm.requestId || perm.request_id || "";
     const box = document.createElement("div");
-    box.className = "permission-request session-permission chat-inline-permission";
+    box.className = "permission-request session-permission chat-inline-permission sv-inline-gate sv-inline-permissions";
 
     const heading = document.createElement("div");
     heading.textContent = "Waiting for permission";
@@ -4235,6 +4304,25 @@ function updateSessionComposerState() {
   }
 }
 
+function updateSessionWaitingState(state) {
+  const opts = state || {};
+  const waitingPermission = !!opts.waitingPermission;
+  const waitingQuestion = !!opts.waitingQuestion;
+  const waiting = waitingPermission || waitingQuestion;
+  const viewer = $("session-viewer");
+  if (viewer) viewer.classList.toggle("waiting-for-input", waiting);
+  const noteEl = $("session-chat-waiting-note");
+  if (noteEl) {
+    noteEl.hidden = !waiting;
+    noteEl.textContent = waitingPermission
+      ? "The agent is waiting for a permission decision (inline above)."
+      : waitingQuestion
+        ? "The agent is waiting for your answer (inline above)."
+        : "";
+  }
+  return waiting;
+}
+
 function updateSessionChatStatus(state) {
   const opts = state || {};
   sessionChatRunning = !!opts.running;
@@ -4253,14 +4341,7 @@ function updateSessionChatStatus(state) {
       "chat-shell-status sv-status" +
       (waiting ? " is-waiting" : opts.running ? " is-running" : "");
   }
-  if (noteEl) {
-    noteEl.hidden = !waiting;
-    noteEl.textContent = waitingPermission
-      ? "The agent is waiting for a permission decision (inline above)."
-      : waitingQuestion
-        ? "The agent is waiting for your answer (inline above)."
-        : "";
-  }
+  updateSessionWaitingState(opts);
   if (typingEl) {
     typingEl.hidden = !(opts.running && !waiting);
     typingEl.textContent = "Agent is working…";
@@ -4326,11 +4407,17 @@ function renderSessionInlineQuestions(questions) {
   const container = $("session-inline-questions");
   if (!container) return;
   container.innerHTML = "";
+  container.classList.add("sv-inline-questions");
   for (const question of questions || []) {
     const el = renderQuestion(question, { inline: true });
     el.classList.add("chat-inline-question");
+    el.classList.add("sv-inline-gate");
     container.appendChild(el);
   }
+}
+
+function renderSessionQuestions(questions) {
+  renderSessionInlineQuestions(questions);
 }
 
 async function loadSessionMessages(cardId) {
@@ -4408,7 +4495,7 @@ async function loadSessionMessages(cardId) {
   } catch (e) {
     sessionQuestions = [];
   }
-  renderSessionInlineQuestions(sessionQuestions);
+  renderSessionQuestions(sessionQuestions);
   updateSessionChatStatus({
     running: sessionMessagesRunning(messages),
     waitingPermission: sessionPermissions.length > 0,

@@ -493,3 +493,21 @@ body.chat-modal-open { overflow: hidden; }
   .column { flex: 1 1 240px; min-width: 240px; }
   .board-now-strip-group { padding: 0 12px 12px 0; border-left: none; }
 }
+
+/* Rich transcript fidelity (parity 4/6): tool icon/name/status, sections,
+   diff additions/deletions + hunks, reasoning body, attachments, inline gates. */
+.sv-tool-icon { font-family: var(--font-mono); color: var(--accent); margin-right: 2px; }
+.sv-tool-name { font-weight: 600; }
+.sv-tool-title { color: var(--muted); font-size: 12px; }
+.sv-tool-section { margin-top: 6px; }
+.sv-diff-add { color: var(--ok, #3fb68b); }
+.sv-diff-del { color: var(--danger); }
+.sv-diff-hunk { color: var(--muted); font-style: italic; }
+.sv-reasoning-body { padding: 6px 8px; color: var(--text-body); }
+.sv-reasoning-body pre { margin: 4px 0; }
+.sv-attachment { display: inline-flex; align-items: center; gap: 6px; margin: 2px 4px 2px 0; }
+.sv-attachment-name { font-size: 11px; }
+.sv-link { color: var(--accent); text-decoration: underline; }
+.sv-inline-gate { border: 1px solid var(--border-strong); border-left: 3px solid var(--warn); border-radius: 8px; padding: 8px 10px; margin: 8px 0; background: var(--panel); }
+.session-viewer.waiting-for-input { border-color: var(--warn); }
+.session-viewer.waiting-for-input .chat-shell-header { background: var(--panel-2); }
