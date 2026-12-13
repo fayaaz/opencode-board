@@ -1100,10 +1100,13 @@ fn landing_prompt_section(card_id: &str) -> String {
          before finishing — commit all work on {branch} first, because \
          staged or uncommitted worktree changes cannot be landed. Never \
          commit to or merge into the main checkout. Landing is automatic \
-         after approval and follows the `## Landing` section of the \
-         project's AGENTS.md in the main checkout (strategy, \
-         test-command(s), conflict policy); do not edit that section in \
-         your worktree to change how your own ticket lands.\n"
+         after approval and follows the project's local \
+         `.opencode/landing.md` in the main checkout when present, \
+         otherwise the `## Landing` section of the project's AGENTS.md \
+         in the main checkout (strategy, test-command(s), conflict \
+         policy), or a plan inferred from that guidance and recorded \
+         locally; do not edit those files in your worktree to change \
+         how your own ticket lands.\n"
     )
 }
 
@@ -7016,10 +7019,10 @@ fn parse_landing_status_field(value: &Value) -> Result<Option<String>, String> {
         "" | "clear" | "none" | "null" => Ok(None),
         "landed" => Ok(Some("landed".to_owned())),
         "failed" => Ok(Some("failed".to_owned())),
-        "landing" => Err(
-            "landing_status \"landing\" is set by the landing job and cannot be set manually"
-                .to_owned(),
-        ),
+        "landing" | "needs-input" => Err(format!(
+            "landing_status \"{}\" is set by the landing job and cannot be set manually",
+            text.trim().to_ascii_lowercase()
+        )),
         _ => Err("landing_status must be one of landed, failed, or null".to_owned()),
     }
 }
@@ -7210,14 +7213,17 @@ async fn apply_landing_update(
     }))
 }
 
-/// How approval lands a ticket, per the target project's AGENTS.md
-/// `## Landing` section. The board carries no per-project landing
-/// configuration: this enum is parsed from the project document on
-/// every landing (see `parse_landing_instructions`).
+/// How approval lands a ticket, per the target project's landing
+/// instructions. Discovery precedence (see `discover_landing`): the
+/// local `.opencode/landing.md` in the main checkout, then the
+/// structured AGENTS.md `## Landing` section, then a plan inferred
+/// from the project guidance; when none is confident the user is
+/// asked and their choice is persisted locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LandingStrategy {
     Merge,
     Squash,
+    RebaseFastForward,
     MarkDoneOnly,
 }
 
@@ -7226,20 +7232,66 @@ impl LandingStrategy {
         match self {
             LandingStrategy::Merge => "merge",
             LandingStrategy::Squash => "squash",
+            LandingStrategy::RebaseFastForward => "rebase-ff",
             LandingStrategy::MarkDoneOnly => "mark-done-only",
         }
     }
 }
 
-/// The board-parsed landing instructions from a project's AGENTS.md.
+/// Normalise a strategy name (already lower-cased, `_`/` ` folded to
+/// `-` by the caller where applicable) to a strategy.
+fn landing_strategy_from_name(norm: &str) -> Option<LandingStrategy> {
+    match norm {
+        "merge" | "merge-commit" => Some(LandingStrategy::Merge),
+        "squash" | "squash-merge" => Some(LandingStrategy::Squash),
+        "rebase-ff" | "rebase+ff" | "rebase-fast-forward" | "rebase" | "fast-forward"
+        | "ff-only" => Some(LandingStrategy::RebaseFastForward),
+        "mark-done-only" | "mark-done" | "markdoneonly" | "done-only" => {
+            Some(LandingStrategy::MarkDoneOnly)
+        }
+        _ => None,
+    }
+}
+
+/// Where a landing plan came from (discovery precedence order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LandingOrigin {
+    /// `<main>/.opencode/landing.md` — local board workflow state in
+    /// the main checkout, authoritative, never read from a ticket
+    /// worktree.
+    LocalConfig,
+    /// Structured `## Landing` section in AGENTS.md (main checkout
+    /// authoritative, ticket worktree only as fallback).
+    AgentsMd,
+    /// Inferred from the whole project guidance when no structured
+    /// plan exists. Persisted to the local file after a successful
+    /// landing so the next approval is deterministic.
+    Inferred,
+}
+
+impl LandingOrigin {
+    fn describe(self) -> &'static str {
+        match self {
+            LandingOrigin::LocalConfig => "local .opencode/landing.md",
+            LandingOrigin::AgentsMd => "AGENTS.md landing section",
+            LandingOrigin::Inferred => "inferred landing plan",
+        }
+    }
+}
+
+/// The board-parsed landing instructions for a landing run.
 #[derive(Clone, Debug)]
 struct LandingInstructions {
-    /// Path of the AGENTS.md copy actually used (main checkout wins;
-    /// ticket worktree is only a fallback when main has none).
+    /// Path of the source actually used (main checkout wins; ticket
+    /// worktree is only a fallback for AGENTS.md when main has none).
     source_path: String,
     strategy: LandingStrategy,
     test_commands: Vec<String>,
     conflict_policy: Option<String>,
+    origin: LandingOrigin,
+    /// Evidence lines (`path: text`) behind an inferred plan; empty
+    /// for structured sources.
+    evidence: Vec<String>,
 }
 
 impl LandingInstructions {
@@ -7316,7 +7368,26 @@ fn parse_landing_instructions(
     content: &str,
     source_path: &str,
 ) -> Result<LandingInstructions, String> {
-    let mut in_landing = false;
+    parse_landing_keys(content, source_path, true, "AGENTS.md landing instructions")
+}
+
+/// Parse the local `.opencode/landing.md` format: the same structured
+/// keys as the AGENTS.md section, but the whole file is the landing
+/// plan (no heading required).
+fn parse_local_landing_instructions(
+    content: &str,
+    source_path: &str,
+) -> Result<LandingInstructions, String> {
+    parse_landing_keys(content, source_path, false, "local landing instructions")
+}
+
+fn parse_landing_keys(
+    content: &str,
+    source_path: &str,
+    require_heading: bool,
+    label: &str,
+) -> Result<LandingInstructions, String> {
+    let mut in_landing = !require_heading;
     let mut landing_level = 0usize;
     let mut saw_landing = false;
     let mut saw_recognised = false;
@@ -7339,7 +7410,7 @@ fn parse_landing_instructions(
                 in_landing = true;
                 landing_level = level;
                 saw_landing = true;
-            } else if in_landing && level <= landing_level {
+            } else if require_heading && in_landing && level <= landing_level {
                 in_landing = false;
             }
             continue;
@@ -7373,7 +7444,7 @@ fn parse_landing_instructions(
                 let command = strip_wrapping_backticks(value);
                 if command.is_empty() {
                     return Err(format!(
-                        "ambiguous AGENTS.md landing instructions in {source_path}: \
+                        "ambiguous {label} in {source_path}: \
                          a `test-command:` line in the Landing section has an empty value"
                     ));
                 }
@@ -7388,7 +7459,7 @@ fn parse_landing_instructions(
                         Some(existing) if *existing == policy => {}
                         Some(existing) => {
                             return Err(format!(
-                                "ambiguous AGENTS.md landing instructions in {source_path}: \
+                                "ambiguous {label} in {source_path}: \
                                  conflicting conflict-policy lines ({existing:?} vs {policy:?}) \
                                  in the Landing section"
                             ));
@@ -7401,7 +7472,7 @@ fn parse_landing_instructions(
         }
     }
 
-    if !saw_landing {
+    if require_heading && !saw_landing {
         return Err(format!(
             "no landing section found in {source_path}: no heading containing \"Landing\" \
              was found, so the board has no AGENTS.md landing instructions to follow"
@@ -7409,7 +7480,7 @@ fn parse_landing_instructions(
     }
     if !saw_recognised {
         return Err(format!(
-            "ambiguous AGENTS.md landing instructions in {source_path}: the Landing section \
+            "ambiguous {label} in {source_path}: the Landing section \
              contains no recognised `strategy:` / `test-command:` / `conflict-policy:` \
              lines, so landing would have to guess"
         ));
@@ -7425,25 +7496,18 @@ fn parse_landing_instructions(
             .trim()
             .to_ascii_lowercase()
             .replace(['_', ' '], "-");
-        let strategy = match norm.as_str() {
-            "merge" | "merge-commit" => LandingStrategy::Merge,
-            "squash" | "squash-merge" => LandingStrategy::Squash,
-            "mark-done-only" | "mark-done" | "markdoneonly" | "done-only" => {
-                LandingStrategy::MarkDoneOnly
-            }
-            "" => {
-                return Err(format!(
-                    "ambiguous AGENTS.md landing instructions in {source_path}: \
-                     a `strategy:` line in the Landing section has an empty value \
-                     (allowed: merge, squash, mark-done-only)"
-                ));
-            }
-            other => {
-                return Err(format!(
-                    "ambiguous AGENTS.md landing instructions in {source_path}: unknown \
-                     landing strategy `{other}` (allowed: merge, squash, mark-done-only)"
-                ));
-            }
+        if norm.is_empty() {
+            return Err(format!(
+                "ambiguous {label} in {source_path}: \
+                 a `strategy:` line in the Landing section has an empty value \
+                 (allowed: merge, squash, rebase-ff, mark-done-only)"
+            ));
+        }
+        let Some(strategy) = landing_strategy_from_name(&norm) else {
+            return Err(format!(
+                "ambiguous {label} in {source_path}: unknown \
+                 landing strategy `{norm}` (allowed: merge, squash, rebase-ff, mark-done-only)"
+            ));
         };
         if !distinct.contains(&strategy) {
             distinct.push(strategy);
@@ -7452,7 +7516,7 @@ fn parse_landing_instructions(
     if distinct.len() > 1 {
         let names: Vec<&str> = distinct.iter().map(|s| s.as_str()).collect();
         return Err(format!(
-            "ambiguous AGENTS.md landing instructions in {source_path}: the Landing \
+            "ambiguous {label} in {source_path}: the Landing \
              section lists multiple different strategies ({}); keep exactly one",
             names.join(", ")
         ));
@@ -7464,51 +7528,547 @@ fn parse_landing_instructions(
         strategy,
         test_commands,
         conflict_policy,
+        origin: LandingOrigin::AgentsMd,
+        evidence: Vec::new(),
     })
 }
 
-/// Discover the landing instructions for a landing run.
-///
-/// Authoritative copy: `AGENTS.md` in the MAIN checkout (`<main_dir>
-/// /AGENTS.md`) — the checkout landing fast-forwards. The ticket
-/// worktree copy is used only when the main checkout has none, so a
-/// ticket branch cannot rewrite the landing gate for its own card
-/// by editing AGENTS.md in its worktree.
-fn discover_landing_instructions(
-    main_dir: &str,
-    worktree: &str,
-) -> Result<LandingInstructions, String> {
-    let candidates = [
+/// Path of the local landing config in the MAIN checkout. This is
+/// local board-workflow state (not committed project docs): the
+/// ticket-worktree copy is never read or written.
+fn local_landing_path(main_dir: &str) -> PathBuf {
+    Path::new(main_dir).join(".opencode").join("landing.md")
+}
+
+/// Outcome of landing discovery (see `discover_landing`).
+enum LandingDiscovery {
+    Ready(LandingInstructions),
+    /// Nothing confident enough to execute: ask the user. The card
+    /// stays in Review with `landing_status="needs-input"`.
+    NeedsInput {
+        reason: String,
+        evidence: Vec<String>,
+        source_path: Option<String>,
+    },
+}
+
+/// Guidance sources consulted for inference, in order: the
+/// authoritative AGENTS.md (main checkout, ticket worktree only as
+/// fallback when main has none), then main-checkout supplements
+/// (`docs/releasing.md`, `.opencode/memory.md`) — main only, so a
+/// ticket cannot rewrite its own inference either.
+fn inference_sources(main_dir: &str, worktree: &str) -> Vec<(PathBuf, String)> {
+    let mut sources: Vec<(PathBuf, String)> = Vec::new();
+    let agents_candidates = [
         Path::new(main_dir).join("AGENTS.md"),
         Path::new(worktree).join("AGENTS.md"),
     ];
-    for candidate in &candidates {
+    for candidate in &agents_candidates {
         if candidate.is_file() {
-            let content = std::fs::read_to_string(candidate).map_err(|err| {
-                format!(
-                    "could not read AGENTS.md landing instructions at {}: {err}",
-                    candidate.display()
-                )
-            })?;
-            return parse_landing_instructions(&content, &candidate.display().to_string());
+            if let Ok(content) = std::fs::read_to_string(candidate) {
+                sources.push((candidate.clone(), content));
+            }
+            break;
         }
     }
-    Err(format!(
-        "no AGENTS.md found in the main checkout ({}) or the ticket worktree ({}): \
-         the board has no AGENTS.md landing instructions to follow",
-        candidates[0].display(),
-        candidates[1].display()
-    ))
+    for rel in ["docs/releasing.md", ".opencode/memory.md"] {
+        let candidate = Path::new(main_dir).join(rel);
+        if candidate.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&candidate) {
+                sources.push((candidate, content));
+            }
+        }
+    }
+    sources
+}
+
+/// Discover the landing instructions for a landing run, in precedence
+/// order:
+/// 1. Local `.opencode/landing.md` in the MAIN checkout only.
+/// 2. Structured `## Landing` section in AGENTS.md (main checkout
+///    authoritative; ticket-worktree copy only as fallback when main
+///    has none, so a ticket cannot rewrite its own gate).
+/// 3. A plan inferred from the whole project guidance
+///    (`infer_landing_plan`) when confident.
+/// 4. Otherwise `NeedsInput` — approval asks the user instead of
+///    guessing (conflicting instructions are surfaced, not resolved
+///    silently).
+fn discover_landing(main_dir: &str, worktree: &str) -> LandingDiscovery {
+    // 1. Local config in the main checkout.
+    let local = local_landing_path(main_dir);
+    if local.is_file() {
+        let source = local.display().to_string();
+        return match std::fs::read_to_string(&local) {
+            Ok(content) => match parse_local_landing_instructions(&content, &source) {
+                Ok(mut instr) => {
+                    instr.origin = LandingOrigin::LocalConfig;
+                    LandingDiscovery::Ready(instr)
+                }
+                Err(err) => LandingDiscovery::NeedsInput {
+                    reason: format!(
+                        "{err}; fix {source} (exactly one `strategy:` plus any \
+                         `test-command:` / `conflict-policy:` lines) or delete it, \
+                         then approve again"
+                    ),
+                    evidence: Vec::new(),
+                    source_path: Some(source),
+                },
+            },
+            Err(err) => LandingDiscovery::NeedsInput {
+                reason: format!("could not read local landing instructions at {source}: {err}"),
+                evidence: Vec::new(),
+                source_path: Some(source),
+            },
+        };
+    }
+
+    // 2. Structured AGENTS.md section (authoritative copy first).
+    let agents_candidates = [
+        Path::new(main_dir).join("AGENTS.md"),
+        Path::new(worktree).join("AGENTS.md"),
+    ];
+    for candidate in &agents_candidates {
+        if candidate.is_file() {
+            let source = candidate.display().to_string();
+            let content = match std::fs::read_to_string(candidate) {
+                Ok(content) => content,
+                Err(err) => {
+                    return LandingDiscovery::NeedsInput {
+                        reason: format!(
+                            "could not read AGENTS.md landing instructions at {source}: {err}"
+                        ),
+                        evidence: Vec::new(),
+                        source_path: Some(source),
+                    };
+                }
+            };
+            return match parse_landing_instructions(&content, &source) {
+                Ok(instr) => LandingDiscovery::Ready(instr),
+                Err(err) => match infer_landing_plan(&inference_sources(main_dir, worktree)) {
+                    Ok(instr) => LandingDiscovery::Ready(instr),
+                    Err((why, evidence)) => LandingDiscovery::NeedsInput {
+                        reason: format!("{err}; inference was not confident: {why}"),
+                        evidence,
+                        source_path: Some(source),
+                    },
+                },
+            };
+        }
+    }
+
+    // No AGENTS.md anywhere: inference may still succeed from
+    // main-checkout supplements (e.g. releasing docs).
+    match infer_landing_plan(&inference_sources(main_dir, worktree)) {
+        Ok(instr) => LandingDiscovery::Ready(instr),
+        Err((why, evidence)) => LandingDiscovery::NeedsInput {
+            reason: format!(
+                "no AGENTS.md found in the main checkout ({}) or the ticket worktree ({}), \
+                 and no local {} landing config exists; inference was not confident: {why}",
+                agents_candidates[0].display(),
+                agents_candidates[1].display(),
+                local.display()
+            ),
+            evidence,
+            source_path: None,
+        },
+    }
+}
+
+/// Is the text before `pos` (since the last sentence/clause break)
+/// negating what follows? ("never a merge commit", "do not squash")
+fn negated_before(haystack: &str, pos: usize) -> bool {
+    let start = haystack[..pos]
+        .rfind(['.', ',', ';', '\n'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let window = &haystack[start..pos];
+    ["never", "not ", "n't", "no ", "without", "instead of"]
+        .iter()
+        .any(|n| window.contains(n))
+}
+
+/// Does this snippet look like a runnable test command?
+fn looks_like_test_command(command: &str) -> bool {
+    let cmd = command
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .trim_end_matches(['.', ','])
+        .trim();
+    if cmd.is_empty() || cmd.len() > 200 || cmd.split_whitespace().count() > 8 {
+        return false;
+    }
+    let lower = cmd.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let has_test_token = tokens.iter().any(|t| {
+        let t = t.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != ':');
+        t == "test"
+            || t == "tests"
+            || t.ends_with("-test")
+            || t.ends_with("_test")
+            || t.ends_with(":test")
+            || t.starts_with("test:")
+    });
+    if lower.contains("cargo test")
+        || lower.contains("go test")
+        || lower.starts_with("pytest")
+        || lower.starts_with("npm test")
+        || lower.starts_with("npm run test")
+        || lower.starts_with("pnpm test")
+        || lower.starts_with("pnpm run test")
+        || lower.starts_with("yarn test")
+    {
+        return true;
+    }
+    tokens.first().is_some_and(|first| *first == "make") && has_test_token
+}
+
+/// Infer a concrete landing plan from the whole project guidance.
+///
+/// Deterministic and auditable (no LLM): strategy signals are
+/// recognised from explicit phrasing ("merge commit", "squash",
+/// "rebase and fast-forward", "mark-done-only"), ignoring negated
+/// mentions ("never a merge commit") and fenced examples; test
+/// commands come from explicit `test-command:` lines, backticked
+/// commands and bare command lines that look like test gates.
+/// Exactly one positive strategy plus (for executing strategies) at
+/// least one test command is confident; anything else is an error
+/// describing why, with the evidence lines collected.
+fn infer_landing_plan(
+    sources: &[(PathBuf, String)],
+) -> Result<LandingInstructions, (String, Vec<String>)> {
+    if sources.is_empty() {
+        return Err((
+            "no project guidance found to infer from".to_owned(),
+            Vec::new(),
+        ));
+    }
+    let mut strategies: Vec<LandingStrategy> = Vec::new();
+    let mut evidence: Vec<String> = Vec::new();
+    let mut test_commands: Vec<String> = Vec::new();
+    let mut conflict_policy: Option<String> = None;
+
+    let push_evidence = |evidence: &mut Vec<String>, line: String| {
+        if !evidence.contains(&line) && evidence.len() < 12 {
+            evidence.push(line);
+        }
+    };
+    let add_strategy = |strategies: &mut Vec<LandingStrategy>,
+                            evidence: &mut Vec<String>,
+                            strategy: LandingStrategy,
+                            line: String| {
+        if !strategies.contains(&strategy) {
+            strategies.push(strategy);
+        }
+        push_evidence(evidence, line);
+    };
+
+    for (path, content) in sources {
+        let lower_content = content.to_ascii_lowercase();
+        // Document-level rebase+ff signal (phrases often split across
+        // lines in releasing docs): a non-negated "rebase" with a
+        // fast-forward phrase nearby.
+        if !strategies.contains(&LandingStrategy::RebaseFastForward) {
+            let mut idx = 0usize;
+            while let Some(pos) = lower_content[idx..].find("rebase") {
+                let at = idx + pos;
+                let window_start = at.saturating_sub(200);
+                let window_end = (at + 200).min(lower_content.len());
+                let nearby = &lower_content[window_start..window_end];
+                let ff_nearby = nearby.contains("fast-forward")
+                    || nearby.contains("fast forward")
+                    || nearby.contains("ff-only")
+                    || nearby.contains("rebase+ff")
+                    || nearby.contains("rebase-ff");
+                if ff_nearby && !negated_before(&lower_content, at) {
+                    if let Some(line) = content.lines().find(|l| {
+                        l.to_ascii_lowercase().contains("rebase")
+                            || l.to_ascii_lowercase().contains("fast-forward")
+                            || l.to_ascii_lowercase().contains("fast forward")
+                    }) {
+                        add_strategy(
+                            &mut strategies,
+                            &mut evidence,
+                            LandingStrategy::RebaseFastForward,
+                            format!("{}: {}", path.display(), line.trim()),
+                        );
+                    }
+                    break;
+                }
+                idx = at + "rebase".len();
+            }
+        }
+
+        let mut in_fence = false;
+        for line in content.lines() {
+            let trimmed_start = line.trim_start();
+            if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            let evidence_line = format!("{}: {}", path.display(), line.trim());
+
+            // --- test commands (fenced or not) ---
+            let mut body = line.trim();
+            for prefix in ["- ", "* ", "+ "] {
+                if let Some(rest) = body.strip_prefix(prefix) {
+                    body = rest.trim();
+                    break;
+                }
+            }
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some((key, value)) = body.split_once(':') {
+                let key_norm = key
+                    .trim()
+                    .trim_matches('`')
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace('_', "-");
+                if matches!(
+                    key_norm.as_str(),
+                    "test-command" | "test-commands" | "test" | "tests"
+                ) {
+                    let command = strip_wrapping_backticks(value.trim());
+                    if !command.is_empty() {
+                        candidates.push(command);
+                    }
+                }
+            }
+            let backtick_parts: Vec<&str> = line.split('`').collect();
+            if backtick_parts.len() > 2 {
+                for (i, part) in backtick_parts.iter().enumerate() {
+                    if i % 2 == 1 {
+                        let candidate = part.trim();
+                        if looks_like_test_command(candidate) {
+                            candidates.push(candidate.trim_end_matches(['.', ',']).to_owned());
+                        }
+                    }
+                }
+            } else if !body.contains('`') && looks_like_test_command(body) {
+                candidates.push(body.trim_end_matches(['.', ',']).to_owned());
+            }
+            for command in candidates {
+                if !test_commands.contains(&command) && test_commands.len() < 5 {
+                    test_commands.push(command);
+                    push_evidence(&mut evidence, evidence_line.clone());
+                }
+            }
+
+            // --- conflict policy hint ---
+            if conflict_policy.is_none()
+                && lower.contains("conflict")
+                && (lower.contains("union") || lower.contains("keep both"))
+            {
+                conflict_policy = Some(body.trim_end_matches(['.', ',']).to_owned());
+            }
+
+            if in_fence {
+                continue;
+            }
+
+            // --- strategy signals (never from fenced examples) ---
+            // rebase + fast-forward on the same line
+            if let Some(pos) = lower.find("rebase") {
+                let ff_context = lower.contains("fast-forward")
+                    || lower.contains("fast forward")
+                    || lower.contains("rebase+ff")
+                    || lower.contains("rebase-ff")
+                    || lower.contains("ff-only")
+                    || lower.contains("rebase onto");
+                if ff_context && !negated_before(&lower, pos) {
+                    add_strategy(
+                        &mut strategies,
+                        &mut evidence,
+                        LandingStrategy::RebaseFastForward,
+                        evidence_line.clone(),
+                    );
+                }
+            }
+            // squash (word occurrence, not negated)
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find("squash") {
+                let at = search_from + rel;
+                if !negated_before(&lower, at) {
+                    add_strategy(
+                        &mut strategies,
+                        &mut evidence,
+                        LandingStrategy::Squash,
+                        evidence_line.clone(),
+                    );
+                    break;
+                }
+                search_from = at + "squash".len();
+            }
+            // merge (skipping "squash merge", "merge-base" and
+            // negated mentions such as "never a merge commit")
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find("merge") {
+                let at = search_from + rel;
+                let before = &lower[..at];
+                let after = &lower[at + "merge".len()..];
+                let is_squash_merge = before.ends_with("squash ")
+                    || before.ends_with("squash-")
+                    || before.ends_with("squash\n");
+                if !is_squash_merge
+                    && !after.starts_with("-base")
+                    && !negated_before(&lower, at)
+                {
+                    add_strategy(
+                        &mut strategies,
+                        &mut evidence,
+                        LandingStrategy::Merge,
+                        evidence_line.clone(),
+                    );
+                    break;
+                }
+                search_from = at + "merge".len();
+            }
+            // mark-done-only phrases
+            for phrase in [
+                "mark-done-only",
+                "mark done only",
+                "markdoneonly",
+                "approval alone",
+            ] {
+                if let Some(pos) = lower.find(phrase) {
+                    if !negated_before(&lower, pos) {
+                        add_strategy(
+                            &mut strategies,
+                            &mut evidence,
+                            LandingStrategy::MarkDoneOnly,
+                            evidence_line.clone(),
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if strategies.len() > 1 {
+        let names: Vec<&str> = strategies.iter().map(|s| s.as_str()).collect();
+        return Err((
+            format!(
+                "conflicting landing strategies inferred from the project guidance ({})",
+                names.join(", ")
+            ),
+            evidence,
+        ));
+    }
+    let Some(strategy) = strategies.first().copied() else {
+        return Err((
+            "no discernible landing strategy in the project guidance".to_owned(),
+            evidence,
+        ));
+    };
+    if strategy != LandingStrategy::MarkDoneOnly && test_commands.is_empty() {
+        return Err((
+            "no discernible test command in the project guidance".to_owned(),
+            evidence,
+        ));
+    }
+
+    Ok(LandingInstructions {
+        source_path: sources[0].0.display().to_string(),
+        strategy,
+        test_commands,
+        conflict_policy,
+        origin: LandingOrigin::Inferred,
+        evidence,
+    })
+}
+
+/// Render the local `.opencode/landing.md` file for a plan. The
+/// structured keys come first (parseable by
+/// `parse_local_landing_instructions`); provenance/evidence is quoted
+/// with `>` so it can never be re-parsed as instructions.
+fn render_local_landing(instr: &LandingInstructions, provenance: &str) -> String {
+    let mut out = String::from(
+        "# Landing\n\n\
+         <!-- Local board landing workflow for this project, written by the board \
+         landing job in the MAIN checkout. This is local state, not committed \
+         project docs: do not commit it as part of a ticket branch. -->\n",
+    );
+    out.push_str(&format!("- strategy: {}\n", instr.strategy.as_str()));
+    for command in &instr.test_commands {
+        out.push_str(&format!("- test-command: {command}\n"));
+    }
+    if let Some(policy) = &instr.conflict_policy {
+        out.push_str(&format!("- conflict-policy: {policy}\n"));
+    }
+    out.push_str(&format!(
+        "\n> Recorded by the board landing job ({provenance}).\n"
+    ));
+    for line in &instr.evidence {
+        out.push_str(&format!("> {line}\n"));
+    }
+    out
+}
+
+/// Create/update the local landing file in the main checkout only.
+/// Returns the path written. Callers invoke this after the landing
+/// fast-forward (or at user-choice time, before spawning), so the
+/// write can never block landing: an untracked/dirty local file in
+/// main does not overlap the landed commits.
+fn persist_local_landing(
+    main_dir: &str,
+    instr: &LandingInstructions,
+    provenance: &str,
+) -> Result<PathBuf, String> {
+    let path = local_landing_path(main_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+    }
+    std::fs::write(&path, render_local_landing(instr, provenance))
+        .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+    Ok(path)
+}
+
+/// After a successful landing that used an inferred plan, record the
+/// plan in the main checkout's local landing file so the next
+/// approval is deterministic. Best-effort: landing has already
+/// succeeded, so a write failure is logged as a step, never fatal.
+/// No-op for structured (local/AGENTS.md) plans, which are already
+/// recorded where the board reads them.
+fn persist_inferred_local_landing(
+    main_dir: &str,
+    instr: &LandingInstructions,
+    card_id: &str,
+    steps: &mut Vec<String>,
+) {
+    if instr.origin != LandingOrigin::Inferred {
+        return;
+    }
+    let provenance = format!(
+        "inferred from {} for ticket {} at {}",
+        instr.source_path,
+        card_id8(card_id),
+        Utc::now().to_rfc3339()
+    );
+    match persist_local_landing(main_dir, instr, &provenance) {
+        Ok(path) => steps.push(format!(
+            "persist-local-landing: wrote inferred plan to {} (main checkout only, not committed, not in the ticket worktree)",
+            path.display()
+        )),
+        Err(err) => {
+            tracing::error!("landing: could not persist local landing file: {err}");
+            steps.push(format!(
+                "persist-local-landing: could not write the local landing file ({err}); the inferred plan above still applies to this landing"
+            ));
+        }
+    }
 }
 
 /// The "steps followed" block appended to every landing outcome
-/// comment, so a card always shows which AGENTS.md instructions were
+/// comment, so a card always shows which landing instructions were
 /// used and which steps ran (and, on failure, how far it got).
 fn landing_steps_block(steps: &[String], instructions: Option<&LandingInstructions>) -> String {
     if steps.is_empty() {
         return match instructions {
             Some(instr) => format!(
-                "\nAGENTS.md landing instructions (source: {}): {}",
+                "\nLanding instructions (source: {}): {}",
                 instr.source_path,
                 instr.describe()
             ),
@@ -7520,7 +8080,7 @@ fn landing_steps_block(steps: &[String], instructions: Option<&LandingInstructio
         None => String::new(),
     };
     format!(
-        "\nAGENTS.md landing steps followed{source}:\n- {}",
+        "\nLanding steps followed{source}:\n- {}",
         steps.join("\n- ")
     )
 }
@@ -7562,6 +8122,67 @@ fn landing_success_body(
         "{first_line}{}",
         landing_steps_block(steps, Some(instructions))
     )
+}
+
+/// Landing could not confidently determine how to land: ask the
+/// user instead of guessing. Posts the question (with the evidence
+/// found) as a card comment, leaves the card in Review with
+/// `landing_status="needs-input"`, and touches nothing in main.
+#[allow(clippy::too_many_arguments)]
+async fn needs_input_landing(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    main_dir: &str,
+    reason: &str,
+    evidence: &[String],
+    source_path: Option<&str>,
+) {
+    let local = local_landing_path(main_dir);
+    let evidence_block = if evidence.is_empty() {
+        "none found".to_owned()
+    } else {
+        evidence
+            .iter()
+            .map(|line| format!("- {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let source_line = source_path
+        .map(|s| format!("- source checked: {s}\n"))
+        .unwrap_or_default();
+    let body = format!(
+        "Landing needs your decision at step discover-landing-instructions: {reason}\n\n\
+         What the board found:\n{source_line}- evidence:\n{evidence_block}\n\n\
+         Options: land with `strategy: merge`, `strategy: squash` or \
+         `strategy: rebase-ff` running your `test-command:` gate(s), land \
+         `mark-done-only` (approval alone: no merge and no tests), or \
+         cancel landing.\n\
+         Remedy: answer with the landing choice in the card drawer, or \
+         POST /api/cards/{card_id}/landing-choice with \
+         {{\"strategy\":\"merge|squash|rebase-ff|mark-done-only\",\
+         \"test_commands\":[\"<command to run>\"]}} (or {{\"cancel\":true}} to \
+         cancel) — your choice is saved to {local} in the main checkout \
+         so future approvals are deterministic; or write {local} by hand \
+         with `- strategy: ...` and `- test-command: ...` lines and \
+         approve again. Nothing was merged and main was not touched; \
+         the card stays in Review.",
+        local = local.display()
+    );
+    // Comment before flipping the status, like fail_landing.
+    post_outcome_comment(&state.pool, card_id, &body).await;
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) = sqlx::query(
+        "UPDATE cards SET landing_status = 'needs-input', updated_at = ? WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!("landing: failed to mark card {card_id} needs-input: {err}");
+    }
+    publish_board_changed(state, project_id, Some(card_id));
 }
 
 async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &str) {
@@ -7669,35 +8290,56 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    // Landing follows the target project's AGENTS.md (see
-    // `parse_landing_instructions` for the convention and the
-    // authoritative-copy rule). The human Approve click and the
-    // serialized `landing_lock` above still gate everything; the
-    // AGENTS.md only decides *how* an approved card lands. Missing
-    // or ambiguous instructions fail here rather than guessing.
+    // Landing follows the discovered plan (see `discover_landing`
+    // for the precedence: local `.opencode/landing.md` in main, then
+    // the structured AGENTS.md section, then an inferred plan). The
+    // human Approve click and the serialized `landing_lock` above
+    // still gate everything; the plan only decides *how* an approved
+    // card lands. When nothing is confident, ask the user
+    // (needs-input) rather than guessing.
     let mut steps: Vec<String> = Vec::new();
-    let instructions = match discover_landing_instructions(&main_dir, &worktree) {
-        Ok(instructions) => {
-            steps.push(format!(
-                "discover-landing-instructions: AGENTS.md landing section at {} ({})",
-                instructions.source_path,
-                instructions.describe()
-            ));
+    let instructions = match discover_landing(&main_dir, &worktree) {
+        LandingDiscovery::Ready(instructions) => {
+            match instructions.origin {
+                LandingOrigin::AgentsMd => steps.push(format!(
+                    "discover-landing-instructions: AGENTS.md landing section at {} ({})",
+                    instructions.source_path,
+                    instructions.describe()
+                )),
+                LandingOrigin::LocalConfig => steps.push(format!(
+                    "discover-landing-instructions: local landing config at {} ({})",
+                    instructions.source_path,
+                    instructions.describe()
+                )),
+                LandingOrigin::Inferred => {
+                    steps.push(format!(
+                        "discover-landing-instructions: inferred landing plan from {} ({})",
+                        instructions.source_path,
+                        instructions.describe()
+                    ));
+                    if !instructions.evidence.is_empty() {
+                        steps.push(format!(
+                            "inferred-from: {}",
+                            instructions.evidence.join(" | ")
+                        ));
+                    }
+                }
+            }
             instructions
         }
-        Err(detail) => {
-            fail_landing_step(
+        LandingDiscovery::NeedsInput {
+            reason,
+            evidence,
+            source_path,
+        } => {
+            needs_input_landing(
                 &state,
                 &card_id,
                 &project_id,
-                "discover-landing-instructions",
-                &detail,
-                "add a clearly headed landing section to AGENTS.md in the project \
-                 root (main checkout), e.g. a `## Landing` heading with \
-                 `- strategy: merge`, `- test-command: <command to run>`, and \
-                 `- conflict-policy: <text>`, then approve again; main was not touched",
-                &steps,
-                None,
+                &main_dir,
+                &reason,
+                &evidence,
+                source_path.as_deref(),
             )
             .await;
             return;
@@ -7886,13 +8528,13 @@ async fn run_landing(state: AppState, card_id: String) {
     // (any listed are reported as skipped, never silently dropped).
     if instructions.strategy == LandingStrategy::MarkDoneOnly {
         steps.push(
-            "strategy: mark-done-only per AGENTS.md — no merge, no fast-forward, \
+            "strategy: mark-done-only — no merge, no fast-forward, \
              no test commands run"
                 .to_owned(),
         );
         if !instructions.test_commands.is_empty() {
             steps.push(format!(
-                "test-command(s) listed in AGENTS.md are skipped for mark-done-only: {}",
+                "test-command(s) listed in the landing instructions are skipped for mark-done-only: {}",
                 instructions
                     .test_commands
                     .iter()
@@ -7968,17 +8610,20 @@ async fn run_landing(state: AppState, card_id: String) {
             return;
         }
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        persist_inferred_local_landing(&main_dir, &instructions, &card_id, &mut steps);
         let first_line = match &ticket_head {
             Some(head) => format!(
-                "Landed {branch} as {} ({head}): marked done only per AGENTS.md \
+                "Landed {branch} as {} ({head}): marked done only per {} \
                  landing strategy for ticket {}; main HEAD unchanged at {}.",
                 short_commit_hash(head),
+                instructions.origin.describe(),
                 card_id8(&card_id),
                 short_commit_hash(&main_head0)
             ),
             None => format!(
-                "Landed {branch}: marked done only per AGENTS.md landing strategy \
+                "Landed {branch}: marked done only per {} landing strategy \
                  for ticket {}; main HEAD unchanged at {}.",
+                instructions.origin.describe(),
                 card_id8(&card_id),
                 short_commit_hash(&main_head0)
             ),
@@ -8083,7 +8728,7 @@ async fn run_landing(state: AppState, card_id: String) {
     // step, never applied silently.
     let effective_test_commands: Vec<String> = if !instructions.test_commands.is_empty() {
         steps.push(format!(
-            "test-gate: running AGENTS.md test-command(s) {} (board \
+            "test-gate: running landing test-command(s) {} (board \
              LANDING_TEST_COMMAND ignored)",
             instructions
                 .test_commands
@@ -8095,8 +8740,8 @@ async fn run_landing(state: AppState, card_id: String) {
         instructions.test_commands.clone()
     } else {
         steps.push(format!(
-            "test-gate: no test-command listed in the AGENTS.md landing \
-             section; using board LANDING_TEST_COMMAND fallback `{}`",
+            "test-gate: no test-command listed in the landing \
+             instructions; using board LANDING_TEST_COMMAND fallback `{}`",
             state.landing_test_command
         ));
         vec![state.landing_test_command.clone()]
@@ -8161,14 +8806,29 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    // Merge (no commit yet) in the landing worktree so the AGENTS.md
-    // test gate can complete it without touching main. `merge` keeps
-    // a merge commit; `squash` stages one squashed commit instead.
+    // Apply the ticket branch in the landing worktree so the test
+    // gate can run without touching main. `merge` stages a merge
+    // commit; `squash` stages one squashed commit; `rebase-ff`
+    // rebases the ticket commits (detached, so the ticket branch ref
+    // in the ticket worktree does not move) onto main HEAD — the
+    // rebased HEAD then fast-forwards main with linear history.
     let (ok, out) = if instructions.strategy == LandingStrategy::Squash {
         steps.push(format!(
             "merge: git merge --squash --no-commit {branch} in isolated landing worktree"
         ));
         run_git(&landing_dir, &["merge", "--squash", "--no-commit", &branch]).await
+    } else if instructions.strategy == LandingStrategy::RebaseFastForward {
+        steps.push(format!(
+            "rebase: git rebase {} {branch} in isolated landing worktree (detached; linear history, no merge commit)",
+            short_commit_hash(&main_head0)
+        ));
+        let (checkout_ok, checkout_out) =
+            run_git(&landing_dir, &["checkout", "--detach", &branch]).await;
+        if checkout_ok {
+            run_git(&landing_dir, &["rebase", &main_head0]).await
+        } else {
+            (false, checkout_out)
+        }
     } else {
         steps.push(format!(
             "merge: git merge --no-ff --no-commit {branch} in isolated landing worktree"
@@ -8192,9 +8852,10 @@ async fn run_landing(state: AppState, card_id: String) {
             String::new()
         };
         let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+        let _ = run_git(&landing_dir, &["rebase", "--abort"]).await;
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
         let policy_text = instructions.conflict_policy.clone().unwrap_or_else(|| {
-            "no conflict-policy listed in AGENTS.md (default hint: for additive \
+            "no conflict-policy listed in the landing instructions (default hint: for additive \
              changes such as CSS prefer a union/keep-both resolution when safe)"
                 .to_owned()
         });
@@ -8209,12 +8870,13 @@ async fn run_landing(state: AppState, card_id: String) {
             &project_id,
             "merge",
             &format!(
-                "merge conflict while merging {branch} into the isolated \
+                "landing conflict while applying {branch} ({}) in the isolated \
                  landing worktree; conflicted file(s): {files_text}; \
-                 AGENTS.md conflict-policy: {policy_text}; aborted. {}",
+                 conflict-policy: {policy_text}; aborted. {}",
+                instructions.strategy.as_str(),
                 out.trim()
             ),
-            "resolve the conflict per the AGENTS.md conflict policy — fix it \
+            "resolve the conflict per the landing conflict policy — fix it \
              on the ticket branch and approve again, or land the resolution \
              by hand and correct the pill with mark_landed; landing is \
              safely retryable and main was not touched",
@@ -8284,31 +8946,34 @@ async fn run_landing(state: AppState, card_id: String) {
     }
 
     // Complete the merge (or the squashed commit) in the landing
-    // worktree.
+    // worktree. For rebase-ff the rebase already produced the commits
+    // to land — no new commit is created.
     let message = if instructions.strategy == LandingStrategy::Squash {
         format!("land ticket {} '{}' (squash of {branch})", id8, title)
     } else {
         format!("merge: land ticket {} '{}'", id8, title)
     };
-    let (ok, out) = run_git(&landing_dir, &["commit", "-m", &message]).await;
-    if !ok {
-        let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
-        cleanup_landing_worktree(&main_dir, &landing_dir).await;
-        fail_landing_step(
-            &state,
-            &card_id,
-            &project_id,
-            "commit",
-            &format!(
-                "could not complete the landing commit (merge commit): {}",
-                out.trim()
-            ),
-            "approve again; landing is safely retryable and main was not touched",
-            &steps,
-            Some(&instructions),
-        )
-        .await;
-        return;
+    if instructions.strategy != LandingStrategy::RebaseFastForward {
+        let (ok, out) = run_git(&landing_dir, &["commit", "-m", &message]).await;
+        if !ok {
+            let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
+            cleanup_landing_worktree(&main_dir, &landing_dir).await;
+            fail_landing_step(
+                &state,
+                &card_id,
+                &project_id,
+                "commit",
+                &format!(
+                    "could not complete the landing commit (merge commit): {}",
+                    out.trim()
+                ),
+                "approve again; landing is safely retryable and main was not touched",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
     }
 
     let (ok, out) = run_git(&landing_dir, &["rev-parse", "HEAD"]).await;
@@ -8329,9 +8994,15 @@ async fn run_landing(state: AppState, card_id: String) {
     }
     let landing_commit = out.trim().to_owned();
     let short_hash = short_commit_hash(&landing_commit);
-    steps.push(format!(
-        "commit: `{message}` -> {short_hash} in isolated landing worktree"
-    ));
+    if instructions.strategy == LandingStrategy::RebaseFastForward {
+        steps.push(format!(
+            "commit: rebased ticket commits -> {short_hash} in isolated landing worktree (no merge commit created)"
+        ));
+    } else {
+        steps.push(format!(
+            "commit: `{message}` -> {short_hash} in isolated landing worktree"
+        ));
+    }
 
     // Fast-forward main, but only if it has not moved since landing
     // started. Git itself protects dirty overlapping files here;
@@ -8451,12 +9122,17 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
     revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    // Persist an inferred plan locally in main AFTER the fast-forward:
+    // the write cannot block landing and is never part of the landed
+    // commits. (User choices are persisted at choice time; structured
+    // plans already live where the board reads them.)
+    persist_inferred_local_landing(&main_dir, &instructions, &card_id, &mut steps);
     // Comment before flipping landing_status so pollers that observe
     // "landed" also observe the outcome comment.
-    let commit_kind = if instructions.strategy == LandingStrategy::Squash {
-        "squash commit"
-    } else {
-        "merge commit"
+    let commit_kind = match instructions.strategy {
+        LandingStrategy::Squash => "squash commit",
+        LandingStrategy::RebaseFastForward => "rebased commits fast-forwarded",
+        _ => "merge commit",
     };
     let first_line = format!(
         "Landed {branch} as {short_hash} ({landing_commit}): {commit_kind} \
@@ -8559,6 +9235,193 @@ async fn approve_card(
         .execute(&state.pool)
         .await
         .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    let landing_state = state.clone();
+    let landing_card_id = card_id.clone();
+    tokio::spawn(async move {
+        run_landing(landing_state, landing_card_id).await;
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "status": "landing", "card_id": card_id })),
+    )
+        .into_response())
+}
+
+/// Answer a landing `needs-input` prompt: persist the user's choice
+/// to the main checkout's local `.opencode/landing.md` (server-side,
+/// never the ticket worktree, never committed as part of the branch)
+/// and start landing with it; or cancel landing for this card.
+///
+/// Body: `{"strategy": "merge"|"squash"|"rebase-ff"|"mark-done-only",
+/// "test_commands": ["..."], "conflict_policy": "..."}` (a single
+/// `test_command` string also works), or `{"cancel": true}`.
+/// Human cookie auth only — API tokens are not on the route allowlist
+/// and are rejected here defensively as well.
+async fn landing_choice_card(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    if user.is_api_token() {
+        return Err(forbidden());
+    }
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let card_id: String = row.get("id");
+    let project_id: String = row.get("project_id");
+    let list_id: String = row.get("list_id");
+    user.require_project_scope(&project_id)?;
+    if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("review") {
+        return Err(conflict("card is not in review"));
+    }
+    let landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    if landing_status.as_deref() != Some("needs-input") {
+        return Err(conflict(
+            "landing is not waiting for a decision (landing_status is not needs-input)",
+        ));
+    }
+
+    let main_dir: String = sqlx::query_scalar("SELECT directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| internal_error("project not found"))?;
+
+    // Cancel: clear the pill, stay in Review, write nothing.
+    let cancel = payload.get("cancel").and_then(Value::as_bool).unwrap_or(false)
+        || payload
+            .get("choice")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.eq_ignore_ascii_case("cancel"))
+        || payload
+            .get("strategy")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("cancel"));
+    if cancel {
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            "Landing cancelled by user choice: the card stays in Review and \
+             nothing was merged. Approve again to retry landing discovery.",
+        )
+        .await;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE cards SET landing_status = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        publish_board_changed(&state, &project_id, Some(&card_id));
+        let updated = updated_card_json(&state, &card_id).await?;
+        return Ok((StatusCode::OK, Json(updated)).into_response());
+    }
+
+    let strategy_raw = payload
+        .get("strategy")
+        .or_else(|| payload.get("choice"))
+        .or_else(|| payload.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let norm = strategy_raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-");
+    let Some(strategy) = landing_strategy_from_name(&norm) else {
+        return Err(bad_request(
+            "strategy is required (merge, squash, rebase-ff or mark-done-only), or cancel:true",
+        ));
+    };
+
+    let mut test_commands: Vec<String> = Vec::new();
+    for key in ["test_commands", "test-commands", "tests"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(cmd) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let cmd = cmd.to_owned();
+                    if !test_commands.contains(&cmd) {
+                        test_commands.push(cmd);
+                    }
+                }
+            }
+        }
+    }
+    for key in ["test_command", "test-command", "test"] {
+        if let Some(cmd) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cmd = cmd.to_owned();
+            if !test_commands.contains(&cmd) {
+                test_commands.push(cmd);
+            }
+        }
+    }
+    let conflict_policy = payload
+        .get("conflict_policy")
+        .or_else(|| payload.get("conflict-policy"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let now = Utc::now().to_rfc3339();
+    let instr = LandingInstructions {
+        source_path: local_landing_path(&main_dir).display().to_string(),
+        strategy,
+        test_commands,
+        conflict_policy,
+        origin: LandingOrigin::LocalConfig,
+        evidence: vec![format!(
+            "chosen by the user for ticket {} via landing-choice at {now}",
+            card_id8(&card_id)
+        )],
+    };
+    let provenance = format!(
+        "chosen by the user via landing-choice for ticket {} at {now}",
+        card_id8(&card_id)
+    );
+    let written = persist_local_landing(&main_dir, &instr, &provenance)
+        .map_err(|err| internal_error(&err))?;
+    post_outcome_comment(
+        &state.pool,
+        &card_id,
+        &format!(
+            "Landing choice recorded: {} ({}). Saved to {} in the main \
+             checkout for future approvals; landing now.",
+            instr.describe(),
+            instr.origin.describe(),
+            written.display()
+        ),
+    )
+    .await;
+
+    let branch = format!("board/{}", card_id8(&card_id));
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET landing_status = 'landing', landing_branch = ?, \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(&branch)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
     publish_board_changed(&state, &project_id, Some(&card_id));
     let landing_state = state.clone();
     let landing_card_id = card_id.clone();
@@ -12400,6 +13263,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             post(toggle_card_checklist),
         )
         .route("/api/cards/{id}/approve", post(approve_card))
+        .route("/api/cards/{id}/landing-choice", post(landing_choice_card))
         .route(
             "/api/cards/{id}/comments",
             get(list_card_comments).post(create_card_comment),
@@ -12615,6 +13479,83 @@ mod landing_instructions_tests {
         let parsed = parse_landing_instructions(content, "A.md").expect("fenced example ignored");
         assert_eq!(parsed.strategy, LandingStrategy::Merge);
         assert_eq!(parsed.test_commands, ["true"]);
+    }
+
+    #[test]
+    fn local_landing_file_parses_without_a_heading_and_accepts_rebase_ff() {
+        let parsed = parse_local_landing_instructions(
+            "- strategy: rebase-ff\n- test-command: make engine-test\n\
+             - conflict-policy: manual on the ticket branch\n\n## Notes\nprose\n",
+            ".opencode/landing.md",
+        )
+        .expect("local file parses whole-document");
+        assert_eq!(parsed.strategy, LandingStrategy::RebaseFastForward);
+        assert_eq!(parsed.test_commands, ["make engine-test"]);
+        assert_eq!(
+            parsed.conflict_policy.as_deref(),
+            Some("manual on the ticket branch")
+        );
+
+        let conflict = parse_local_landing_instructions(
+            "- strategy: merge\n- strategy: squash\n",
+            ".opencode/landing.md",
+        )
+        .expect_err("conflicting local strategies");
+        assert!(
+            conflict.contains("local landing") && conflict.contains("multiple different strategies"),
+            "{conflict}"
+        );
+    }
+
+    #[test]
+    fn inference_is_confident_only_for_one_strategy_with_a_test_gate() {
+        let sources = vec![(
+            PathBuf::from("AGENTS.md"),
+            "# P\n\n## Commands\n- Run `make engine-test` before landing.\n\n\
+             ## Releasing\nLand by rebase and fast-forward, never a merge commit.\n"
+                .to_owned(),
+        )];
+        let inferred = infer_landing_plan(&sources).expect("modV-style guidance is confident");
+        assert_eq!(inferred.strategy, LandingStrategy::RebaseFastForward);
+        assert_eq!(inferred.test_commands, ["make engine-test"]);
+        assert_eq!(inferred.origin, LandingOrigin::Inferred);
+        assert!(
+            inferred.evidence.iter().any(|e| e.contains("fast-forward")),
+            "evidence should quote the releasing line: {:?}",
+            inferred.evidence
+        );
+
+        let conflicting = vec![(
+            PathBuf::from("AGENTS.md"),
+            "Run `make test`.\nLand with a merge commit.\nSome teams land with a squash.\n"
+                .to_owned(),
+        )];
+        let (why, _evidence) = infer_landing_plan(&conflicting).expect_err("conflict must ask");
+        assert!(why.contains("conflicting"), "{why}");
+
+        let no_test = vec![(
+            PathBuf::from("AGENTS.md"),
+            "Land with a merge commit after approval.\n".to_owned(),
+        )];
+        let (why, _evidence) = infer_landing_plan(&no_test).expect_err("no test gate must ask");
+        assert!(why.contains("no discernible test command"), "{why}");
+    }
+
+    #[test]
+    fn rendered_local_landing_round_trips_through_the_local_parser() {
+        let instr = LandingInstructions {
+            source_path: "AGENTS.md".to_owned(),
+            strategy: LandingStrategy::RebaseFastForward,
+            test_commands: vec!["make engine-test".to_owned()],
+            conflict_policy: None,
+            origin: LandingOrigin::Inferred,
+            evidence: vec!["AGENTS.md: Land by rebase and fast-forward".to_owned()],
+        };
+        let rendered = render_local_landing(&instr, "test provenance");
+        let parsed = parse_local_landing_instructions(&rendered, ".opencode/landing.md")
+            .expect("rendered local file parses");
+        assert_eq!(parsed.strategy, LandingStrategy::RebaseFastForward);
+        assert_eq!(parsed.test_commands, ["make engine-test"]);
     }
 
     #[test]
