@@ -134,6 +134,7 @@ OpenCode on port 49374) — override them on any other host.
 | `COORDINATOR_INTERVAL_SECS` | `30` | Coordinator poll interval in seconds (minimum 1). |
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (agent definitions, worktrees) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when a project's AGENTS.md `## Landing` section lists no `test-command:`. Landing normally follows the project's AGENTS.md (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); there is no per-project board-side landing configuration. |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
 | `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
 
@@ -182,7 +183,10 @@ surfaces use the same reply endpoint and refresh each other, so a request
 cannot be answered twice. Retry from
 a question-blocked card instead abandons the paused session (cancelling
 its pending form upstream) and redispatches fresh. **Review is a human gate:** nothing is
-merged or marked done automatically — Approve moves the card to Done,
+merged or marked done automatically — Approve starts landing, which
+follows the project's AGENTS.md `## Landing` section (see
+[Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd))
+and moves the card to Done only when that landing succeeds,
 Request changes sends your feedback as a new prompt to the same session and
 returns the card to In Progress. Interrupt stops the session and returns the
 card to Ready.
@@ -248,6 +252,70 @@ mirrored into `agent_provider_id`/`agent_model_id`/`agent_variant`; the pinned
 agent's own model remains under `pinned_agent_*`. Changing a ticket's model
 after dispatch takes effect on the next dispatch (Retry / re-dispatch), just
 like re-pinning its agent.
+
+### Landing follows the project's AGENTS.md
+
+Approving a card with a worktree does not run a board-side recipe, and
+there is **no per-project landing configuration in the board** (no DB
+settings, config UI, or per-project env/schema for landing strategies).
+Instead, the serialized landing job discovers and follows the landing
+procedure in the **target project's** `AGENTS.md`, so two projects land
+differently purely because their AGENTS.md files differ. Add a clearly
+headed landing section to the project's AGENTS.md with these structured
+keys (this repository's own `AGENTS.md` §11 is the canonical example):
+
+```markdown
+## Landing
+- strategy: merge
+- test-command: cargo test
+- conflict-policy: additive changes resolve as a union, keeping both sides when safe
+```
+
+- `strategy:` is `merge` (a `--no-ff` merge commit), `squash` (one
+  squashed commit), or `mark-done-only` (approval alone moves the card
+  to Done: no merge and no test commands run, with any listed commands
+  reported as skipped). It defaults to `merge` when a section lists
+  test-command(s) but no strategy.
+- `test-command:` may repeat; the commands run via `sh -c`, in order, in
+  an isolated landing worktree before the merge/squash commit lands. A
+  section listing no test-command falls back to the board's
+  `LANDING_TEST_COMMAND` env var (logged as a step on the card).
+- `conflict-policy:` is free text quoted on the card when a merge
+  conflict aborts landing, alongside the conflicted file list.
+
+The **main checkout's** AGENTS.md is authoritative (the ticket-worktree
+copy is used only when main has none), so a ticket cannot rewrite its
+own landing gate. Prose around the keys stays prose for
+agents/humans; the board executes only these structured keys. A missing
+AGENTS.md, a missing landing section, a section with no recognised
+keys, multiple different strategies, or an unknown strategy is
+**ambiguous and hard-fails** with an actionable message naming the
+exact section to add — the board never guesses a landing procedure.
+(A card with no worktree keeps the pre-landing behaviour: Approve
+simply moves it to Done.)
+
+Landing then preflights step by step — AGENTS.md section present and
+unambiguous → ticket worktree **clean** (agents must commit before
+review; staged/uncommitted worktree changes are named at the
+`preflight-ticket-worktree` step) → ticket branch ahead of its
+merge-base → main checkout on a branch (unrelated dirty files in main
+never block; dirty *overlapping* files refuse the final fast-forward)
+— merges or squashes `--no-commit` in the isolated landing worktree
+(stale bases merge as-is, with no automatic rebase), runs the
+test gate, commits, and fast-forwards main if it has not moved. Cards
+land one at a time in approval order (the same serialized
+`landing_lock` as before). Every outcome comment on the card lists the
+AGENTS.md steps followed, the commands run, and the result; any failure
+names the failing step and its remedy, leaves the card in Review with
+`landing_status="failed"`, leaves main untouched, and is safely
+retryable by fixing the named precondition and approving again.
+
+Security: a project's AGENTS.md is already trusted project content that
+agents follow, and its test commands run as the board user via `sh -c`
+in the isolated landing worktree — treat AGENTS.md as trusted code. It
+never bypasses board auth, API-token scopes (card-scoped tokens still
+cannot approve or set landing fields), the landing lock, or the human
+Approve click that starts landing.
 
 ### When landing fails but the work landed anyway
 

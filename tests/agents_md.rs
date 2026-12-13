@@ -48,6 +48,35 @@ fn agents_md_describes_the_architecture() {
 }
 
 #[test]
+fn agents_md_defines_the_landing_convention() {
+    // This repo's AGENTS.md is the canonical example of the
+    // convention the board follows on Approve: a clearly headed
+    // landing section with the structured keys the board parses.
+    // If those keys drift out of this file, landing this very
+    // project would hard-fail as missing/ambiguous instructions.
+    let content = agents_md();
+
+    assert!(
+        content.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with('#') && trimmed.to_ascii_lowercase().contains("landing")
+        }),
+        "AGENTS.md must have a clearly headed landing section (a heading containing \"Landing\")"
+    );
+    for needle in [
+        "strategy:",
+        "merge",
+        "squash",
+        "mark-done-only",
+        "test-command:",
+        "conflict-policy:",
+        "commit-before-review",
+    ] {
+        assert_contains_ci(&content, needle);
+    }
+}
+
+#[test]
 fn agents_md_mandates_tdd() {
     let content = agents_md();
 
