@@ -10590,10 +10590,15 @@ async fn post_coordinator_chat(
     let mut previous_snapshot: Option<String> = None;
     let mut unchanged_polls: usize = 0;
     loop {
-        if let Ok(value) = state
-            .oc_get_value(&format!("/api/session/{session_id}/message"))
-            .await
-        {
+        // Bounded fetch: a hung upstream GET must not stall the loop
+        // past the deadline (the deadline is only checked between
+        // iterations); a timeout is treated like a failed poll.
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.oc_get_value(&format!("/api/session/{session_id}/message")),
+        )
+        .await;
+        if let Ok(Ok(value)) = fetched {
             let texts = extract_assistant_texts(&value);
             if texts.len() > baseline {
                 let new_texts: Vec<String> = texts[baseline..].to_vec();
@@ -10618,28 +10623,39 @@ async fn post_coordinator_chat(
                 }
                 previous_snapshot = Some(snapshot);
                 if !joined.is_empty() {
-                    let active: Option<HashSet<String>> =
-                        match state.oc_get_value("/api/session/active").await {
-                            Ok(active_value) => parse_active_sessions(&active_value),
-                            Err(_) => None,
-                        };
-                    let session_left = matches!(&active, Some(set) if !set.contains(&session_id));
                     // Newest assistant step overall (same ordering as
                     // the texts): its finish/tool/completion signals
                     // describe whether THIS turn is still running.
+                    // Terminal markers are checked BEFORE the active
+                    // fetch so a slow/hung active call can never delay
+                    // recognising a finished turn.
                     let newest_step = sorted_assistant_items(&value).last().copied();
                     let terminal = count_idle_items(&value) > baseline_idle
                         || newest_step
                             .and_then(|item| item.get("finish"))
                             .and_then(Value::as_str)
                             == Some("stop");
+                    if terminal {
+                        reply_raw = Some(joined);
+                        break;
+                    }
+                    let active: Option<HashSet<String>> = match tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        state.oc_get_value("/api/session/active"),
+                    )
+                    .await
+                    {
+                        Ok(Ok(active_value)) => parse_active_sessions(&active_value),
+                        _ => None,
+                    };
+                    let session_left = matches!(&active, Some(set) if !set.contains(&session_id));
                     let in_flight = newest_step.is_some_and(assistant_step_in_flight);
                     let has_signals =
                         newest_step.is_some_and(assistant_step_has_progress_signals);
                     let stability = !in_flight
                         && unchanged_polls >= 8
                         && (active.is_none() || !has_signals || unchanged_polls >= 40);
-                    if session_left || terminal || stability {
+                    if session_left || stability {
                         reply_raw = Some(joined);
                         break;
                     }
@@ -10655,6 +10671,12 @@ async fn post_coordinator_chat(
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     let Some(reply_raw) = reply_raw else {
+        tracing::warn!(
+            session_id = %session_id,
+            baseline_texts = baseline,
+            timeout_secs = state.chat_reply_timeout_secs,
+            "coordinator chat reply timed out; upstream turn may still exist in the session transcript"
+        );
         return Err((
             StatusCode::GATEWAY_TIMEOUT,
             Json(json!({ "error": "coordinator did not reply in time" })),
@@ -10728,7 +10750,12 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
 
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    let oc_client = reqwest::Client::builder().build()?;
+    // Bounded upstream requests: the coordinator-chat poll loop must
+    // never stall forever on one hung GET (its deadline check only
+    // runs between iterations).
+    let oc_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
     let opencode_url = config.opencode_url.trim().trim_end_matches('/').to_owned();
     // URL advertised to dispatched agents for the `board` CLI. The board's
     // own listen port is only known to `main`, which sets BOARD_URL from
