@@ -1502,7 +1502,6 @@ function renderCard(card, options) {
     sourceBadge.title = "Source session: " + sourceSessionId;
     meta.appendChild(sourceBadge);
   }
-  }
   el.appendChild(meta);
 
   if (card.description) {
