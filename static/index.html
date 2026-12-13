@@ -209,6 +209,17 @@
     <label>Pinned agent
       <select id="drawer-pinned-agent"></select>
     </label>
+    <label>Model provider
+      <select id="drawer-provider-select" class="drawer-model-provider card-model-provider-select pinned-model-provider-select"></select>
+      <input id="drawer-model-provider" class="drawer-pinned-provider" type="text" placeholder="provider id (manual)" aria-label="Ticket model provider (manual)">
+    </label>
+    <label>Model
+      <select id="drawer-model-select" class="drawer-model drawer-pinned-model card-model-select pinned-model-select"></select>
+      <input id="drawer-model" class="drawer-pinned-model-id" type="text" placeholder="model id (manual)" aria-label="Ticket model id (manual)">
+    </label>
+    <label>Model variant <input id="drawer-model-variant" class="drawer-pinned-variant" type="text" placeholder="optional"></label>
+    <p id="drawer-model-preview" class="drawer-model-preview card-model-preview">Will run: default model</p>
+    <p class="muted">Picking a model for this ticket overrides the agent's model for this ticket only; leave both empty to use the agent's (or the default) model.</p>
 
     <div id="drawer-agent-model-info" class="drawer-agent-info" hidden>
       <div id="drawer-agent-info-agent"></div>

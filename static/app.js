@@ -174,11 +174,33 @@ function formatProviderModel(providerId, modelId, variant) {
 
 function cardModelLabel(card) {
   if (!card) return "default model";
-  // Card JSON carries agent_provider_id / agent_model_id / agent_variant
-  // resolved from the assigned agent, else the pinned agent, else null.
+  // A model picked for the ticket itself wins; otherwise the effective
+  // model (agent_provider_id / agent_model_id / agent_variant, resolved
+  // from the assigned agent, else the pinned agent, else null).
+  const ticketModelId = card.model_id || card.pinned_model_id || "";
+  if (ticketModelId) {
+    return formatProviderModel(
+      card.model_provider_id || card.provider_id || card.pinned_provider_id || card.pinned_model_provider_id,
+      ticketModelId,
+      card.model_variant || card.variant || card.pinned_model_variant || card.pinned_variant
+    );
+  }
+  if (card.effective_model_id) {
+    return formatProviderModel(card.effective_provider_id, card.effective_model_id, card.effective_variant);
+  }
   return card.agent_model_id
     ? formatProviderModel(card.agent_provider_id, card.agent_model_id, card.agent_variant)
     : "default model";
+}
+
+function cardTicketModel(card) {
+  if (!card) return { provider_id: "", model_id: "", variant: "" };
+  return {
+    provider_id:
+      card.model_provider_id || card.provider_id || card.pinned_provider_id || card.pinned_model_provider_id || "",
+    model_id: card.model_id || card.pinned_model_id || "",
+    variant: card.model_variant || card.variant || card.pinned_variant || card.pinned_model_variant || "",
+  };
 }
 
 // ---------------------------------------------------------------- realtime WebSocket
@@ -1490,17 +1512,14 @@ function renderBoardNowStrip(board) {
         const title = String(card.title || "(untitled)").trim() || "(untitled)";
         const slug = card.agent_slug || card.pinned_agent_slug || card.pinned_slug || "";
         const hasAgent = !!(slug || card.agent_id || card.pinned_agent_id ||
-          card.agent_provider_id || card.agent_model_id);
+          card.agent_provider_id || card.agent_model_id || card.model_id || card.pinned_model_id);
         let agentLabel;
         if (!hasAgent) {
           agentLabel = "unassigned";
         } else {
           const displaySlug = slug ||
             (card.pinned_agent_id ? "pinned agent" : card.agent_id || "agent");
-          const modelLabel = card.agent_model_id
-            ? formatProviderModel(card.agent_provider_id, card.agent_model_id, card.agent_variant)
-            : "default model";
-          agentLabel = displaySlug + " · " + modelLabel;
+          agentLabel = displaySlug + " · " + cardModelLabel(card);
         }
         if (group.kind === "ready" && card.session_id) {
           agentLabel += " · starting…";
@@ -1672,16 +1691,14 @@ function renderCard(card, options) {
     badge.textContent = label;
     meta.appendChild(badge);
   }
-  if (card.agent_slug || card.agent_id || card.pinned_agent_id) {
+  if (card.agent_slug || card.agent_id || card.pinned_agent_id || card.model_id || card.pinned_model_id) {
     const badge = document.createElement("span");
     badge.className = "badge agent-model-badge";
     const slug =
       card.agent_slug ||
-      (card.pinned_agent_id ? "pinned agent" : card.agent_id);
-    const modelLabel = card.agent_model_id
-      ? formatProviderModel(card.agent_provider_id, card.agent_model_id, card.agent_variant)
-      : "default model";
-    badge.textContent = slug + " · " + modelLabel;
+      (card.pinned_agent_id ? "pinned agent" : card.agent_id) ||
+      "ticket model";
+    badge.textContent = slug + " · " + cardModelLabel(card);
     meta.appendChild(badge);
   }
   if (card.attempts) {
@@ -1823,6 +1840,140 @@ function cardKindOf(card) {
   return card.list_kind || card.kind || null;
 }
 
+function drawerTicketModelValues() {
+  const providerManual = $("drawer-model-provider");
+  const providerSelect = $("drawer-provider-select");
+  const modelManual = $("drawer-model");
+  const modelSelect = $("drawer-model-select");
+  const variantEl = $("drawer-model-variant");
+  return {
+    provider_id:
+      ((providerManual && providerManual.value) || (providerSelect && providerSelect.value) || "").trim(),
+    model_id:
+      ((modelManual && modelManual.value) || (modelSelect && modelSelect.value) || "").trim(),
+    variant: (variantEl && variantEl.value ? variantEl.value : "").trim(),
+  };
+}
+
+// Payload fields for the ticket-picked model, in the spellings the API
+// accepts (canonical `model_provider_id`/`model_id`/`model_variant` plus
+// the unprefixed/`pinned_*` aliases). Empty values are sent as null so
+// saving with both provider and model cleared removes the pick.
+function drawerTicketModelPayload() {
+  const values = drawerTicketModelValues();
+  const provider_id = values.provider_id || null;
+  const model_id = values.model_id || null;
+  const variant = values.variant || null;
+  return {
+    provider_id,
+    model_provider_id: provider_id,
+    pinned_model_provider_id: provider_id,
+    model_id,
+    pinned_model_id: model_id,
+    variant,
+    model_variant: variant,
+    pinned_model_variant: variant,
+  };
+}
+
+function updateDrawerModelPreview() {
+  const el = $("drawer-model-preview");
+  if (!el) return;
+  const values = drawerTicketModelValues();
+  const label =
+    values.provider_id || values.model_id
+      ? formatProviderModel(values.provider_id || null, values.model_id || null, values.variant || null)
+      : currentCard
+        ? cardModelLabel(currentCard)
+        : "default model";
+  el.textContent = "Will run: " + label;
+}
+
+function populateDrawerProviderSelect(selected) {
+  const select = $("drawer-provider-select");
+  const manual = $("drawer-model-provider");
+  if (!select) return;
+  const previous = selected !== undefined && selected !== null ? String(selected) : (select.value || "");
+  select.innerHTML = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = allProviders.length ? "Select provider…" : "(agent/default model)";
+  select.appendChild(placeholder);
+  const seen = new Set([""]);
+  for (const provider of allProviders) {
+    const value = provider.id || provider.providerID || provider.providerId || provider.name || "";
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = provider.name || value;
+    select.appendChild(opt);
+  }
+  if (previous && !seen.has(previous)) {
+    const opt = document.createElement("option");
+    opt.value = previous;
+    opt.textContent = previous;
+    select.appendChild(opt);
+  }
+  select.value = previous;
+  if (manual) manual.value = previous;
+}
+
+function populateDrawerModelSelect(providerId, selected) {
+  const select = $("drawer-model-select");
+  const manual = $("drawer-model");
+  if (!select) return;
+  const previous = selected !== undefined && selected !== null ? String(selected) : (select.value || "");
+  select.innerHTML = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = allModels.length ? "Select model…" : "(agent/default model)";
+  select.appendChild(placeholder);
+  const seen = new Set([""]);
+  const filtered = allModels.filter((model) => {
+    const owner = model.providerID || model.providerId || model.provider_id;
+    if (!providerId || !owner) return true;
+    return owner === providerId;
+  });
+  for (const model of filtered) {
+    const value = model.modelID || model.modelId || model.model_id || model.id || "";
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = model.name || value;
+    select.appendChild(opt);
+  }
+  if (previous && !seen.has(previous)) {
+    const opt = document.createElement("option");
+    opt.value = previous;
+    opt.textContent = previous;
+    select.appendChild(opt);
+  }
+  select.value = previous;
+  if (manual) manual.value = previous;
+}
+
+// Load the provider/model choices for the ticket-model picker in the
+// drawer (from the card's own project) and preselect the ticket's pick.
+async function loadDrawerModelOptions(card) {
+  const pid = (card && card.project_id) || currentProjectId;
+  if (pid) {
+    try {
+      await loadProvidersAndModels(pid);
+    } catch (e) {
+      // loadProvidersAndModels already swallows fetch errors into empty
+      // lists; manual entry still works.
+    }
+  }
+  const ticket = cardTicketModel(card);
+  populateDrawerProviderSelect(ticket.provider_id);
+  populateDrawerModelSelect(ticket.provider_id, ticket.model_id);
+  const variantEl = $("drawer-model-variant");
+  if (variantEl) variantEl.value = ticket.variant || "";
+  updateDrawerModelPreview();
+}
+
 async function loadAgentsForDrawer(card) {
   const select = $("drawer-pinned-agent");
   select.innerHTML = "";
@@ -1902,6 +2053,7 @@ async function openDrawer(card) {
   }
   $("drawer-labels").value = labelsToText(card.labels);
   const drawerAgents = await loadAgentsForDrawer(card);
+  await loadDrawerModelOptions(card);
   const assignedAgent =
     (drawerAgents || []).find((a) => a.id === card.agent_id) || null;
   const pinnedAgent =
@@ -1911,16 +2063,23 @@ async function openDrawer(card) {
     card.agent_slug ||
     (agentForMeta && (agentForMeta.slug || agentForMeta.name)) ||
     null;
+  const ticketModel = cardTicketModel(card);
   const provider =
+    ticketModel.provider_id ||
+    card.effective_provider_id ||
     card.agent_provider_id ||
     (agentForMeta && agentForMeta.provider_id) ||
     null;
-  const modelText = card.agent_model_id
-    ? formatProviderModel(card.agent_provider_id, card.agent_model_id, card.agent_variant)
-    : agentForMeta && agentForMeta.model_id
-      ? formatProviderModel(agentForMeta.provider_id, agentForMeta.model_id, agentForMeta.variant)
-      : "default model";
-  const hasAgent = !!(slug || card.agent_id || card.pinned_agent_id || provider || card.agent_model_id);
+  const modelText = ticketModel.model_id
+    ? formatProviderModel(ticketModel.provider_id || null, ticketModel.model_id, ticketModel.variant || null)
+    : card.effective_model_id
+      ? formatProviderModel(card.effective_provider_id, card.effective_model_id, card.effective_variant)
+      : card.agent_model_id
+        ? formatProviderModel(card.agent_provider_id, card.agent_model_id, card.agent_variant)
+        : agentForMeta && agentForMeta.model_id
+          ? formatProviderModel(agentForMeta.provider_id, agentForMeta.model_id, agentForMeta.variant)
+          : "default model";
+  const hasAgent = !!(slug || card.agent_id || card.pinned_agent_id || provider || card.agent_model_id || ticketModel.model_id);
 
   const infoBlock = $("drawer-agent-model-info");
   if (infoBlock) {
@@ -3018,6 +3177,12 @@ function openNewCardForm(prefill) {
   $("drawer-labels").value =
     opts.labelsText || labelsToText(opts.labels) || "sessions, ai";
   loadAgentsForDrawer(null).catch(() => {});
+  loadDrawerModelOptions({
+    project_id: pendingCreateFromSession.project_id,
+    model_provider_id: opts.modelProviderId || opts.model_provider_id || opts.provider_id || "",
+    model_id: opts.modelId || opts.model_id || opts.pinned_model_id || "",
+    model_variant: opts.modelVariant || opts.model_variant || opts.variant || "",
+  }).catch(() => {});
 
   setMetaRow("drawer-session-row", "drawer-session-id", "", false);
   setMetaRow(
@@ -3110,6 +3275,9 @@ async function createTaskFromSession() {
       sourceSessionId:
         (data && (data.source_session_id || data.session_id)) || sourceSessionId,
       projectId: sourceCard.project_id || currentProjectId,
+      model_provider_id: sourceCard.model_provider_id || sourceCard.provider_id || "",
+      model_id: sourceCard.model_id || "",
+      model_variant: sourceCard.model_variant || sourceCard.variant || "",
     });
   } catch (e) {
     if (
@@ -3130,6 +3298,9 @@ async function createTaskFromSession() {
       sourceCardId: sourceCardId,
       sourceSessionId: sourceSessionId,
       projectId: sourceCard.project_id || currentProjectId,
+      model_provider_id: sourceCard.model_provider_id || sourceCard.provider_id || "",
+      model_id: sourceCard.model_id || "",
+      model_variant: sourceCard.model_variant || sourceCard.variant || "",
     });
   } finally {
     if (createTaskAbortController === controller) {
@@ -4075,6 +4246,38 @@ function wireEvents() {
     $("agent-model").value = event.target.value;
     updateAgentModelPreview();
   });
+  // Ticket-model picker in the card drawer: selecting a provider filters
+  // the model choices; the manual inputs mirror the selects (as in the
+  // agent form) so a provider/model can also be typed.
+  const drawerProviderSelect = $("drawer-provider-select");
+  if (drawerProviderSelect) {
+    drawerProviderSelect.addEventListener("change", (event) => {
+      const manual = $("drawer-model-provider");
+      if (manual) manual.value = event.target.value;
+      const currentModel = drawerTicketModelValues();
+      populateDrawerModelSelect(event.target.value, currentModel.model_id);
+      updateDrawerModelPreview();
+    });
+  }
+  const drawerModelSelect = $("drawer-model-select");
+  if (drawerModelSelect) {
+    drawerModelSelect.addEventListener("change", (event) => {
+      const manual = $("drawer-model");
+      if (manual) manual.value = event.target.value;
+      updateDrawerModelPreview();
+    });
+  }
+  for (const id of ["drawer-model-provider", "drawer-model", "drawer-model-variant"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener("input", () => {
+      if (id === "drawer-model-provider") {
+        populateDrawerModelSelect(el.value.trim(), drawerTicketModelValues().model_id);
+      }
+      updateDrawerModelPreview();
+    });
+    el.addEventListener("change", updateDrawerModelPreview);
+  }
   for (const id of [
     "agent-provider-select",
     "agent-provider",
@@ -4204,6 +4407,7 @@ function wireEvents() {
           priority: $("drawer-priority").value,
           labels: parseCommaList($("drawer-labels").value),
           pinned_agent_id: $("drawer-pinned-agent").value || null,
+          ...drawerTicketModelPayload(),
           source_session_id: pendingCreateFromSession.source_session_id,
           source_card_id: pendingCreateFromSession.source_card_id,
         }));
@@ -4228,6 +4432,7 @@ function wireEvents() {
         priority: $("drawer-priority").value,
         labels: parseCommaList($("drawer-labels").value),
         pinned_agent_id: $("drawer-pinned-agent").value || null,
+        ...drawerTicketModelPayload(),
       }));
       closeDrawer();
       await loadBoard(currentProjectId);

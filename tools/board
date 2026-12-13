@@ -14,9 +14,14 @@ Commands:
     board get <id>
     board create --title TITLE [--list-kind KIND] [--priority P]
                  [--labels a,b] [--description TEXT]
+                 [--model provider/model[#variant]]
+                 [--provider-id P --model-id M [--variant V]]
     board update <id> [--title T] [--description D] [--priority P] [--labels a,b]
+                 [--model provider/model[#variant]] [--clear-model]
     board move <id> <kind>
     board assign <id> <agent-slug>
+    board assign-model <id> <provider/model[#variant]> [--variant V]
+    board assign-model <id> --clear-model
     board comment <id> <text...>
     board upload <id> <image-path> [--filename NAME] [--content-type TYPE]
     board attachments <id>
@@ -180,6 +185,81 @@ def resolve_project_id(explicit=None):
     return projects[0].get("id")
 
 
+def parse_model_string(text):
+    """Parse ``provider/model[#variant]`` (or a bare model id) into fields."""
+    text = str(text or "").strip()
+    if not text:
+        return {}
+    variant = None
+    if "#" in text:
+        text, variant = text.split("#", 1)
+        variant = variant.strip() or None
+    provider_id = None
+    model_id = text.strip()
+    if "/" in text:
+        provider_id, model_id = text.split("/", 1)
+        provider_id = provider_id.strip() or None
+        model_id = model_id.strip()
+    payload = {}
+    if provider_id:
+        payload["provider_id"] = provider_id
+        payload["model_provider_id"] = provider_id
+    if model_id:
+        payload["model_id"] = model_id
+        payload["pinned_model_id"] = model_id
+    if variant:
+        payload["variant"] = variant
+        payload["model_variant"] = variant
+    return payload
+
+
+def model_payload_from_args(args):
+    """Build the ticket-model fields for create/update/assign-model.
+
+    Individual ``--provider-id``/``--model-id``/``--variant`` flags win
+    over components parsed from ``--model``. ``--clear-model`` sends
+    explicit nulls (clearing the ticket's pick so the agent's model —
+    or the default — applies again).
+    """
+    if getattr(args, "clear_model", False):
+        return {
+            "provider_id": None,
+            "model_provider_id": None,
+            "model_id": None,
+            "pinned_model_id": None,
+            "variant": None,
+            "model_variant": None,
+        }
+    payload = parse_model_string(getattr(args, "model", None))
+    provider_id = (getattr(args, "provider_id", None) or "").strip()
+    if provider_id:
+        payload["provider_id"] = provider_id
+        payload["model_provider_id"] = provider_id
+    model_id = (getattr(args, "model_id", None) or "").strip()
+    if model_id:
+        payload["model_id"] = model_id
+        payload["pinned_model_id"] = model_id
+    variant = (getattr(args, "variant", None) or "").strip()
+    if variant:
+        payload["variant"] = variant
+        payload["model_variant"] = variant
+    return payload
+
+
+def add_model_args(parser, for_update=False):
+    parser.add_argument("--model", "--pinned-model", dest="model", default=None,
+                        help="model to pick for this ticket: provider/model[#variant]")
+    parser.add_argument("--provider-id", "--provider", dest="provider_id", default=None,
+                        help="model provider id (with --model-id)")
+    parser.add_argument("--model-id", dest="model_id", default=None,
+                        help="model id (with --provider-id)")
+    parser.add_argument("--variant", dest="variant", default=None,
+                        help="optional model variant")
+    if for_update:
+        parser.add_argument("--clear-model", dest="clear_model", action="store_true",
+                            help="clear the ticket's model pick (use the agent/default model)")
+
+
 def parse_labels(values):
     labels = []
 
@@ -256,6 +336,7 @@ def cmd_create(args):
         payload["description"] = args.description
     if args.labels:
         payload["labels"] = parse_labels(args.labels)
+    payload.update(model_payload_from_args(args))
     code, card = call("POST", "/api/cards", payload)
     if code is not None:
         return code
@@ -275,9 +356,10 @@ def cmd_update(args):
         payload["labels"] = parse_labels(args.labels)
     if args.list_kind:
         payload["list_kind"] = normalize_kind(args.list_kind)
+    payload.update(model_payload_from_args(args))
     if not payload:
         print(
-            "error: nothing to update (pass --title/--description/--priority/--labels)",
+            "error: nothing to update (pass --title/--description/--priority/--labels/--model)",
             file=sys.stderr,
         )
         return 1
@@ -324,6 +406,25 @@ def cmd_assign(args):
     else:
         # Let the server resolve/materialise the slug (built-ins etc.).
         payload = {"pinned_agent_slug": slug}
+    code, updated = call("PATCH", f"/api/cards/{args.id}", payload)
+    if code is not None:
+        return code
+    print_json(updated)
+    return 0
+
+
+def cmd_assign_model(args):
+    # A positional model string fills in --model when --model was not given.
+    if getattr(args, "model_positional", None) and not getattr(args, "model", None):
+        args.model = args.model_positional
+    payload = model_payload_from_args(args)
+    if not payload:
+        print(
+            "error: model is required (provider/model[#variant], "
+            "--provider-id/--model-id, or --clear-model)",
+            file=sys.stderr,
+        )
+        return 2
     code, updated = call("PATCH", f"/api/cards/{args.id}", payload)
     if code is not None:
         return code
@@ -521,6 +622,7 @@ def build_parser():
     p_create.add_argument("--labels", "--label", dest="labels", action="append", nargs="+",
                           default=None, help="labels, comma- or space-separated (repeatable)")
     p_create.add_argument("--description", default=None)
+    add_model_args(p_create)
     p_create.add_argument("--project", "--project-id", dest="project", default=None,
                           help="project id (default: token's project)")
     p_create.set_defaults(func=cmd_create)
@@ -534,6 +636,7 @@ def build_parser():
                           default=None, help="labels, comma- or space-separated (repeatable)")
     p_update.add_argument("--list-kind", "--kind", dest="list_kind", default=None,
                           help="move to this list kind (see also: board move)")
+    add_model_args(p_update, for_update=True)
     p_update.set_defaults(func=cmd_update)
 
     p_move = sub.add_parser("move", help="move a card to a list kind")
@@ -551,6 +654,16 @@ def build_parser():
     p_assign.add_argument("--agent", "--slug", dest="agent", default=None,
                           help="agent slug (alias)")
     p_assign.set_defaults(func=cmd_assign)
+
+    p_assign_model = sub.add_parser(
+        "assign-model",
+        help="pick a model for a ticket (overrides the agent's model for this ticket)",
+    )
+    p_assign_model.add_argument("id")
+    p_assign_model.add_argument("model_positional", nargs="?", default=None,
+                                help="provider/model[#variant]")
+    add_model_args(p_assign_model, for_update=True)
+    p_assign_model.set_defaults(func=cmd_assign_model)
 
     p_comment = sub.add_parser("comment", help="comment on a card")
     p_comment.add_argument("id")
