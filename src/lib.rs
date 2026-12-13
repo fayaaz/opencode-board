@@ -6112,7 +6112,11 @@ async fn post_card_session_prompt(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    if text.trim().is_empty() {
+    // Optional composer attachments (chat parity 5/6): same validation as
+    // coordinator chat, forwarded to the upstream prompt as `files`.
+    // A files-only prompt (empty text) is allowed; neither is not.
+    let prompt_files = validated_prompt_files(&payload)?;
+    if text.trim().is_empty() && prompt_files.is_empty() {
         return Err(bad_request("text must not be empty"));
     }
     let project_id: String = row.get("project_id");
@@ -6145,10 +6149,15 @@ async fn post_card_session_prompt(
         "{text}{attachments_section}{}",
         board_cli_section(&state, &fresh_token, &card_id, &project_id)
     );
+    let mut prompt_body = serde_json::Map::new();
+    prompt_body.insert("text".to_owned(), json!(text));
+    if !prompt_files.is_empty() {
+        prompt_body.insert("files".to_owned(), json!(prompt_files));
+    }
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": text }),
+            &Value::Object(prompt_body),
         )
         .await
         .map_err(bad_gateway)?;
@@ -6170,6 +6179,39 @@ async fn post_card_session_prompt(
     }
     publish_board_changed(&state, &project_id, Some(&card_id));
     Ok(Json(json!({ "status": "ok", "card_id": card_id })))
+}
+
+/// Composer Stop (chat parity 5/6): interrupt the card's upstream session
+/// WITHOUT closing the card — unlike drawer Interrupt (`interrupt_card`),
+/// which clears the session and returns the card to Ready. Stop just halts
+/// the current run so the user can send a follow-up in the same session,
+/// mirroring `interrupt_coordinator_chat`.
+async fn interrupt_card_session(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let card_id: String = row.get("id");
+    let project_id: String = row.get("project_id");
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Err(bad_request("no session for card"));
+    };
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/interrupt"),
+            &json!({}),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(json!({ "status": "interrupted", "card_id": card_id })))
 }
 
 /// A task title + Markdown description generated from a session.
@@ -10145,39 +10187,17 @@ async fn put_coordinator_chat_settings(
     })))
 }
 
-async fn post_coordinator_chat(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    uri: Uri,
-    user: AuthUser,
-    AxumPath(project_id): AxumPath<String>,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let project_row = sqlx::query("SELECT id, name, directory FROM projects WHERE id = ?")
-        .bind(&project_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(internal_error)?;
-    let Some(project_row) = project_row else {
-        return Err(not_found());
-    };
-    let project_name: String = project_row.get("name");
-    let directory: String = project_row.get("directory");
-
-    let message = payload
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if message.trim().is_empty() {
-        return Err(bad_request("message is required"));
-    }
-
-    // Optional attachments: validate every file before any upstream
-    // call so an invalid attachment rejects the whole request with no
-    // prompt sent. `data_base64` must be a non-empty base64-charset
-    // string (`=` only as trailing padding) whose decoded size
-    // (estimated as len*3/4) is at most 2MB.
+/// Validate optional prompt attachments (`files[].{name,mime,data_base64}`)
+/// and convert them to the upstream prompt file shape
+/// (`{data, mime, name, source:{type:"inline"}}`). Every file is validated
+/// before any upstream call so an invalid attachment rejects the whole
+/// request with no prompt sent. `data_base64` must be a non-empty
+/// base64-charset string (`=` only as trailing padding) whose decoded size
+/// (estimated as len*3/4) is at most 2MB. Shared by coordinator chat and
+/// card-session prompts (chat parity 5/6).
+fn validated_prompt_files(
+    payload: &Value,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
     let mut chat_files: Vec<Value> = Vec::new();
     if let Some(files_value) = payload.get("files") {
         if !files_value.is_null() {
@@ -10234,6 +10254,39 @@ async fn post_coordinator_chat(
             }
         }
     }
+    Ok(chat_files)
+}
+
+async fn post_coordinator_chat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let project_row = sqlx::query("SELECT id, name, directory FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(project_row) = project_row else {
+        return Err(not_found());
+    };
+    let project_name: String = project_row.get("name");
+    let directory: String = project_row.get("directory");
+
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if message.trim().is_empty() {
+        return Err(bad_request("message is required"));
+    }
+
+    // Optional attachments (shared validation with card-session prompts).
+    let chat_files = validated_prompt_files(&payload)?;
 
     // Session: reuse stored one or create + switch agent + store.
     let existing_row = sqlx::query(
@@ -10946,6 +10999,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/cards/{id}/session-prompt",
             post(post_card_session_prompt),
+        )
+        .route(
+            "/api/cards/{id}/session-interrupt",
+            post(interrupt_card_session),
         )
         .route(
             "/api/cards/{id}/session-generate",

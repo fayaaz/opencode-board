@@ -112,32 +112,42 @@
         <div id="board-columns" class="board-columns"></div>
       </div>
 
-      <section id="coordinator-chat-section">
-        <h2>Coordinator Chat</h2>
-        <div id="coordinator-chat-model-controls" class="coordinator-chat-model-controls">
-          <label>Provider
-            <select id="chat-provider-select"></select>
-          </label>
-          <label>Model
-            <select id="chat-model-select"></select>
-          </label>
-          <label>Variant <input id="chat-variant-input" type="text"></label>
-          <label>Agent
-            <select id="chat-agent-select"></select>
-          </label>
-          <button id="chat-model-save-btn" type="button">Save model</button>
+      <section id="coordinator-chat-section" class="chat-shell">
+        <div class="chat-shell-header coordinator-chat-header">
+          <h2>Coordinator Chat</h2>
+          <span id="coordinator-chat-status" class="chat-shell-status"></span>
+          <div id="coordinator-chat-model-controls" class="coordinator-chat-model-controls">
+            <label>Provider
+              <select id="chat-provider-select"></select>
+            </label>
+            <label>Model
+              <select id="chat-model-select"></select>
+            </label>
+            <label>Variant <input id="chat-variant-input" type="text"></label>
+            <label>Agent
+              <select id="chat-agent-select"></select>
+            </label>
+            <button id="chat-model-save-btn" type="button">Save model</button>
+          </div>
+          <button id="coordinator-chat-clear-btn" type="button">Clear chat</button>
+          <button id="coordinator-chat-toggle-btn" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
         </div>
-        <div id="coordinator-chat-messages" class="coordinator-chat-messages"></div>
-        <h3>Session transcript</h3>
-        <div id="coordinator-chat-transcript"></div>
-        <button id="coordinator-chat-clear-btn" type="button">Clear chat</button>
-        <form id="coordinator-chat-form">
-          <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
-          <input id="chat-attach-input" type="file" multiple>
-          <div id="chat-attach-chips"></div>
-          <button id="coordinator-chat-send-btn" type="submit">Send</button>
-          <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
-        </form>
+        <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
+          <div class="chat-transcript-wrap">
+            <div id="coordinator-chat-messages" class="coordinator-chat-messages chat-shell-transcript"></div>
+            <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+          </div>
+          <form id="coordinator-chat-form" class="chat-composer">
+            <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
+            <div id="chat-attach-chips" class="chat-attach-chips"></div>
+            <div class="chat-composer-row">
+              <input id="chat-attach-input" type="file" multiple aria-label="Attach files">
+              <span class="chat-composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <button id="coordinator-chat-send-btn" type="submit">Send</button>
+              <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
+            </div>
+          </form>
+        </div>
       </section>
     </main>
 
@@ -279,26 +289,44 @@
       </form>
     </section>
 
-    <section id="session-viewer" class="session-viewer" hidden>
-      <div class="session-viewer-header">
-        <h3>Session</h3>
-        <span id="session-viewer-session-id" class="sv-session-id"></span>
-        <span id="session-viewer-agent-model" class="sv-agent-model"></span>
-        <button id="session-viewer-create-task-btn" class="session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
-        <button id="session-viewer-refresh-btn" type="button">Refresh</button>
-        <button id="session-viewer-close-btn" type="button">Close</button>
-      </div>
-      <div id="session-permissions"></div>
-      <div id="session-viewer-body" class="session-viewer-body"></div>
-      <div class="session-chat-composer">
-        <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
-        <button id="session-chat-send-btn" type="button">Send</button>
-      </div>
-    </section>
     <h3>Session diff</h3>
     <pre id="session-diff" class="output"></pre>
     <pre id="drawer-output" class="output"></pre>
   </aside>
+
+  <div id="session-chat-backdrop" class="session-chat-backdrop" hidden></div>
+  <section id="session-viewer" class="session-viewer session-chat-modal chat-shell" role="dialog" aria-modal="true" aria-label="Session chat" hidden>
+    <div class="session-viewer-header chat-shell-header">
+      <h3 id="session-viewer-title">Session</h3>
+      <span id="session-viewer-session-id" class="sv-session-id"></span>
+      <span id="session-viewer-agent-model" class="sv-agent-model"></span>
+      <span id="session-viewer-status" class="chat-shell-status sv-status"></span>
+      <span class="chat-shell-header-spacer"></span>
+      <button id="session-viewer-create-task-btn" class="session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
+      <button id="session-viewer-refresh-btn" type="button">Refresh</button>
+      <button id="session-viewer-close-btn" type="button">Close</button>
+    </div>
+    <div class="chat-transcript-wrap sv-transcript-wrap">
+      <div id="session-viewer-body" class="session-viewer-body chat-shell-transcript">
+        <div id="session-permissions" class="chat-inline-slot" data-chat-preserve="true"></div>
+        <div id="session-inline-questions" class="chat-inline-slot" data-chat-preserve="true"></div>
+      </div>
+      <button id="session-viewer-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button>
+    </div>
+    <div id="session-chat-typing" class="chat-typing" hidden>Agent is working…</div>
+    <form id="session-chat-form" class="session-chat-composer chat-composer">
+      <label class="sr-only" for="session-chat-input">Message the session</label>
+      <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
+      <div id="session-chat-attach-chips" class="chat-attach-chips"></div>
+      <p id="session-chat-waiting-note" class="chat-waiting-note" hidden></p>
+      <div class="chat-composer-row">
+        <input id="session-chat-attach-input" type="file" multiple aria-label="Attach files to the session message">
+        <span class="chat-composer-hint">Enter to send · Shift+Enter for a new line</span>
+        <button id="session-chat-stop-btn" type="button" hidden>Stop</button>
+        <button id="session-chat-send-btn" type="submit">Send</button>
+      </div>
+    </form>
+  </section>
 </div>
 <script src="/app.js"></script>
 </body>

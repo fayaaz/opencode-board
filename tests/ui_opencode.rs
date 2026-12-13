@@ -90,11 +90,18 @@ async fn app_js_fades_in_only_new_chat_messages_on_all_surfaces() {
         body.contains("fadeInNewChatMessages"),
         "app.js should have the new-message fade helper"
     );
-    // Definition plus call sites on the coordinator chat, the session
-    // transcript, and the drawer comments.
+    // Definition plus call sites on the optimistic coordinator message
+    // and drawer comments. Transcript surfaces now fade new messages via
+    // msgEnter (session transcript) and patchChatMessageList's enterClass
+    // (coordinator stored messages) instead of full re-render fades —
+    // same "only new messages animate" behaviour, incremental patching.
     let calls = body.matches("fadeInNewChatMessages(").count();
-    assert!(calls >= 6, "app.js should call fadeInNewChatMessages on every chat surface, got {calls}");
-    for needle in [".coordinator-chat-message", ".sv-user", ".comment-bubble"] {
+    assert!(calls >= 4, "app.js should call fadeInNewChatMessages on remaining re-render surfaces, got {calls}");
+    assert!(
+        body.contains("msgEnter") && body.contains("enterClass"),
+        "app.js should fade new transcript messages via msgEnter/patch enterClass"
+    );
+    for needle in ["coordinator-chat-message", "sv-user", "comment-bubble"] {
         assert!(body.contains(needle), "app.js should fade {needle:?} messages");
     }
 }

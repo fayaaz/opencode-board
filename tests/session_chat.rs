@@ -264,7 +264,11 @@ async fn fake_session_prompt(
             if value
                 .get("text")
                 .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty()) =>
+                .is_some_and(|text| !text.is_empty())
+                || value
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .is_some_and(|files| !files.is_empty()) =>
         {
             Ok(Json(json!({ "data": {} })))
         }
@@ -1123,4 +1127,174 @@ async fn frontend_rename_and_composer() {
     );
 
     let _ = (&s.root, &s.dir, &s.worktree_dir);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Composer parity: session-prompt forwards attachments (parity 5/6)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn prompt_with_files_forwards_attachments() {
+    let s = setup().await;
+    let (card_id, _session_id) =
+        drive_to_in_progress(&s, "Prompt with files", "files reach the prompt").await;
+
+    // Text + attachment.
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-prompt"),
+        &json!({
+            "text": "see attached",
+            "files": [{ "name": "shot.png", "mime": "image/png", "data_base64": "aGVsbG8=" }],
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "session-prompt with files should succeed, got status {status} body: {body}"
+    );
+    assert!(
+        any_prompt_contains(&s.fake, "aGVsbG8="),
+        "upstream prompt should carry the attachment data, got: {:?}",
+        prompt_bodies(&s.fake)
+    );
+    assert!(
+        any_prompt_contains(&s.fake, "shot.png"),
+        "upstream prompt should carry the attachment name, got: {:?}",
+        prompt_bodies(&s.fake)
+    );
+
+    // Files-only (empty text) is allowed when files are present.
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-prompt"),
+        &json!({
+            "text": "",
+            "files": [{ "name": "only.png", "mime": "image/png", "data_base64": "aGVsbG8=" }],
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "files-only session-prompt should succeed, got status {status} body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn prompt_with_invalid_file_rejected() {
+    let s = setup().await;
+    let (card_id, _session_id) =
+        drive_to_in_progress(&s, "Prompt bad file", "invalid attachment").await;
+    let before = prompt_bodies(&s.fake).len();
+
+    let (status, _h, _body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-prompt"),
+        &json!({
+            "text": "see attached",
+            "files": [{ "name": "x.png", "mime": "image/png", "data_base64": "!!not-base64!!" }],
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "session-prompt with invalid base64 should be 400"
+    );
+    assert_eq!(
+        prompt_bodies(&s.fake).len(),
+        before,
+        "no upstream prompt should be sent for an invalid attachment"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Composer parity: Stop interrupts the session without closing the card
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn session_interrupt_stops_without_closing_card() {
+    let s = setup().await;
+    let (card_id, session_id) =
+        drive_to_in_progress(&s, "Stop session", "stop but keep card").await;
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-interrupt"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "session-interrupt should succeed, got status {status} body: {body}"
+    );
+    assert_eq!(body["status"], json!("interrupted"), "body: {body}");
+
+    let calls = s.fake.lock().expect("fake state lock").calls.clone();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains(&format!("/api/session/{session_id}/interrupt"))),
+        "upstream interrupt should have been called, calls: {calls:?}"
+    );
+
+    // Unlike drawer Interrupt, Stop keeps the card (and its session) put.
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["session_id"],
+        json!(session_id),
+        "card should keep its session after Stop, card: {card}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
+        "in_progress",
+        "card should stay in_progress after Stop"
+    );
+}
+
+#[tokio::test]
+async fn session_interrupt_guards() {
+    let s = setup().await;
+    let _agent_id = create_fast_coder(&s).await;
+
+    // Backlog card (no session) -> 400.
+    let fresh = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Backlog stop",
+        "no session yet",
+    )
+    .await;
+    let backlog_id = id_of(&fresh, "card");
+    let (status, _h, _body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{backlog_id}/session-interrupt"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "session-interrupt without a session should be 400"
+    );
+
+    // Unknown card -> 404.
+    let unknown_id = Uuid::new_v4().to_string();
+    let (status, _h, _body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{unknown_id}/session-interrupt"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unknown card should be 404");
 }
