@@ -135,6 +135,14 @@ button.danger { background: transparent; border-color: var(--danger); color: var
 .sv-system { text-align: center; color: var(--muted); font-size: 12px; padding: 4px 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .sv-error { color: var(--danger); }
 .sv-empty { color: var(--muted); }
+.session-viewer-create-task-btn.generating, #session-viewer-create-task-btn.generating { opacity: .65; border-color: var(--warn); color: var(--warn); }
+.session-create-task-btn { border-color: var(--accent); }
+.create-task-from-session-btn { border-color: var(--accent); }
+.source-session-banner { margin: 0; padding: 8px 10px; border: 1px solid var(--accent); border-radius: 6px; background: var(--panel-2); color: var(--muted); font-size: 13px; }
+.backlog-source-session-banner { color: var(--muted); }
+.badge.source-session-badge { color: var(--ok); border-color: var(--ok); }
+.card.from-session, .card.source-session-linked { border-color: var(--accent-strong); outline: 1px solid var(--accent); }
+.card.highlighted-card, .card.highlight-source-session { outline: 2px solid var(--warn); outline-offset: 1px; border-color: var(--warn); }
 .sv-unknown { font-size: 11px; }
 @media (max-width: 900px) {
   .main-layout { flex-direction: column; }

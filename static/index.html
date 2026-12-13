@@ -148,9 +148,10 @@
 
   <aside id="card-drawer" class="drawer" hidden>
     <div class="drawer-header">
-      <h2>Card</h2>
+      <h2 id="drawer-heading">Card</h2>
       <button id="drawer-close-btn" type="button">Close</button>
     </div>
+    <p id="drawer-source-session-banner" class="source-session-banner" hidden></p>
     <label>Title <input id="drawer-title" type="text"></label>
     <label>Description <textarea id="drawer-description" rows="5"></textarea></label>
     <label>Priority
@@ -174,6 +175,7 @@
 
     <dl id="drawer-meta" class="drawer-meta">
       <div id="drawer-session-row" hidden><dt>Session</dt><dd id="drawer-session-id"></dd></div>
+      <div id="drawer-source-session-row" hidden><dt>Source session</dt><dd id="drawer-source-session-id"></dd></div>
       <div id="drawer-agent-row" hidden><dt>Agent</dt><dd id="drawer-agent-id"></dd></div>
       <div id="drawer-provider-row" hidden><dt>Provider</dt><dd id="drawer-agent-provider"></dd></div>
       <div id="drawer-model-row" hidden><dt>Model</dt><dd id="drawer-agent-model"></dd></div>
@@ -208,6 +210,7 @@
         <h3>Session</h3>
         <span id="session-viewer-session-id" class="sv-session-id"></span>
         <span id="session-viewer-agent-model" class="sv-agent-model"></span>
+        <button id="session-viewer-create-task-btn" class="session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
         <button id="session-viewer-refresh-btn" type="button">Refresh</button>
         <button id="session-viewer-close-btn" type="button">Close</button>
       </div>
