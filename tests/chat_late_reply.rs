@@ -23,6 +23,12 @@
 //!    actions) with a visible error chip recording the capture
 //!    timeout — never dropped silently behind a bare 504.
 //!
+//! 3. Timeout then late completion
+//!    (`reconciled_after_capture_timeout_applies_remaining_actions_exactly_once`):
+//!    the upstream turn finishes after the timeout with the full block.
+//!    The background reconciler must apply the remaining actions exactly
+//!    once, update the same stored message and clear the timeout chip.
+//!
 //! Fake OpenCode is poll-count driven with real v2 shapes
 //! (newest-first, `time.created` ascending).
 
@@ -46,6 +52,13 @@ const PASSWORD: &str = "correct-horse-battery";
 // base64("opencode:testpw") == "b3BlbmNvZGU6dGVzdHB3"
 const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
 
+/// `TimeoutThenComplete` partial text: the streaming prefix of the final
+/// block, carrying the first action.
+const TIMEOUT_THEN_COMPLETE_PARTIAL: &str = "Creating both.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Timed-out partial card\",\"list_kind\":\"ready\"}";
+
+/// The completed reply: the partial text extended with a second action.
+const TIMEOUT_THEN_COMPLETE_FINAL: &str = "Creating both.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Timed-out partial card\",\"list_kind\":\"ready\"},{\"op\":\"create_card\",\"title\":\"Late reconciled card\",\"list_kind\":\"ready\"}]}\n```";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FakeMode {
     /// Plain completed step 1 for polls 1..40 while the session stays
@@ -55,6 +68,11 @@ enum FakeMode {
     /// One in-flight step (running tool part) whose text already
     /// carries board-actions; never terminal.
     StuckInFlight,
+    /// Like `StuckInFlight` until the test flips `complete`: the same
+    /// item then finishes with the full board-actions block (the
+    /// partial text is its prefix) and the session leaves the active
+    /// set, so the background reconciler can finalize the turn.
+    TimeoutThenComplete,
 }
 
 struct FakeState {
@@ -64,6 +82,9 @@ struct FakeState {
     post_prompt_polls: usize,
     active: HashSet<String>,
     session_counter: usize,
+    /// `TimeoutThenComplete`: flipped by the test once the capture has
+    /// timed out, to let the upstream turn finish.
+    complete: bool,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -238,13 +259,45 @@ async fn fake_session_messages(
                 ]),
             ));
         }
+        FakeMode::TimeoutThenComplete => {
+            // The partial text is a PREFIX of the final text (streaming),
+            // so the final block extends the action list instead of
+            // rewriting it.
+            if st.complete {
+                data.push(assistant_item(
+                    "msg_a1",
+                    1_700_000_001_000,
+                    Some(1_700_000_002_500),
+                    Some("stop"),
+                    json!([{ "type": "text", "text": TIMEOUT_THEN_COMPLETE_FINAL }]),
+                ));
+                data.push(json!({
+                    "id": "msg_idle1",
+                    "type": "idle",
+                    "outcome": "succeeded",
+                    "time": { "created": 1_700_000_003_000_i64 },
+                }));
+            } else {
+                data.push(assistant_item(
+                    "msg_a1",
+                    1_700_000_001_000,
+                    None,
+                    None,
+                    json!([
+                        { "type": "text", "text": TIMEOUT_THEN_COMPLETE_PARTIAL },
+                        { "type": "tool", "id": "tool_shell", "name": "shell",
+                          "state": { "status": "running", "input": { "command": "board list" } } },
+                    ]),
+                ));
+            }
+        }
     }
 
     data.reverse();
     Ok(Json(json!({ "data": data })))
 }
 
-async fn spawn_fake_opencode(mode: FakeMode) -> String {
+async fn spawn_fake_opencode(mode: FakeMode) -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         mode,
         user_messages: Vec::new(),
@@ -252,6 +305,7 @@ async fn spawn_fake_opencode(mode: FakeMode) -> String {
         post_prompt_polls: 0,
         active: HashSet::new(),
         session_counter: 0,
+        complete: false,
     }));
     let app = Router::new()
         .route("/api/session", post(fake_create_session))
@@ -259,7 +313,7 @@ async fn spawn_fake_opencode(mode: FakeMode) -> String {
         .route("/api/session/{id}/agent", post(fake_session_agent))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
         .route("/api/session/{id}/message", get(fake_session_messages))
-        .with_state(state);
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake opencode should bind");
@@ -269,7 +323,7 @@ async fn spawn_fake_opencode(mode: FakeMode) -> String {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://127.0.0.1:{}", addr.port())
+    (format!("http://127.0.0.1:{}", addr.port()), state)
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +404,7 @@ struct Setup {
     app: Router,
     cookie: String,
     project_id: String,
+    fake: Arc<Mutex<FakeState>>,
 }
 
 async fn setup(mode: FakeMode, chat_reply_timeout_secs: u64) -> Setup {
@@ -358,7 +413,8 @@ async fn setup(mode: FakeMode, chat_reply_timeout_secs: u64) -> Setup {
     std::fs::create_dir_all(&dir).expect("project dir should be creatable");
 
     let mut config = Config::for_test(&temp_database_url());
-    config.opencode_url = spawn_fake_opencode(mode).await;
+    let (opencode_url, fake) = spawn_fake_opencode(mode).await;
+    config.opencode_url = opencode_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root];
     config.chat_reply_timeout_secs = chat_reply_timeout_secs;
@@ -409,6 +465,7 @@ async fn setup(mode: FakeMode, chat_reply_timeout_secs: u64) -> Setup {
         app,
         cookie,
         project_id,
+        fake,
     }
 }
 
@@ -471,6 +528,21 @@ fn actions_applied(body: &Value) -> &Vec<Value> {
     body["actions_applied"]
         .as_array()
         .unwrap_or_else(|| panic!("actions_applied should be an array, got: {body}"))
+}
+
+async fn tick(s: &Setup) {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/coordinator/tick",
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator tick should succeed, got: {body}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -588,5 +660,88 @@ async fn capture_timeout_persists_partial_with_actions_and_chip() {
             .iter()
             .any(|a| a["op"] == json!("capture_timeout") && a["status"] == json!("error")),
         "stored message must record the capture-timeout error, got: {stored:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Capture timeout reconciled by the late terminal reply
+// ---------------------------------------------------------------------------
+
+/// Recurrence (2026-12-13 evening): the capture timed out and persisted a
+/// partial reply carrying one action plus a `capture_timeout` chip; the
+/// upstream turn then finished with the full block (one more action). The
+/// background reconciler must apply the remaining action exactly once,
+/// update the SAME stored coordinator message and clear the timeout chip.
+#[tokio::test]
+async fn reconciled_after_capture_timeout_applies_remaining_actions_exactly_once() {
+    let s = setup(FakeMode::TimeoutThenComplete, 2).await;
+
+    let (status, body) = post_chat(&s, "create both cards").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a capture timeout with a captured partial reply should persist and return 200, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert!(
+        applied
+            .iter()
+            .any(|a| a["op"] == json!("create_card") && a["status"] == json!("ok")),
+        "the partial action must be applied, got: {applied:?} body: {body}"
+    );
+    assert!(
+        applied
+            .iter()
+            .any(|a| a["op"] == json!("capture_timeout") && a["status"] == json!("error")),
+        "the capture timeout must surface as a visible error chip, got: {applied:?} body: {body}"
+    );
+
+    // The upstream turn finishes AFTER the capture deadline.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.complete = true;
+        st.active.clear();
+    }
+
+    // First tick reconciles the partial turn; the second must be a no-op.
+    tick(&s).await;
+    tick(&s).await;
+
+    let titles = board_card_titles(&s).await;
+    for title in ["Timed-out partial card", "Late reconciled card"] {
+        assert_eq!(
+            titles.iter().filter(|t| *t == title).count(),
+            1,
+            "{title} must exist exactly once across the reconcile passes, titles: {titles:?}"
+        );
+    }
+
+    let history = chat_history(&s).await;
+    let coordinator: Vec<&Value> = history
+        .iter()
+        .filter(|m| m["role"] == json!("coordinator"))
+        .collect();
+    assert_eq!(
+        coordinator.len(),
+        1,
+        "the reconciled turn must keep exactly one stored message, got: {history:?}"
+    );
+    let stored = coordinator[0]["actions"].as_array().unwrap_or_else(|| {
+        panic!(
+            "stored coordinator actions should be an array, got: {}",
+            coordinator[0]
+        )
+    });
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|a| a["op"] == json!("create_card") && a["status"] == json!("ok"))
+            .count(),
+        2,
+        "both actions must be recorded exactly once, got: {stored:?}"
+    );
+    assert!(
+        !stored.iter().any(|a| a["op"] == json!("capture_timeout")),
+        "the timeout chip must clear once the turn is fully reconciled, got: {stored:?}"
     );
 }
