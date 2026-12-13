@@ -5580,6 +5580,8 @@ function wireEvents() {
       const wrap = $("coordinator-chat-body-wrap");
       if (!wrap) return;
       wrap.hidden = !wrap.hidden;
+      const section = $("coordinator-chat-section");
+      if (section) section.classList.toggle("chat-collapsed", wrap.hidden);
       coordinatorChatToggleBtn.textContent = wrap.hidden ? "Show chat" : "Hide chat";
       coordinatorChatToggleBtn.setAttribute("aria-expanded", wrap.hidden ? "false" : "true");
     });

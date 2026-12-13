@@ -316,7 +316,7 @@ input[type="checkbox"] { width: auto; }
 .chat-shell-typing { color: var(--muted); font-style: italic; }
 
 /* Coordinator chat */
-#coordinator-chat-section { margin-top: 20px; border-top: 1px solid var(--border); padding-top: 16px; }
+#coordinator-chat-section { margin: 0 0 12px; }
 #coordinator-chat-section > h2 { font-family: var(--font-mono); font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); margin: 0 0 12px; }
 .coordinator-chat-model-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 12px; }
 .coordinator-chat-model-controls label { flex: 1 1 160px; }
@@ -435,8 +435,23 @@ body.chat-modal-open { overflow: hidden; }
 .sv-files { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
 .card-session-jump-btn { padding: 2px 8px; font-size: 11.5px; border-color: var(--accent); color: var(--text); }
 .coordinator-chat-header h2 { margin: 0; }
-#coordinator-chat-section.chat-shell { border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); overflow: hidden; }
-#coordinator-chat-section .chat-shell-header { border-bottom: 1px solid var(--border); }
+/* Fixed-height frame: the shell keeps a constant height and the transcript
+   scrolls inside it, so long conversations never push the board down. */
+#coordinator-chat-section.chat-shell {
+  height: 360px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+#coordinator-chat-section .chat-shell-header { flex: 0 0 auto; border-bottom: 1px solid var(--border); }
+#coordinator-chat-section .chat-shell-body-wrap { flex: 1; min-height: 0; flex-direction: column; }
+#coordinator-chat-section .chat-shell-body-wrap:not([hidden]) { display: flex; }
+#coordinator-chat-section .chat-shell-body-wrap[hidden] { display: none; }
+#coordinator-chat-section .chat-transcript-wrap { flex: 1; min-height: 0; }
+#coordinator-chat-section .coordinator-chat-messages { flex: 1; min-height: 0; max-height: none; margin-bottom: 0; overflow-y: auto; }
+#coordinator-chat-section .chat-composer { flex: 0 0 auto; }
+#coordinator-chat-section.chat-shell.chat-collapsed { height: auto; }
 #coordinator-chat-messages { flex: 1; min-height: 120px; }
 @media (max-width: 640px) {
   .session-chat-modal.session-viewer { top: 0; left: 0; transform: none; width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
