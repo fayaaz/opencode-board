@@ -104,9 +104,13 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 .now-chip-title { font-weight: 500; color: var(--text); font-size: 13px; }
 .now-chip-agent { color: var(--muted); font-family: var(--font-mono); font-size: 11px; }
 
-/* Board columns: flat lanes, cards are the only raised surfaces. */
+/* Board columns: flat lanes, cards are the only raised surfaces. Columns
+   flex-grow equally from a 280px basis to fill the board area, so on a
+   widescreen monitor they take up the extra width instead of leaving it
+   empty on the right; the 280px minimum keeps them readable, and
+   .board-columns scrolls horizontally when even that does not fit. */
 .board-columns { display: flex; gap: 0; align-items: stretch; overflow-x: auto; padding-bottom: 16px; }
-.column { flex: 0 0 280px; min-width: 280px; max-width: 320px; background: transparent; border-right: 1px solid var(--border); padding: 6px 16px 12px; }
+.column { flex: 1 1 280px; min-width: 280px; background: transparent; border-right: 1px solid var(--border); padding: 6px 16px 12px; }
 .column:first-child { padding-left: 0; }
 .column.drag-over { background: var(--panel-2); outline: 1px dashed var(--accent); outline-offset: -6px; }
 .column h3 { font-family: var(--font-mono); margin: 2px 0 10px; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); display: flex; gap: 8px; align-items: center; justify-content: space-between; }
@@ -314,6 +318,6 @@ input[type="checkbox"] { width: auto; }
   #opencode-health { margin-left: 0; }
   .main-layout { flex-direction: column; }
   #sidebar, #agents-panel { width: 100%; flex: none; border-right: none; border-left: none; border-bottom: 1px solid var(--border); }
-  .column { flex-basis: 240px; min-width: 240px; }
+  .column { flex: 1 1 240px; min-width: 240px; }
   .board-now-strip-group { padding: 0 12px 12px 0; border-left: none; }
 }

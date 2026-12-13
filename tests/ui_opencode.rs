@@ -100,6 +100,51 @@ async fn app_js_fades_in_only_new_chat_messages_on_all_surfaces() {
 }
 
 #[tokio::test]
+async fn board_columns_flex_to_fill_widescreen_space() {
+    let app = test_app().await;
+    let body = get_text(app, "/style.css").await;
+    // The base `.column` rule (not `.column:first-child`, `.column h3`, …
+    // or the narrow-viewport override) should let columns grow equally to
+    // fill the board area on a widescreen monitor, instead of the old
+    // fixed `flex: 0 0 280px` capped at 320px that left the extra width
+    // unused on the right.
+    let start = body
+        .find(".column {")
+        .expect("style.css should contain a base .column rule");
+    let end = body[start..]
+        .find('}')
+        .map(|offset| start + offset)
+        .expect("style.css .column rule should be closed");
+    let rule = &body[start..end];
+    assert!(
+        rule.contains("flex: 1 1 280px"),
+        ".column should flex-grow from a 280px basis to fill widescreen space, got: {rule}"
+    );
+    assert!(
+        rule.contains("min-width: 280px"),
+        ".column should keep its 280px minimum so cards stay readable, got: {rule}"
+    );
+    assert!(
+        !rule.contains("max-width"),
+        ".column should have no max-width cap stopping it taking more space, got: {rule}"
+    );
+    // When even the minimum column width does not fit (narrow window), the
+    // board container still scrolls horizontally rather than squashing.
+    let container_start = body
+        .find(".board-columns {")
+        .expect("style.css should contain a .board-columns rule");
+    let container_end = body[container_start..]
+        .find('}')
+        .map(|offset| container_start + offset)
+        .expect("style.css .board-columns rule should be closed");
+    let container_rule = &body[container_start..container_end];
+    assert!(
+        container_rule.contains("overflow-x: auto"),
+        ".board-columns should scroll horizontally when columns cannot fit, got: {container_rule}"
+    );
+}
+
+#[tokio::test]
 async fn index_uses_opencode_block_logo() {
     let app = test_app().await;
     let body = get_text(app, "/").await;
