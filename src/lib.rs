@@ -11001,11 +11001,19 @@ async fn post_coordinator_chat(
         .map_err(bad_gateway)?;
     let baseline = ReplyBaseline::from_value(&baseline_value);
 
-    // Rotate the coordinator session's board-CLI token: revoke any prior
-    // unrevoked tokens for this session, then mint a fresh project-scoped
-    // token (card_id=NULL) for inclusion in the prompt. Best-effort: on
-    // failure, warn and omit the CLI section rather than failing chat.
-    let coordinator_cli_token: Option<String> = {
+    // The upstream session is primed once: it keeps the coordinator
+    // instructions, board snapshot and board-CLI token from its first
+    // turn. Follow-ups therefore only send the new user message.
+    let first_prompt = created_new_session || message_items(&baseline_value).is_empty();
+
+    // Mint the coordinator session's board-CLI token only while priming
+    // the upstream session: revoke any stale unrevoked tokens for this
+    // session, then mint a fresh project-scoped token (card_id=NULL) for
+    // inclusion in the prompt. It is never rotated on follow-ups, so the
+    // token already present in the upstream context stays valid.
+    // Best-effort: on failure, warn and omit the CLI section rather than
+    // failing chat.
+    let coordinator_cli_token: Option<String> = if first_prompt {
         let now = Utc::now().to_rfc3339();
         let revoke_result = sqlx::query(
             "UPDATE api_tokens SET revoked_at = ? \
@@ -11042,6 +11050,8 @@ async fn post_coordinator_chat(
                 None
             }
         }
+    } else {
+        None
     };
 
     // Build prompt with board context.
@@ -11163,19 +11173,11 @@ async fn post_coordinator_chat(
              actually landed in another commit).\n"
         ));
     }
-    // The upstream session keeps the coordinator instructions and board
-    // snapshot from its first turn. Follow-ups send only the new user
-    // message (plus the current CLI token, which rotates each turn so the
-    // board CLI remains usable) instead of repeating the full prompt.
-    let first_prompt = created_new_session || message_items(&baseline_value).is_empty();
+    // Follow-ups carry only the new user message: the upstream session
+    // already holds the coordinator instructions, board snapshot and the
+    // (unrotated) board-CLI token from its priming turn.
     if !first_prompt {
         prompt.clear();
-        if let Some(cli_token) = &coordinator_cli_token {
-            prompt.push_str(&format!(
-                "Board CLI: BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 \
-                 board move <card-id> ready (also board get/list/create/update/assign/comment/wait).\n"
-            ));
-        }
     }
     prompt.push_str(&format!("\nUser message: {message}"));
 

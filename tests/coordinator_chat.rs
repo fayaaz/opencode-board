@@ -1444,8 +1444,14 @@ async fn coordinator_prompt_sent_once_per_session() {
         "first turn should carry its user message, got:\n{}",
         prompts[0]
     );
+    assert!(
+        prompts[0].contains("BOARD_TOKEN="),
+        "first turn should carry the board CLI token, got:\n{}",
+        prompts[0]
+    );
 
-    // Follow-up: only the new user message, no repeated system prompt.
+    // Follow-up: only the new user message, no repeated system prompt and
+    // no board-token rotation.
     assert!(
         prompts[1].contains("second turn"),
         "follow-up should carry the new user message, got:\n{}",
@@ -1464,6 +1470,11 @@ async fn coordinator_prompt_sent_once_per_session() {
     assert!(
         !prompts[1].contains("first turn"),
         "follow-up must NOT resend the previous user message, got:\n{}",
+        prompts[1]
+    );
+    assert!(
+        !prompts[1].contains("BOARD_TOKEN="),
+        "follow-up must NOT churn/resend the board CLI token, got:\n{}",
         prompts[1]
     );
 
