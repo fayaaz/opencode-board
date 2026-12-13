@@ -29,6 +29,13 @@
 //!    The background reconciler must apply the remaining actions exactly
 //!    once, update the same stored message and clear the timeout chip.
 //!
+//! 4. Progressing long turn (2026-12-13 recurrence, 3d shape):
+//!    (`progressing_long_turn_past_deadline_applies_terminal_actions_without_timeout_chip`):
+//!    a multi-step tool-using turn keeps progressing past the capture
+//!    deadline and only then emits a terminal separate message with
+//!    board-actions. The idle deadline resets on progress, so the turn
+//!    is captured whole in-request with no `capture_timeout` chip.
+//!
 //! Fake OpenCode is poll-count driven with real v2 shapes
 //! (newest-first, `time.created` ascending).
 
@@ -73,6 +80,11 @@ enum FakeMode {
     /// partial text is its prefix) and the session leaves the active
     /// set, so the background reconciler can finalize the turn.
     TimeoutThenComplete,
+    /// Real 3d shape (2026-12-13 recurrence): a multi-step tool-using
+    /// turn keeps making progress (a new completed step per poll)
+    /// well past the capture deadline; the board-actions arrive only
+    /// in a terminal SEPARATE message after the intermediate steps.
+    ProgressingLong,
 }
 
 struct FakeState {
@@ -258,6 +270,43 @@ async fn fake_session_messages(
                       "state": { "status": "running", "input": { "command": "board list" } } },
                 ]),
             ));
+        }
+        FakeMode::ProgressingLong => {
+            // One new completed tool step per poll (progress the
+            // capture must notice), none carrying actions; the
+            // terminal step (poll >= 20, well past a 2s deadline at
+            // ~250ms/poll) is a separate message carrying the block.
+            let steps = poll.min(19);
+            for i in 1..=steps {
+                let created = 1_700_000_001_000_i64 + (i as i64) * 1_000;
+                data.push(assistant_item(
+                    &format!("msg_step{i}"),
+                    created,
+                    Some(created + 500),
+                    None,
+                    json!([
+                        { "type": "text", "text": format!("Working step {i}.") },
+                        { "type": "tool", "id": format!("tool_{i}"), "name": "shell",
+                          "state": { "status": "completed", "input": { "command": format!("step {i}") } } },
+                    ]),
+                ));
+            }
+            if poll >= 20 {
+                let final_text = "Done after the long turn.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Progressing long card\",\"list_kind\":\"ready\"}]}\n```";
+                data.push(assistant_item(
+                    "msg_final",
+                    1_700_000_100_000,
+                    Some(1_700_000_100_500),
+                    Some("stop"),
+                    json!([{ "type": "text", "text": final_text }]),
+                ));
+                data.push(json!({
+                    "id": "msg_idle1",
+                    "type": "idle",
+                    "outcome": "succeeded",
+                    "time": { "created": 1_700_000_101_000_i64 },
+                }));
+            }
         }
         FakeMode::TimeoutThenComplete => {
             // The partial text is a PREFIX of the final text (streaming),
@@ -743,5 +792,79 @@ async fn reconciled_after_capture_timeout_applies_remaining_actions_exactly_once
     assert!(
         !stored.iter().any(|a| a["op"] == json!("capture_timeout")),
         "the timeout chip must clear once the turn is fully reconciled, got: {stored:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Progressing long turn past the capture deadline (2026-12-13, 3d shape)
+// ---------------------------------------------------------------------------
+
+/// RED (recurrence): a multi-step tool-using turn still progressing
+/// past `chat_reply_timeout_secs` must NOT be finalized as a truncated
+/// partial at the fixed deadline. The deadline extends on progress;
+/// the terminal separate message's board-actions apply exactly once
+/// in the same request, with no `capture_timeout` chip and no tick.
+#[tokio::test]
+async fn progressing_long_turn_past_deadline_applies_terminal_actions_without_timeout_chip() {
+    let s = setup(FakeMode::ProgressingLong, 2).await;
+
+    // The fake only reaches its terminal step at poll >= 20 (~5s at
+    // 250ms/poll), well past the 2s capture deadline: reaching it in
+    // this same request at all proves progress extended the deadline.
+    let (status, body) = post_chat(&s, "do the long investigation").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let applied = actions_applied(&body);
+    assert!(
+        !applied.iter().any(|a| a["op"] == json!("capture_timeout")),
+        "a progressing turn must not be finalized with a capture_timeout chip, got: {applied:?} body: {body}"
+    );
+    assert_eq!(
+        applied
+            .iter()
+            .filter(|a| a["op"] == json!("create_card") && a["status"] == json!("ok"))
+            .count(),
+        1,
+        "the terminal message's action must apply exactly once in-request, got: {applied:?} body: {body}"
+    );
+
+    let titles = board_card_titles(&s).await;
+    assert_eq!(
+        titles.iter().filter(|t| *t == "Progressing long card").count(),
+        1,
+        "the terminal action's card must exist exactly once, titles: {titles:?}"
+    );
+
+    let history = chat_history(&s).await;
+    let coordinator: Vec<&Value> = history
+        .iter()
+        .filter(|m| m["role"] == json!("coordinator"))
+        .collect();
+    assert_eq!(
+        coordinator.len(),
+        1,
+        "one coordinator message should be stored, got: {history:?}"
+    );
+    let stored = coordinator[0]["actions"].as_array().unwrap_or_else(|| {
+        panic!(
+            "stored coordinator actions should be an array, got: {}",
+            coordinator[0]
+        )
+    });
+    assert!(
+        !stored.iter().any(|a| a["op"] == json!("capture_timeout")),
+        "stored message must carry no capture_timeout chip, got: {stored:?}"
+    );
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|a| a["op"] == json!("create_card") && a["status"] == json!("ok"))
+            .count(),
+        1,
+        "stored actions must record the action exactly once, got: {stored:?}"
     );
 }

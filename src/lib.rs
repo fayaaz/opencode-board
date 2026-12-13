@@ -91,6 +91,11 @@ pub struct Config {
     /// Blocked after this many seconds instead of waiting for the full
     /// `acceptance_timeout_secs`.
     pub acceptance_grace_secs: u64,
+    /// Coordinator-chat reply capture *idle* timeout: resets whenever
+    /// the upstream turn makes progress (new steps, tool completions,
+    /// streamed parts), with an overall capture cap of 10x this value.
+    /// Expiry (no progress, or past the cap) persists the partial reply
+    /// with a `capture_timeout` chip for background reconciliation.
     pub chat_reply_timeout_secs: u64,
     /// Fallback landing test gate (env `LANDING_TEST_COMMAND`), used
     /// only when a project's AGENTS.md `## Landing` section lists no
@@ -11686,16 +11691,39 @@ fn find_fenced_block(text: &str, label: &str) -> Option<(usize, usize, String)> 
         .find('\n')
         .map(|idx| after + idx + 1)
         .unwrap_or(after);
-    if let Some(close_rel) = text[inner_start..].find("```") {
-        let close = inner_start + close_rel;
-        Some((start, close + 3, text[inner_start..close].to_owned()))
-    } else {
-        Some((
-            start,
-            text.len(),
-            text[inner_start.min(text.len())..].to_owned(),
-        ))
+    // A string value inside the JSON may itself contain a ``` sequence
+    // (e.g. a card description quoting a fenced block — the 2026-12-13
+    // recurrence): the first ``` is NOT necessarily the closing fence.
+    // Try each candidate closing fence in order and take the first one
+    // whose inner text parses as a complete actions block; a nested
+    // fence truncates mid-string (EOF error, no clean parse), the real
+    // closing fence parses cleanly. When no candidate parses cleanly,
+    // keep the candidate that salvages the most complete actions
+    // (earliest on ties, preserving the previous first-fence behaviour
+    // for genuinely malformed blocks).
+    let mut best: Option<(usize, String, usize)> = None;
+    let mut search_from = inner_start;
+    while let Some(close_rel) = text.get(search_from..).and_then(|rest| rest.find("```")) {
+        let close = search_from + close_rel;
+        let inner = text[inner_start..close].to_owned();
+        let parsed = parse_actions_block(&inner);
+        if parsed.error.is_none() {
+            return Some((start, close + 3, inner));
+        }
+        let salvaged = parsed.actions.len();
+        if best.as_ref().is_none_or(|(_, _, count)| salvaged > *count) {
+            best = Some((close + 3, inner, salvaged));
+        }
+        search_from = close + 3;
     }
+    if let Some((end, inner, _)) = best {
+        return Some((start, end, inner));
+    }
+    Some((
+        start,
+        text.len(),
+        text[inner_start.min(text.len())..].to_owned(),
+    ))
 }
 
 /// Actions parsed from a coordinator reply, plus an optional parse
@@ -11812,7 +11840,11 @@ fn parse_actions_block(inner: &str) -> ParsedReplyActions {
             },
             None => ParsedReplyActions {
                 actions: Vec::new(),
-                error: Some("missing actions array in board-actions block".to_owned()),
+                error: Some(
+                    "missing actions array in board-actions block — re-emit the block as \
+                     {\"actions\":[...]}"
+                        .to_owned(),
+                ),
             },
         },
         Err(err) => {
@@ -11830,14 +11862,23 @@ fn parse_actions_block(inner: &str) -> ParsedReplyActions {
             if salvaged.is_empty() {
                 ParsedReplyActions {
                     actions: Vec::new(),
-                    error: Some(err.to_string()),
+                    // Actionable, not just the serde error: the turn must
+                    // not end as if the (dropped) actions succeeded, and
+                    // the next coordinator turn is told to re-emit.
+                    error: Some(format!(
+                        "board-actions block failed to parse and no actions were applied from it \
+                         — re-emit the block as valid JSON (avoid literal triple backticks \
+                         inside string values): {err}"
+                    )),
                 }
             } else {
                 let recovered = salvaged.len();
                 ParsedReplyActions {
                     actions: salvaged,
                     error: Some(format!(
-                        "recovered {recovered} complete action(s) from malformed board-actions block: {err}"
+                        "recovered {recovered} complete action(s) from malformed board-actions block: {err}; \
+                         re-emit the remaining actions in a corrected board-actions block \
+                         (avoid literal triple backticks inside string values)"
                     )),
                 }
             }
@@ -12955,7 +12996,7 @@ async fn finalize_coordinator_turn(
         None
     } else {
         Some(format!(
-            "coordinator reply capture timed out after {}s; the captured reply may be incomplete and the upstream turn may still exist in the session transcript",
+            "coordinator reply capture timed out after {}s without upstream progress (or past the overall capture bound); the captured reply may be incomplete and the upstream turn may still exist in the session transcript",
             state.chat_reply_timeout_secs
         ))
     };
@@ -14332,6 +14373,45 @@ async fn fetch_stored_coordinator_messages(
     }
 }
 
+/// The `parse_block` error recorded on the LATEST stored coordinator
+/// message of a session, if any. Surfaced into the next turn's prompt
+/// so a malformed/truncated board-actions block is re-emitted instead
+/// of ending its turn as if the dropped actions had succeeded
+/// (2026-12-13 recurrence). Only the latest message counts: once a
+/// clean turn lands, the note stops repeating.
+async fn latest_coordinator_parse_error(
+    state: &AppState,
+    project_id: &str,
+    local_session_id: &str,
+) -> Option<String> {
+    let row = sqlx::query(
+        "SELECT actions_json FROM chat_messages \
+         WHERE project_id = ? AND coordinator_session_id = ? AND role = 'coordinator' \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(local_session_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()??;
+    let actions_text: String = row.get("actions_json");
+    let actions = serde_json::from_str::<Value>(&actions_text)
+        .ok()?
+        .as_array()?
+        .clone();
+    let errors: Vec<String> = actions
+        .iter()
+        .filter(|a| a.get("op").and_then(Value::as_str) == Some("parse_block"))
+        .filter_map(|a| a.get("error").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
 /// The board snapshot last successfully sent to (and acknowledged by a
 /// reply from) this local session's upstream session, if any.
 async fn fetch_primed_coordinator_snapshot(
@@ -14755,6 +14835,8 @@ async fn post_coordinator_chat(
     // or a silently-dead token, without re-sending the full prompt.
     let stored_messages =
         fetch_stored_coordinator_messages(&state, &project_id, &local_session_id).await;
+    let previous_parse_error =
+        latest_coordinator_parse_error(&state, &project_id, &local_session_id).await;
     let (upstream_user_texts, upstream_assistant_texts) =
         upstream_user_assistant_texts(&baseline_value);
     let priming_present = upstream_user_texts
@@ -14837,11 +14919,14 @@ async fn post_coordinator_chat(
                 &project_id,
             ));
             prompt.push_str(&format!(
-                "You can also manage cards directly with the board CLI: \
-                 BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
-                 (also board get/list/create/update/assign/comment/wait, and \
-                 board mark-landed <card-id> --commit <hash> when a failed landing \
-                 actually landed in another commit).\n"
+                "The board CLI token above is for read-only inspection during a turn \
+                 (BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board list/get). \
+                 Do not use the board CLI mid-turn to create, update, move (board move <card-id> ready), \
+                 assign or comment on cards — and do not use board mark-landed <card-id> --commit <hash> \
+                 mid-turn either; use the mark_landed board-actions op above instead — and do not repeat \
+                 a CLI mutation in your board-actions block: \
+                 perform each card mutation exactly once, in the single end-of-turn board-actions block \
+                 described above. Using both paths for the same outcome posts duplicate comments/cards.\n"
             ));
         }
         if !stored_messages.is_empty() {
@@ -14926,12 +15011,23 @@ async fn post_coordinator_chat(
                     &project_id,
                 ));
                 followup_context.push_str(&format!(
-                    "BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
-                     (also board get/list/create/update/assign/comment/wait).\n"
+                    "BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board list/get for \
+                     read-only inspection only. Do not use the board CLI mid-turn to mutate cards \
+                     (board move/create/comment): perform each mutation exactly once in your \
+                     end-of-turn board-actions block.\n"
                 ));
             }
         }
         prompt.push_str(&followup_context);
+    }
+    if let Some(error) = &previous_parse_error {
+        prompt.push_str(&format!(
+            "\nSystem note: the previous coordinator reply's board-actions block failed to parse \
+             (parse_block: {error}). Only actions reported as ok in that reply were applied; \
+             the rest were dropped. If the intended operation is still needed, re-emit the \
+             board-actions block as valid JSON in this reply; avoid literal triple backticks \
+             inside string values.\n"
+        ));
     }
     prompt.push_str(&format!("\nUser message: {message}"));
 
@@ -15060,8 +15156,20 @@ async fn post_coordinator_chat(
     // signals, extended to >= 40 polls for real-shaped steps still
     // listed active. The final reply is ALL new assistant texts since
     // the baseline joined with "\n".
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
+    //
+    // Capture deadline (2026-12-13 recurrence): `chat_reply_timeout_secs`
+    // is an IDLE deadline, not a fixed budget from prompt start. Every
+    // observed progress signal (new/changed assistant texts or parts —
+    // a new step, a tool call completing, reasoning streaming) resets
+    // it, so a long legitimate tool-using turn that keeps progressing
+    // is captured whole instead of being truncated at 60s and only
+    // reconciled ~a minute later. A hard cap of 10x the idle timeout
+    // bounds the total wait; expiry then means genuinely stuck/dead
+    // (or beyond the bound) and surfaces as `capture_timeout`.
+    let idle_timeout = std::time::Duration::from_secs(state.chat_reply_timeout_secs);
+    let capture_started = tokio::time::Instant::now();
+    let hard_deadline = capture_started + idle_timeout.saturating_mul(10);
+    let mut deadline = capture_started + idle_timeout;
     let mut reply_raw: Option<String> = None;
     let mut last_partial = String::new();
     // Full upstream parts/items of the turn as last seen: streamed
@@ -15117,6 +15225,9 @@ async fn post_coordinator_chat(
                     }),
                 );
                 last_partial_signature = partial_signature;
+                // Progress: reset the idle capture deadline (bounded by
+                // the hard cap), however long the turn has been running.
+                deadline = (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
                 if !joined_text.is_empty() {
                     // Durable progress (OPENCO-51): a reload (or the
                     // background reconciler after a restart) sees the
@@ -15141,6 +15252,9 @@ async fn post_coordinator_chat(
                     unchanged_polls += 1;
                 } else {
                     unchanged_polls = 0;
+                    // Snapshot changed (finish/tool status/step): also
+                    // progress the parts signature may not capture.
+                    deadline = (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
                 }
                 previous_snapshot = Some(snapshot);
                 if !joined.is_empty() {
