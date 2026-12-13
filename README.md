@@ -224,6 +224,15 @@ as described above. Slugs must be lowercase `[a-z0-9_-]` starting with a
 letter or digit, and unique per project. OpenCode's built-in agents
 (`build`, `plan`, `general`, `explore`) are listed alongside custom ones.
 
+Each custom agent in the Agents panel has a **Clone** button: it copies the
+agent's settings into the create-agent form (suggesting the slug
+`<slug>-copy`) so you can change any of them — e.g. the provider/model —
+before submitting to create the copy. This is backed by
+`POST /api/projects/{id}/agents/{agentId}/clone`, which copies the source
+profile, applies any settings present in the request body as overrides
+(explicit `null` clears an optional setting such as the model), writes the
+new `<slug>.md` file, and returns the new profile (`201`).
+
 ## Agent `board` CLI
 
 Agents working on a card can manage the board themselves with a small,
