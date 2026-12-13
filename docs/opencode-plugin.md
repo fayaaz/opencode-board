@@ -1,8 +1,10 @@
 # OpenCode plugin: packaging and scope
 
-Status: **design agreed** (research ticket `OPENCO-26`). Implementation is a
-follow-up ticket; this note is the source of truth for packaging, install, and
-scope so that ticket does not need to re-litigate them.
+Status: **design agreed** (research ticket `OPENCO-26`); the implementation
+has since landed in `plugin/`. This note remains the source of truth for
+packaging and scope; the agent/human install, verify, update, uninstall,
+and troubleshooting procedure lives in
+[`docs/opencode-plugin-install.md`](opencode-plugin-install.md).
 
 Research baseline: OpenCode **v2.4.5** (V2 API), `@opencode/plugin` **2.5.1**
 (Dec 2026). Sources are listed at the end.

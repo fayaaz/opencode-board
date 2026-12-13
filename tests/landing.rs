@@ -7,13 +7,13 @@
 //! - Config: `pub landing_test_command: String`
 //!   (`for_test` default `"true"`; main env `LANDING_TEST_COMMAND`
 //!   default `"cargo test"`) is now only a *fallback* gate, used
-//!   when a project's AGENTS.md landing section lists no
-//!   test-command. Landing behaviour itself comes from the target
-//!   project's AGENTS.md `## Landing` section (strategy /
-//!   test-command(s) / conflict-policy), with the main checkout's
-//!   copy authoritative — see §8 at the end of this file. The
-//!   fixtures below therefore commit a default AGENTS.md landing
-//!   section (`DEFAULT_AGENTS_MD`) into each temp repo.
+//!   when the discovered landing plan lists no test-command.
+//!   Landing behaviour comes from the discovery precedence in §9
+//!   (local `.opencode/landing.md` in main, then structured AGENTS.md
+//!   `## Landing` section, then inference, then asking the user) with
+//!   the main checkout authoritative — see §8/§9 at the end of this
+//!   file. The fixtures below therefore commit a default AGENTS.md
+//!   landing section (`DEFAULT_AGENTS_MD`) into each temp repo.
 //! - `POST /api/cards/{id}/approve`:
 //!   * card not in review -> 400 (existing).
 //!   * card in review WITHOUT a worktree (or project not git) -> move to
@@ -28,12 +28,14 @@
 //!   UNRELATED uncommitted work, which must NOT block landing). Every
 //!   outcome comment lists the AGENTS.md steps followed and commands
 //!   run; every failure names the failing step and remedy:
-//!   0. Discover the project's AGENTS.md `## Landing` section (main
-//!      checkout's copy authoritative, ticket-worktree copy only as
-//!      fallback): parse strategy (merge|squash|mark-done-only),
-//!      repeatable test-command(s), conflict-policy. Missing or
-//!      ambiguous instructions -> fail at
-//!      `discover-landing-instructions` with an actionable example.
+//!   0. Discover the plan (§9 precedence): local `.opencode/landing.md`
+//!      in main, structured AGENTS.md `## Landing` section (main copy
+//!      authoritative, ticket-worktree copy only as fallback), inferred
+//!      plan, or ask (`landing_status="needs-input"`, card comment,
+//!      `POST /api/cards/{id}/landing-choice`): parse strategy
+//!      (merge|squash|rebase-ff|mark-done-only), repeatable
+//!      test-command(s), conflict-policy. Unconfident discovery asks
+//!      rather than hard-failing or guessing.
 //!   1. Preflight: ticket worktree clean (`git status --porcelain`
 //!      empty, else fail naming files + "commit" remedy); ticket
 //!      branch = worktree branch or force-created
@@ -2053,7 +2055,11 @@ async fn agents_md_mark_done_only_skips_merge_and_tests() {
 }
 
 #[tokio::test]
-async fn missing_agents_md_fails_with_actionable_message() {
+async fn missing_agents_md_asks_user_with_actionable_message() {
+    // Updated contract: with no local `.opencode/landing.md`, no
+    // structured AGENTS.md section and nothing to infer from, approval
+    // no longer hard-fails — it asks (landing_status="needs-input"),
+    // leaving the card in Review and main untouched.
     let env = setup_git_with_agents(None, None).await;
     let s = &env.s;
 
@@ -2072,27 +2078,37 @@ async fn missing_agents_md_fails_with_actionable_message() {
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
 
-    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    let _needs = poll_landing_status(s, &card_id, "needs-input").await;
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
         "review",
-        "missing-AGENTS.md landing failure should leave the card in Review"
+        "missing-AGENTS.md needs-input should leave the card in Review"
     );
     assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
     assert!(!env.main_dir.join("feature.txt").exists(), "nothing merged");
 
     let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
-    for needle in ["AGENTS.md", "Landing", "strategy:", "test-command:"] {
+    for needle in [
+        "AGENTS.md",
+        "Landing",
+        "strategy:",
+        "test-command:",
+        ".opencode/landing.md",
+        "landing-choice",
+        "mark-done-only",
+    ] {
         assert!(
             bodies.contains(needle),
-            "missing-AGENTS.md failure comment should be actionable and contain {needle:?}, got: {bodies}"
+            "missing-AGENTS.md needs-input comment should be actionable and contain {needle:?}, got: {bodies}"
         );
     }
     assert_landing_dir_removed(&env.main_dir, &card_id);
 }
 
 #[tokio::test]
-async fn ambiguous_agents_md_landing_fails_clearly() {
+async fn ambiguous_agents_md_landing_asks_rather_than_guesses() {
+    // Updated contract: a genuinely conflicting structured section is
+    // surfaced as needs-input (ask the user), never silently guessed.
     let agents = "# Test project\n\n## Landing\n- strategy: merge\n- strategy: squash\n\
 - test-command: true\n";
     let env = setup_git_with_agents(None, Some(agents)).await;
@@ -2113,18 +2129,18 @@ async fn ambiguous_agents_md_landing_fails_clearly() {
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
 
-    let _failed = poll_landing_status(s, &card_id, "failed").await;
+    let _needs = poll_landing_status(s, &card_id, "needs-input").await;
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
         "review",
-        "ambiguous-AGENTS.md landing failure should leave the card in Review"
+        "ambiguous-AGENTS.md needs-input should leave the card in Review"
     );
     assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
 
     let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
     assert!(
-        bodies.contains("ambiguous"),
-        "ambiguous failure comment should say the AGENTS.md landing section is ambiguous, got: {bodies}"
+        bodies.contains("ambiguous") && bodies.contains("landing-choice"),
+        "ambiguous needs-input comment should say the section is ambiguous and how to answer, got: {bodies}"
     );
 }
 
@@ -2314,5 +2330,416 @@ async fn main_agents_md_is_authoritative_over_ticket_worktree_copy() {
         bodies.contains(&main_agents.display().to_string()),
         "outcome comment should name the authoritative main-checkout AGENTS.md path {}, got: {bodies}",
         main_agents.display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Local `.opencode/landing.md` + inference + ask-the-user (this ticket)
+//
+// Contract under test: discovery precedence is
+//   1. local `.opencode/landing.md` in the MAIN checkout only,
+//   2. structured AGENTS.md `## Landing` section (unchanged),
+//   3. inferred plan from the whole AGENTS.md when confident,
+//   4. ask the user (landing_status="needs-input" + card comment +
+//      `POST /api/cards/{id}/landing-choice`) when not confident.
+// Inferred/user-chosen plans are persisted to the main checkout's
+// `.opencode/landing.md` only — never the ticket worktree, never
+// committed as part of the landed branch.
+// ---------------------------------------------------------------------------
+
+async fn landing_choice(
+    s: &Setup,
+    card_id: &str,
+    payload: &Value,
+) -> (StatusCode, Value) {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/landing-choice"),
+        payload,
+        Some(&s.cookie),
+    )
+    .await;
+    (status, body)
+}
+
+fn write_file(dir: &Path, rel: &str, content: &str) {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("parent dir should be creatable");
+    }
+    std::fs::write(&path, content)
+        .unwrap_or_else(|err| panic!("should write {rel} in {}: {err}", dir.display()));
+}
+
+fn local_landing_path(main_dir: &Path) -> PathBuf {
+    main_dir.join(".opencode").join("landing.md")
+}
+
+#[tokio::test]
+async fn modv_style_agents_without_landing_heading_infers_rebase_ff_and_persists_local() {
+    // RED reproducer for the motivating modV case: clear Commands /
+    // releasing guidance, no `## Landing` heading at all. Approval
+    // used to fail at discover-landing-instructions; it must now
+    // infer rebase+ff (not a naive merge default) + the test gate,
+    // land linearly, and persist the plan locally in main only.
+    let agents = "# modV-like project\n\n## Commands\n\
+        - Run `make engine-test` before landing.\n\n\
+        ## Releasing\n\
+        Land by rebase and fast-forward, never a merge commit.\n";
+    let env = setup_git_with_agents(None, Some(agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "modV style work",
+        "Adds feature.txt and a Makefile in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    write_and_commit(
+        &env.worktree,
+        "Makefile",
+        "engine-test:\n\t@true\n",
+        "add Makefile",
+    );
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "inferred rebase-ff card should be in Done"
+    );
+    assert_ne!(
+        git_head(&env.main_dir),
+        main_head_before,
+        "main should have moved (rebased commits fast-forwarded)"
+    );
+    assert_eq!(
+        landed["landing_commit"],
+        json!(git_head(&env.main_dir)),
+        "landing_commit should be the new main HEAD, got: {landed}"
+    );
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    assert!(
+        !merges.contains("land ticket"),
+        "rebase-ff landing must not create a merge commit, merges: {merges:?}"
+    );
+    let parents = git_ok(&env.main_dir, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "rebased HEAD should have exactly one parent (linear history), got: {parents:?}"
+    );
+    assert!(
+        env.main_dir.join("feature.txt").exists(),
+        "main should contain the landed feature.txt"
+    );
+
+    // Persisted locally in main only, not committed, not in the ticket.
+    let local = local_landing_path(&env.main_dir);
+    let content = std::fs::read_to_string(&local)
+        .unwrap_or_else(|err| panic!("main local landing file should exist at {}: {err}", local.display()));
+    assert!(
+        content.contains("strategy: rebase-ff") && content.contains("make engine-test"),
+        "persisted local landing should record the inferred plan, got: {content:?}"
+    );
+    assert!(
+        !env.worktree.join(".opencode").join("landing.md").exists(),
+        "local landing file must not be written in the ticket worktree"
+    );
+    let tracked = git_ok(&env.main_dir, &["ls-files", ".opencode/landing.md"]);
+    assert!(
+        tracked.is_empty(),
+        "local landing file must not be committed/tracked, ls-files: {tracked:?}"
+    );
+    let porcelain = git_ok(&env.main_dir, &["status", "--porcelain"]);
+    assert!(
+        porcelain.contains(".opencode/"),
+        "local landing file should be uncommitted local state in main, got: {porcelain:?}"
+    );
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("inferr") && bodies.contains("make engine-test") && bodies.contains("rebase"),
+        "outcome comment should log the inference, its evidence and commands, got: {bodies}"
+    );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
+}
+
+#[tokio::test]
+async fn prose_only_landing_section_infers_merge_plan_and_persists_local() {
+    // A prose-only `## Landing` section (no structured keys) with a
+    // clear merge + test story elsewhere in AGENTS.md must infer
+    // confidently instead of hard-failing.
+    let agents = "# Test project\n\n## Landing\nLanding is automatic after approval.\n\n\
+        ## Commands\n- Run `make test` before landing.\n\n\
+        ## Workflow\nLand with a merge commit after the tests pass.\n";
+    let env = setup_git_with_agents(None, Some(agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Prose landing work",
+        "Adds feature.txt and a Makefile in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    write_and_commit(&env.worktree, "Makefile", "test:\n\t@true\n", "add Makefile");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    assert!(
+        merges.contains("land ticket"),
+        "inferred merge landing should create the merge commit, merges: {merges:?}"
+    );
+    let content = std::fs::read_to_string(local_landing_path(&env.main_dir))
+        .expect("inferred merge plan should persist a local landing file in main");
+    assert!(
+        content.contains("strategy: merge") && content.contains("make test"),
+        "persisted local landing should record merge + make test, got: {content:?}"
+    );
+    assert!(
+        !env.worktree.join(".opencode").join("landing.md").exists(),
+        "local landing file must not be written in the ticket worktree"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("inferr") && bodies.contains("make test"),
+        "outcome comment should log the inferred plan, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn local_opencode_landing_takes_precedence_over_agents_md() {
+    // Main AGENTS.md would fail the gate (exit 7); the main checkout's
+    // local `.opencode/landing.md` says `true` and must win.
+    let agents = agents_md_with("merge", "exit 7", "union for additive changes");
+    let env = setup_git_with_agents(None, Some(&agents)).await;
+    let s = &env.s;
+    write_file(
+        &env.main_dir,
+        ".opencode/landing.md",
+        "# Landing\n- strategy: merge\n- test-command: true\n\
+         - conflict-policy: union for additive changes\n",
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Local landing precedence work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "local-config landing should succeed in Done"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains(".opencode/landing.md"),
+        "outcome comment should name the local landing source, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn ticket_worktree_local_landing_cannot_override_main_config() {
+    // The ticket branch commits its own `.opencode/landing.md`
+    // (exit 9) trying to be the gate; main AGENTS.md (`true`) stays
+    // authoritative because no main local file exists — the
+    // worktree copy is never consulted for discovery.
+    let agents = agents_md_with("merge", "true", "union for additive changes");
+    let env = setup_git_with_agents(None, Some(&agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Worktree local override attempt",
+        "Adds feature.txt and its own local landing file in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    write_file(
+        &env.worktree,
+        ".opencode/landing.md",
+        "- strategy: merge\n- test-command: exit 9\n",
+    );
+    git_ok(&env.worktree, &["add", ".opencode/landing.md"]);
+    git_ok(&env.worktree, &["commit", "-m", "ticket local landing"]);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "main AGENTS.md gate (`true`) must win over the ticket-worktree local file (exit 9)"
+    );
+}
+
+#[tokio::test]
+async fn structured_agents_landing_unchanged_and_writes_no_local_file() {
+    // Precedence step 2 unchanged: with no local file, the structured
+    // AGENTS.md section drives landing and nothing is persisted.
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Structured landing work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert!(
+        !local_landing_path(&env.main_dir).exists(),
+        "structured AGENTS.md landing must not write a local landing file"
+    );
+}
+
+#[tokio::test]
+async fn conflicting_inferred_strategies_ask_user_and_choice_persists_locally() {
+    let agents = "# Test project\n\n## Commands\n\
+        - Run `make test` before landing.\n\n\
+        ## Workflow\nLand with a merge commit after the tests pass.\n\
+        Some teams prefer it when approval lands with a squash.\n";
+    let env = setup_git_with_agents(None, Some(agents)).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Conflicting strategy work",
+        "Adds feature.txt and a Makefile in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    write_and_commit(&env.worktree, "Makefile", "test:\n\t@true\n", "add Makefile");
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _needs = poll_landing_status(s, &card_id, "needs-input").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "conflicting strategies must ask, leaving the card in Review"
+    );
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("needs your decision") && bodies.contains("landing-choice"),
+        "needs-input comment should ask and name the answer endpoint, got: {bodies}"
+    );
+
+    // The user answers: squash with `make test`.
+    let (status, body) = landing_choice(
+        s,
+        &card_id,
+        &json!({ "strategy": "squash", "test_commands": ["make test"] }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "landing-choice should start landing (202), got {status} body: {body}"
+    );
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
+    let parents = git_ok(&env.main_dir, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "user-chosen squash should have exactly one parent, got: {parents:?}"
+    );
+    let content = std::fs::read_to_string(local_landing_path(&env.main_dir))
+        .expect("user choice should persist a local landing file in main");
+    assert!(
+        content.contains("strategy: squash") && content.contains("make test"),
+        "persisted local landing should record the user's plan, got: {content:?}"
+    );
+    assert!(
+        !env.worktree.join(".opencode").join("landing.md").exists(),
+        "user-chosen local landing must not be written in the ticket worktree"
+    );
+}
+
+#[tokio::test]
+async fn landing_choice_cancel_clears_needs_input_and_choice_requires_needs_input() {
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Cancel landing choice work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    // A choice with nothing pending is a conflict.
+    let (status, body) = landing_choice(s, &card_id, &json!({ "strategy": "merge", "test_commands": ["true"] })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "choice before needs-input should 409, got {status} body: {body}");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _needs = poll_landing_status(s, &card_id, "needs-input").await;
+
+    let (status, body) = landing_choice(s, &card_id, &json!({ "cancel": true })).await;
+    assert_eq!(status, StatusCode::OK, "cancel should succeed, got {status} body: {body}");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        card["landing_status"].is_null(),
+        "cancel should clear landing_status, got: {card}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "cancelled card stays in Review"
+    );
+    assert!(
+        !local_landing_path(&env.main_dir).exists(),
+        "cancel must not persist a local landing file"
     );
 }
