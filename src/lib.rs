@@ -6366,6 +6366,48 @@ async fn get_card_messages(
     card_session_passthrough(&state, &card_id, "message").await
 }
 
+/// A session id that may be interpolated into an upstream OpenCode
+/// path: OpenCode session ids are URL-safe tokens (`ses_…`). Reject
+/// anything else (path separators, `..`, whitespace/control chars)
+/// so a board user cannot steer the proxy at arbitrary upstream
+/// paths through this route.
+fn is_valid_child_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 200
+        && session_id != "."
+        && !session_id.contains("..")
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Child-session transcript for subtask navigation from a card's
+/// session viewer: `GET /api/cards/{id}/sessions/{sessionID}/messages`
+/// proxies the upstream `GET /api/session/{sessionID}/message`
+/// unchanged. Human (cookie) auth only — the route is not in
+/// `api_token_route_allowed`, so Bearer `board` CLI tokens get 403
+/// before this handler runs.
+async fn get_card_child_session_messages(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((card_id, session_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !is_valid_child_session_id(&session_id) {
+        return Err(bad_request("invalid session id"));
+    }
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    if row.is_none() {
+        return Err(not_found());
+    }
+    Ok(Json(
+        state
+            .oc_get(&format!("/api/session/{session_id}/message"))
+            .await?,
+    ))
+}
+
 async fn get_card_session_diff(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -14805,6 +14847,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/coordinator/tick", post(coordinator_tick_handler))
         .route("/api/coordinator/status", get(coordinator_status))
         .route("/api/cards/{id}/messages", get(get_card_messages))
+        .route(
+            "/api/cards/{id}/sessions/{sessionID}/messages",
+            get(get_card_child_session_messages),
+        )
         .route(
             "/api/cards/{id}/session-permissions",
             get(get_card_session_permissions),
