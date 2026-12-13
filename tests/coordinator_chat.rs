@@ -10,8 +10,10 @@
 //!   list kind) and available agent slugs. Prompt upstream fail -> 502
 //!   `{"error":...}`, nothing persisted. Polls messages until a NEW
 //!   assistant text appears beyond the pre-prompt baseline or timeout ->
-//!   504 `{"error":...}` (user message IS persisted, no coordinator
-//!   message). Parses a fenced ```board-actions block and strips it from
+//!   202 `{status:"pending", turn_id, ...}` (user message IS persisted,
+//!   the pending turn is listed under `turns`, and the coordinator tick
+//!   reconciles the late reply exactly once). Parses a fenced
+//!   ```board-actions block and strips it from
 //!   the returned reply; malformed JSON -> a `parse_block` error entry,
 //!   still 200. Applies create/update/move/assign/comment/delete actions,
 //!   reporting per-action ok/error entries and continuing on errors.
@@ -1266,11 +1268,11 @@ async fn prompt_failure_502_nothing_persisted() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. reply_timeout_504_user_persisted
+// 7. reply_timeout_returns_pending_turn_and_persists_user
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn reply_timeout_504_user_persisted() {
+async fn reply_timeout_returns_pending_turn_and_persists_user() {
     let s = setup_with_chat_timeout(1).await;
     {
         let mut st = s.fake.lock().expect("fake state lock");
@@ -1283,13 +1285,18 @@ async fn reply_timeout_504_user_persisted() {
     let (status, body) = post_chat(&s, &s.project_id, user_message).await;
     assert_eq!(
         status,
-        StatusCode::GATEWAY_TIMEOUT,
-        "reply timeout should be 504, got status {status} body: {body}"
+        StatusCode::ACCEPTED,
+        "reply timeout must return 202 pending (the turn is reconciled later), got status {status} body: {body}"
     );
-    assert!(
-        body["error"].as_str().is_some_and(|e| !e.is_empty()),
-        "504 body should carry an error, got: {body}"
+    assert_eq!(
+        body["status"],
+        json!("pending"),
+        "202 body should report the pending turn, got: {body}"
     );
+    let turn_id = body["turn_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| panic!("202 body should carry a non-empty turn_id, got: {body}"));
 
     let history = get_chat_messages_ok(&s, &s.project_id).await;
     let messages = chat_messages(&history);
@@ -1310,6 +1317,15 @@ async fn reply_timeout_504_user_persisted() {
             .is_some_and(|b| b.contains(user_message)),
         "persisted user body should contain the user message, got: {}",
         messages[0]
+    );
+    let turns = history["turns"]
+        .as_array()
+        .unwrap_or_else(|| panic!("messages response should expose pending turns, got: {history}"));
+    assert!(
+        turns
+            .iter()
+            .any(|turn| turn["id"] == json!(turn_id) && turn["status"] == json!("pending")),
+        "the pending turn {turn_id} should be visible on reload, got turns: {turns:?}"
     );
 }
 
