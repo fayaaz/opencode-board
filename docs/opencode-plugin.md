@@ -1,0 +1,327 @@
+# OpenCode plugin: packaging and scope
+
+Status: **design agreed** (research ticket `OPENCO-26`). Implementation is a
+follow-up ticket; this note is the source of truth for packaging, install, and
+scope so that ticket does not need to re-litigate them.
+
+Research baseline: OpenCode **v2.4.5** (V2 API), `@opencode/plugin` **2.5.1**
+(Dec 2026). Sources are listed at the end.
+
+## 1. Decision summary
+
+- Ship an **optional V2 server plugin** in this repository at `plugin/`, as its
+  own npm-style package. The Rust board binary, Docker image, static UI, and
+  migrations are unchanged.
+- Install straight from GitHub, with no npm publish required:
+
+  ```sh
+  opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'
+  ```
+
+  This tracks `main` (OpenCode re-checks branch-based Git plugins on startup
+  and every 24 hours). Pin a release when reproducibility matters:
+
+  ```sh
+  opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
+  ```
+
+- The plugin is a **thin client/integration**, not a second board server:
+  - it **connects** to the already-running board over HTTP;
+  - it exposes native `board_*` tools, a read-only `/board` command, and an
+    embedded skill for agents;
+  - it reuses the existing per-card API token the coordinator already puts in
+    the dispatch prompt;
+  - it **does not launch** the board, manage Docker, change the coordinator,
+    write worktrees, or add board endpoints/tokens.
+- Plugin v1 only. No TUI (`./tui`) or GUI (`./gui-experimental`) part, no npm publish.
+
+## 2. What a current (V2) OpenCode plugin actually is
+
+The V2 plugin model (from the official docs):
+
+- **One package, optional parts.** A package exports a **server** part (`"."`
+  or `"./server"`), a **TUI** part (`"./tui"`), a **GUI** part
+  (`"./gui-experimental"`), and/or an **RPC** contract (`"./rpc"`). We only
+  need the server part.
+- **`package.json` is the manifest.** There is no separate plugin manifest.
+  Required shape for us:
+
+  ```json
+  {
+    "name": "@fayaaz/opencode-board",
+    "version": "0.1.0",
+    "type": "module",
+    "exports": { ".": "./src/index.ts" },
+    "files": ["src"],
+    "dependencies": { "@opencode/plugin": "^2.5.1" }
+  }
+  ```
+
+  TypeScript source can be exported directly; OpenCode resolves/transpiles it
+  at runtime. No build step is required for a server-only plugin.
+- **Server entrypoint.** Default-export a definition:
+
+  ```ts
+  import { Plugin } from "@opencode/plugin"
+
+  export default Plugin.define({
+    id: "opencode-board",
+    async setup(ctx) {
+      // register hooks, transforms, tools, commands, skills
+    },
+  })
+  ```
+
+  The `id` is stable and used for status/diagnostics and plugin-scoped storage.
+- **Registration is via the context, not a returned object.** V2 uses
+  `ctx.session.hook(...)`, `ctx.tool.transform(...)`,
+  `ctx.command.transform(...)`, `ctx.skill.transform(...)`, etc. V1 plugins
+  built with `@opencode-ai/plugin` and a returned `{ tool, event, ... }` object
+  **do not run** in V2. This package targets V2 only.
+- **Config.** Plugins are configured in `opencode.json(c)` under `plugins`.
+  Global config is `~/.config/opencode/opencode.json(c)`; project config is
+  `opencode.json(c)` or `.opencode/opencode.json(c)`. Local plugins are also
+  discovered from `.opencode/plugins/` and `~/.config/opencode/plugins/`.
+  `opencode plugin add` writes the spec to the **global** config; a project can
+  add the same spec manually.
+- **Loading from a directory.** A local plugin directory with `package.json`
+  `name` + `exports` loads through them (our layout). A directory without them
+  falls back to root file names (`index.ts`, `server.ts`, …). Configured local
+  paths must be directories.
+- **VCS installs.** `opencode plugin add` accepts npm names with versions,
+  tags, ranges, and npm-compatible Git specs, including
+  `github:owner/repo#ref::path:subdir`. `::path:` is the repository-subdirectory
+  selector. Tarballs and npm aliases are not accepted.
+
+### Install-method comparison
+
+| Method | Spec | Updates | Ship? |
+| --- | --- | --- | --- |
+| GitHub branch | `github:fayaaz/opencode-board#main::path:plugin` | auto-checks every 24 h | **yes, default** |
+| GitHub tag | `github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin` | pinned; `opencode plugin update` | **yes, reproducible** |
+| npm | `@fayaaz/opencode-board@0.1.0` | normal npm rules | no (not needed for v1) |
+| Local directory | path in `plugins` config to `./plugin` | manual/reload | dev only |
+
+The repo root has no `package.json`; `::path:plugin` is what makes the
+GitHub install work from a Rust-first repository.
+
+## 3. Plugin scope (v1)
+
+### What it exposes
+
+Server part only, loaded into OpenCode. It is a thin integration over the
+existing board API:
+
+1. **Native tool namespace `board`.** The plugin registers a namespace named
+   `board`; effective tool names are prefixed (`board_list_cards`, etc.):
+   - `board_list_cards` — list cards in the token's project, optional
+     `list_kind`.
+   - `board_get_card` — one card by ID.
+   - `board_create_card` — create a card (title, description, list kind,
+     priority, labels, optional model).
+   - `board_update_card` — update title/description/priority/labels/model.
+   - `board_move_card` — move a card to a list kind
+     (`backlog|ready|in_progress|review|done|blocked`).
+   - `board_comment_card` — post a comment.
+   - `board_assign_card` — pin a custom agent by slug (falls back to the
+     server's slug materialisation).
+   - `board_status` — board URL, reachability (`GET /healthz`), token validity
+     (`GET /api/projects`).
+2. **`/board` command (read-only).** Shows connection/project status and the
+   current card. Optional subcommands: `/board cards [kind]` and
+   `/board <card-id>`. It never mutates the board; mutations are tools.
+3. **Embedded `opencode-board` skill.** Short agent instructions covering the
+   card lifecycle, tool names, the "comment before Done/Blocked" rule, the
+   Review human gate, landing, and the CLI fallback. Registered with
+   `ctx.skill.transform` (`autoinvoke: true` so dispatched card sessions see
+   it).
+4. **Prompt hook for credentials.** `session.hook("prompt")` recognizes the
+   board's existing dispatch prefix and remembers the per-card token for that
+   session.
+
+### Authentication: borrow the dispatch token, add no new auth
+
+The coordinator already emits this exact prefix in dispatch and follow-up
+prompts (`board_cli_prefix` / `board_cli_section` in `src/lib.rs`):
+
+```text
+BOARD_TOKEN=<64-hex> BOARD_URL=http://127.0.0.1:8787
+```
+
+The plugin:
+
+- registers `ctx.session.hook("prompt", ...)` and parses
+  `BOARD_TOKEN=(\S+) BOARD_URL=(\S+)` from the prompt text;
+- stores `{url, token}` in an in-memory map keyed by `sessionID`;
+- on a cache miss (e.g. OpenCode restarted), scans recent messages with
+  `ctx.session.context` once, then caches;
+- uses the token in `Authorization: Bearer ...` for tool calls, matching the
+  `board` CLI and the server's `AuthUser` extractor;
+- clears the cached entry on `401` and reports "expired or revoked" instead of
+  retrying with another credential;
+- never writes the token to logs, disk, plugin storage, or config.
+
+Plugin options are limited to `{ url?: string }`; there is deliberately no
+`token`, `password`, or cookie option. A board token only ever comes from the
+dispatch prompt, so no credential can be left in OpenCode config.
+
+This preserves the existing **per-card, project-scoped, route-allowlisted,
+24 h, rotated/revoked** token model. The plugin adds no token-minting path, no
+cookie login, and no admin credentials. If a session has no board token, tools
+return an actionable error and `/board` explains that native tools only work in
+a session dispatched by OpenCode Board; the existing `board` CLI remains
+available for token-prefixed shell calls.
+
+### Non-goals (explicit)
+
+- It does **not launch**, stop, restart, or configure the board server. Board
+  server lifecycle remains Docker Compose / `cargo run`, where host networking,
+  loopback OpenCode access, and identity mounts are operator concerns. A
+  plugin that spawned Docker would duplicate those invariants and risk
+  breaking them.
+- It does not change the coordinator, landing job, worktrees, agent
+  definitions, board schema, or web UI.
+- It does not replace the `board` CLI. The CLI remains the fallback and is
+  still the only documented path for image upload/download and `board wait` in
+  v1. Adding those as tools is deferred until path/cwd semantics are defined.
+- No TUI part (no "open board in browser" command) and no GUI part in v1.
+- No npm publish in v1.
+
+## 4. Implementation file layout
+
+```text
+plugin/
+├── package.json          # manifest + exports "." -> src/index.ts
+├── tsconfig.json         # typecheck only (`tsc --noEmit`), no build output
+├── src/
+│   ├── index.ts          # Plugin.define({ id: "opencode-board", setup })
+│   ├── prompt.ts         # parse BOARD_TOKEN/BOARD_URL, per-session cache
+│   ├── board-client.ts   # fetch wrapper, error/401 handling, never logs token
+│   ├── tools.ts          # ctx.tool.transform: board_* namespace
+│   ├── commands.ts       # ctx.command.transform: /board
+│   └── skill.ts          # ctx.skill.transform: embedded instructions
+└── README.md             # short pointer to this note
+```
+
+Entrypoint shape (illustrative, not the full implementation):
+
+```ts
+import { Plugin } from "@opencode/plugin"
+import { BoardSessions } from "./prompt"
+import { registerTools } from "./tools"
+import { registerCommands } from "./commands"
+import { registerSkill } from "./skill"
+
+export default Plugin.define({
+  id: "opencode-board",
+  async setup(ctx) {
+    const sessions = new BoardSessions(ctx, {
+      defaultUrl: String(ctx.options.url ?? "http://127.0.0.1:8787"),
+    })
+
+    await ctx.session.hook("prompt", (event) => {
+      sessions.remember(event.sessionID, event.prompt.text)
+    })
+    await ctx.tool.transform((editor) => registerTools(editor, ctx, sessions))
+    await ctx.command.transform((editor) => registerCommands(editor, ctx, sessions))
+    await ctx.skill.transform((editor) => registerSkill(editor))
+  },
+})
+```
+
+Behavioral contract for the implementation:
+
+- Tools use JSON Schema inputs, return JSON text as `{ content: string }`, and
+  surface board errors as tool errors (HTTP status + server `error` text).
+- Resolve the project the same way the CLI does: `GET /api/projects`; error if
+  the token sees zero or more than one project.
+- `list_kind` normalization matches the server/CLI (`in-progress` →
+  `in_progress`).
+- `board_move_card` refuses an empty/unknown target before calling the board.
+- `board_assign_card` first looks up the card's project, then
+  `GET /api/projects/{id}/agents`, and sends `pinned_agent_id` when found,
+  otherwise `pinned_agent_slug`.
+- No delete operations (the API token surface has none).
+
+## 5. Versioning
+
+- The plugin has its own semver in `plugin/package.json`, independent of the
+  Rust crate version. It starts at `0.1.0`.
+- Git tags are the version source of truth: `plugin-vX.Y.Z` (for example
+  `plugin-v0.1.0`). The tag must match `plugin/package.json` exactly.
+- `main` is the canary/default install; tags are releases. Branch installs
+  auto-update; tag installs stay pinned until `opencode plugin update`.
+- Semver policy for the plugin:
+  - major: removing/renaming tools, commands, options, or changing auth
+    behavior;
+  - minor: new tools, commands, or skill content that changes workflow;
+  - patch: fixes and internal refactors.
+- `@opencode/plugin` is pinned to the SDK line tested with the target OpenCode
+  release (currently `^2.5.1`). Bump it deliberately in a PR that exercises
+  the plugin against the new OpenCode version; do not float on `latest` in a
+  release.
+
+## 6. Deployment invariants (must stay true)
+
+| Invariant | How the plugin preserves it |
+| --- | --- |
+| **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
+| **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
+| **Identity mounts** | The plugin writes nothing under `PROJECTS_DIR` or the worktree directory and makes no path assumptions. v1 card tools operate on metadata only; attachments stay with the CLI. |
+| **Embedded static/migrations** | No changes to `static/`, `migrations/`, `src/lib.rs` routes, or the schema. The plugin only calls existing routes the card token is already allowed to use. |
+| **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
+| **Backward compatibility** | The board and `board` CLI work exactly as before when the plugin is absent. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
+
+The existing prompt contract is already pinned by tests
+(`tests/board_cli.rs`, `tests/coordinator_cli.rs`) — they extract the token
+after `BOARD_TOKEN=`. If the prompt format ever changes, those tests and the
+plugin parser must change together.
+
+## 7. Test plan for the implementation ticket (TDD)
+
+1. **RED first, Rust guard:** extend/add a guard test that asserts
+   `plugin/package.json` exists, has `type: module`, exports `"."`, depends on
+   `@opencode/plugin`, and that `plugin/src/index.ts` default-exports
+   `Plugin.define` with `id: "opencode-board"`.
+2. **RED first, behavior:** TypeScript tests with a tiny fake board HTTP
+   server (Bun test, matching OpenCode's runtime) covering:
+   - prompt parsing and per-session token cache, including rotation;
+   - 401 clears the cache and reports revoked/expired;
+   - each tool's method/path/payload against the fake server;
+   - no token leakage in errors/logs.
+   Keep them runnable with `bun test plugin` (document it; `cargo test`
+   remains the landing gate).
+3. **GREEN:** implement the minimal server part and manifest.
+4. **Manual verification:** install with the exact GitHub command above,
+   confirm `opencode plugin list` shows `opencode-board`, run a dispatched card,
+   and exercise `/board` plus one `board_*` tool.
+5. Run the full `cargo test` suite; no Rust behavior should change.
+
+## 8. Open questions (non-blocking)
+
+- **SDK compatibility window:** should the package support all OpenCode V2
+  releases, or only the latest minor? Proposal: pin to the tested line, add a
+  compatibility note to `plugin/README.md`, widen only with CI coverage.
+- **Attachments/wait as tools:** both need a well-defined working directory
+  (session/worktree vs OpenCode server cwd). Keep them CLI-only until that is
+  specified.
+- **Explicit machine-readable context:** the plugin parses the existing
+  `BOARD_TOKEN=... BOARD_URL=...` prefix. A future board change could emit a
+  fenced JSON context block instead; not needed for v1 because the current
+  prefix is already test-pinned.
+- **TUI affordance:** a later `./tui` part could add a footer status or
+  "open board" command. Not in v1.
+- **npm publication:** only if GitHub installs prove insufficient; the package
+  name is reserved for that future.
+
+## 9. Sources
+
+- OpenCode V2 plugin overview: <https://opencode.ai/docs/build/plugins>
+- Server part, hooks, tools, commands, skills:
+  <https://opencode.ai/docs/build/plugins/server>
+- Configure/install/update plugins: <https://opencode.ai/docs/plugins>
+- V1 → V2 plugin migration (why V1 packages do not run):
+  <https://opencode.ai/docs/build/plugins/migrate-v1>
+- TUI parts (future reference): <https://opencode.ai/docs/build/plugins/cli>
+- Local toolchain: `opencode v2.4.5`, `opencode plugin add --help`,
+  `@opencode/plugin` 2.5.1 from the npm registry.
