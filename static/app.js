@@ -26,6 +26,11 @@ let livePendingEvent = null;
 let liveIntentionalClose = false;
 let coordinatorChatSendInFlight = false;
 let coordinatorChatReloadTimer = null;
+let coordinatorChatQueue = [];
+let pendingChatAttachments = [];
+let coordinatorChatBuiltins = [];
+let coordinatorChatOpencodeAgents = [];
+let nearBottom = true;
 let sessionUpdateReloadTimer = null;
 
 // Board search / label / assigned-agent filters (client-side) and the
@@ -544,6 +549,16 @@ function renderCoordinatorChatMessage(message) {
   body.className = "coordinator-chat-body";
   body.innerHTML = chatMessageHtml(message.body || "");
   el.appendChild(body);
+  if (message.role === "user") {
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "coordinator-chat-retry-btn";
+    retryBtn.textContent = "Retry";
+    retryBtn.addEventListener("click", () => {
+      resendChatMessage(message.body || "");
+    });
+    el.appendChild(retryBtn);
+  }
   const actions = Array.isArray(message.actions) ? message.actions : [];
   if (actions.length) {
     const chips = document.createElement("div");
@@ -570,11 +585,17 @@ function coordinatorChatMatchesCurrentProject(data) {
   );
 }
 
+function updateChatNearBottom(listEl) {
+  const el = listEl || $("coordinator-chat-messages");
+  if (!el) return nearBottom;
+  nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  return nearBottom;
+}
+
 function showCoordinatorChatTyping(text) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return null;
-  const nearBottom =
-    listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 120;
+  const stickToBottom = updateChatNearBottom(listEl);
   let el = listEl.querySelector(".coordinator-chat-typing");
   if (!el) {
     el = document.createElement("div");
@@ -583,13 +604,14 @@ function showCoordinatorChatTyping(text) {
     listEl.appendChild(el);
   }
   el.textContent = text || "Coordinator is thinking…";
-  if (nearBottom) listEl.scrollTop = listEl.scrollHeight;
+  if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return el;
 }
 
 function appendOptimisticChatMessage(messageText) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return null;
+  const stickToBottom = updateChatNearBottom(listEl);
   if (!listEl.querySelector(".coordinator-chat-message")) listEl.innerHTML = "";
   const el = renderCoordinatorChatMessage({
     role: "user",
@@ -600,7 +622,7 @@ function appendOptimisticChatMessage(messageText) {
   listEl.appendChild(el);
   fadeInNewChatMessages(listEl, ".coordinator-chat-message");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
-  listEl.scrollTop = listEl.scrollHeight;
+  if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return typing;
 }
 
@@ -610,6 +632,109 @@ function clearCoordinatorChatProvisional() {
   listEl
     .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic")
     .forEach((el) => el.remove());
+}
+
+function setCoordinatorChatInterruptVisible(visible) {
+  const btn = $("coordinator-chat-interrupt-btn");
+  if (btn) btn.hidden = !visible;
+}
+
+function queueChatMessage(message, files) {
+  coordinatorChatQueue.push({ message, files: files || [] });
+}
+
+async function sendCoordinatorChatMessage(message, files) {
+  coordinatorChatSendInFlight = true;
+  setCoordinatorChatInterruptVisible(true);
+  appendOptimisticChatMessage(message);
+  try {
+    const payload = { message };
+    if (files && files.length) payload.files = files;
+    await fetchJson(
+      `/api/projects/${currentProjectId}/coordinator-chat`,
+      jsonOptions("POST", payload)
+    );
+    // Both messages are persisted server-side now; drop the
+    // optimistic/provisional nodes and reload history to reconcile
+    // without duplicates.
+    clearCoordinatorChatProvisional();
+    await loadCoordinatorChat(currentProjectId).catch(() => {});
+    await loadBoard(currentProjectId);
+    await loadCoordinatorStatus();
+  } catch (e) {
+    clearCoordinatorChatProvisional();
+    setMessage("Coordinator Chat failed: " + e.message);
+    await loadCoordinatorChat(currentProjectId).catch(() => {});
+  } finally {
+    coordinatorChatSendInFlight = false;
+    setCoordinatorChatInterruptVisible(false);
+  }
+  // Flush the next queued message regardless of this send's outcome.
+  if (coordinatorChatQueue.length > 0) {
+    const next = coordinatorChatQueue.shift();
+    await sendCoordinatorChatMessage(next.message, next.files);
+  }
+}
+
+async function resendChatMessage(text) {
+  const message = String(text || "").trim();
+  if (!message || !currentProjectId || isAllProjectsView) return;
+  if (coordinatorChatSendInFlight) {
+    queueChatMessage(message, []);
+    return;
+  }
+  await sendCoordinatorChatMessage(message, []);
+}
+
+function renderChatAttachmentChips() {
+  const container = $("chat-attach-chips");
+  if (!container) return;
+  container.innerHTML = "";
+  pendingChatAttachments.forEach((attachment, index) => {
+    const chip = document.createElement("span");
+    chip.className = "badge chat-attach-chip";
+    chip.textContent = attachment.name || "attachment";
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.textContent = "×";
+    removeBtn.addEventListener("click", () => {
+      pendingChatAttachments.splice(index, 1);
+      renderChatAttachmentChips();
+    });
+    chip.appendChild(document.createTextNode(" "));
+    chip.appendChild(removeBtn);
+    container.appendChild(chip);
+  });
+}
+
+function readChatAttachmentFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      const data_base64 = comma >= 0 ? result.slice(comma + 1) : result;
+      resolve({
+        name: file.name || "attachment",
+        mime: file.type || "application/octet-stream",
+        data_base64,
+      });
+    };
+    reader.onerror = () => reject(reader.error || new Error("failed to read file"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleChatAttachmentSelection(fileList) {
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    try {
+      pendingChatAttachments.push(await readChatAttachmentFile(file));
+    } catch (e) {
+      setMessage("Failed to attach " + (file.name || "file") + ": " + e.message);
+    }
+  }
+  renderChatAttachmentChips();
 }
 
 function handleCoordinatorChatPartial(data) {
@@ -651,6 +776,7 @@ async function loadCoordinatorChat(projectId) {
       }
     }
     fadeInNewChatMessages(listEl, ".coordinator-chat-message");
+    if (nearBottom) listEl.scrollTop = listEl.scrollHeight;
   } catch (e) {
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
@@ -736,6 +862,38 @@ function populateChatModelSelect(providerId, selected) {
   select.value = previous;
 }
 
+function populateChatAgentSelect(selected) {
+  const select = $("chat-agent-select");
+  if (!select) return;
+  const previous = selected !== undefined ? (selected || "") : (select.value || "");
+  select.innerHTML = "";
+  const seen = new Set();
+  const addOption = (value, label) => {
+    const v = String(value || "").trim();
+    if (!v || seen.has(v)) return;
+    seen.add(v);
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = label || v;
+    select.appendChild(opt);
+  };
+  const defaultOpt = document.createElement("option");
+  defaultOpt.value = "";
+  defaultOpt.textContent = "(default: build)";
+  seen.add("");
+  select.appendChild(defaultOpt);
+  const profiles = (currentProjectId && agentsByProjectId[String(currentProjectId)]) || [];
+  for (const agent of profiles) addOption(agent.slug || agent.id, agent.slug || agent.id);
+  for (const builtin of coordinatorChatBuiltins || []) {
+    addOption(builtin.slug || builtin.id || builtin.name, builtin.name || builtin.slug || builtin.id);
+  }
+  for (const entry of coordinatorChatOpencodeAgents || []) {
+    addOption(entry.slug || entry.id, entry.name || entry.slug || entry.id);
+  }
+  if (previous && !seen.has(previous)) addOption(previous, previous);
+  select.value = previous;
+}
+
 async function loadCoordinatorChatSettings(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid) return;
@@ -744,6 +902,7 @@ async function loadCoordinatorChatSettings(projectId) {
     await loadProvidersAndModels(pid);
     populateChatProviderSelect(settings.provider_id || "");
     populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
+    populateChatAgentSelect(settings.agent_slug || "");
     const variantEl = $("chat-variant-input");
     if (variantEl) variantEl.value = settings.variant || "";
   } catch (e) {
@@ -3343,6 +3502,7 @@ async function loadAgents(projectId) {
   agentsByProjectId[String(pid)] = agents;
   refreshBoardFilterControls();
   const builtins = (data && Array.isArray(data.builtins)) ? data.builtins : asArray(data, ["builtins"]);
+  coordinatorChatBuiltins = builtins;
 
   const listEl = $("agents-list");
   listEl.innerHTML = "";
@@ -3374,6 +3534,8 @@ async function loadAgents(projectId) {
   }
 
   const opencodeAgents = (data && Array.isArray(data.opencode_agents)) ? data.opencode_agents : [];
+  coordinatorChatOpencodeAgents = opencodeAgents;
+  populateChatAgentSelect();
   const globalEl = $("global-agents-list");
   if (globalEl) {
     globalEl.innerHTML = "";
@@ -4047,40 +4209,57 @@ function wireEvents() {
         return;
       }
       const input = $("coordinator-chat-input");
-      const sendBtn = $("coordinator-chat-send-btn");
       const message = input ? input.value.trim() : "";
       if (!message) return;
-      // Optimistic send: append the user bubble (and a provisional
-      // typing bubble) immediately, before the POST is sent.
-      appendOptimisticChatMessage(message);
+      const files = pendingChatAttachments.slice();
       if (input) input.value = "";
-      coordinatorChatSendInFlight = true;
-      if (sendBtn) sendBtn.disabled = true;
-      if (input) input.disabled = true;
+      pendingChatAttachments = [];
+      renderChatAttachmentChips();
+      const attachInput = $("chat-attach-input");
+      if (attachInput) attachInput.value = "";
+      // While a send is in flight, queue instead of disabling the
+      // form; queued messages flush sequentially on completion.
+      if (coordinatorChatSendInFlight) {
+        queueChatMessage(message, files);
+        return;
+      }
+      await sendCoordinatorChatMessage(message, files);
+      if (input) input.focus();
+    });
+  }
+
+  const coordinatorChatInterruptBtn = $("coordinator-chat-interrupt-btn");
+  if (coordinatorChatInterruptBtn) {
+    coordinatorChatInterruptBtn.addEventListener("click", async () => {
+      if (!currentProjectId || isAllProjectsView) return;
       try {
         await fetchJson(
-          `/api/projects/${currentProjectId}/coordinator-chat`,
-          jsonOptions("POST", { message })
+          `/api/projects/${currentProjectId}/coordinator-chat/interrupt`,
+          jsonOptions("POST", {})
         );
-        // Both messages are persisted server-side now; drop the
-        // optimistic/provisional nodes and reload history to reconcile
-        // without duplicates.
-        clearCoordinatorChatProvisional();
-        await loadCoordinatorChat(currentProjectId).catch(() => {});
-        await loadBoard(currentProjectId);
-        await loadCoordinatorStatus();
+        setMessage("Coordinator Chat interrupted.");
       } catch (e) {
-        clearCoordinatorChatProvisional();
-        setMessage("Coordinator Chat failed: " + e.message);
-        await loadCoordinatorChat(currentProjectId).catch(() => {});
-      } finally {
-        coordinatorChatSendInFlight = false;
-        if (sendBtn) sendBtn.disabled = false;
-        if (input) {
-          input.disabled = false;
-          input.focus();
-        }
+        setMessage("Failed to interrupt Coordinator Chat: " + e.message);
       }
+    });
+  }
+
+  const chatAttachInput = $("chat-attach-input");
+  if (chatAttachInput) {
+    chatAttachInput.addEventListener("change", async (event) => {
+      await handleChatAttachmentSelection(event.target.files);
+      event.target.value = "";
+    });
+  }
+
+  const coordinatorChatMessagesEl = $("coordinator-chat-messages");
+  if (coordinatorChatMessagesEl) {
+    coordinatorChatMessagesEl.addEventListener("scroll", () => {
+      nearBottom =
+        coordinatorChatMessagesEl.scrollHeight -
+          coordinatorChatMessagesEl.scrollTop -
+          coordinatorChatMessagesEl.clientHeight <
+        80;
     });
   }
 
@@ -4122,6 +4301,8 @@ function wireEvents() {
       const providerId = providerEl ? providerEl.value.trim() : "";
       const modelId = modelEl ? modelEl.value.trim() : "";
       const variant = variantEl ? variantEl.value.trim() : "";
+      const agentEl = $("chat-agent-select");
+      const agentSlug = agentEl ? agentEl.value.trim() : "";
       try {
         const settings = await fetchJson(
           `/api/projects/${currentProjectId}/coordinator-chat/settings`,
@@ -4129,12 +4310,14 @@ function wireEvents() {
             provider_id: providerId || null,
             model_id: modelId || null,
             variant: variant || null,
+            agent_slug: agentSlug || null,
           })
         );
         if (settings && typeof settings === "object") {
           populateChatProviderSelect(settings.provider_id || "");
           populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
           if (variantEl) variantEl.value = settings.variant || "";
+          if ("agent_slug" in settings) populateChatAgentSelect(settings.agent_slug || "");
         }
         setMessage("Coordinator Chat model saved.");
       } catch (e) {

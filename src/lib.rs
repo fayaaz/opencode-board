@@ -141,13 +141,14 @@ fn publish_board_changed(state: &AppState, project_id: &str, card_id: Option<&st
 }
 
 fn extract_session_id_from_value(value: &Value) -> Option<String> {
-    for container in [Some(value), value.get("data"), value.get("properties")] {
-        if let Some(obj) = container {
-            for key in ["sessionID", "sessionId", "session_id"] {
-                if let Some(sid) = obj.get(key).and_then(Value::as_str) {
-                    if !sid.is_empty() {
-                        return Some(sid.to_owned());
-                    }
+    for obj in [Some(value), value.get("data"), value.get("properties")]
+        .into_iter()
+        .flatten()
+    {
+        for key in ["sessionID", "sessionId", "session_id"] {
+            if let Some(sid) = obj.get(key).and_then(Value::as_str) {
+                if !sid.is_empty() {
+                    return Some(sid.to_owned());
                 }
             }
         }
@@ -8108,46 +8109,6 @@ fn count_assistant_messages(value: &Value) -> usize {
     count
 }
 
-fn newest_assistant_completed(value: &Value) -> bool {
-    let items: &[Value] = if let Some(array) = value.as_array() {
-        array
-    } else if let Some(array) = value.get("data").and_then(Value::as_array) {
-        array
-    } else {
-        return false;
-    };
-    let created = |item: &Value| {
-        item.get("time")
-            .and_then(|time| time.get("created"))
-            .and_then(Value::as_f64)
-    };
-    let mut assistants: Vec<&Value> = items
-        .iter()
-        .filter(|item| {
-            if let Some(role) = item.get("role").and_then(Value::as_str) {
-                role == "assistant"
-            } else if let Some(kind) = item.get("type").and_then(Value::as_str) {
-                kind == "assistant"
-            } else {
-                true
-            }
-        })
-        .collect();
-    if assistants.iter().any(|item| created(item).is_some()) {
-        assistants.sort_by(|a, b| match (created(a), created(b)) {
-            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        });
-    }
-    assistants
-        .last()
-        .and_then(|item| item.get("time"))
-        .and_then(|time| time.get("completed"))
-        .is_some_and(Value::is_number)
-}
-
 fn extract_assistant_texts(value: &Value) -> Vec<String> {
     let items: &[Value] = if let Some(array) = value.as_array() {
         array
@@ -8960,8 +8921,7 @@ async fn get_coordinator_chat_transcript(
             .await
             .map_err(internal_error)?;
     let session_id = session_row
-        .map(|row| row.get::<Option<String>, _>("session_id"))
-        .flatten()
+        .and_then(|row| row.get::<Option<String>, _>("session_id"))
         .filter(|s| !s.trim().is_empty());
     let Some(session_id) = session_id else {
         return Err(bad_request(
@@ -9013,6 +8973,36 @@ async fn clear_coordinator_chat(
     })))
 }
 
+async fn interrupt_coordinator_chat(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let session_row =
+        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let session_id = session_row
+        .and_then(|row| row.get::<Option<String>, _>("session_id"))
+        .filter(|s| !s.trim().is_empty());
+    let Some(session_id) = session_id else {
+        return Err(bad_request("no session for coordinator chat"));
+    };
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/interrupt"),
+            &json!({}),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    Ok(Json(json!({ "status": "interrupted" })))
+}
+
 async fn get_coordinator_chat_settings(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -9022,28 +9012,32 @@ async fn get_coordinator_chat_settings(
         return Err(not_found());
     }
     let row = sqlx::query(
-        "SELECT provider_id, model_id, variant, session_id \
+        "SELECT provider_id, model_id, variant, session_id, agent_slug \
          FROM coordinator_sessions WHERE project_id = ?",
     )
     .bind(&project_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(internal_error)?;
-    let (provider_id, model_id, variant, session_id) = match row {
+    let (provider_id, model_id, variant, session_id, agent_slug) = match row {
         Some(row) => (
             row.get::<Option<String>, _>("provider_id"),
             row.get::<Option<String>, _>("model_id"),
             row.get::<Option<String>, _>("variant"),
             row.get::<Option<String>, _>("session_id")
                 .filter(|s| !s.trim().is_empty()),
+            row.get::<Option<String>, _>("agent_slug")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         ),
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     Ok(Json(json!({
         "provider_id": provider_id,
         "model_id": model_id,
         "variant": variant,
         "session_id": session_id,
+        "agent_slug": agent_slug,
     })))
 }
 
@@ -9064,30 +9058,67 @@ async fn put_coordinator_chat_settings(
             "provider_id and model_id must be set together",
         ));
     }
-    let existing_row =
-        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
-            .bind(&project_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    let existing_session_id: Option<String> = existing_row
-        .and_then(|row| row.get::<Option<String>, _>("session_id"))
-        .filter(|s| !s.trim().is_empty());
+    let existing_row = sqlx::query(
+        "SELECT session_id, provider_id, model_id, variant, agent_slug \
+         FROM coordinator_sessions WHERE project_id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let (existing_session_id, existing_provider_id, existing_model_id, existing_variant, existing_agent_slug) =
+        match existing_row {
+            Some(row) => (
+                row.get::<Option<String>, _>("session_id")
+                    .filter(|s| !s.trim().is_empty()),
+                row.get::<Option<String>, _>("provider_id"),
+                row.get::<Option<String>, _>("model_id"),
+                row.get::<Option<String>, _>("variant"),
+                row.get::<Option<String>, _>("agent_slug")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+            ),
+            None => (None, None, None, None, None),
+        };
+    // Settings fields are independent: a payload that omits the
+    // provider/model keys (e.g. an agent_slug-only update) preserves the
+    // stored model triple, and a payload that omits `agent_slug`
+    // preserves the stored slug. Explicit nulls/empties (key present)
+    // clear the corresponding field, as before.
+    let model_keys_present = payload.get("provider_id").is_some()
+        || payload.get("model_id").is_some()
+        || payload.get("variant").is_some();
+    let (effective_provider_id, effective_model_id, effective_variant) = if model_keys_present {
+        (provider_id.clone(), model_id.clone(), variant.clone())
+    } else {
+        (
+            existing_provider_id,
+            existing_model_id,
+            existing_variant,
+        )
+    };
+    let agent_slug = if payload.get("agent_slug").is_some() {
+        normalized_setting(&payload, "agent_slug")
+    } else {
+        existing_agent_slug
+    };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO coordinator_sessions \
-         (project_id, session_id, provider_id, model_id, variant, created_at, updated_at) \
-         VALUES (?, NULL, ?, ?, ?, ?, ?) \
+         (project_id, session_id, provider_id, model_id, variant, agent_slug, created_at, updated_at) \
+         VALUES (?, NULL, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(project_id) DO UPDATE SET \
            provider_id = excluded.provider_id, \
            model_id = excluded.model_id, \
            variant = excluded.variant, \
+           agent_slug = excluded.agent_slug, \
            updated_at = excluded.updated_at",
     )
     .bind(&project_id)
-    .bind(&provider_id)
-    .bind(&model_id)
-    .bind(&variant)
+    .bind(&effective_provider_id)
+    .bind(&effective_model_id)
+    .bind(&effective_variant)
+    .bind(&agent_slug)
     .bind(&now)
     .bind(&now)
     .execute(&state.pool)
@@ -9105,10 +9136,11 @@ async fn put_coordinator_chat_settings(
             .map_err(bad_gateway)?;
     }
     Ok(Json(json!({
-        "provider_id": provider_id,
-        "model_id": model_id,
-        "variant": variant,
+        "provider_id": effective_provider_id,
+        "model_id": effective_model_id,
+        "variant": effective_variant,
         "session_id": existing_session_id,
+        "agent_slug": agent_slug,
     })))
 }
 
@@ -9140,28 +9172,101 @@ async fn post_coordinator_chat(
         return Err(bad_request("message is required"));
     }
 
+    // Optional attachments: validate every file before any upstream
+    // call so an invalid attachment rejects the whole request with no
+    // prompt sent. `data_base64` must be a non-empty base64-charset
+    // string (`=` only as trailing padding) whose decoded size
+    // (estimated as len*3/4) is at most 2MB.
+    let mut chat_files: Vec<Value> = Vec::new();
+    if let Some(files_value) = payload.get("files") {
+        if !files_value.is_null() {
+            let files_array = files_value
+                .as_array()
+                .ok_or_else(|| bad_request("files must be an array"))?;
+            for file in files_array {
+                let data_base64 = file
+                    .get("data_base64")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if data_base64.is_empty() {
+                    return Err(bad_request("files[].data_base64 is required"));
+                }
+                let mut seen_padding = false;
+                for ch in data_base64.chars() {
+                    match ch {
+                        'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' => {
+                            if seen_padding {
+                                return Err(bad_request(
+                                    "files[].data_base64 is not valid base64",
+                                ));
+                            }
+                        }
+                        '=' => {
+                            seen_padding = true;
+                        }
+                        _ => {
+                            return Err(bad_request(
+                                "files[].data_base64 is not valid base64",
+                            ));
+                        }
+                    }
+                }
+                if data_base64.len() * 3 / 4 > 2 * 1024 * 1024 {
+                    return Err(bad_request("files[].data_base64 exceeds the 2MB limit"));
+                }
+                let name = file
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let mime = file
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                chat_files.push(json!({
+                    "data": data_base64,
+                    "mime": mime,
+                    "name": name,
+                    "source": { "type": "inline" },
+                }));
+            }
+        }
+    }
+
     // Session: reuse stored one or create + switch agent + store.
     let existing_row = sqlx::query(
-        "SELECT session_id, provider_id, model_id, variant \
+        "SELECT session_id, provider_id, model_id, variant, agent_slug \
          FROM coordinator_sessions WHERE project_id = ?",
     )
     .bind(&project_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(internal_error)?;
-    let (stored_session, stored_provider_id, stored_model_id, stored_variant) =
-        match existing_row {
-            Some(row) => (
-                row.get::<Option<String>, _>("session_id"),
-                row.get::<Option<String>, _>("provider_id"),
-                row.get::<Option<String>, _>("model_id"),
-                row.get::<Option<String>, _>("variant"),
-            ),
-            None => (None, None, None, None),
-        };
+    let (
+        stored_session,
+        stored_provider_id,
+        stored_model_id,
+        stored_variant,
+        stored_agent_slug,
+    ) = match existing_row {
+        Some(row) => (
+            row.get::<Option<String>, _>("session_id"),
+            row.get::<Option<String>, _>("provider_id"),
+            row.get::<Option<String>, _>("model_id"),
+            row.get::<Option<String>, _>("variant"),
+            row.get::<Option<String>, _>("agent_slug")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        ),
+        None => (None, None, None, None, None),
+    };
+    let desired_agent = stored_agent_slug.as_deref().unwrap_or("build").to_owned();
+    let mut created_new_session = false;
     let session_id = match stored_session.filter(|s| !s.trim().is_empty()) {
         Some(existing) => existing,
         None => {
+            created_new_session = true;
             let resp = state
                 .oc_post(
                     "/api/session",
@@ -9192,7 +9297,7 @@ async fn post_coordinator_chat(
             state
                 .oc_post(
                     &format!("/api/session/{new_session_id}/agent"),
-                    &json!({ "agent": "build" }),
+                    &json!({ "agent": desired_agent.as_str() }),
                 )
                 .await
                 .map_err(bad_gateway)?;
@@ -9231,6 +9336,21 @@ async fn post_coordinator_chat(
                 .await
                 .map_err(bad_gateway)?;
         }
+    }
+
+    // Apply the saved coordinator-chat agent on an existing session
+    // (like the model switch above): the stored slug when set, else
+    // the built-in "build" agent. A freshly created session was
+    // already switched at creation time. A failure returns 502
+    // before any message is persisted.
+    if !created_new_session {
+        state
+            .oc_post(
+                &format!("/api/session/{session_id}/agent"),
+                &json!({ "agent": desired_agent.as_str() }),
+            )
+            .await
+            .map_err(bad_gateway)?;
     }
 
     // Baseline assistant-text count before prompting.
@@ -9365,10 +9485,15 @@ async fn post_coordinator_chat(
     }
     prompt.push_str(&format!("\nUser message: {message}"));
 
+    let mut prompt_body = serde_json::Map::new();
+    prompt_body.insert("text".to_owned(), json!(prompt));
+    if !chat_files.is_empty() {
+        prompt_body.insert("files".to_owned(), json!(chat_files));
+    }
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": prompt }),
+            &Value::Object(prompt_body),
         )
         .await
         .map_err(bad_gateway)?;
@@ -9403,26 +9528,32 @@ async fn post_coordinator_chat(
     // Poll for a new assistant reply beyond the baseline. Stream partial
     // text over WS as it changes. A multi-step reply (status text ->
     // tool call -> follow-up text) reports `time.completed` on each
-    // intermediate step, so completed/stable alone must not finish the
-    // reply while the session is still active: keep polling until the
-    // chat session is no longer in `GET /api/session/active` AND at
-    // least one new assistant text exists, and take ALL new assistant
-    // texts since the baseline joined with "\n" as the final reply.
-    // If the active fetch fails (or yields an unrecognised shape), fall
-    // back to the legacy completion criteria (newest assistant
-    // `time.completed`, or stable text across one confirming poll) so
-    // legacy upstreams/fakes without `/api/session/active` keep
-    // working. While the session is reported active, that fallback
-    // additionally requires the new text to stay unchanged across a
-    // few consecutive polls, so multi-step replies are not truncated
-    // at their first completed step yet legacy fakes that never clear
-    // the active entry still terminate well before the deadline.
+    // intermediate step, and may then go quiet (no new TEXT) for a long
+    // tool/thinking gap, so neither completion nor a few stable text
+    // polls may finish the reply: keep polling until the chat session
+    // is no longer in `GET /api/session/active` AND at least one new
+    // assistant text exists, and take ALL new assistant texts since
+    // the baseline joined with "\n" as the final reply.
+    //
+    // Idle detection is snapshot-based: each poll records
+    // (joined new texts, total message count, assistant count) from
+    // the raw messages response. Any snapshot change — in particular
+    // a new tool/thinking assistant item appearing mid-gap — resets
+    // the idle counter. If the active fetch fails (or yields an
+    // unrecognised shape), fall back to requiring the new texts
+    // non-empty AND the snapshot unchanged for >= 8 consecutive polls
+    // (~2 s at the 250 ms poll interval) so legacy upstreams/fakes
+    // without `/api/session/active` still complete well before the
+    // deadline. The same sustained-snapshot window is the escape
+    // hatch for a recognised-but-active session (real long gaps
+    // change the snapshot, resetting the window), so upstreams whose
+    // active set never clears a finished session still terminate.
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
     let mut reply_raw: Option<String> = None;
     let mut last_partial = String::new();
-    let mut previous_new_texts: Vec<String> = Vec::new();
-    let mut stable_polls_while_active: usize = 0;
+    let mut previous_snapshot: Option<(String, usize, usize)> = None;
+    let mut unchanged_polls: usize = 0;
     loop {
         if let Ok(value) = state
             .oc_get_value(&format!("/api/session/{session_id}/message"))
@@ -9444,30 +9575,41 @@ async fn post_coordinator_chat(
                     );
                     last_partial = joined.clone();
                 }
-                let stable = !new_texts.is_empty() && new_texts == previous_new_texts;
-                let completed = newest_assistant_completed(&value);
-                if stable {
-                    stable_polls_while_active += 1;
+                let total_messages_len = value
+                    .as_array()
+                    .or_else(|| value.get("data").and_then(Value::as_array))
+                    .map(|items| items.len())
+                    .unwrap_or(0);
+                let snapshot = (
+                    joined.clone(),
+                    total_messages_len,
+                    count_assistant_messages(&value),
+                );
+                if !new_texts.is_empty() && previous_snapshot.as_ref() == Some(&snapshot) {
+                    unchanged_polls += 1;
                 } else {
-                    stable_polls_while_active = 0;
+                    unchanged_polls = 0;
                 }
-                previous_new_texts = new_texts;
+                previous_snapshot = Some(snapshot);
                 if !joined.is_empty() {
                     // Primary completion criterion: the session has
-                    // left the active set (checked each poll). A
-                    // failed/unrecognised active fetch falls back to
-                    // completed/stable; while still active, require
-                    // several stable confirming polls before falling
-                    // back (see above).
+                    // left the active set (checked each poll) and at
+                    // least one new assistant text exists. While the
+                    // session is still reported active, require the
+                    // sustained unchanged-snapshot window (>= 8 polls)
+                    // rather than breaking on a short stable/completed
+                    // step; a failed/unrecognised active fetch uses
+                    // that same window as its fallback.
                     let active: Option<HashSet<String>> =
                         match state.oc_get_value("/api/session/active").await {
                             Ok(active_value) => parse_active_sessions(&active_value),
                             Err(_) => None,
                         };
                     let finished = match &active {
-                        Some(active_set) if !active_set.contains(&session_id) => true,
-                        Some(_) => stable_polls_while_active >= 3,
-                        None => completed || stable,
+                        Some(active_set) if !active_set.contains(&session_id) => {
+                            !new_texts.is_empty()
+                        }
+                        _ => unchanged_polls >= 8,
                     };
                     if finished {
                         reply_raw = Some(joined);
@@ -9475,8 +9617,8 @@ async fn post_coordinator_chat(
                     }
                 }
             } else {
-                previous_new_texts = Vec::new();
-                stable_polls_while_active = 0;
+                previous_snapshot = None;
+                unchanged_polls = 0;
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -9676,6 +9818,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/coordinator-chat/settings",
             get(get_coordinator_chat_settings).put(put_coordinator_chat_settings),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/interrupt",
+            post(interrupt_coordinator_chat),
         )
         .route(
             "/api/projects/{id}/agents",
