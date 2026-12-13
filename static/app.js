@@ -28,6 +28,12 @@ let coordinatorChatSendInFlight = false;
 let coordinatorChatReloadTimer = null;
 let coordinatorChatQueue = [];
 let pendingChatAttachments = [];
+// Session composer draft/attachment state, keyed by card id so switching
+// cards (or closing and reopening the session viewer) never loses text or
+// pasted images. `pendingSessionAttachments` mirrors the active card's draft.
+let sessionChatSendInFlight = false;
+let pendingSessionAttachments = [];
+const sessionDrafts = new Map();
 let coordinatorChatBuiltins = [];
 let coordinatorChatOpencodeAgents = [];
 let nearBottom = true;
@@ -36,6 +42,9 @@ let sessionUpdateReloadTimer = null;
 // Board search / label / assigned-agent filters (client-side) and the
 // aggregated All-projects view. `currentBoard` always holds the unfiltered
 // board; filtering only affects what renderBoard() displays.
+// Shared, discoverable keyboard hint for both chat composers.
+const CHAT_COMPOSER_HINT =
+  "Enter to send · Shift+Enter for a new line · paste images to attach";
 const ALL_PROJECTS_ID = "all-projects";
 const ALL_PROJECTS_VIEW_ID = "all-projects";
 const UNASSIGNED_AGENT_FILTER = "__unassigned__";
@@ -639,6 +648,20 @@ function setCoordinatorChatInterruptVisible(visible) {
   if (btn) btn.hidden = !visible;
 }
 
+function updateCoordinatorChatSendState() {
+  const input = $("coordinator-chat-input");
+  const sendBtn = $("coordinator-chat-send-btn");
+  const form = $("coordinator-chat-form");
+  const hasText = !!(input && input.value.trim());
+  if (sendBtn) {
+    // Keep Send clickable while a reply is in flight: submitting again
+    // queues the next message (existing behaviour).
+    sendBtn.disabled = !hasText;
+    sendBtn.textContent = coordinatorChatSendInFlight ? "Queue" : "Send";
+  }
+  if (form) form.classList.toggle("chat-composer-busy", coordinatorChatSendInFlight);
+}
+
 function queueChatMessage(message, files) {
   coordinatorChatQueue.push({ message, files: files || [] });
 }
@@ -646,6 +669,7 @@ function queueChatMessage(message, files) {
 async function sendCoordinatorChatMessage(message, files) {
   coordinatorChatSendInFlight = true;
   setCoordinatorChatInterruptVisible(true);
+  updateCoordinatorChatSendState();
   appendOptimisticChatMessage(message);
   try {
     const payload = { message };
@@ -668,6 +692,7 @@ async function sendCoordinatorChatMessage(message, files) {
   } finally {
     coordinatorChatSendInFlight = false;
     setCoordinatorChatInterruptVisible(false);
+    updateCoordinatorChatSendState();
   }
   // Flush the next queued message regardless of this send's outcome.
   if (coordinatorChatQueue.length > 0) {
@@ -686,25 +711,143 @@ async function resendChatMessage(text) {
   await sendCoordinatorChatMessage(message, []);
 }
 
-function renderChatAttachmentChips() {
-  const container = $("chat-attach-chips");
+function renderAttachmentChipsInto(container, attachments, onChange) {
   if (!container) return;
   container.innerHTML = "";
-  pendingChatAttachments.forEach((attachment, index) => {
+  attachments.forEach((attachment, index) => {
     const chip = document.createElement("span");
     chip.className = "badge chat-attach-chip";
     chip.textContent = attachment.name || "attachment";
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.textContent = "×";
+    removeBtn.title = "Remove attachment";
     removeBtn.addEventListener("click", () => {
-      pendingChatAttachments.splice(index, 1);
-      renderChatAttachmentChips();
+      attachments.splice(index, 1);
+      onChange();
     });
     chip.appendChild(document.createTextNode(" "));
     chip.appendChild(removeBtn);
     container.appendChild(chip);
   });
+}
+
+function renderChatAttachmentChips() {
+  renderAttachmentChipsInto($("chat-attach-chips"), pendingChatAttachments, renderChatAttachmentChips);
+}
+
+function renderSessionAttachmentChips() {
+  renderAttachmentChipsInto(
+    $("session-attach-chips"),
+    pendingSessionAttachments,
+    () => {
+      saveSessionDraftAttachments();
+      renderSessionAttachmentChips();
+    }
+  );
+}
+
+function sessionDraftKey(cardId) {
+  return String(cardId || lastSessionCardId || (currentCard && currentCard.id) || "");
+}
+
+function sessionDraftFor(cardId) {
+  const key = sessionDraftKey(cardId);
+  if (!key) return { text: "", attachments: [] };
+  let draft = sessionDrafts.get(key);
+  if (!draft) {
+    draft = { text: "", attachments: [] };
+    sessionDrafts.set(key, draft);
+  }
+  if (!Array.isArray(draft.attachments)) draft.attachments = [];
+  return draft;
+}
+
+function saveSessionDraftText(text) {
+  const key = sessionDraftKey();
+  if (!key) return;
+  sessionDraftFor(key).text = text;
+}
+
+function saveSessionDraftAttachments() {
+  const key = sessionDraftKey();
+  if (!key) return;
+  sessionDraftFor(key).attachments = pendingSessionAttachments;
+}
+
+function restoreSessionDraft(cardId) {
+  const draft = sessionDraftFor(cardId);
+  const input = $("session-chat-input");
+  if (input) input.value = draft.text || "";
+  pendingSessionAttachments = draft.attachments;
+  renderSessionAttachmentChips();
+  updateSessionChatSendState();
+}
+
+function clearSessionDraft(cardId) {
+  const key = sessionDraftKey(cardId);
+  if (key) sessionDrafts.delete(key);
+  pendingSessionAttachments = [];
+  const input = $("session-chat-input");
+  if (input) input.value = "";
+  renderSessionAttachmentChips();
+  updateSessionChatSendState();
+}
+
+function sessionViewerCard() {
+  const id = String(lastSessionCardId || (currentCard && currentCard.id) || "");
+  if (currentCard && String(currentCard.id) === id) return currentCard;
+  return findCardOnBoard(id) || currentCard;
+}
+
+function sessionCardIsRunning(card) {
+  if (!card) return false;
+  if (card.session_running === true) return true;
+  return !!card.session_id &&
+    (card.list_kind === "in_progress" || card.kind === "in_progress");
+}
+
+function updateSessionTypingIndicator() {
+  const bodyEl = $("session-viewer-body");
+  if (!bodyEl) return;
+  const show = sessionChatSendInFlight || sessionCardIsRunning(sessionViewerCard());
+  let el = bodyEl.querySelector(".session-chat-typing");
+  if (!show) {
+    if (el) el.remove();
+    return;
+  }
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "sv-assistant session-chat-typing";
+    el.innerHTML = '<div class="sv-text">Agent is working</div>';
+    bodyEl.appendChild(el);
+  }
+  bodyEl.scrollTop = bodyEl.scrollHeight;
+}
+
+function updateSessionChatSendState() {
+  const input = $("session-chat-input");
+  const sendBtn = $("session-chat-send-btn");
+  const stopBtn = $("session-chat-stop-btn");
+  const hasText = !!(input && input.value.trim());
+  if (sendBtn) {
+    sendBtn.disabled = !hasText || sessionChatSendInFlight;
+    sendBtn.textContent = sessionChatSendInFlight ? "Sending…" : "Send";
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !(sessionChatSendInFlight || sessionCardIsRunning(sessionViewerCard()));
+  }
+  const composer = $("session-chat-composer");
+  if (composer) composer.classList.toggle("chat-composer-busy", sessionChatSendInFlight);
+  updateSessionTypingIndicator();
+}
+
+function imageFilesFromPaste(event) {
+  const items = (event.clipboardData && event.clipboardData.items) || [];
+  return Array.from(items)
+    .filter((item) => item.type && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
 }
 
 function readChatAttachmentFile(file) {
@@ -735,6 +878,21 @@ async function handleChatAttachmentSelection(fileList) {
     }
   }
   renderChatAttachmentChips();
+}
+
+async function handleSessionAttachmentSelection(fileList) {
+  saveSessionDraftAttachments();
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    try {
+      pendingSessionAttachments.push(await readChatAttachmentFile(file));
+    } catch (e) {
+      setMessage("Failed to attach " + (file.name || "file") + ": " + e.message);
+    }
+  }
+  saveSessionDraftAttachments();
+  renderSessionAttachmentChips();
+  updateSessionChatSendState();
 }
 
 function handleCoordinatorChatPartial(data) {
@@ -3368,9 +3526,11 @@ function renderSessionPermissions(list, cardId) {
 async function loadSessionMessages(cardId) {
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
   if (!id) return;
+  const changedCard = String(lastSessionCardId || "") !== String(id);
   lastSessionCardId = id;
   const viewer = $("session-viewer");
   if (viewer) viewer.hidden = false;
+  if (changedCard) restoreSessionDraft(id);
   const cardForHeader = (currentCard && String(currentCard.id) === String(id)) ? currentCard : null;
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) {
@@ -3407,6 +3567,7 @@ async function loadSessionMessages(cardId) {
     sessionPermissions = [];
   }
   renderSessionPermissions(sessionPermissions, id);
+  updateSessionChatSendState();
 }
 
 function stopSessionViewerAutoRefresh() {
@@ -4400,6 +4561,7 @@ function wireEvents() {
       if (input) input.value = "";
       pendingChatAttachments = [];
       renderChatAttachmentChips();
+      updateCoordinatorChatSendState();
       const attachInput = $("chat-attach-input");
       if (attachInput) attachInput.value = "";
       // While a send is in flight, queue instead of disabling the
@@ -4436,6 +4598,28 @@ function wireEvents() {
       event.target.value = "";
     });
   }
+
+  const coordinatorChatInput = $("coordinator-chat-input");
+  if (coordinatorChatInput) {
+    coordinatorChatInput.addEventListener("input", updateCoordinatorChatSendState);
+    coordinatorChatInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+      event.preventDefault();
+      if (coordinatorChatForm) coordinatorChatForm.requestSubmit();
+    });
+    coordinatorChatInput.addEventListener("paste", async (event) => {
+      const imageFiles = imageFilesFromPaste(event);
+      if (imageFiles.length === 0) return;
+      event.preventDefault();
+      await handleChatAttachmentSelection(imageFiles);
+    });
+  }
+  for (const hintId of ["coordinator-chat-hint", "session-chat-hint"]) {
+    const hintEl = $(hintId);
+    if (hintEl) hintEl.textContent = CHAT_COMPOSER_HINT;
+  }
+  updateCoordinatorChatSendState();
+  updateSessionChatSendState();
 
   const coordinatorChatMessagesEl = $("coordinator-chat-messages");
   if (coordinatorChatMessagesEl) {
@@ -5010,32 +5194,100 @@ function wireEvents() {
 
   const sessionChatInput = $("session-chat-input");
   const sessionChatSendBtn = $("session-chat-send-btn");
+  const sessionChatStopBtn = $("session-chat-stop-btn");
+  const sessionAttachInput = $("session-attach-input");
+  function activeSessionCardId() {
+    return String(lastSessionCardId || (currentCard && currentCard.id) || "");
+  }
   async function sendSessionChat() {
-    if (!currentCard) return;
+    if (sessionChatSendInFlight) return;
+    const cardId = activeSessionCardId();
+    if (!cardId) return;
     const inputEl = $("session-chat-input");
     const text = inputEl ? inputEl.value : "";
-    if (!text.trim()) return;
+    if (!text.trim()) {
+      updateSessionChatSendState();
+      return;
+    }
+    const files = pendingSessionAttachments.slice();
+    sessionChatSendInFlight = true;
+    updateSessionChatSendState();
     try {
-      await fetchJson(`/api/cards/${currentCard.id}/session-prompt`, jsonOptions("POST", { text }));
-      if (inputEl) inputEl.value = "";
-      await loadSessionMessages(currentCard.id);
+      const payload = { text };
+      if (files.length) payload.files = files;
+      await fetchJson(
+        `/api/cards/${cardId}/session-prompt`,
+        jsonOptions("POST", payload)
+      );
+      clearSessionDraft(cardId);
+      await loadSessionMessages(cardId);
       const bodyEl = $("session-viewer-body");
       if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
     } catch (e) {
+      // Failed sends keep their text and attachments in the draft so the
+      // user can retry without retyping.
+      saveSessionDraftText(text);
+      saveSessionDraftAttachments();
       setMessage("Failed to send session message: " + e.message);
+    } finally {
+      sessionChatSendInFlight = false;
+      updateSessionChatSendState();
+      if (inputEl) inputEl.focus();
+    }
+  }
+  async function interruptSessionChat() {
+    const cardId = activeSessionCardId();
+    if (!cardId) return;
+    try {
+      const updated = await fetchJson(
+        `/api/cards/${cardId}/interrupt`,
+        jsonOptions("POST", {})
+      );
+      // Interrupting moves the card back to Ready and clears its session,
+      // so there is no transcript left to poll.
+      closeSessionViewer();
+      lastSessionCardId = null;
+      if (updated && updated.id) {
+        currentCard = updated;
+        currentCardKind = cardKindOf(updated);
+      }
+      setMessage("Session interrupted.");
+      if (currentProjectId) await loadBoard(currentProjectId);
+      updateSessionChatSendState();
+    } catch (e) {
+      setMessage("Failed to interrupt session: " + e.message);
     }
   }
   if (sessionChatSendBtn) {
     sessionChatSendBtn.addEventListener("click", () => { sendSessionChat(); });
   }
-  if (sessionChatInput) {
-    sessionChatInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.shiftKey) {
-        event.preventDefault();
-        sendSessionChat();
-      }
+  if (sessionChatStopBtn) {
+    sessionChatStopBtn.addEventListener("click", () => { interruptSessionChat(); });
+  }
+  if (sessionAttachInput) {
+    sessionAttachInput.addEventListener("change", async (event) => {
+      await handleSessionAttachmentSelection(event.target.files);
+      event.target.value = "";
     });
   }
+  if (sessionChatInput) {
+    sessionChatInput.addEventListener("input", () => {
+      saveSessionDraftText(sessionChatInput.value);
+      updateSessionChatSendState();
+    });
+    sessionChatInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+      event.preventDefault();
+      sendSessionChat();
+    });
+    sessionChatInput.addEventListener("paste", async (event) => {
+      const imageFiles = imageFilesFromPaste(event);
+      if (imageFiles.length === 0) return;
+      event.preventDefault();
+      await handleSessionAttachmentSelection(imageFiles);
+    });
+  }
+  updateSessionChatSendState();
 
   $("drawer-view-diff-btn").addEventListener("click", async () => {
     if (!currentCard) return;

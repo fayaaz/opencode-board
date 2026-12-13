@@ -6094,6 +6094,75 @@ async fn get_card_session_diff(
     card_session_passthrough(&state, &card_id, "diff").await
 }
 
+/// Validate inline chat attachments (`{name, mime, data_base64}`) and turn
+/// them into OpenCode file parts (`{data, mime, name, source:{type:"inline"}}`).
+///
+/// Every file is validated before any upstream call so a bad attachment
+/// rejects the whole prompt instead of sending a partial message.
+fn chat_files_from_payload(
+    payload: &Value,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let mut chat_files: Vec<Value> = Vec::new();
+    let Some(files_value) = payload.get("files") else {
+        return Ok(chat_files);
+    };
+    if files_value.is_null() {
+        return Ok(chat_files);
+    }
+    let files_array = files_value
+        .as_array()
+        .ok_or_else(|| bad_request("files must be an array"))?;
+    for file in files_array {
+        let data_base64 = file
+            .get("data_base64")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if data_base64.is_empty() {
+            return Err(bad_request("files[].data_base64 is required"));
+        }
+        let mut seen_padding = false;
+        for ch in data_base64.chars() {
+            match ch {
+                'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' => {
+                    if seen_padding {
+                        return Err(bad_request(
+                            "files[].data_base64 is not valid base64",
+                        ));
+                    }
+                }
+                '=' => {
+                    seen_padding = true;
+                }
+                _ => {
+                    return Err(bad_request(
+                        "files[].data_base64 is not valid base64",
+                    ));
+                }
+            }
+        }
+        if data_base64.len() * 3 / 4 > 2 * 1024 * 1024 {
+            return Err(bad_request("files[].data_base64 exceeds the 2MB limit"));
+        }
+        let name = file
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mime = file
+            .get("mime")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        chat_files.push(json!({
+            "data": data_base64,
+            "mime": mime,
+            "name": name,
+            "source": { "type": "inline" },
+        }));
+    }
+    Ok(chat_files)
+}
+
 async fn post_card_session_prompt(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -6115,6 +6184,7 @@ async fn post_card_session_prompt(
     if text.trim().is_empty() {
         return Err(bad_request("text must not be empty"));
     }
+    let prompt_files = chat_files_from_payload(&payload)?;
     let project_id: String = row.get("project_id");
     let list_id: String = row.get("list_id");
     let session_id: Option<String> = row.get("session_id");
@@ -6145,10 +6215,14 @@ async fn post_card_session_prompt(
         "{text}{attachments_section}{}",
         board_cli_section(&state, &fresh_token, &card_id, &project_id)
     );
+    let mut prompt_body = json!({ "text": text });
+    if !prompt_files.is_empty() {
+        prompt_body["files"] = json!(prompt_files);
+    }
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": text }),
+            &prompt_body,
         )
         .await
         .map_err(bad_gateway)?;
@@ -10173,67 +10247,9 @@ async fn post_coordinator_chat(
         return Err(bad_request("message is required"));
     }
 
-    // Optional attachments: validate every file before any upstream
-    // call so an invalid attachment rejects the whole request with no
-    // prompt sent. `data_base64` must be a non-empty base64-charset
-    // string (`=` only as trailing padding) whose decoded size
-    // (estimated as len*3/4) is at most 2MB.
-    let mut chat_files: Vec<Value> = Vec::new();
-    if let Some(files_value) = payload.get("files") {
-        if !files_value.is_null() {
-            let files_array = files_value
-                .as_array()
-                .ok_or_else(|| bad_request("files must be an array"))?;
-            for file in files_array {
-                let data_base64 = file
-                    .get("data_base64")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if data_base64.is_empty() {
-                    return Err(bad_request("files[].data_base64 is required"));
-                }
-                let mut seen_padding = false;
-                for ch in data_base64.chars() {
-                    match ch {
-                        'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' => {
-                            if seen_padding {
-                                return Err(bad_request(
-                                    "files[].data_base64 is not valid base64",
-                                ));
-                            }
-                        }
-                        '=' => {
-                            seen_padding = true;
-                        }
-                        _ => {
-                            return Err(bad_request(
-                                "files[].data_base64 is not valid base64",
-                            ));
-                        }
-                    }
-                }
-                if data_base64.len() * 3 / 4 > 2 * 1024 * 1024 {
-                    return Err(bad_request("files[].data_base64 exceeds the 2MB limit"));
-                }
-                let name = file
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mime = file
-                    .get("mime")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                chat_files.push(json!({
-                    "data": data_base64,
-                    "mime": mime,
-                    "name": name,
-                    "source": { "type": "inline" },
-                }));
-            }
-        }
-    }
+    // Optional attachments: validated before any upstream call so a bad
+    // file rejects the whole request with no prompt sent.
+    let chat_files = chat_files_from_payload(&payload)?;
 
     // Session: reuse stored one or create + switch agent + store.
     let existing_row = sqlx::query(

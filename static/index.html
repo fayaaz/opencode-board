@@ -134,8 +134,9 @@
         <form id="coordinator-chat-form">
           <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
           <input id="chat-attach-input" type="file" multiple>
-          <div id="chat-attach-chips"></div>
-          <button id="coordinator-chat-send-btn" type="submit">Send</button>
+          <div id="chat-attach-chips" class="chat-attach-chips"></div>
+          <div id="coordinator-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line · paste images to attach</div>
+          <button id="coordinator-chat-send-btn" type="submit" disabled>Send</button>
           <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
         </form>
       </section>
@@ -290,9 +291,16 @@
       </div>
       <div id="session-permissions"></div>
       <div id="session-viewer-body" class="session-viewer-body"></div>
-      <div class="session-chat-composer">
+      <div id="session-chat-composer" class="session-chat-composer">
+        <div id="session-attach-chips" class="chat-attach-chips"></div>
         <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
-        <button id="session-chat-send-btn" type="button">Send</button>
+        <div class="session-chat-controls">
+          <label class="chat-attach-label" for="session-attach-input">Attach</label>
+          <input id="session-attach-input" class="chat-attach-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
+          <span id="session-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line · paste images to attach</span>
+          <button id="session-chat-stop-btn" type="button" hidden>Stop</button>
+          <button id="session-chat-send-btn" type="button" disabled>Send</button>
+        </div>
       </div>
     </section>
     <h3>Session diff</h3>
