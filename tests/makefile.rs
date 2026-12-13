@@ -67,6 +67,7 @@ fn makefile_exposes_the_documented_targets() {
     for target in [
         "help",
         "build",
+        "release",
         "test",
         "lint",
         "fmt",
@@ -108,7 +109,9 @@ fn makefile_exposes_the_documented_targets() {
         .filter(|line| line.starts_with(".PHONY"))
         .collect::<Vec<_>>()
         .join("\n");
-    for target in ["build", "test", "run", "dist", "deb", "appimage", "clean"] {
+    for target in [
+        "build", "release", "test", "run", "dist", "deb", "appimage", "clean",
+    ] {
         assert!(
             phony.split_whitespace().any(|word| word == target),
             ".PHONY must declare `{target}`"
@@ -125,7 +128,15 @@ fn makefile_exposes_the_documented_targets() {
 fn makefile_recipes_run_the_underlying_tools() {
     let content = makefile();
 
-    assert_recipe_contains(&content, "build", &["$(CARGO)", "build --release"]);
+    // `build` is the release entry point: it packages the .deb and the
+    // AppImage into dist/ (the convention from the maintainer's modV
+    // Makefile), on top of the plain cargo release build in `release`.
+    assert_recipe_contains(&content, "release", &["$(CARGO)", "build --release"]);
+    assert_recipe_contains(
+        &content,
+        "build",
+        &["deb", "appimage", "$(DIST_DIR)"],
+    );
     assert_recipe_contains(&content, "test", &["$(CARGO)", "test $(ARGS)"]);
     // Lint gates the lib/bin with clippy only for now: the test targets
     // carry pre-existing clippy warnings and the tree is not

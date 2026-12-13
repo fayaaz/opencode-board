@@ -350,11 +350,12 @@ can branch on it:
 ## Development
 
 The `Makefile` is a thin wrapper around the commands below — one
-spelling per workflow (`make help` lists every target). `make test`,
-`cargo test`, and `make build` are interchangeable with the plain
-cargo commands; `make dist` additionally packages the release binary
-as a `.deb` and an AppImage under `dist/` for hosts that run it
-directly (Docker Compose remains the primary deployment).
+spelling per workflow (`make help` lists every target). `make test`
+and `cargo test` are interchangeable; `make build` is the release
+entry point and writes the `.deb` and the AppImage into `dist/` for
+hosts that run the binary directly (Docker Compose remains the
+primary deployment). `make release` is the plain
+`cargo build --release` without packaging.
 
 ```sh
 make test             # full test suite (unit + integration)
@@ -368,8 +369,8 @@ BOARD_PROJECT_ROOTS="$HOME/Documents" \
 cargo run
 make up               # docker compose up --build -d
 make down             # docker compose down (keeps the board-data volume)
-make build            # cargo build --release
-make dist             # .deb + AppImage into dist/
+make build            # .deb + AppImage into dist/ (fresh artifacts)
+make release          # cargo build --release only (no packaging)
 make lint             # clippy -D warnings on lib/bin (see Makefile NOTE)
 make clean            # cargo clean + remove dist/
 ```

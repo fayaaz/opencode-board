@@ -5,7 +5,8 @@
 # workflow:
 #
 #   make help          list targets (default)
-#   make build         cargo build --release
+#   make build         .deb + AppImage into dist/ (fresh artifacts)
+#   make release       cargo build --release (plain binary build)
 #   make test          cargo test (pass ARGS="..." to narrow, e.g.
 #                      ARGS="--test landing" or ARGS="filters")
 #   make lint          clippy -D warnings on the lib/bin (test targets
@@ -27,10 +28,10 @@
 #   make clean         cargo clean + remove dist/
 #
 # The primary deployment is still Docker Compose (see Dockerfile and
-# docker-compose.yml); the .deb/AppImage targets package the same
-# release binary for hosts that run it directly. `make build`
-# intentionally does not package: it stays a plain cargo build that
-# works offline once dependencies are fetched.
+# docker-compose.yml); `make build` packages the release binary as a
+# .deb and an AppImage into dist/ for hosts that run it directly, so
+# the artifacts are always rebuildable with the one standard command.
+# `make release` remains the plain cargo build (binary only).
 
 CARGO ?= cargo
 DOCKER ?= docker
@@ -63,12 +64,12 @@ PORT ?= 8787
 BOARD_PORT ?= 8787
 
 .DEFAULT_GOAL := help
-.PHONY: help build test lint fmt check run dev docker-build up down logs ps dist deb appimage version clean
+.PHONY: help build release test lint fmt check run dev docker-build up down logs ps dist deb appimage version clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-15s %s\n", $$1, $$2}'
 
-build: ## Cargo release build
+release: ## Cargo release build (binary only)
 	$(CARGO) build --release $(ARGS)
 
 test: ## Run the full test suite (ARGS="..." to narrow)
@@ -115,14 +116,23 @@ ps: ## Show the board container status
 version: ## Print the version and architectures packaging would use
 	@echo "VERSION=$(VERSION) APPIMAGE_ARCH=$(APPIMAGE_ARCH) DEB_ARCH=$(DEB_ARCH)"
 
+# The standard release entry point: fresh .deb + AppImage artifacts
+# in dist/. Stale packages from earlier builds are removed first (the
+# dist/.tools appimagetool cache is kept). Run via recursive make so
+# the steps stay sequential even under `make -j`.
+build: ## Build .deb + AppImage into dist/ (fresh artifacts)
+	@mkdir -p "$(DIST_DIR)" && rm -f "$(DIST_DIR)"/*.deb "$(DIST_DIR)"/*.AppImage
+	$(MAKE) deb appimage
+	@ls -l "$(DIST_DIR)"/*.deb "$(DIST_DIR)"/*.AppImage
+
 # Package both installers. The .deb and AppImage contain the same
-# release binary `make build` produces; packaging templates live in
+# release binary `make release` produces; packaging templates live in
 # packaging/ (desktop entry, AppRun defaults, deb control, icon).
 dist: deb appimage ## Build the .deb and AppImage into dist/
 	@echo "built deb + appimage packages in $(DIST_DIR):"
 	@ls -l "$(DIST_DIR)"/*.deb "$(DIST_DIR)"/*.AppImage
 
-deb: build ## Build dist/opencode-board_<version>_<arch>.deb
+deb: release ## Build dist/opencode-board_<version>_<arch>.deb
 	mkdir -p "$(DIST_DIR)/deb-root/DEBIAN" \
 		"$(DIST_DIR)/deb-root/usr/bin" \
 		"$(DIST_DIR)/deb-root/usr/share/applications" \
@@ -136,7 +146,7 @@ deb: build ## Build dist/opencode-board_<version>_<arch>.deb
 		"$(DIST_DIR)/opencode-board_$(VERSION)_$(DEB_ARCH).deb"
 	rm -rf "$(DIST_DIR)/deb-root"
 
-appimage: build ## Build dist/opencode-board-<version>-<arch>.AppImage
+appimage: release ## Build dist/opencode-board-<version>-<arch>.AppImage
 	mkdir -p "$(DIST_DIR)/opencode-board.AppDir"
 	install -m 0755 target/release/opencode-board "$(DIST_DIR)/opencode-board.AppDir/opencode-board"
 	install -m 0755 packaging/AppRun.sh "$(DIST_DIR)/opencode-board.AppDir/AppRun"
