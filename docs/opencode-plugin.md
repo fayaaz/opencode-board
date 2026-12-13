@@ -3,10 +3,11 @@
 Status: **implemented and verified** (design: research ticket `OPENCO-26`;
 implementation: `OPENCO-27`; install docs: `OPENCO-28`; end-to-end
 verification and release process: `OPENCO-29`). This note is the source of
-truth for packaging, install, release, and scope. The package lives in
-[`plugin/`](../plugin/README.md); the Rust board and `board` CLI are
+truth for packaging, install, release, and scope; the agent/human install,
+verify, update, uninstall, and troubleshooting procedure lives in
+[`docs/opencode-plugin-install.md`](opencode-plugin-install.md). The package
+lives in [`plugin/`](../plugin/README.md); the Rust board and `board` CLI are
 unchanged when it is absent.
-
 Research baseline: OpenCode **v2.4.5** (V2 API), `@opencode/plugin` **2.5.1**
 (Dec 2026). Sources are listed at the end.
 

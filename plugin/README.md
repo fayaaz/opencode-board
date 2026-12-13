@@ -75,4 +75,9 @@ Published tags are immutable; cut a new patch release instead of moving a tag.
 
 Design, scope, and versioning: see
 [`docs/opencode-plugin.md`](../docs/opencode-plugin.md) in the repository
-root.
+root. Agent/human install, verify, update, uninstall, and troubleshooting
+instructions (prerequisites, global vs project config, restart, the two
+modes, and a copy-paste AGENTS.md snippet): see
+[`docs/opencode-plugin-install.md`](../docs/opencode-plugin-install.md).
+There is no build step — OpenCode transpiles the TypeScript at runtime.
+Tests: `bun test plugin` from the repository root.

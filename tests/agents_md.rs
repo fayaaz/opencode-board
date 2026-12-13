@@ -71,6 +71,9 @@ fn agents_md_defines_the_landing_convention() {
         "test-command:",
         "conflict-policy:",
         "commit-before-review",
+        ".opencode/landing.md",
+        "needs-input",
+        "rebase-ff",
     ] {
         assert_contains_ci(&content, needle);
     }

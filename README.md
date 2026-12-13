@@ -95,6 +95,19 @@ Then:
    **Request changes** with feedback (sent back to the same session, card
    returns to In Progress).
 
+**Optional — agent plugin:** agents can also use native `board_*` tools via
+the optional OpenCode V2 plugin instead of only the `board` CLI. Install it
+on the host where OpenCode runs (the board server above must already be
+running separately — the plugin does not launch it):
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'
+```
+
+then restart OpenCode and verify with `opencode plugin list`. Full
+prerequisites, global-vs-project config, verification, update/uninstall, and
+troubleshooting: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md).
+
 To stop: `docker compose down` (keeps the `board-data` volume). To wipe all
 board state (users, projects, cards): `docker compose down -v`.
 
@@ -134,7 +147,7 @@ OpenCode on port 49374) — override them on any other host.
 | `COORDINATOR_INTERVAL_SECS` | `30` | Coordinator poll interval in seconds (minimum 1). |
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (agent definitions, worktrees) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when a project's AGENTS.md `## Landing` section lists no `test-command:`. Landing normally follows the project's AGENTS.md (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); there is no per-project board-side landing configuration. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); there is no per-project board-side landing configuration. |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
 | `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
 
@@ -184,7 +197,8 @@ cannot be answered twice. Retry from
 a question-blocked card instead abandons the paused session (cancelling
 its pending form upstream) and redispatches fresh. **Review is a human gate:** nothing is
 merged or marked done automatically — Approve starts landing, which
-follows the project's AGENTS.md `## Landing` section (see
+discovers the plan from the local `.opencode/landing.md`, the project's
+AGENTS.md `## Landing` section, inference, or by asking you (see
 [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd))
 and moves the card to Done only when that landing succeeds,
 Request changes sends your feedback as a new prompt to the same session and
@@ -258,11 +272,41 @@ like re-pinning its agent.
 Approving a card with a worktree does not run a board-side recipe, and
 there is **no per-project landing configuration in the board** (no DB
 settings, config UI, or per-project env/schema for landing strategies).
-Instead, the serialized landing job discovers and follows the landing
-procedure in the **target project's** `AGENTS.md`, so two projects land
-differently purely because their AGENTS.md files differ. Add a clearly
-headed landing section to the project's AGENTS.md with these structured
-keys (this repository's own `AGENTS.md` §11 is the canonical example):
+Instead, the serialized landing job discovers the landing plan in this
+precedence order, so two projects land differently purely because their
+local/project files differ:
+
+1. **Local `.opencode/landing.md` in the main checkout** — landing is a
+   local board workflow, so the board keeps it as local state in the
+   project directory (same structured keys as below, no heading
+   required). It is read from the main checkout only, never from a
+   ticket worktree, and is not committed as part of a landed branch
+   (consider gitignoring it). You, the coordinator, or the board itself
+   (below) can create/update it.
+2. **Structured `## Landing` section in AGENTS.md** (behaviour unchanged
+   when present and unambiguous).
+3. **Inferred plan** from the whole project guidance (authoritative
+   AGENTS.md plus main-checkout `docs/releasing.md` /
+   `.opencode/memory.md` when present) when exactly one strategy and a
+   test gate are discernible — e.g. a project documenting
+   `make engine-test` and "land by rebase and fast-forward, never a
+   merge commit" lands by `rebase-ff`, not a naive merge default. The
+   inference is logged on the card with its evidence and commands —
+   never silently — and after a successful landing the agreed plan is
+   written to the local `.opencode/landing.md` in main only, so the
+   next approval is deterministic.
+4. **Ask you.** When none of the above is confident (conflicting
+   strategies, no discernible test command, nothing to infer from),
+   approval posts a "needs your decision" comment, sets
+   `landing_status="needs-input"`, and offers merge / squash /
+   rebase-ff / mark-done-only / cancel in the card drawer (or
+   `POST /api/cards/{id}/landing-choice`). Your choice is persisted to
+   the local file (main checkout only) and landing starts with it;
+   cancel clears the pill. Genuinely conflicting instructions are
+   surfaced and asked, never silently guessed.
+
+The structured keys (this repository's own `AGENTS.md` §11 is the
+canonical AGENTS.md example):
 
 ```markdown
 ## Landing
@@ -272,50 +316,55 @@ keys (this repository's own `AGENTS.md` §11 is the canonical example):
 ```
 
 - `strategy:` is `merge` (a `--no-ff` merge commit), `squash` (one
-  squashed commit), or `mark-done-only` (approval alone moves the card
+  squashed commit), `rebase-ff` (ticket commits rebased onto main in
+  the isolated worktree, tests run, then main fast-forwards — linear
+  history), or `mark-done-only` (approval alone moves the card
   to Done: no merge and no test commands run, with any listed commands
-  reported as skipped). It defaults to `merge` when a section lists
+  reported as skipped). It defaults to `merge` when a plan lists
   test-command(s) but no strategy.
 - `test-command:` may repeat; the commands run via `sh -c`, in order, in
-  an isolated landing worktree before the merge/squash commit lands. A
-  section listing no test-command falls back to the board's
-  `LANDING_TEST_COMMAND` env var (logged as a step on the card).
+  an isolated landing worktree before the merge/squash commit lands
+  (after the rebase, for `rebase-ff`). A plan listing no test-command
+  falls back to the board's `LANDING_TEST_COMMAND` env var (logged as a
+  step on the card).
 - `conflict-policy:` is free text quoted on the card when a merge
   conflict aborts landing, alongside the conflicted file list.
 
-The **main checkout's** AGENTS.md is authoritative (the ticket-worktree
-copy is used only when main has none), so a ticket cannot rewrite its
+The **main checkout** is authoritative throughout (the ticket-worktree
+AGENTS.md copy is used only when main has none; the local file and
+inference supplements are main-only), so a ticket cannot rewrite its
 own landing gate. Prose around the keys stays prose for
-agents/humans; the board executes only these structured keys. A missing
-AGENTS.md, a missing landing section, a section with no recognised
-keys, multiple different strategies, or an unknown strategy is
-**ambiguous and hard-fails** with an actionable message naming the
-exact section to add — the board never guesses a landing procedure.
-(A card with no worktree keeps the pre-landing behaviour: Approve
-simply moves it to Done.)
+agents/humans; the board executes only structured plans or explicitly
+logged inferences. (A card with no worktree keeps the pre-landing
+behaviour: Approve simply moves it to Done.)
 
-Landing then preflights step by step — AGENTS.md section present and
-unambiguous → ticket worktree **clean** (agents must commit before
-review; staged/uncommitted worktree changes are named at the
-`preflight-ticket-worktree` step) → ticket branch ahead of its
-merge-base → main checkout on a branch (unrelated dirty files in main
-never block; dirty *overlapping* files refuse the final fast-forward)
-— merges or squashes `--no-commit` in the isolated landing worktree
-(stale bases merge as-is, with no automatic rebase), runs the
+Landing then preflights step by step — ticket worktree **clean**
+(agents must commit before review; staged/uncommitted worktree changes
+are named at the `preflight-ticket-worktree` step) → ticket branch
+ahead of its merge-base → main checkout on a branch (unrelated dirty
+files in main never block; dirty *overlapping* files refuse the final
+fast-forward) — merges or squashes `--no-commit` (or rebases detached
+for `rebase-ff`) in the isolated landing worktree (stale bases merge
+as-is for merge/squash, with no automatic rebase), runs the
 test gate, commits, and fast-forwards main if it has not moved. Cards
 land one at a time in approval order (the same serialized
 `landing_lock` as before). Every outcome comment on the card lists the
-AGENTS.md steps followed, the commands run, and the result; any failure
+landing steps followed, the commands run, and the result; any failure
 names the failing step and its remedy, leaves the card in Review with
 `landing_status="failed"`, leaves main untouched, and is safely
 retryable by fixing the named precondition and approving again.
+Unconfident discovery is not a failure: it leaves
+`landing_status="needs-input"` until you answer (or write the local
+file and re-approve).
 
-Security: a project's AGENTS.md is already trusted project content that
-agents follow, and its test commands run as the board user via `sh -c`
-in the isolated landing worktree — treat AGENTS.md as trusted code. It
-never bypasses board auth, API-token scopes (card-scoped tokens still
-cannot approve or set landing fields), the landing lock, or the human
-Approve click that starts landing.
+Security: a project's AGENTS.md and local landing file are already
+trusted project/local content that agents follow, and test commands
+run as the board user via `sh -c` in the isolated landing worktree —
+treat them as trusted code. They never bypass board auth, API-token
+scopes (card-scoped tokens still cannot approve, set landing fields,
+or answer a landing choice — that endpoint is human-only), the
+serialized landing lock, or the human Approve click that starts
+landing.
 
 ### When landing fails but the work landed anyway
 
@@ -555,32 +604,48 @@ can branch on it:
 
 ## OpenCode plugin (optional)
 
-The optional OpenCode V2 plugin ships in [`plugin/`](plugin/) and exposes
-native `board_*` tools, a read-only `/board` command, and embedded agent
-instructions for cards dispatched by the board. It is a thin client for the
-existing HTTP API: it reuses the per-card token already in the dispatch prompt
-and does **not** launch or replace the board server. The board and `board` CLI
-work unchanged without it.
+An optional OpenCode V2 plugin exposes native `board_*` tools
+(`board_list_cards`, `board_get_card`, `board_create_card`,
+`board_update_card`, `board_move_card`, `board_comment_card`,
+`board_assign_card`, `board_status`), a read-only `/board` command, and an
+embedded `opencode-board` skill for cards dispatched by the board. It is a
+thin client for the existing HTTP API (source in `plugin/`): it reuses the
+per-card token already in the dispatch prompt — there is deliberately no
+token/password config option — and it does **not** launch, stop, or manage
+the board server. The board and `board` CLI work unchanged without the
+plugin, and the CLI remains the fallback (and the only v1 path for image
+attachments and `board wait`).
 
-Install from GitHub (canary from `main`):
+Two modes: **plugin + a separately running board server** (required — the
+server stays a Docker Compose / `cargo run` task, and native tools work in
+board-dispatched sessions), versus **plugin alone** (tools return an
+actionable “no board credentials” error and `/board` explains why, until a
+board-dispatch token exists in that session).
 
+Install (default, auto-updating canary from `main`; restart OpenCode after
+installing, then confirm with `opencode plugin list`):
 ```sh
 opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'
 ```
 
-Or pin a plugin release:
-
+Pinned release (`plugin-vX.Y.Z` tags; stays pinned until
+`opencode plugin update`):
 ```sh
 opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
 ```
 
+Full procedure — prerequisites (OpenCode V2 only, board server already
+running), global vs project config, restart step, verification
+(`opencode plugin list` shows `opencode-board`; `/board` and one `board_*`
+tool in a dispatched session), update/uninstall, troubleshooting, and a
+copy-paste AGENTS.md/prompt snippet for agents:
+[`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md).
 Packaging, the exact install/update commands, file layout, versioning, the
 maintainer release process, and scope are specified in
 [`docs/opencode-plugin.md`](docs/opencode-plugin.md); the package summary is in
 [`plugin/README.md`](plugin/README.md). Run the plugin tests with
 `bun test plugin` from the repository root, and typecheck with
 `cd plugin && bun install && bun run typecheck`.
-
 ## Security notes
 
 - **LAN only, plain HTTP.** The board is served over unencrypted HTTP and

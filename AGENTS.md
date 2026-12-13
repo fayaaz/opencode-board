@@ -46,9 +46,10 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
 | Web UI | `static/index.html`, `static/app.js`, `static/style.css` | Vanilla HTML/CSS/JS single-page app, **embedded at compile time** via `rust-embed` (`Assets` in `src/lib.rs`) and served at `/`, `/app.js`, `/style.css` with `Cache-Control: no-cache`. Talks to the JSON API and subscribes to live updates over WebSocket (`/api/ws`). |
 | Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0019_…`. |
 | Coordinator | `coordinator_tick_inner` / `coordinator_tick` in `src/lib.rs` | Background loop (spawned in `build_app` when `COORDINATOR_ENABLED`) and on-demand via `POST /api/coordinator/tick`. Detects pending agent questions, reconciles sessions, accepts dispatched cards, and dispatches Ready cards (`dispatch_to_opencode`). |
-| Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **follows the target project's AGENTS.md `## Landing` section** (§11 is this repo's canonical example — there is no per-project board-side landing config): the board parses the strategy (merge, squash or mark-done-only), the test-command(s) and the conflict-policy from the **main checkout's** AGENTS.md (the ticket-worktree copy is only a fallback when main has none, so a ticket cannot rewrite its own landing gate), then preflights step by step (AGENTS.md section present and unambiguous → ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges or squashes --no-commit in an isolated landing worktree, runs the AGENTS.md test-command(s) there, commits, fast-forwards main (only if main has not moved and no dirty overlapping files block it; unrelated dirty files in main never block), and moves the card to Done. Every outcome comment lists the AGENTS.md steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A missing/ambiguous AGENTS.md landing section hard-fails; a section listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
+| Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **discovers the plan in precedence order** (§11 is this repo's canonical example — there is no per-project board-side landing config): (1) local `.opencode/landing.md` in the **main checkout only** (local board state, never ticket-worktree, not committed), (2) the structured AGENTS.md `## Landing` section (main checkout authoritative, ticket-worktree copy only a fallback when main has none, so a ticket cannot rewrite its own landing gate), (3) a plan inferred from the whole project guidance when confident — logged with evidence and persisted to the local file after a successful landing — or (4) ask the user (`landing_status="needs-input"` + card comment + drawer/`POST /api/cards/{id}/landing-choice`, whose answer is persisted locally; conflicting instructions are surfaced, never guessed). It parses strategy (merge, squash, rebase-ff or mark-done-only), test-command(s) and conflict-policy, then preflights step by step (ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges/squashes --no-commit or rebases detached in an isolated landing worktree, runs the plan's test-command(s) there, commits (except rebase-ff), fast-forwards main (only if main has not moved and no dirty overlapping files block it; unrelated dirty files in main never block), and moves the card to Done. Every outcome comment lists the landing steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A plan listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
 | OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_delete_value` in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE`) for projects, agents, models, providers, sessions, diffs, messages, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`). |
 | Agent CLI | `tools/board` | Zero-dependency Python (stdlib only) CLI agents use to manage cards (`list/get/create/update/move/assign/comment/wait`). Installed to `~/.local/bin/board` on the host where OpenCode runs agents. Agents authenticate with a short-lived, project-scoped API token minted at dispatch (see §8). |
+| OpenCode plugin (host) | `plugin/` | Optional V2 server plugin (`@fayaaz/opencode-board`, id `opencode-board`) loaded into the **host OpenCode process**, not the board container: native `board_*` tools, read-only `/board`, embedded skill; a thin client reusing the per-card dispatch token (no token/password config option, never launches the board server). Agent-facing install/verify/update/troubleshooting instructions: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md) (design: `docs/opencode-plugin.md`). |
 | Deployment | `Dockerfile`, `docker-compose.yml` | Multi-stage Rust build (`rust:1-bookworm` builder → runtime, non-root `appuser` via `gosu` entrypoint). Compose uses **host networking** because OpenCode binds loopback only; there is no port mapping — the app binds `$PORT` (from `BOARD_PORT`, default 8787) directly on the host. |
 
 ### Card lifecycle (the core flow)
@@ -185,7 +186,7 @@ Parsed in `src/main.rs` into `Config` (plus `RUST_LOG` for `tracing`):
 | `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. |
 | `COORDINATOR_ENABLED` / `COORDINATOR_INTERVAL_SECS` | `true` / `30` | Background coordinator loop. |
 | `ACCEPTANCE_TIMEOUT_SECS` / `CHAT_REPLY_TIMEOUT_SECS` | `900` / `60` | Coordinator acceptance probe / coordinator-chat reply timeouts. |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only (via `sh -c` in the isolated landing worktree), used when a project's AGENTS.md `## Landing` section lists no test-command. AGENTS.md test-command(s) take precedence; there is no per-project board-side landing configuration (§11). |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only (via `sh -c` in the isolated landing worktree), used when the discovered landing plan (local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no test-command. The plan's test-command(s) take precedence; there is no per-project board-side landing configuration (§11). |
 
 ## 6. Commands
 
@@ -324,62 +325,104 @@ On **Approve**, the board's landing job (`run_landing`, serialized by
 `landing_lock` — queued cards land one at a time, in approval order) does
 not impose a board-side recipe, and there is no per-project landing
 configuration in the board (no DB settings, config UI or env schema for
-landing strategies). Instead it discovers and follows the landing
-procedure documented in the **target project's** `AGENTS.md`, so two
-projects land differently purely because their AGENTS.md files differ.
-This section is the canonical example of the convention other projects
-copy. The board executes only the structured keys below — prose in the
-section is for agents/humans — and logs every step, command and result
-in the card's outcome comment, with no silent deviation:
+landing strategies). Instead it discovers the landing procedure in this
+precedence order, so two projects land differently purely because their
+local/project files differ: (1) the **local** `.opencode/landing.md` in
+the target project's **main checkout** — local board-workflow state in
+the same structured keys below, never read from or written to a ticket
+worktree, and not committed as part of a landed branch (consider
+gitignoring it); (2) a structured `## Landing` section in the project's
+`AGENTS.md` (this section is the canonical example other projects copy);
+(3) a plan **inferred** from the whole project guidance (the
+authoritative AGENTS.md, plus main-checkout `docs/releasing.md` /
+`.opencode/memory.md` when present) when exactly one strategy and a
+test gate are discernible; (4) **ask the user** — the card stays in
+Review with `landing_status="needs-input"` and a comment naming the
+conflict/evidence and the options. The board executes only structured
+plans or explicitly logged inferences — prose elsewhere stays prose for
+agents/humans — and logs every step, command and result in the card's
+outcome comment, with no silent deviation:
 
 - strategy: merge
 - test-command: cargo test
 - conflict-policy: additive changes (for example CSS additions on both sides) resolve as a union, keeping both sides' additions when safe; anything else is resolved manually on the ticket branch, never by guessing
 - commit-before-review: required — an agent must commit all of its work on the ticket branch (`board/<cardid8>`) in its ticket worktree and leave that worktree clean before the card moves to Review; staged or uncommitted worktree changes cannot be landed
 
-The `strategy` key accepts `merge` (a `--no-ff` merge commit, this
-project's choice), `squash` (one squashed commit) or `mark-done-only`
+The strategy key accepts `merge` (a `--no-ff` merge commit, this
+project's choice), `squash` (one squashed commit), `rebase-ff` (ticket
+commits rebased onto main in the isolated worktree, tests run, then main
+fast-forwards — linear history, no merge commit) or `mark-done-only`
 (approval alone marks the card Done; no merge and no test commands run,
 with any listed commands reported as skipped). The test-command key may
 be repeated; the commands run via `sh -c`, in order, in the isolated
-landing worktree before the merge/squash commit is completed. A landing
-section that lists no test-command at all falls back to the board's
-`LANDING_TEST_COMMAND` (logged as a step). A missing AGENTS.md, a missing
-landing section, a section with no recognised keys, multiple different
-strategies, or an unknown strategy value is **ambiguous and hard-fails**
-at the discovery step with an actionable message — the board never
-guesses a project's landing procedure.
+landing worktree before the merge/squash commit is completed (for
+rebase-ff, after the rebase). A plan that lists no test-command at all
+falls back to the board's `LANDING_TEST_COMMAND` (logged as a step).
+
+When neither the local file nor a structured section yields an
+unambiguous plan (missing, prose-only, conflicting or unknown values),
+the board tries to **infer** one from the project guidance: exactly one
+positive strategy signal (negated mentions such as "never a merge
+commit" do not count) plus, for executing strategies, a discernible
+test gate. A confident inference lands and is logged on the card with
+its evidence lines — what was inferred, from which source text — never
+silently, and after a successful landing the serialized landing job
+(server-side, not the ticket agent) writes the agreed plan to the main
+checkout's local `.opencode/landing.md` so the next approval is
+deterministic. When inference is **not** confident (conflicting
+strategies, no discernible test command or strategy, nothing to infer
+from), approval does not guess: it posts a "needs your decision"
+comment, sets `landing_status="needs-input"`, and offers the options
+(merge / squash / rebase-ff / mark-done-only / cancel) in the card
+drawer and via `POST /api/cards/{id}/landing-choice`. The user's choice
+is persisted to the same local file (main checkout only) and landing
+starts with it; `cancel` clears the pill and writes nothing. A human
+can also write or edit `.opencode/landing.md` by hand (or ask the
+coordinator to) and approve again. A genuinely conflicting instruction
+is always surfaced and asked, never resolved by guessing.
 
 How landing runs, step by step (each step named in the outcome comment):
 
-1. **Discover** the instructions above. The **main checkout's**
-   `AGENTS.md` is authoritative; the ticket-worktree copy is used only
-   when the main checkout has none, so a ticket branch cannot rewrite
-   the landing gate for its own card.
+1. **Discover** the plan in the precedence order above (local
+   `.opencode/landing.md` in main, structured AGENTS.md, inference,
+   ask). The **main checkout** is authoritative throughout: the
+   ticket-worktree copy of AGENTS.md is used only when main has none,
+   supplements and the local file are main-only, and a ticket branch
+   cannot rewrite the landing gate for its own card. Unconfident
+   discovery asks (`needs-input`) instead of failing blindly.
 2. **Preflight the ticket worktree**: it must be clean (no staged or
    uncommitted changes — commit before review, per above), and the
    ticket branch must have commits ahead of its merge-base with main.
 3. **Preflight main**: the main checkout must be on a branch. Unrelated
    dirty files in main never block landing; dirty *overlapping* files
    refuse the final fast-forward, with the step named.
-4. **Merge or squash** `--no-commit` in an isolated landing worktree
-   (stale bases merge as-is — no automatic rebase; predictability comes
-   from this isolated attempt, which never touches main). On conflict
-   the comment names the conflicted files and quotes the
-   conflict-policy above.
+4. **Merge, squash or rebase** in an isolated landing worktree
+   (merge/squash `--no-commit` as-is — no automatic rebase for those
+   strategies; predictability comes from this isolated attempt, which
+   never touches main. `rebase-ff` rebases the ticket commits detached
+   onto main HEAD in the same isolated worktree.) On conflict the
+   comment names the conflicted files and quotes the conflict-policy
+   above.
 5. **Run the test-command(s)** in the landing worktree; any failure
    aborts before main moves.
-6. **Commit** the merge/squash in the landing worktree and
-   **fast-forward** main, but only if main HEAD has not moved since
-   landing started; then move the card to Done.
+6. **Commit** the merge/squash in the landing worktree (rebase-ff
+   needs no new commit) and **fast-forward** main, but only if main
+   HEAD has not moved since landing started; then move the card to
+   Done. Only after a successful inferred-plan landing does the job
+   write/update the local `.opencode/landing.md` in main — after the
+   fast-forward, so the write never blocks it and is never committed
+   as part of the landed branch.
 
 Any failure leaves the card in Review with `landing_status="failed"`, a
 comment naming the failing step and its remedy, and main untouched —
 landing is safely retryable (fix the named precondition, approve
-again). If the work lands by hand instead, `mark_landed` /
-`update_landing_status` (see §1) corrects the pill. Security: AGENTS.md
-is already trusted project content that agents follow, and its test
-commands run as the board user via `sh -c` in the isolated landing
-worktree — treat a project's AGENTS.md as trusted code. It never
-bypasses board auth, token scopes, the serialized landing lock, or the
+again). Unconfident *discovery* is not a failure: it leaves the card in
+Review with `landing_status="needs-input"` until the user answers (or
+writes the local file and re-approves). If the work lands by hand
+instead, `mark_landed` / `update_landing_status` (see §1) corrects the
+pill. Security: AGENTS.md and the local landing file are already
+trusted project/local content that agents follow, and test commands
+run as the board user via `sh -c` in the isolated landing worktree —
+treat them as trusted code. They never bypass board auth, token scopes
+(landing-choice is human-only), the serialized landing lock, or the
 human Approve click that starts all of this.
