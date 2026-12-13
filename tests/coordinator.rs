@@ -6,6 +6,7 @@ use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
 use serde_json::{json, Value};
+use sqlx::Row;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -57,9 +58,15 @@ struct FakeState {
     calls: Vec<String>,
     active: HashSet<String>,
     fail_prompt: bool,
+    fail_interrupt: bool,
     session_counter: u32,
     worktree_dir: String,
     project_list: Value,
+    /// Transcript returned by `GET /api/session/{id}/message`:
+    /// "fail" (default: 500, like the endpoint being unavailable),
+    /// "useronly" (no assistant output at all) or "output" (one assistant
+    /// text message).
+    transcript_mode: String,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -179,15 +186,63 @@ async fn fake_session_interrupt(
     body: Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    {
+    let fail = {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push(format!(
             "POST /api/session/{id}/interrupt {}",
             body_text(&body)
         ));
-        st.active.remove(&id);
+        if !st.fail_interrupt {
+            st.active.remove(&id);
+        }
+        st.fail_interrupt
+    };
+    if fail {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "interrupt boom" })),
+        ));
     }
     Ok(Json(json!({})))
+}
+
+/// Transcript endpoint driven by `state.transcript_mode`:
+/// "fail" (default) is a 500, "useronly" has no assistant output at all and
+/// "output" has one assistant text message.
+async fn fake_session_messages(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mode = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls
+            .push(format!("GET /api/session/{id}/message "));
+        st.transcript_mode.clone()
+    };
+    if mode == "fail" {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "transcript unavailable" })),
+        ));
+    }
+    let user = json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "work on it" }]
+    });
+    if mode == "output" {
+        return Ok(Json(json!({
+            "data": [
+                user,
+                {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "all done" }]
+                }
+            ]
+        })));
+    }
+    Ok(Json(json!({ "data": [user] })))
 }
 
 async fn fake_session_active(
@@ -235,9 +290,11 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         calls: Vec::new(),
         active: HashSet::new(),
         fail_prompt: false,
+        fail_interrupt: false,
         session_counter: 0,
         worktree_dir: worktree_dir.to_owned(),
         project_list: json!([]),
+        transcript_mode: "fail".to_owned(),
     }));
     let app = Router::new()
         .route("/api/worktree", post(fake_worktree))
@@ -247,6 +304,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         .route("/api/session/{id}/model", post(fake_session_model))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
+        .route("/api/session/{id}/message", get(fake_session_messages))
         .route("/api/info", get(fake_info))
         .route("/api/project", get(fake_project))
         .with_state(state.clone());
@@ -357,6 +415,7 @@ struct Setup {
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
     worktree_dir: String,
+    db_url: String,
 }
 
 async fn setup() -> Setup {
@@ -366,7 +425,8 @@ async fn setup() -> Setup {
     let worktree_dir = root.join("worktree-task-x").display().to_string();
     let (fake_url, fake) = spawn_fake_opencode(&worktree_dir).await;
 
-    let mut config = Config::for_test(&temp_database_url());
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
@@ -411,6 +471,7 @@ async fn setup() -> Setup {
         project_id,
         fake,
         worktree_dir,
+        db_url,
     }
 }
 
@@ -654,6 +715,83 @@ fn assert_any_call_contains(fake: &Arc<Mutex<FakeState>>, needles: &[&str], what
         any_call_contains(fake, needles),
         "expected a fake call containing {needles:?} ({what}), got calls: {calls:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Direct SQLite helpers (the temp DB is shared with the running app pool, so
+// tests can backdate dispatch timestamps / inspect session columns the JSON
+// card shape does not expose). Mirrors tests/board_cli.rs.
+// ---------------------------------------------------------------------------
+
+async fn db_pool(s: &Setup) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test should be able to open the temp database")
+}
+
+/// Backdate `cards.dispatched_at` by `seconds` so a tick sees the card as
+/// dispatched long ago, without waiting in real time.
+async fn backdate_dispatched_at(s: &Setup, card_id: &str, seconds: i64) {
+    let pool = db_pool(s).await;
+    let timestamp = (chrono::Utc::now() - chrono::Duration::seconds(seconds)).to_rfc3339();
+    let result = sqlx::query("UPDATE cards SET dispatched_at = ? WHERE id = ?")
+        .bind(&timestamp)
+        .bind(card_id)
+        .execute(&pool)
+        .await
+        .expect("backdating dispatched_at should succeed");
+    assert_eq!(
+        result.rows_affected(),
+        1,
+        "backdating should touch exactly one card ({card_id})"
+    );
+    pool.close().await;
+}
+
+struct DispatchState {
+    session_id: Option<String>,
+    dispatched_at: Option<String>,
+    session_seen_active: i64,
+    last_error: Option<String>,
+}
+
+async fn dispatch_state(s: &Setup, card_id: &str) -> DispatchState {
+    let pool = db_pool(s).await;
+    let row = sqlx::query(
+        "SELECT session_id, dispatched_at, session_seen_active, last_error \
+         FROM cards WHERE id = ?",
+    )
+    .bind(card_id)
+    .fetch_one(&pool)
+    .await
+    .expect("card row should exist");
+    let state = DispatchState {
+        session_id: row.get("session_id"),
+        dispatched_at: row.get("dispatched_at"),
+        session_seen_active: row
+            .get::<Option<i64>, _>("session_seen_active")
+            .unwrap_or(0),
+        last_error: row.get("last_error"),
+    };
+    pool.close().await;
+    state
+}
+
+async fn list_comments(s: &Setup, card_id: &str) -> Vec<Value> {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/comments"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list comments should succeed, got status {status} body: {body}"
+    );
+    body.as_array()
+        .unwrap_or_else(|| panic!("comments should be an array, got: {body}"))
+        .clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,4 +1595,404 @@ async fn retry_from_non_blocked_400() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "approve unknown card should be 404");
+}
+
+// ---------------------------------------------------------------------------
+// 13. Pending acceptance: provably-dead session (inactive, zero assistant
+//     output) is surfaced as Blocked after a short grace period, not left
+//     silently Ready until the 15-minute acceptance timeout.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pending_acceptance_dead_session_blocks_after_grace_with_named_error() {
+    let s = setup().await;
+    let _agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Dead session",
+        "The session dies instantly with no assistant output",
+    )
+    .await;
+
+    // Tick 1: dispatch -> Ready-pending; the fake never activates the session.
+    let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(card["session_id"], json!("ses_1"), "card: {card}");
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.active.clear();
+        st.transcript_mode = "useronly".to_owned();
+    }
+
+    // The session is provably dead: not in the active set and its transcript
+    // has only the user prompt (zero assistant messages). Backdate
+    // dispatched_at past the short grace period, but keep it well inside the
+    // 900s acceptance timeout so only the new grace path can explain a
+    // Blocked card.
+    backdate_dispatched_at(&s, &card_id, 300).await;
+
+    // Tick 2: must surface the dead session instead of leaving it pending.
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["failed"], json!(1), "tick2: {tick2}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
+        "blocked",
+        "a provably-dead pending-acceptance session should move to Blocked after the grace period"
+    );
+
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let last_error = card["last_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("blocked card should have last_error, got: {card}"))
+        .to_owned();
+    assert!(
+        last_error.contains("fast-coder"),
+        "last_error should name the agent, got: {last_error}"
+    );
+    assert!(
+        last_error.contains("ses_1"),
+        "last_error should name the session, got: {last_error}"
+    );
+    let lowered = last_error.to_lowercase();
+    assert!(
+        ["retry", "re-dispatch", "redispatch", "interrupt", "pin"]
+            .iter()
+            .any(|hint| lowered.contains(hint)),
+        "last_error should name a remedy (retry/interrupt/pin), got: {last_error}"
+    );
+
+    // The failure is surfaced as an outcome comment, not silently.
+    let comments = list_comments(&s, &card_id).await;
+    assert!(
+        comments.iter().any(|comment| {
+            let body = comment["body"].as_str().unwrap_or_default();
+            body.contains("ses_1") || body.contains("fast-coder")
+        }),
+        "expected an outcome comment naming the failed session/agent, got: {comments:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. Re-pinning an agent on a Ready-pending card abandons the old session so
+//     the next tick redispatches with the new pick.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn repin_agent_on_pending_acceptance_abandons_session_and_redispatches() {
+    let s = setup().await;
+    let _first = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("first-coder", 2),
+    )
+    .await;
+    let second = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &json!({
+            "slug": "second-coder",
+            "description": "Second coder",
+            "provider_id": "opencode-go",
+            "model_id": "muse-ember-1.1",
+            "variant": "low",
+            "permission_preset": "edit",
+            "max_concurrent": 2,
+        }),
+    )
+    .await;
+    let second_id = agent_id_of(&second);
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Re-pin me",
+        "Pick a different agent while pending acceptance",
+    )
+    .await;
+
+    let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(card["session_id"], json!("ses_1"), "card: {card}");
+    assert_eq!(session_create_count(&s.fake), 1, "one session after dispatch");
+
+    // Change the pinned agent while the card is Ready-pending-acceptance.
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": second_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "re-pinning should succeed, got: {body}");
+    assert!(
+        body["session_id"].is_null(),
+        "re-pinning must abandon the old session, got body: {body}"
+    );
+
+    let state = dispatch_state(&s, &card_id).await;
+    assert!(
+        state.session_id.is_none(),
+        "session_id should be cleared after re-pin, got: {:?}",
+        state.session_id
+    );
+    assert!(
+        state.dispatched_at.is_none(),
+        "dispatched_at should be cleared after re-pin, got: {:?}",
+        state.dispatched_at
+    );
+    assert_eq!(
+        state.session_seen_active, 0,
+        "session_seen_active should be reset after re-pin"
+    );
+    assert!(
+        state.last_error.is_none(),
+        "last_error should be cleared after re-pin, got: {:?}",
+        state.last_error
+    );
+
+    // Next tick redispatches with the NEW agent and model, not the old session.
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["dispatched"], json!(1), "tick2: {tick2}");
+    assert_eq!(
+        session_create_count(&s.fake),
+        2,
+        "a fresh session should be created after re-pin, calls: {:?}",
+        fake_calls(&s.fake)
+    );
+    assert_any_call_contains(&s.fake, &["/agent", "second-coder"], "new pinned agent");
+    assert_any_call_contains(&s.fake, &["/model", "muse-ember-1.1"], "new agent model");
+
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(card["session_id"], json!("ses_2"), "card: {card}");
+    assert_eq!(card["agent_id"], json!(second_id), "card: {card}");
+    assert_eq!(card["attempts"], json!(2), "card: {card}");
+}
+
+// ---------------------------------------------------------------------------
+// 15. Manual Blocked -> Ready move (drag retry) abandons the dead session so
+//     the next tick actually redispatches instead of bouncing back.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn manual_blocked_to_ready_abandons_session_and_redispatches() {
+    let s = setup().await;
+    let _agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Drag retry",
+        "Blocked then dragged back to Ready",
+    )
+    .await;
+
+    let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    assert_eq!(session_create_count(&s.fake), 1, "one session after dispatch");
+
+    // Park the dispatched card in Blocked (its session stays attached today).
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let blocked_id = list_id_by_kind(&board, "blocked");
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": blocked_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "moving to Blocked should succeed, got: {body}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
+        "blocked",
+        "card should be Blocked"
+    );
+    // The session died upstream while the card sat in Blocked.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.active.clear();
+    }
+
+    // Manual drag Blocked -> Ready.
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let ready_id = list_id_by_kind(&board, "ready");
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": ready_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "moving back to Ready should succeed, got: {body}");
+    assert!(
+        body["session_id"].is_null(),
+        "drag-retry must abandon the old session, got body: {body}"
+    );
+
+    let state = dispatch_state(&s, &card_id).await;
+    assert!(
+        state.session_id.is_none(),
+        "session_id should be cleared after Blocked -> Ready, got: {:?}",
+        state.session_id
+    );
+    assert!(
+        state.dispatched_at.is_none(),
+        "dispatched_at should be cleared after Blocked -> Ready, got: {:?}",
+        state.dispatched_at
+    );
+    assert_eq!(
+        state.session_seen_active, 0,
+        "session_seen_active should be reset after Blocked -> Ready"
+    );
+
+    // Next tick redispatches instead of bouncing back to Blocked at timeout.
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick["dispatched"], json!(1), "tick after drag retry: {tick}");
+    assert_eq!(
+        session_create_count(&s.fake),
+        2,
+        "a fresh session should be created after drag retry, calls: {:?}",
+        fake_calls(&s.fake)
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(card["session_id"], json!("ses_2"), "card: {card}");
+    assert_eq!(card["attempts"], json!(2), "card: {card}");
+}
+
+// ---------------------------------------------------------------------------
+// 16. Interrupt clears local session state even when the upstream interrupt
+//     call fails (best-effort upstream).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn interrupt_clears_local_state_when_upstream_fails() {
+    let s = setup().await;
+    let _agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Interrupt me",
+        "Upstream interrupt will fail",
+    )
+    .await;
+
+    let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.fail_interrupt = true;
+    }
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/interrupt"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "interrupt must clear local state even when upstream fails, got: {body}"
+    );
+    assert!(
+        body["session_id"].is_null(),
+        "interrupt should clear session_id, got body: {body}"
+    );
+    assert_any_call_contains(&s.fake, &["/interrupt"], "upstream interrupt attempted");
+
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        card["session_id"].is_null(),
+        "card session_id should be null after interrupt, got: {card}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
+        "ready",
+        "card should return to Ready after interrupt"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 17. Pinning a disabled agent is rejected instead of silently ignored.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pinning_disabled_agent_is_rejected() {
+    let s = setup().await;
+    let agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("sleepy-coder", 2),
+    )
+    .await;
+    let agent_id = agent_id_of(&agent);
+
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/agents/{}", s.project_id, agent_id),
+        &json!({ "enabled": false }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "disabling the agent should succeed, got: {body}");
+    assert_eq!(body["enabled"], json!(false), "agent should be disabled: {body}");
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Pin a disabled agent",
+        "The pin cannot be honoured",
+    )
+    .await;
+
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": agent_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert!(
+        status.is_client_error(),
+        "pinning a disabled agent must be rejected with a 4xx, got {status} body: {body}"
+    );
+    let message = body["error"].as_str().unwrap_or_default().to_lowercase();
+    assert!(
+        message.contains("disabled"),
+        "error should say the agent is disabled, got: {body}"
+    );
+
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        card["pinned_agent_id"].is_null(),
+        "a rejected disabled pin must not be stored, got: {card}"
+    );
 }
