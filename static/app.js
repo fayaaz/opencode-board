@@ -2792,8 +2792,11 @@ function renderCard(card, options) {
   el.appendChild(meta);
 
   if (card.description) {
-    const desc = document.createElement("p");
-    desc.textContent = card.description;
+    // Render the saved Markdown (escaping first inside markdownLite) so the
+    // card face shows formatted text instead of literal `**`/`- [ ]` syntax.
+    const desc = document.createElement("div");
+    desc.className = "card-description markdown-lite";
+    desc.innerHTML = markdownLite(card.description);
     el.appendChild(desc);
   }
 
