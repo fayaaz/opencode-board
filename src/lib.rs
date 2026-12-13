@@ -8460,7 +8460,154 @@ fn find_fenced_block(text: &str, label: &str) -> Option<(usize, usize, String)> 
     }
 }
 
-fn parse_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, String>) {
+/// Actions parsed from a coordinator reply, plus an optional parse
+/// error. When `error` is set alongside actions, the actions are the
+/// complete prefix salvaged from a malformed block (truncated
+/// mid-action) and the caller reports the loss as a `parse_block`
+/// entry after applying them; with no actions it is the strict-parse
+/// failure exactly as before.
+struct ParsedReplyActions {
+    actions: Vec<Value>,
+    error: Option<String>,
+}
+
+fn actions_from_value(value: &Value) -> Option<Vec<Value>> {
+    if let Some(actions) = value.get("actions").and_then(Value::as_array) {
+        return Some(actions.clone());
+    }
+    value.as_array().cloned()
+}
+
+/// Close any containers left open at EOF (the live OPENCO-18 failure:
+/// a 12.5k block missing only its final `}`). Returns `None` when the
+/// text ends inside a string — closing that would invent data, so the
+/// caller salvages the complete actions instead. A trailing comma is
+/// dropped first.
+fn repair_json_suffix(text: &str) -> Option<String> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => stack.push(ch),
+            '}' | ']' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    if in_string || escaped {
+        return None;
+    }
+    let mut repaired = text.to_owned();
+    while matches!(repaired.trim_end().chars().last(), Some(',')) {
+        let cut = repaired.trim_end().len() - 1;
+        repaired.truncate(cut);
+    }
+    for open in stack.iter().rev() {
+        repaired.push(if *open == '{' { '}' } else { ']' });
+    }
+    Some(repaired)
+}
+
+/// Stream-parse the complete action objects from a malformed actions
+/// array (`{"actions":[ … ]}` or a bare `[ … ]`), stopping at the
+/// first incomplete/garbled element. Returns the salvaged actions and
+/// the offset in `text` just past the last one.
+fn salvage_actions(text: &str) -> (Vec<Value>, Option<usize>) {
+    let array_start = if let Some(key_at) = text.find("\"actions\"") {
+        match text[key_at..].find('[') {
+            Some(rel) => key_at + rel,
+            None => return (Vec::new(), None),
+        }
+    } else if let Some(at) = text.find('[') {
+        at
+    } else {
+        return (Vec::new(), None);
+    };
+    let bytes = text.as_bytes();
+    let mut idx = array_start + 1;
+    let mut actions = Vec::new();
+    let mut consumed = None;
+    loop {
+        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\n' | b'\r' | b'\t' | b',') {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] == b']' {
+            break;
+        }
+        let mut stream =
+            serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(value)) if value.get("op").and_then(Value::as_str).is_some() => {
+                idx += stream.byte_offset();
+                consumed = Some(idx);
+                actions.push(value);
+            }
+            _ => break,
+        }
+    }
+    (actions, consumed)
+}
+
+/// Strict parse first; on failure, suffix-repair (missing closers),
+/// then salvage of the complete action objects. See
+/// `ParsedReplyActions`.
+fn parse_actions_block(inner: &str) -> ParsedReplyActions {
+    let trimmed = inner.trim();
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => match actions_from_value(&value) {
+            Some(actions) => ParsedReplyActions {
+                actions,
+                error: None,
+            },
+            None => ParsedReplyActions {
+                actions: Vec::new(),
+                error: Some("missing actions array in board-actions block".to_owned()),
+            },
+        },
+        Err(err) => {
+            if let Some(repaired) = repair_json_suffix(trimmed) {
+                if let Ok(value) = serde_json::from_str::<Value>(&repaired) {
+                    if let Some(actions) = actions_from_value(&value) {
+                        return ParsedReplyActions {
+                            actions,
+                            error: None,
+                        };
+                    }
+                }
+            }
+            let (salvaged, _) = salvage_actions(trimmed);
+            if salvaged.is_empty() {
+                ParsedReplyActions {
+                    actions: Vec::new(),
+                    error: Some(err.to_string()),
+                }
+            } else {
+                let recovered = salvaged.len();
+                ParsedReplyActions {
+                    actions: salvaged,
+                    error: Some(format!(
+                        "recovered {recovered} complete action(s) from malformed board-actions block: {err}"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+fn parse_reply_actions(reply_raw: &str) -> (String, ParsedReplyActions) {
     let block = find_fenced_block(reply_raw, "board-actions").or_else(|| {
         find_fenced_block(reply_raw, "json").filter(|(_, _, inner)| inner.contains("actions"))
     });
@@ -8479,21 +8626,7 @@ fn parse_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, String>) 
             .trim()
             .to_owned();
     }
-    match serde_json::from_str::<Value>(inner.trim()) {
-        Ok(value) => {
-            if let Some(actions) = value.get("actions").and_then(Value::as_array) {
-                (reply_text, Ok(actions.clone()))
-            } else if let Some(actions) = value.as_array() {
-                (reply_text, Ok(actions.clone()))
-            } else {
-                (
-                    reply_text,
-                    Err("missing actions array in board-actions block".to_owned()),
-                )
-            }
-        }
-        Err(err) => (reply_text, Err(err.to_string())),
-    }
+    (reply_text, parse_actions_block(&inner))
 }
 
 /// Whether the failed JSON fragment starting at `start` looks like an
@@ -8520,14 +8653,15 @@ fn bare_actions_fragment(text: &str, start: usize) -> bool {
 /// fragment yields the same `Err` the fenced path produces (surfaced
 /// to the caller as a `parse_block` entry); anything else is a plain
 /// reply with no actions.
-fn parse_bare_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, String>) {
+fn parse_bare_reply_actions(reply_raw: &str) -> (String, ParsedReplyActions) {
     let trimmed = reply_raw.trim().to_owned();
     for (start, ch) in reply_raw.char_indices() {
         if ch != '{' && ch != '[' {
             continue;
         }
+        let fragment = &reply_raw[start..];
         let mut stream =
-            serde_json::Deserializer::from_str(&reply_raw[start..]).into_iter::<Value>();
+            serde_json::Deserializer::from_str(fragment).into_iter::<Value>();
         match stream.next() {
             Some(Ok(value)) => {
                 let actions = if let Some(actions) =
@@ -8549,22 +8683,67 @@ fn parse_bare_reply_actions(reply_raw: &str) -> (String, Result<Vec<Value>, Stri
                     let reply_text = format!("{}{}", &reply_raw[..start], &reply_raw[end..])
                         .trim()
                         .to_owned();
-                    return (reply_text, Ok(actions));
+                    return (
+                        reply_text,
+                        ParsedReplyActions {
+                            actions,
+                            error: None,
+                        },
+                    );
                 }
             }
             Some(Err(err)) => {
                 if bare_actions_fragment(reply_raw, start) {
-                    return (trimmed, Err(err.to_string()));
+                    // Same recovery as the fenced path: suffix-repair
+                    // (missing closers), else salvage complete actions.
+                    let parsed = parse_actions_block(fragment);
+                    if !parsed.actions.is_empty() || parsed.error.is_some() {
+                        let (_, consumed) = salvage_actions(fragment);
+                        let mut end = consumed
+                            .map(|used| start + used)
+                            .unwrap_or(reply_raw.len());
+                        // Also strip a directly following `]`/`}` the
+                        // salvage stopped short of.
+                        while end < reply_raw.len()
+                            && matches!(reply_raw.as_bytes()[end], b']' | b'}')
+                        {
+                            end += 1;
+                        }
+                        let reply_text =
+                            format!("{}{}", &reply_raw[..start], &reply_raw[end..])
+                                .trim()
+                                .to_owned();
+                        return (reply_text, parsed);
+                    }
+                    return (
+                        trimmed,
+                        ParsedReplyActions {
+                            actions: Vec::new(),
+                            error: Some(err.to_string()),
+                        },
+                    );
                 }
             }
             None => {
                 if bare_actions_fragment(reply_raw, start) {
-                    return (trimmed, Err("incomplete JSON actions block".to_owned()));
+                    return (
+                        trimmed,
+                        ParsedReplyActions {
+                            actions: Vec::new(),
+                            error: Some("incomplete JSON actions block".to_owned()),
+                        },
+                    );
                 }
             }
         }
     }
-    (trimmed, Ok(Vec::new()))
+    (
+        trimmed,
+        ParsedReplyActions {
+            actions: Vec::new(),
+            error: None,
+        },
+    )
 }
 
 async fn resolve_chat_list(
@@ -9905,14 +10084,15 @@ async fn post_coordinator_chat(
     };
 
     let (reply_text, parsed_actions) = parse_reply_actions(&reply_raw);
-    let actions_applied = match parsed_actions {
-        Ok(actions) => apply_chat_actions(&state, &project_id, &user, &actions).await,
-        Err(err) => vec![json!({
+    let mut actions_applied =
+        apply_chat_actions(&state, &project_id, &user, &parsed_actions.actions).await;
+    if let Some(error) = parsed_actions.error {
+        actions_applied.push(json!({
             "op": "parse_block",
             "status": "error",
-            "error": err,
-        })],
-    };
+            "error": error,
+        }));
+    }
 
     let coordinator_message_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();

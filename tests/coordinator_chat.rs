@@ -1004,6 +1004,61 @@ async fn malformed_actions_block() {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. actions-block recovery (live OPENCO-18 failures, 2026-12-13):
+// a huge model-generated block missing its final `}` must still apply;
+// a block truncated mid-action must apply the complete actions before it.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn actions_block_missing_outer_brace_recovers() {
+    let s = setup().await;
+    // Exact live shape: valid actions array, outer object never closed.
+    let reply = "Done.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Recovered one\",\"list_kind\":\"backlog\"},{\"op\":\"create_card\",\"title\":\"Recovered two\",\"list_kind\":\"ready\"}]\n```";
+    queue_replies(&s.fake, vec![reply.to_owned()]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Create two cards").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 2, "both actions should be recovered and applied, got: {applied:?} body: {body}");
+    for entry in applied {
+        assert_eq!(entry["op"], json!("create_card"), "body: {body}");
+        assert_eq!(entry["status"], json!("ok"), "body: {body}");
+    }
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert_eq!(total_card_count(&board), 2, "board: {board}");
+}
+
+#[tokio::test]
+async fn actions_block_truncated_mid_action_salvages_complete() {
+    let s = setup().await;
+    // Second action is cut off mid-string at EOF; the first is complete.
+    let reply = "Done.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Complete one\",\"list_kind\":\"backlog\"},{\"op\":\"create_card\",\"title\":\"Cut off her\n```";
+    queue_replies(&s.fake, vec![reply.to_owned()]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Create cards").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert!(
+        applied.iter().any(|a| a["op"] == json!("create_card") && a["status"] == json!("ok")),
+        "the complete action should be salvaged and applied, got: {applied:?}"
+    );
+    assert!(
+        applied.iter().any(|a| a["op"] == json!("parse_block") && a["status"] == json!("error")),
+        "the truncation should still be reported, got: {applied:?}"
+    );
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert_eq!(total_card_count(&board), 1, "only the complete card should exist, board: {board}");
+}
+
+// ---------------------------------------------------------------------------
 // 6. prompt_failure_502_nothing_persisted
 // ---------------------------------------------------------------------------
 
