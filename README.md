@@ -485,6 +485,19 @@ can branch on it:
 | `124` | `--timeout` elapsed first |
 | `1` | error (including `401` expired/revoked token, `403`, network) |
 
+## OpenCode plugin (design)
+
+An optional OpenCode V2 plugin will expose native `board_*` tools, a read-only
+`/board` command, and embedded agent instructions for cards dispatched by the
+board. It is a thin client for the existing HTTP API: it reuses the per-card
+token already in the dispatch prompt and does **not** launch or replace the
+board server.
+
+Packaging, the exact GitHub install command, file layout, versioning, and scope
+are specified in [`docs/opencode-plugin.md`](docs/opencode-plugin.md).
+Implementation is a follow-up ticket; the board and `board` CLI work unchanged
+without the plugin.
+
 ## Security notes
 
 - **LAN only, plain HTTP.** The board is served over unencrypted HTTP and

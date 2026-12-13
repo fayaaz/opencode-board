@@ -1,0 +1,104 @@
+//! Guard test for the OpenCode plugin design note.
+//!
+//! The note is the hand-off between research and implementation: a follow-up
+//! ticket must be able to build, install, and scope the plugin without
+//! re-deciding packaging. These assertions cover the executable parts of that
+//! decision (package layout, exact install command, V2 API surface, deployment
+//! invariants), not prose style.
+
+use std::path::Path;
+
+fn read_repo_file(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+    let content = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{name} must exist at {}: {e}", path.display()));
+    assert!(!content.trim().is_empty(), "{name} must not be empty");
+    content
+}
+
+fn assert_contains_ci(content: &str, needle: &str) {
+    assert!(
+        content
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase()),
+        "design note must mention `{needle}`"
+    );
+}
+
+#[test]
+fn plugin_design_note_pins_packaging_and_install() {
+    let note = read_repo_file("docs/opencode-plugin.md");
+
+    // The manifest/entrypoint shape an implementation ticket must create.
+    for needle in [
+        "plugin/package.json",
+        "plugin/src/index.ts",
+        "Plugin.define",
+        "@opencode/plugin",
+        "session.hook(\"prompt\")",
+        "ctx.tool.transform",
+        "ctx.command.transform",
+        "ctx.skill.transform",
+    ] {
+        assert_contains_ci(&note, needle);
+    }
+
+    // Exact install specs: latest from main, and a pinned plugin release.
+    assert!(
+        note.contains("opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'"),
+        "design note must contain the exact GitHub install command from main"
+    );
+    assert!(
+        note.contains("github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin"),
+        "design note must show a pinned plugin release install"
+    );
+    assert_contains_ci(&note, "plugin-v");
+    assert_contains_ci(&note, "versioning");
+}
+
+#[test]
+fn plugin_design_note_decides_scope_and_preserves_deployment() {
+    let note = read_repo_file("docs/opencode-plugin.md");
+
+    // Scope: server part and native board tools/commands/instructions, but no
+    // board-server lifecycle management from inside OpenCode.
+    for needle in [
+        "board_list_cards",
+        "board_get_card",
+        "board_create_card",
+        "board_update_card",
+        "board_move_card",
+        "board_comment_card",
+        "board_assign_card",
+        "does not launch",
+        "server lifecycle",
+        "thin",
+        "per-card",
+        "token",
+        "Open questions",
+    ] {
+        assert_contains_ci(&note, needle);
+    }
+
+    // Deployment invariants that must stay untouched.
+    for needle in [
+        "Cargo",
+        "Docker",
+        "host networking",
+        "identity mount",
+        "static/",
+        "migrations/",
+        "security invariant",
+    ] {
+        assert_contains_ci(&note, needle);
+    }
+}
+
+#[test]
+fn readme_links_to_the_plugin_design_note() {
+    let readme = read_repo_file("README.md");
+    assert!(
+        readme.contains("docs/opencode-plugin.md"),
+        "README.md must link to docs/opencode-plugin.md"
+    );
+}
