@@ -127,7 +127,10 @@
           </label>
           <button id="chat-model-save-btn" type="button">Save model</button>
         </div>
-        <div id="coordinator-chat-messages" class="coordinator-chat-messages"></div>
+        <div class="coordinator-chat-messages-wrap">
+          <div id="coordinator-chat-messages" class="coordinator-chat-messages"></div>
+          <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest ↓</button>
+        </div>
         <h3>Session transcript</h3>
         <div id="coordinator-chat-transcript"></div>
         <button id="coordinator-chat-clear-btn" type="button">Clear chat</button>
@@ -284,12 +287,14 @@
         <h3>Session</h3>
         <span id="session-viewer-session-id" class="sv-session-id"></span>
         <span id="session-viewer-agent-model" class="sv-agent-model"></span>
+        <span id="session-streaming-indicator" class="session-streaming-indicator" role="status" aria-live="polite" hidden>Agent is working…</span>
         <button id="session-viewer-create-task-btn" class="session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
         <button id="session-viewer-refresh-btn" type="button">Refresh</button>
         <button id="session-viewer-close-btn" type="button">Close</button>
       </div>
       <div id="session-permissions"></div>
       <div id="session-viewer-body" class="session-viewer-body"></div>
+      <button id="session-jump-latest" class="chat-jump-latest session-jump-latest" type="button" hidden>Jump to latest ↓</button>
       <div class="session-chat-composer">
         <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
         <button id="session-chat-send-btn" type="button">Send</button>

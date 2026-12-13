@@ -11,6 +11,7 @@ let allModels = [];
 let draggedCardId = null;
 let lastSessionCardId = null;
 let sessionViewerTimer = null;
+let sessionStreaming = false;
 let landingPollTimer = null;
 // "Create task from this session" state: while the drawer is showing the
 // new-card form for a not-yet-saved card, this holds its source link.
@@ -89,6 +90,12 @@ const seenChatMessages = new WeakMap();
 // style.css @keyframes msg-fade-in). Coexists with the .chat-enter
 // system above used for coordinator chat / comments.
 const seenMsgIds = new Set();
+
+// Incremental transcript state: per-container maps of message key -> DOM
+// node + signature. Reusing nodes is what keeps scroll, text selection and
+// open <details> intact across polling/WebSocket refreshes.
+const sessionTranscriptState = new WeakMap();
+const coordinatorChatState = new WeakMap();
 
 function msgEnter(key) {
   if (seenMsgIds.has(key)) return "";
@@ -576,6 +583,95 @@ function renderCoordinatorChatMessage(message) {
   return el;
 }
 
+function coordinatorChatMessageKey(message, index) {
+  if (message && message.id !== undefined && message.id !== null && String(message.id) !== "") {
+    return "id:" + String(message.id);
+  }
+  const role = message && message.role ? String(message.role) : "";
+  const created = message && message.created_at ? String(message.created_at) : "";
+  return "idx:" + index + ":" + role + ":" + created;
+}
+
+function coordinatorChatMessageSignature(message) {
+  try { return JSON.stringify(message); } catch (e) { return String(message); }
+}
+
+function coordinatorChatPlaceholder(listEl) {
+  return Array.from(listEl.children).find(
+    (child) => child.classList && child.classList.contains("coordinator-chat-empty")
+  ) || null;
+}
+
+// Patch coordinator history in place. Messages are keyed by id, so the
+// optimistic bubble (removed before reconciliation) and the persisted
+// message can never both end up on screen.
+function patchCoordinatorChat(listEl, messages) {
+  const state = coordinatorChatState.get(listEl) || new Map();
+  coordinatorChatState.set(listEl, state);
+  const stickToBottom = updateChatNearBottom(listEl);
+  const provisional = listEl.querySelector(
+    ".coordinator-chat-typing, .coordinator-chat-optimistic"
+  );
+  const placeholder = coordinatorChatPlaceholder(listEl);
+  if (!messages || messages.length === 0) {
+    for (const entry of state.values()) entry.el.remove();
+    state.clear();
+    if (!provisional) {
+      if (!placeholder) {
+        const p = document.createElement("p");
+        p.className = "coordinator-chat-empty";
+        p.textContent = "No messages yet.";
+        listEl.appendChild(p);
+      }
+    } else if (placeholder) {
+      placeholder.remove();
+    }
+    if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
+    return;
+  }
+  if (placeholder) placeholder.remove();
+  const seen = new Set();
+  const desired = [];
+  let grew = false;
+  let index = 0;
+  for (const message of messages) {
+    if (!message) continue;
+    const key = coordinatorChatMessageKey(message, index);
+    index += 1;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const signature = coordinatorChatMessageSignature(message);
+    let entry = state.get(key);
+    let node = entry && entry.el;
+    if (!node || !node.isConnected || entry.signature !== signature) {
+      const fresh = renderCoordinatorChatMessage(message);
+      fresh.setAttribute("data-coordinator-chat-key", key);
+      if (entry && entry.el && entry.el.parentNode === listEl) {
+        entry.el.replaceWith(fresh);
+      }
+      entry = { el: fresh, signature };
+      state.set(key, entry);
+      node = fresh;
+      grew = true;
+    }
+    desired.push(node);
+  }
+  for (const [key, entry] of Array.from(state.entries())) {
+    if (seen.has(key)) continue;
+    if (entry.el && entry.el.parentNode === listEl) entry.el.remove();
+    state.delete(key);
+    grew = true;
+  }
+  let cursor = listEl.firstChild;
+  for (const node of desired) {
+    if (node === cursor) cursor = node.nextSibling;
+    else listEl.insertBefore(node, cursor);
+  }
+  if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
+  const jump = $("coordinator-chat-jump-latest");
+  if (jump) jump.hidden = !(grew && !stickToBottom);
+}
+
 function coordinatorChatMatchesCurrentProject(data) {
   return !!(
     data &&
@@ -767,16 +863,8 @@ async function loadCoordinatorChat(projectId) {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
     chatSessionId = (data && data.session_id) || "";
     const messages = asArray(data, ["messages"]);
-    listEl.innerHTML = "";
-    if (messages.length === 0) {
-      listEl.innerHTML = "<p>No messages yet.</p>";
-    } else {
-      for (const message of messages) {
-        listEl.appendChild(renderCoordinatorChatMessage(message));
-      }
-    }
+    patchCoordinatorChat(listEl, messages);
     fadeInNewChatMessages(listEl, ".coordinator-chat-message");
-    if (nearBottom) listEl.scrollTop = listEl.scrollHeight;
   } catch (e) {
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
@@ -3199,15 +3287,115 @@ function sessionToolHtml(part) {
   return html;
 }
 
-function renderSessionTranscript(messages, container, card) {
-  let el = null;
-  if (typeof container === "string") el = $(container);
-  else if (container) el = container;
-  if (!el) el = $("session-viewer-body") || $("session-viewer");
-  if (!el) return;
-  const effectiveCard = card || currentCard;
+// Build the HTML for a single transcript message. Kept separate from the
+// container renderer so an incremental refresh can rebuild just the
+// message that changed (for example a streaming assistant turn).
+function sessionMessageHtml(msg, effectiveCard) {
+  const kind = String(msg.type || msg.role || "").toLowerCase();
+  if (kind === "user") {
+    let html = '<div class="sv-user' + msgEnter("s:" + msg.id) + '"><div class="sv-user-bubble"><div class="sv-text">' +
+      markdownLite(sessionTextOf(msg)) + "</div>";
+    const files = Array.isArray(msg.files) ? msg.files : (Array.isArray(msg.attachments) ? msg.attachments : []);
+    if (files.length > 0) {
+      const names = files.map((f) => {
+        if (typeof f === "string") return f;
+        return f.name || f.filename || f.path || f.id || (() => { try { return JSON.stringify(f); } catch (e) { return String(f); } })();
+      }).join(", ");
+      html += '<div class="sv-user-files">' + escapeHtml("Files: " + names) + "</div>";
+    }
+    return html + "</div></div>";
+  }
+  if (kind === "assistant") {
+    const agent = msg.agent || msg.agent_slug || msg.agent_name || "";
+    const modelRef = sessionModelRef(msg, effectiveCard);
+    const timeLabel = sessionTimeLabel(msg);
+    const metaParts = [];
+    if (agent) metaParts.push(String(agent));
+    if (modelRef) metaParts.push(String(modelRef));
+    if (timeLabel) metaParts.push(String(timeLabel));
+    let html = '<div class="sv-assistant' + msgEnter("s:" + msg.id) + '">';
+    if (metaParts.length > 0) {
+      html += '<div class="sv-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>";
+    }
+    if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (typeof part === "string") {
+          html += '<div class="sv-text">' + markdownLite(part) + "</div>";
+          continue;
+        }
+        if (!part || typeof part !== "object") continue;
+        const partType = String(part.type || "").toLowerCase();
+        if (partType === "text") {
+          html += '<div class="sv-text">' + markdownLite(part.text || part.content || "") + "</div>";
+        } else if (partType === "reasoning") {
+          html += '<details class="sv-reasoning"><summary>Reasoning</summary><pre>' +
+            escapeHtml(part.text || part.content || "") + "</pre></details>";
+        } else if (partType === "tool") {
+          html += sessionToolHtml(part);
+        } else {
+          let raw = "";
+          try { raw = JSON.stringify(part, null, 2); } catch (e) { raw = String(part); }
+          html += '<pre class="sv-unknown">' + escapeHtml(raw) + "</pre>";
+        }
+      }
+    } else {
+      const text = sessionTextOf(msg);
+      if (text) html += '<div class="sv-text">' + markdownLite(text) + "</div>";
+    }
+    return html + "</div>";
+  }
+  const label = kind || "message";
+  const otherText = sessionTextOf(msg);
+  return '<div class="sv-system' + msgEnter("s:" + msg.id) + '">' + escapeHtml(label) +
+    (otherText ? " — " + escapeHtml(otherText) : "") + "</div>";
+}
+
+// Stable identity for one transcript message: its id when OpenCode gives
+// us one, otherwise its position + type/created time (the list is sorted
+// ascending and only ever grows at the tail while streaming).
+function sessionMessageKey(msg, index) {
+  if (msg && msg.id !== undefined && msg.id !== null && String(msg.id) !== "") {
+    return "id:" + String(msg.id);
+  }
+  const kind = msg ? String(msg.type || msg.role || "") : "";
+  const created = msg && msg.time && msg.time.created != null ? String(msg.time.created) : "";
+  return "idx:" + index + ":" + kind + ":" + created;
+}
+
+// Cheap change detector: the whole message JSON, so a streamed text delta
+// or a tool status transition rebuilds just that message.
+function sessionMessageSignature(msg) {
+  try { return JSON.stringify(msg); } catch (e) { return String(msg); }
+}
+
+// Remember which <details> are open on the node we are about to replace,
+// then re-open the same ones on its replacement. Labels are the summary
+// text ("Reasoning", "Input", "Output", ...).
+function captureOpenDetails(el) {
+  if (!el) return [];
+  return Array.from(el.querySelectorAll("details[open]")).map((details) => {
+    const summary = details.querySelector("summary");
+    return summary ? String(summary.textContent || "") : "";
+  });
+}
+
+function restoreOpenDetails(el, labels) {
+  if (!el || !labels || labels.length === 0) return;
+  const wanted = new Set(labels);
+  el.querySelectorAll("details").forEach((details) => {
+    const summary = details.querySelector("summary");
+    const label = summary ? String(summary.textContent || "") : "";
+    if (wanted.has(label)) details.open = true;
+  });
+}
+
+function sessionTranscriptNearBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+}
+
+function sortedSessionMessages(messages) {
   const rawList = Array.isArray(messages) ? messages : asArray(messages, ["messages", "data"]);
-  const list = [...rawList].sort((a, b) => {
+  return [...(rawList || [])].sort((a, b) => {
     const aCreated = a && a.time ? Number(a.time.created) : NaN;
     const bCreated = b && b.time ? Number(b.time.created) : NaN;
     if (Number.isFinite(aCreated) && Number.isFinite(bCreated)) {
@@ -3215,75 +3403,90 @@ function renderSessionTranscript(messages, container, card) {
     }
     return 0;
   });
-  if (!list || list.length === 0) {
-    el.innerHTML = '<p class="sv-empty">No messages yet.</p>';
-    fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
-    return;
+}
+
+function sessionJumpButtonFor(el) {
+  if (el && el.id === "session-viewer-body") return $("session-jump-latest");
+  return null;
+}
+
+// Patch a transcript container in place. Unchanged messages keep their
+// exact DOM nodes; changed messages are replaced individually; new ones
+// are inserted in order and removed ones dropped.
+function patchSessionTranscript(el, list, effectiveCard) {
+  const state = sessionTranscriptState.get(el) || new Map();
+  sessionTranscriptState.set(el, state);
+  const stickToBottom = sessionTranscriptNearBottom(el);
+  const emptyEl = el.querySelector(".sv-empty");
+  if (list.length === 0) {
+    for (const entry of state.values()) entry.el.remove();
+    state.clear();
+    if (emptyEl) emptyEl.remove();
+    const p = document.createElement("p");
+    p.className = "sv-empty";
+    p.textContent = "No messages yet.";
+    el.appendChild(p);
+    return { grew: false, stickToBottom };
   }
-  let html = "";
+  if (emptyEl) emptyEl.remove();
+  const seen = new Set();
+  const desired = [];
+  let grew = false;
+  let index = 0;
   for (const msg of list) {
     if (!msg) continue;
-    const kind = String(msg.type || msg.role || "").toLowerCase();
-    if (kind === "user") {
-      const text = sessionTextOf(msg);
-      html += '<div class="sv-user' + msgEnter("s:" + msg.id) + '"><div class="sv-user-bubble"><div class="sv-text">' +
-        markdownLite(text) + "</div>";
-      const files = Array.isArray(msg.files) ? msg.files : (Array.isArray(msg.attachments) ? msg.attachments : []);
-      if (files.length > 0) {
-        const names = files.map((f) => {
-          if (typeof f === "string") return f;
-          return f.name || f.filename || f.path || f.id || (() => { try { return JSON.stringify(f); } catch (e) { return String(f); } })();
-        }).join(", ");
-        html += '<div class="sv-user-files">' + escapeHtml("Files: " + names) + "</div>";
+    const key = sessionMessageKey(msg, index);
+    index += 1;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const signature = sessionMessageSignature(msg);
+    let entry = state.get(key);
+    let node = entry && entry.el;
+    if (!node || !node.isConnected || entry.signature !== signature) {
+      const template = document.createElement("div");
+      template.innerHTML = sessionMessageHtml(msg, effectiveCard);
+      const fresh = template.firstElementChild;
+      if (!fresh) continue;
+      fresh.setAttribute("data-session-key", key);
+      if (entry && entry.el && entry.el.parentNode === el) {
+        restoreOpenDetails(fresh, captureOpenDetails(entry.el));
+        entry.el.replaceWith(fresh);
       }
-      html += "</div></div>";
-    } else if (kind === "assistant") {
-      const agent = msg.agent || msg.agent_slug || msg.agent_name || "";
-      const modelRef = sessionModelRef(msg, effectiveCard);
-      const timeLabel = sessionTimeLabel(msg);
-      const metaParts = [];
-      if (agent) metaParts.push(String(agent));
-      if (modelRef) metaParts.push(String(modelRef));
-      if (timeLabel) metaParts.push(String(timeLabel));
-      html += '<div class="sv-assistant' + msgEnter("s:" + msg.id) + '">';
-      if (metaParts.length > 0) {
-        html += '<div class="sv-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>";
-      }
-      if (Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (typeof part === "string") {
-            html += '<div class="sv-text">' + markdownLite(part) + "</div>";
-            continue;
-          }
-          if (!part || typeof part !== "object") continue;
-          const partType = String(part.type || "").toLowerCase();
-          if (partType === "text") {
-            html += '<div class="sv-text">' + markdownLite(part.text || part.content || "") + "</div>";
-          } else if (partType === "reasoning") {
-            html += '<details class="sv-reasoning"><summary>Reasoning</summary><pre>' +
-              escapeHtml(part.text || part.content || "") + "</pre></details>";
-          } else if (partType === "tool") {
-            html += sessionToolHtml(part);
-          } else {
-            let raw = "";
-            try { raw = JSON.stringify(part, null, 2); } catch (e) { raw = String(part); }
-            html += '<pre class="sv-unknown">' + escapeHtml(raw) + "</pre>";
-          }
-        }
-      } else {
-        const text = sessionTextOf(msg);
-        if (text) html += '<div class="sv-text">' + markdownLite(text) + "</div>";
-      }
-      html += "</div>";
-    } else {
-      const label = kind || "message";
-      const otherText = sessionTextOf(msg);
-      html += '<div class="sv-system' + msgEnter("s:" + msg.id) + '">' + escapeHtml(label) +
-        (otherText ? " — " + escapeHtml(otherText) : "") + "</div>";
+      entry = { el: fresh, signature };
+      state.set(key, entry);
+      node = fresh;
+      grew = true;
     }
+    desired.push(node);
   }
-  el.innerHTML = html;
+  for (const [key, entry] of Array.from(state.entries())) {
+    if (seen.has(key)) continue;
+    if (entry.el && entry.el.parentNode === el) entry.el.remove();
+    state.delete(key);
+    grew = true;
+  }
+  let cursor = el.firstChild;
+  for (const node of desired) {
+    if (node === cursor) cursor = node.nextSibling;
+    else el.insertBefore(node, cursor);
+  }
+  if (stickToBottom) el.scrollTop = el.scrollHeight;
+  const jump = sessionJumpButtonFor(el);
+  if (jump) jump.hidden = !(grew && !stickToBottom);
+  return { grew, stickToBottom };
+}
+
+function renderSessionTranscript(messages, container, card) {
+  let el = null;
+  if (typeof container === "string") el = $(container);
+  else if (container) el = container;
+  if (!el) el = $("session-viewer-body") || $("session-viewer");
+  if (!el) return;
+  const effectiveCard = card || currentCard;
+  const list = sortedSessionMessages(messages);
+  const result = patchSessionTranscript(el, list, effectiveCard);
   fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
+  return result;
 }
 
 function renderSessionPermissions(list, cardId) {
@@ -3365,6 +3568,53 @@ function renderSessionPermissions(list, cardId) {
   }
 }
 
+function sessionRunningFromCard(card) {
+  if (!card) return false;
+  return card.session_running === true || card.session_running === 1 || card.session_running === "true";
+}
+
+function sessionMessageHasActiveTool(msg) {
+  if (!msg || !Array.isArray(msg.content)) return false;
+  for (const part of msg.content) {
+    if (!part || typeof part !== "object") continue;
+    if (String(part.type || "").toLowerCase() !== "tool") continue;
+    const status = String((part.state && part.state.status) || part.status || "").toLowerCase();
+    if (status === "running" || status === "streaming" || status === "pending") return true;
+  }
+  return false;
+}
+
+function sessionLastAssistantMessage(list) {
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const msg = list[index];
+    if (!msg) continue;
+    const kind = String(msg.type || msg.role || "").toLowerCase();
+    if (kind === "assistant") return msg;
+    if (kind === "user") return null;
+  }
+  return null;
+}
+
+function sessionTranscriptIsStreaming(list, card) {
+  const last = sessionLastAssistantMessage(list || []);
+  if (last) {
+    const completed = !!(last.time && last.time.completed !== undefined && last.time.completed !== null);
+    if (!completed || sessionMessageHasActiveTool(last)) return true;
+    // A completed assistant turn is a terminal marker; ignore a stale
+    // card.session_running so the indicator clears on finish/error.
+    return false;
+  }
+  return sessionRunningFromCard(card);
+}
+
+function setSessionStreaming(active) {
+  sessionStreaming = !!active;
+  const el = $("session-streaming-indicator");
+  if (!el) return;
+  el.hidden = !sessionStreaming;
+  el.textContent = "Agent is working…";
+}
+
 async function loadSessionMessages(cardId) {
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
   if (!id) return;
@@ -3385,12 +3635,14 @@ async function loadSessionMessages(cardId) {
     agentModelEl.textContent = [slug, modelLabel].filter(Boolean).join(" · ");
   }
   const bodyEl = $("session-viewer-body") || viewer;
+  const liveCard = cardForHeader || currentCard;
   try {
     const data = await fetchJson(`/api/cards/${id}/messages`);
     const messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
-    renderSessionTranscript(messages, bodyEl, cardForHeader || currentCard);
-    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+    renderSessionTranscript(messages, bodyEl, liveCard);
+    setSessionStreaming(sessionTranscriptIsStreaming(sortedSessionMessages(messages), liveCard));
   } catch (e) {
+    setSessionStreaming(false);
     if (bodyEl) {
       bodyEl.innerHTML = '<div class="sv-error">' +
         escapeHtml("Failed to load session messages: " + e.message) + "</div>";
@@ -3407,30 +3659,50 @@ async function loadSessionMessages(cardId) {
     sessionPermissions = [];
   }
   renderSessionPermissions(sessionPermissions, id);
+  // Re-arm the fallback poll with the delay that matches the new state:
+  // fast while streaming, relaxed when idle. WebSocket `session_update`
+  // events remain the primary channel (see handleSessionUpdate).
+  if (sessionViewerTimer) scheduleSessionViewerAutoRefresh();
+}
+
+function scheduleSessionViewerAutoRefresh() {
+  if (sessionViewerTimer) {
+    clearTimeout(sessionViewerTimer);
+    sessionViewerTimer = null;
+  }
+  const delay = sessionStreaming ? 1500 : 5000;
+  sessionViewerTimer = setTimeout(async () => {
+    sessionViewerTimer = null;
+    const viewer = $("session-viewer");
+    if (!viewer || viewer.hidden) return;
+    if (!lastSessionCardId) return;
+    if (currentCard && String(currentCard.id) !== String(lastSessionCardId)) return;
+    try {
+      await loadSessionMessages(lastSessionCardId);
+    } finally {
+      if (!sessionViewerTimer) scheduleSessionViewerAutoRefresh();
+    }
+  }, delay);
 }
 
 function stopSessionViewerAutoRefresh() {
   if (sessionViewerTimer) {
-    clearInterval(sessionViewerTimer);
+    clearTimeout(sessionViewerTimer);
     sessionViewerTimer = null;
   }
 }
 
 function startSessionViewerAutoRefresh() {
-  stopSessionViewerAutoRefresh();
-  sessionViewerTimer = setInterval(() => {
-    const viewer = $("session-viewer");
-    if (!viewer || viewer.hidden) return;
-    if (!lastSessionCardId) return;
-    if (currentCard && String(currentCard.id) !== String(lastSessionCardId)) return;
-    loadSessionMessages(lastSessionCardId);
-  }, 5000);
+  scheduleSessionViewerAutoRefresh();
 }
 
 function closeSessionViewer() {
   const viewer = $("session-viewer");
   if (viewer) viewer.hidden = true;
   stopSessionViewerAutoRefresh();
+  setSessionStreaming(false);
+  const jump = $("session-jump-latest");
+  if (jump) jump.hidden = true;
 }
 
 function openSessionViewer() {
@@ -3439,8 +3711,8 @@ function openSessionViewer() {
   if (viewer) viewer.hidden = false;
   loadSessionMessages(currentCard.id);
   startSessionViewerAutoRefresh();
-  const bodyEl = $("session-viewer-body");
-  if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+  const jump = $("session-jump-latest");
+  if (jump) jump.hidden = true;
 }
 
 // ---------------------------------------------------------------- create task from session
@@ -4445,6 +4717,16 @@ function wireEvents() {
           coordinatorChatMessagesEl.scrollTop -
           coordinatorChatMessagesEl.clientHeight <
         80;
+      const jump = $("coordinator-chat-jump-latest");
+      if (jump && nearBottom) jump.hidden = true;
+    });
+  }
+  const coordinatorChatJumpBtn = $("coordinator-chat-jump-latest");
+  if (coordinatorChatJumpBtn) {
+    coordinatorChatJumpBtn.addEventListener("click", () => {
+      const listEl = $("coordinator-chat-messages");
+      if (listEl) listEl.scrollTop = listEl.scrollHeight;
+      coordinatorChatJumpBtn.hidden = true;
     });
   }
 
@@ -4976,14 +5258,28 @@ function wireEvents() {
     });
   }
 
+  const sessionJumpBtn = $("session-jump-latest");
+  if (sessionJumpBtn) {
+    sessionJumpBtn.addEventListener("click", () => {
+      const bodyEl = $("session-viewer-body");
+      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+      sessionJumpBtn.hidden = true;
+    });
+  }
+  const sessionBodyForScroll = $("session-viewer-body");
+  if (sessionBodyForScroll) {
+    sessionBodyForScroll.addEventListener("scroll", () => {
+      if (!sessionJumpBtn) return;
+      if (sessionTranscriptNearBottom(sessionBodyForScroll)) sessionJumpBtn.hidden = true;
+    });
+  }
+
   const sessionRefreshBtn = $("session-viewer-refresh-btn");
   if (sessionRefreshBtn) {
     sessionRefreshBtn.addEventListener("click", async () => {
       const id = lastSessionCardId || (currentCard && currentCard.id);
       if (!id) return;
       await loadSessionMessages(id);
-      const bodyEl = $("session-viewer-body");
-      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
     });
   }
 
