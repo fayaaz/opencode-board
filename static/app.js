@@ -27,6 +27,8 @@ let liveIntentionalClose = false;
 let coordinatorChatSendInFlight = false;
 let coordinatorChatReloadTimer = null;
 let coordinatorChatQueue = [];
+let coordinatorChatSessions = [];
+let activeCoordinatorSessionId = null;
 let pendingChatAttachments = [];
 let coordinatorChatBuiltins = [];
 let coordinatorChatOpencodeAgents = [];
@@ -96,7 +98,12 @@ function sessionDraftKey(cardId) {
 
 function coordinatorDraftKey(projectId) {
   const id = projectId || currentProjectId;
-  return id ? "coordinator:" + id : null;
+  if (!id) return null;
+  // Drafts are per coordinator session so switching sessions neither
+  // leaks nor loses composer text.
+  return activeCoordinatorSessionId
+    ? "coordinator:" + id + ":" + activeCoordinatorSessionId
+    : "coordinator:" + id;
 }
 
 loadChatDraftsFromStorage();
@@ -1250,6 +1257,13 @@ async function handleChatAttachmentSelection(fileList) {
 
 function handleCoordinatorChatPartial(data) {
   if (!coordinatorChatMatchesCurrentProject(data)) return;
+  if (
+    data.coordinator_session_id &&
+    activeCoordinatorSessionId &&
+    String(data.coordinator_session_id) !== String(activeCoordinatorSessionId)
+  ) {
+    return;
+  }
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
   showCoordinatorChatTyping(data.text || "");
@@ -1268,6 +1282,78 @@ function handleCoordinatorChatMessageEvent(data) {
   }, 250);
 }
 
+function populateCoordinatorChatSessionSelect(sessions, activeId) {
+  const select = $("coordinator-chat-session-select");
+  if (!select) return;
+  const list = Array.isArray(sessions) ? sessions : [];
+  const wanted = activeId || (list.find((s) => s && s.is_active) || {}).id || "";
+  select.innerHTML = "";
+  if (!list.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No session yet";
+    opt.disabled = true;
+    select.appendChild(opt);
+    select.value = "";
+    return;
+  }
+  let selectedSeen = false;
+  for (const session of list) {
+    const opt = document.createElement("option");
+    opt.value = session.id || "";
+    const label = session.label || session.title || "Session";
+    const count =
+      typeof session.message_count === "number" ? session.message_count : null;
+    opt.textContent = count === null ? String(label) : `${label} (${count})`;
+    if (session.preview) opt.title = String(session.preview);
+    if (opt.value === wanted) selectedSeen = true;
+    select.appendChild(opt);
+  }
+  if (wanted && !selectedSeen) {
+    const opt = document.createElement("option");
+    opt.value = wanted;
+    opt.textContent = "Session";
+    select.appendChild(opt);
+  }
+  select.value = wanted || list[0].id || "";
+}
+
+function stashCoordinatorDraftAndClearComposer() {
+  saveCoordinatorDraft();
+  const input = $("coordinator-chat-input");
+  if (input) input.value = "";
+  pendingChatAttachments = [];
+  renderChatAttachmentChips();
+  updateCoordinatorComposerState();
+}
+
+async function activateCoordinatorChatSession(localId) {
+  if (!currentProjectId || isAllProjectsView || !localId) return false;
+  if (String(localId) === String(activeCoordinatorSessionId || "")) return false;
+  if (coordinatorChatSendInFlight) {
+    setMessage("Wait for the current Coordinator Chat message to finish before switching sessions.");
+    populateCoordinatorChatSessionSelect(
+      coordinatorChatSessions,
+      activeCoordinatorSessionId
+    );
+    return false;
+  }
+  stashCoordinatorDraftAndClearComposer();
+  try {
+    await fetchJson(
+      `/api/projects/${currentProjectId}/coordinator-chat/sessions/${encodeURIComponent(localId)}/activate`,
+      jsonOptions("POST", {})
+    );
+    await loadCoordinatorChat(currentProjectId);
+    setMessage("Switched coordinator chat session.");
+    return true;
+  } catch (e) {
+    setMessage("Failed to switch coordinator chat session: " + e.message);
+    await loadCoordinatorChat(currentProjectId).catch(() => {});
+    return false;
+  }
+}
+
 async function loadCoordinatorChat(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid) return;
@@ -1279,6 +1365,14 @@ async function loadCoordinatorChat(projectId) {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
     chatSessionId = (data && data.session_id) || "";
     storedMessages = asArray(data, ["messages"]);
+    coordinatorChatSessions =
+      data && Array.isArray(data.sessions) ? data.sessions : [];
+    activeCoordinatorSessionId =
+      (data && (data.active_coordinator_session_id || data.coordinator_session_id)) || null;
+    populateCoordinatorChatSessionSelect(
+      coordinatorChatSessions,
+      activeCoordinatorSessionId
+    );
   } catch (e) {
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
@@ -5629,6 +5723,16 @@ function wireEvents() {
     });
   }
 
+  const coordinatorChatSessionSelect = $("coordinator-chat-session-select");
+  if (coordinatorChatSessionSelect) {
+    coordinatorChatSessionSelect.addEventListener("change", async (event) => {
+      await activateCoordinatorChatSession(event.target.value || "");
+    });
+  }
+
+  // "New session" (formerly "Clear chat"): starts a fresh coordinator
+  // session instead of deleting history — the current conversation is
+  // archived and stays reachable from the Session selector above.
   const coordinatorChatClearBtn = $("coordinator-chat-clear-btn");
   if (coordinatorChatClearBtn) {
     coordinatorChatClearBtn.addEventListener("click", async () => {
@@ -5636,13 +5740,22 @@ function wireEvents() {
         setMessage("Select a project first (Coordinator Chat is per-project, not available in the All projects view).");
         return;
       }
-      if (!confirm("Clear this coordinator chat? This will delete all messages in this chat.")) return;
+      if (coordinatorChatSendInFlight) {
+        setMessage("Wait for the current Coordinator Chat message to finish before starting a new session.");
+        return;
+      }
+      if (!confirm("Start a new coordinator session? The current conversation will be kept — switch back to it anytime from the Session selector above.")) return;
+      stashCoordinatorDraftAndClearComposer();
       try {
-        await fetchJson(`/api/projects/${currentProjectId}/coordinator-chat`, { method: "DELETE" });
+        await fetchJson(
+          `/api/projects/${currentProjectId}/coordinator-chat/sessions`,
+          jsonOptions("POST", {})
+        );
         await loadCoordinatorChat(currentProjectId);
-        setMessage("Coordinator Chat cleared.");
+        setMessage("Started a new Coordinator Chat session.");
       } catch (e) {
-        setMessage("Failed to clear Coordinator Chat: " + e.message);
+        setMessage("Failed to start a new Coordinator Chat session: " + e.message);
+        await loadCoordinatorChat(currentProjectId).catch(() => {});
       }
     });
   }

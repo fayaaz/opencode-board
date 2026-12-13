@@ -129,7 +129,10 @@
             </label>
             <button id="chat-model-save-btn" type="button">Save model</button>
           </div>
-          <button id="coordinator-chat-clear-btn" type="button">Clear chat</button>
+          <label>Session
+            <select id="coordinator-chat-session-select" class="coordinator-chat-session-select" aria-label="Coordinator chat session"></select>
+          </label>
+          <button id="coordinator-chat-clear-btn" type="button" title="Start a new coordinator session — the current conversation is kept and can be reopened from the Session selector">New session</button>
           <button id="coordinator-chat-toggle-btn" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
         </div>
         <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
@@ -179,7 +182,7 @@
               <span id="coordinator-chat-model-status" class="chat-shell-status" role="status"></span>
             </div>
             <div class="chat-shell-header-actions">
-              <button id="coordinator-chat-clear-btn" class="chat-shell-action" type="button">Clear chat</button>
+              <button id="coordinator-chat-clear-btn" class="chat-shell-action" type="button">New session</button>
               <button id="coordinator-chat-toggle-btn" class="chat-shell-action" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
             </div>
           </header>

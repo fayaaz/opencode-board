@@ -9897,7 +9897,382 @@ fn coordinator_chat_model_body(provider_id: &str, model_id: &str, variant: Optio
     json!({ "model": model })
 }
 
-async fn get_coordinator_chat_messages(
+/// A single local coordinator chat session: wraps at most one upstream
+/// OpenCode session (`session_id`, null until its first message creates
+/// one). Exactly one local session per project has `is_active`.
+#[derive(Debug, Clone)]
+struct CoordinatorSessionInfo {
+    id: String,
+    session_id: Option<String>,
+    title: Option<String>,
+    is_active: bool,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CoordinatorChatSessionQuery {
+    coordinator_session_id: Option<String>,
+}
+
+fn truncate_session_label(text: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{}…", head.trim_end())
+    }
+}
+
+fn coordinator_session_label(
+    title: Option<&str>,
+    first_message: Option<&str>,
+    is_active: bool,
+    created_at: &str,
+) -> String {
+    if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        return truncate_session_label(title, 48);
+    }
+    if let Some(first) = first_message.map(str::trim).filter(|t| !t.is_empty()) {
+        return truncate_session_label(first, 48);
+    }
+    if is_active {
+        "New session".to_owned()
+    } else {
+        let day = created_at.get(..10).unwrap_or(created_at);
+        format!("Session {day}")
+    }
+}
+
+fn coordinator_session_info_from_row(row: &sqlx::sqlite::SqliteRow) -> CoordinatorSessionInfo {
+    CoordinatorSessionInfo {
+        id: row.get("id"),
+        session_id: row
+            .get::<Option<String>, _>("session_id")
+            .filter(|s| !s.trim().is_empty()),
+        title: row
+            .get::<Option<String>, _>("title")
+            .filter(|s| !s.trim().is_empty()),
+        is_active: row.get::<i64, _>("is_active") != 0,
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+const COORDINATOR_SESSION_COLUMNS: &str =
+    "id, session_id, title, is_active, created_at, updated_at";
+
+async fn fetch_coordinator_session(
+    state: &AppState,
+    project_id: &str,
+    local_id: &str,
+) -> Result<Option<CoordinatorSessionInfo>, (StatusCode, Json<Value>)> {
+    let row = sqlx::query(&format!(
+        "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
+         WHERE project_id = ? AND id = ?"
+    ))
+    .bind(project_id)
+    .bind(local_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(row.as_ref().map(coordinator_session_info_from_row))
+}
+
+async fn active_coordinator_session(
+    state: &AppState,
+    project_id: &str,
+) -> Result<Option<CoordinatorSessionInfo>, (StatusCode, Json<Value>)> {
+    let row = sqlx::query(&format!(
+        "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
+         WHERE project_id = ? AND is_active <> 0 \
+         ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT 1"
+    ))
+    .bind(project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(row.as_ref().map(coordinator_session_info_from_row))
+}
+
+/// Keep the legacy per-project pointer (`coordinator_sessions.session_id`,
+/// read by the settings/interrupt paths) synced to the active local
+/// session's upstream id. Settings columns are untouched.
+async fn sync_coordinator_active_pointer(
+    state: &AppState,
+    project_id: &str,
+    upstream_session_id: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO coordinator_sessions (project_id, session_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT(project_id) DO UPDATE SET \
+           session_id = excluded.session_id, updated_at = excluded.updated_at",
+    )
+    .bind(project_id)
+    .bind(upstream_session_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(())
+}
+
+/// Claim pre-multi-session messages (coordinator_session_id IS NULL) for a
+/// local session. Only called from the legacy-reconciliation path in
+/// `ensure_active_coordinator_session`, i.e. while that session is the
+/// project's current one.
+async fn claim_orphan_chat_messages(
+    state: &AppState,
+    project_id: &str,
+    local_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    sqlx::query(
+        "UPDATE chat_messages SET coordinator_session_id = ? \
+         WHERE project_id = ? AND coordinator_session_id IS NULL",
+    )
+    .bind(local_id)
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(())
+}
+
+async fn insert_coordinator_session(
+    state: &AppState,
+    project_id: &str,
+    upstream_session_id: Option<&str>,
+) -> Result<CoordinatorSessionInfo, (StatusCode, Json<Value>)> {
+    let now = Utc::now().to_rfc3339();
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO coordinator_chat_sessions \
+         (id, project_id, session_id, title, is_active, created_at, updated_at) \
+         VALUES (?, ?, ?, NULL, 1, ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(upstream_session_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(CoordinatorSessionInfo {
+        id,
+        session_id: upstream_session_id.map(str::to_owned),
+        title: None,
+        is_active: true,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+/// The project's active local coordinator session, creating/reconciling
+/// one when necessary: a row flagged active wins; otherwise the legacy
+/// `coordinator_sessions.session_id` pointer is wrapped (or matched to an
+/// existing local row), otherwise the most recent local row is activated,
+/// otherwise a fresh empty session is created.
+async fn ensure_active_coordinator_session(
+    state: &AppState,
+    project_id: &str,
+) -> Result<CoordinatorSessionInfo, (StatusCode, Json<Value>)> {
+    if let Some(active) = active_coordinator_session(state, project_id).await? {
+        return Ok(active);
+    }
+    let pointer_row =
+        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let pointer = pointer_row.and_then(|row| {
+        row.get::<Option<String>, _>("session_id")
+            .filter(|s| !s.trim().is_empty())
+    });
+    if let Some(upstream) = pointer {
+        let by_upstream = sqlx::query(&format!(
+            "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
+             WHERE project_id = ? AND session_id = ? \
+             ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ))
+        .bind(project_id)
+        .bind(&upstream)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        if let Some(row) = &by_upstream {
+            let info = coordinator_session_info_from_row(row);
+            let activated = activate_coordinator_session(state, project_id, &info.id).await?;
+            claim_orphan_chat_messages(state, project_id, &activated.id).await?;
+            return Ok(activated);
+        }
+        let info = insert_coordinator_session(state, project_id, Some(&upstream)).await?;
+        claim_orphan_chat_messages(state, project_id, &info.id).await?;
+        return Ok(info);
+    }
+    let latest = sqlx::query(&format!(
+        "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
+         WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ))
+    .bind(project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if let Some(row) = &latest {
+        let info = coordinator_session_info_from_row(row);
+        let activated = activate_coordinator_session(state, project_id, &info.id).await?;
+        claim_orphan_chat_messages(state, project_id, &activated.id).await?;
+        return Ok(activated);
+    }
+    let info = insert_coordinator_session(state, project_id, None).await?;
+    claim_orphan_chat_messages(state, project_id, &info.id).await?;
+    Ok(info)
+}
+
+/// Make `local_id` the project's active session (and sync the legacy
+/// pointer). Caller must have verified the session belongs to the project.
+async fn activate_coordinator_session(
+    state: &AppState,
+    project_id: &str,
+    local_id: &str,
+) -> Result<CoordinatorSessionInfo, (StatusCode, Json<Value>)> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE coordinator_chat_sessions SET is_active = 0 WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    sqlx::query(
+        "UPDATE coordinator_chat_sessions SET is_active = 1, updated_at = ? \
+         WHERE project_id = ? AND id = ?",
+    )
+    .bind(&now)
+    .bind(project_id)
+    .bind(local_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let info = fetch_coordinator_session(state, project_id, local_id)
+        .await?
+        .ok_or_else(not_found)?;
+    sync_coordinator_active_pointer(state, project_id, info.session_id.as_deref()).await?;
+    Ok(info)
+}
+
+/// Start a new empty local session and make it active, archiving (not
+/// deleting) the previous one. A no-op returning the active session when
+/// it is still empty, so repeated "New session" clicks cannot spam
+/// empty sessions. Returns `(session, created)`.
+async fn create_new_coordinator_session(
+    state: &AppState,
+    project_id: &str,
+) -> Result<(CoordinatorSessionInfo, bool), (StatusCode, Json<Value>)> {
+    let active = ensure_active_coordinator_session(state, project_id).await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_messages WHERE coordinator_session_id = ?",
+    )
+    .bind(&active.id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if count == 0 {
+        return Ok((active, false));
+    }
+    sqlx::query(
+        "UPDATE coordinator_chat_sessions SET is_active = 0 WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let info = insert_coordinator_session(state, project_id, None).await?;
+    sync_coordinator_active_pointer(state, project_id, None).await?;
+    Ok((info, true))
+}
+
+async fn list_coordinator_sessions(
+    state: &AppState,
+    project_id: &str,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT ccs.id AS id, ccs.session_id AS session_id, ccs.title AS title, \
+         ccs.is_active AS is_active, ccs.created_at AS created_at, \
+         ccs.updated_at AS updated_at, \
+         (SELECT COUNT(*) FROM chat_messages cm \
+           WHERE cm.coordinator_session_id = ccs.id) AS message_count, \
+         (SELECT body FROM chat_messages cm \
+           WHERE cm.coordinator_session_id = ccs.id \
+           ORDER BY cm.created_at ASC, cm.rowid ASC LIMIT 1) AS first_message, \
+         (SELECT body FROM chat_messages cm \
+           WHERE cm.coordinator_session_id = ccs.id \
+           ORDER BY cm.created_at DESC, cm.rowid DESC LIMIT 1) AS last_message \
+         FROM coordinator_chat_sessions ccs WHERE ccs.project_id = ? \
+         ORDER BY ccs.updated_at DESC, ccs.created_at DESC, ccs.rowid DESC",
+    )
+    .bind(project_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut sessions = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let info = coordinator_session_info_from_row(row);
+        let first_message: Option<String> = row.get("first_message");
+        let last_message: Option<String> = row.get("last_message");
+        let label = coordinator_session_label(
+            info.title.as_deref(),
+            first_message.as_deref(),
+            info.is_active,
+            &info.created_at,
+        );
+        sessions.push(json!({
+            "id": info.id,
+            "session_id": info.session_id,
+            "title": info.title,
+            "label": label,
+            "is_active": info.is_active,
+            "message_count": row.get::<i64, _>("message_count"),
+            "preview": last_message
+                .as_deref()
+                .map(|text| truncate_session_label(text, 80)),
+            "created_at": info.created_at,
+            "updated_at": info.updated_at,
+        }));
+    }
+    Ok(sessions)
+}
+
+async fn coordinator_session_value(
+    state: &AppState,
+    project_id: &str,
+    local_id: &str,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let sessions = list_coordinator_sessions(state, project_id).await?;
+    Ok(sessions
+        .iter()
+        .find(|s| s.get("id").and_then(Value::as_str) == Some(local_id))
+        .cloned()
+        .unwrap_or_else(|| json!({ "id": local_id })))
+}
+
+fn upstream_session_value(info: &CoordinatorSessionInfo) -> Value {
+    info.session_id
+        .clone()
+        .map(Value::String)
+        .unwrap_or(Value::Null)
+}
+
+async fn get_coordinator_chat_sessions(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
@@ -9905,19 +10280,115 @@ async fn get_coordinator_chat_messages(
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
-    let session_row =
-        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
-            .bind(&project_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    let session_id: Option<String> =
-        session_row.and_then(|row| row.get::<Option<String>, _>("session_id"));
+    let active = ensure_active_coordinator_session(&state, &project_id).await?;
+    let sessions = list_coordinator_sessions(&state, &project_id).await?;
+    Ok(Json(json!({
+        "sessions": sessions,
+        "active_coordinator_session_id": active.id,
+        "coordinator_session_id": active.id,
+        "session_id": upstream_session_value(&active),
+    })))
+}
+
+async fn post_new_coordinator_chat_session(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let (info, created) = create_new_coordinator_session(&state, &project_id).await?;
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": upstream_session_value(&info),
+            "coordinator_session_id": info.id,
+        }),
+    );
+    publish_board_changed(&state, &project_id, None);
+    let session = coordinator_session_value(&state, &project_id, &info.id).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({
+            "status": "new_session",
+            "created": created,
+            "coordinator_session_id": info.id,
+            "session_id": upstream_session_value(&info),
+            "session": session,
+        })),
+    ))
+}
+
+async fn post_activate_coordinator_chat_session(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, local_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    if fetch_coordinator_session(&state, &project_id, &local_id)
+        .await?
+        .is_none()
+    {
+        return Err(not_found());
+    }
+    let info = activate_coordinator_session(&state, &project_id, &local_id).await?;
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": upstream_session_value(&info),
+            "coordinator_session_id": info.id,
+        }),
+    );
+    publish_board_changed(&state, &project_id, None);
+    let session = coordinator_session_value(&state, &project_id, &info.id).await?;
+    Ok(Json(json!({
+        "status": "activated",
+        "coordinator_session_id": info.id,
+        "session_id": upstream_session_value(&info),
+        "session": session,
+    })))
+}
+
+async fn get_coordinator_chat_messages(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<CoordinatorChatSessionQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let active = ensure_active_coordinator_session(&state, &project_id).await?;
+    let target = match query
+        .coordinator_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(local_id) => fetch_coordinator_session(&state, &project_id, local_id)
+            .await?
+            .ok_or_else(not_found)?,
+        None => active.clone(),
+    };
     let rows = sqlx::query(
         "SELECT id, role, author_name, body, actions_json, created_at \
-         FROM chat_messages WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
+         FROM chat_messages WHERE project_id = ? AND coordinator_session_id = ? \
+         ORDER BY created_at ASC, rowid ASC",
     )
     .bind(&project_id)
+    .bind(&target.id)
     .fetch_all(&state.pool)
     .await
     .map_err(internal_error)?;
@@ -9936,15 +10407,16 @@ async fn get_coordinator_chat_messages(
                 "body": row.get::<String, _>("body"),
                 "actions": actions,
                 "created_at": row.get::<String, _>("created_at"),
+                "coordinator_session_id": target.id,
             })
         })
         .collect();
-    let session_value = session_id
-        .filter(|s| !s.trim().is_empty())
-        .map(Value::String)
-        .unwrap_or(Value::Null);
+    let sessions = list_coordinator_sessions(&state, &project_id).await?;
     Ok(Json(json!({
-        "session_id": session_value,
+        "session_id": upstream_session_value(&target),
+        "coordinator_session_id": target.id,
+        "active_coordinator_session_id": active.id,
+        "sessions": sessions,
         "messages": messages,
     })))
 }
@@ -9953,20 +10425,23 @@ async fn get_coordinator_chat_transcript(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<CoordinatorChatSessionQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
-    let session_row =
-        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
-            .bind(&project_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    let session_id = session_row
-        .and_then(|row| row.get::<Option<String>, _>("session_id"))
-        .filter(|s| !s.trim().is_empty());
-    let Some(session_id) = session_id else {
+    let target = match query
+        .coordinator_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(local_id) => fetch_coordinator_session(&state, &project_id, local_id)
+            .await?
+            .ok_or_else(not_found)?,
+        None => ensure_active_coordinator_session(&state, &project_id).await?,
+    };
+    let Some(session_id) = target.session_id else {
         return Err(bad_request(
             "no session for this project's coordinator chat",
         ));
@@ -9977,6 +10452,12 @@ async fn get_coordinator_chat_transcript(
     Ok(Json(value))
 }
 
+/// "Clear chat" now starts a NEW coordinator session instead of deleting
+/// history: the previous session and its messages are archived (and can
+/// be switched back to via the sessions endpoints), the new empty session
+/// becomes active, project settings are preserved, and no upstream
+/// OpenCode session is deleted. `messages_deleted` stays in the response
+/// (always 0) for backwards compatibility with existing clients.
 async fn clear_coordinator_chat(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -9985,34 +10466,27 @@ async fn clear_coordinator_chat(
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
-    let deleted = sqlx::query("DELETE FROM chat_messages WHERE project_id = ?")
-        .bind(&project_id)
-        .execute(&state.pool)
-        .await
-        .map_err(internal_error)?;
-    let messages_deleted = deleted.rows_affected();
-    let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "UPDATE coordinator_sessions SET session_id = NULL, updated_at = ? \
-         WHERE project_id = ?",
-    )
-    .bind(&now)
-    .bind(&project_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    let previous = ensure_active_coordinator_session(&state, &project_id).await?;
+    let (info, _created) = create_new_coordinator_session(&state, &project_id).await?;
     publish_json(
         &state,
         json!({
             "type": "chat_message",
             "project_id": project_id,
-            "session_id": Value::Null,
+            "session_id": upstream_session_value(&info),
+            "coordinator_session_id": info.id,
         }),
     );
     publish_board_changed(&state, &project_id, None);
+    let session = coordinator_session_value(&state, &project_id, &info.id).await?;
     Ok(Json(json!({
-        "status": "cleared",
-        "messages_deleted": messages_deleted,
+        "status": "new_session",
+        "messages_deleted": 0,
+        "coordinator_session_id": info.id,
+        "session_id": upstream_session_value(&info),
+        "previous_coordinator_session_id": previous.id,
+        "previous_session_id": upstream_session_value(&previous),
+        "session": session,
     })))
 }
 
@@ -10024,16 +10498,8 @@ async fn interrupt_coordinator_chat(
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
-    let session_row =
-        sqlx::query("SELECT session_id FROM coordinator_sessions WHERE project_id = ?")
-            .bind(&project_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    let session_id = session_row
-        .and_then(|row| row.get::<Option<String>, _>("session_id"))
-        .filter(|s| !s.trim().is_empty());
-    let Some(session_id) = session_id else {
+    let active = ensure_active_coordinator_session(&state, &project_id).await?;
+    let Some(session_id) = active.session_id else {
         return Err(bad_request("no session for coordinator chat"));
     };
     state
@@ -10075,12 +10541,16 @@ async fn get_coordinator_chat_settings(
         ),
         None => (None, None, None, None, None),
     };
+    let active_local_id = active_coordinator_session(&state, &project_id)
+        .await?
+        .map(|info| info.id);
     Ok(Json(json!({
         "provider_id": provider_id,
         "model_id": model_id,
         "variant": variant,
         "session_id": session_id,
         "agent_slug": agent_slug,
+        "coordinator_session_id": active_local_id,
     })))
 }
 
@@ -10178,12 +10648,16 @@ async fn put_coordinator_chat_settings(
             .await
             .map_err(bad_gateway)?;
     }
+    let active_local_id = active_coordinator_session(&state, &project_id)
+        .await?
+        .map(|info| info.id);
     Ok(Json(json!({
         "provider_id": effective_provider_id,
         "model_id": effective_model_id,
         "variant": effective_variant,
         "session_id": existing_session_id,
         "agent_slug": agent_slug,
+        "coordinator_session_id": active_local_id,
     })))
 }
 
@@ -10288,9 +10762,9 @@ async fn post_coordinator_chat(
     // Optional attachments (shared validation with card-session prompts).
     let chat_files = validated_prompt_files(&payload)?;
 
-    // Session: reuse stored one or create + switch agent + store.
+    // Settings: project-wide (shared by every coordinator session).
     let existing_row = sqlx::query(
-        "SELECT session_id, provider_id, model_id, variant, agent_slug \
+        "SELECT provider_id, model_id, variant, agent_slug \
          FROM coordinator_sessions WHERE project_id = ?",
     )
     .bind(&project_id)
@@ -10298,14 +10772,12 @@ async fn post_coordinator_chat(
     .await
     .map_err(internal_error)?;
     let (
-        stored_session,
         stored_provider_id,
         stored_model_id,
         stored_variant,
         stored_agent_slug,
     ) = match existing_row {
         Some(row) => (
-            row.get::<Option<String>, _>("session_id"),
             row.get::<Option<String>, _>("provider_id"),
             row.get::<Option<String>, _>("model_id"),
             row.get::<Option<String>, _>("variant"),
@@ -10313,11 +10785,34 @@ async fn post_coordinator_chat(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
         ),
-        None => (None, None, None, None, None),
+        None => (None, None, None, None),
     };
     let desired_agent = stored_agent_slug.as_deref().unwrap_or("build").to_owned();
+    // Session: the active local coordinator session (or the one named by
+    // an optional `coordinator_session_id`, which is activated first).
+    // Reuse its upstream session or create + switch agent + store.
+    let requested_local_id = payload
+        .get("coordinator_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let local_session = match &requested_local_id {
+        Some(local_id) => {
+            let info = fetch_coordinator_session(&state, &project_id, local_id)
+                .await?
+                .ok_or_else(not_found)?;
+            if info.is_active {
+                info
+            } else {
+                activate_coordinator_session(&state, &project_id, local_id).await?
+            }
+        }
+        None => ensure_active_coordinator_session(&state, &project_id).await?,
+    };
+    let local_session_id = local_session.id.clone();
     let mut created_new_session = false;
-    let session_id = match stored_session.filter(|s| !s.trim().is_empty()) {
+    let session_id = match local_session.session_id {
         Some(existing) => existing,
         None => {
             created_new_session = true;
@@ -10357,18 +10852,17 @@ async fn post_coordinator_chat(
                 .map_err(bad_gateway)?;
             let now = Utc::now().to_rfc3339();
             sqlx::query(
-                "INSERT INTO coordinator_sessions (project_id, session_id, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?) \
-                 ON CONFLICT(project_id) DO UPDATE SET \
-                   session_id = excluded.session_id, updated_at = excluded.updated_at",
+                "UPDATE coordinator_chat_sessions SET session_id = ?, updated_at = ? \
+                 WHERE project_id = ? AND id = ?",
             )
-            .bind(&project_id)
             .bind(&new_session_id)
             .bind(&now)
-            .bind(&now)
+            .bind(&project_id)
+            .bind(&local_session_id)
             .execute(&state.pool)
             .await
             .map_err(internal_error)?;
+            sync_coordinator_active_pointer(&state, &project_id, Some(&new_session_id)).await?;
             new_session_id
         }
     };
@@ -10596,15 +11090,30 @@ async fn post_coordinator_chat(
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO chat_messages \
-         (id, project_id, role, author_id, author_name, body, actions_json, created_at) \
-         VALUES (?, ?, 'user', ?, ?, ?, '[]', ?)",
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at) \
+         VALUES (?, ?, ?, 'user', ?, ?, ?, '[]', ?)",
     )
     .bind(&user_message_id)
     .bind(&project_id)
+    .bind(&local_session_id)
     .bind(&user.id)
     .bind(&user.name)
     .bind(&message)
     .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    // Seed the session title from its first user message and bump activity.
+    let title_seed = truncate_session_label(message.trim(), 60);
+    sqlx::query(
+        "UPDATE coordinator_chat_sessions \
+         SET title = CASE WHEN title IS NULL OR trim(title) = '' THEN ? ELSE title END, \
+             updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&title_seed)
+    .bind(&now)
+    .bind(&local_session_id)
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
@@ -10615,6 +11124,7 @@ async fn post_coordinator_chat(
             "type": "chat_message",
             "project_id": project_id,
             "session_id": session_id,
+            "coordinator_session_id": local_session_id,
         }),
     );
 
@@ -10663,6 +11173,7 @@ async fn post_coordinator_chat(
                             "type": "chat_partial",
                             "project_id": project_id,
                             "session_id": session_id,
+                            "coordinator_session_id": local_session_id,
                             "text": joined,
                         }),
                     );
@@ -10752,14 +11263,23 @@ async fn post_coordinator_chat(
     let actions_json = serde_json::to_string(&actions_applied).unwrap_or_else(|_| "[]".to_owned());
     sqlx::query(
         "INSERT INTO chat_messages \
-         (id, project_id, role, author_id, author_name, body, actions_json, created_at) \
-         VALUES (?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?)",
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at) \
+         VALUES (?, ?, ?, 'coordinator', NULL, 'Coordinator', ?, ?, ?)",
     )
     .bind(&coordinator_message_id)
     .bind(&project_id)
+    .bind(&local_session_id)
     .bind(&reply_text)
     .bind(&actions_json)
     .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    sqlx::query(
+        "UPDATE coordinator_chat_sessions SET updated_at = ? WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(&local_session_id)
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
@@ -10770,6 +11290,7 @@ async fn post_coordinator_chat(
             "type": "chat_message",
             "project_id": project_id,
             "session_id": session_id,
+            "coordinator_session_id": local_session_id,
         }),
     );
     publish_board_changed(&state, &project_id, None);
@@ -10778,6 +11299,7 @@ async fn post_coordinator_chat(
         "reply": reply_text,
         "actions_applied": actions_applied,
         "session_id": session_id,
+        "coordinator_session_id": local_session_id,
     })))
 }
 
@@ -10932,6 +11454,14 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/coordinator-chat/interrupt",
             post(interrupt_coordinator_chat),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/sessions",
+            get(get_coordinator_chat_sessions).post(post_new_coordinator_chat_session),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/sessions/{sessionId}/activate",
+            post(post_activate_coordinator_chat_session),
         )
         .route(
             "/api/projects/{id}/agents",

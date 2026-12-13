@@ -44,7 +44,7 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
 | HTTP server + all API/coordinator/landing logic | `src/lib.rs` | Single-module Axum app (~7.9k lines: routing, handlers, auth, coordinator, landing, OpenCode proxying). Entry point is `pub async fn build_app(Config)` (`src/lib.rs`, near the end). |
 | Binary / env parsing | `src/main.rs` | Thin `#[tokio::main]`: reads env vars into `Config`, calls `build_app`, binds `0.0.0.0:$PORT`. Almost no logic lives here. |
 | Web UI | `static/index.html`, `static/app.js`, `static/style.css` | Vanilla HTML/CSS/JS single-page app, **embedded at compile time** via `rust-embed` (`Assets` in `src/lib.rs`) and served at `/`, `/app.js`, `/style.css` with `Cache-Control: no-cache`. Talks to the JSON API and subscribes to live updates over WebSocket (`/api/ws`). |
-| Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0014_…`. |
+| Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0019_…`. |
 | Coordinator | `coordinator_tick_inner` / `coordinator_tick` in `src/lib.rs` | Background loop (spawned in `build_app` when `COORDINATOR_ENABLED`) and on-demand via `POST /api/coordinator/tick`. Detects pending agent questions, reconciles sessions, accepts dispatched cards, and dispatches Ready cards (`dispatch_to_opencode`). |
 | Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree: ensure a ticket branch (`board/<cardid8>` if detached), require a clean, on-branch main checkout, `git merge --no-ff --no-commit`, run `LANDING_TEST_COMMAND` (default `cargo test`) in the main checkout, and only then commit the merge and move the card to Done. Any dirty/conflict/test failure aborts the merge, leaves the card in Review with `landing_status="failed"` and an explanatory outcome comment. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
 | OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_delete_value` in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE`) for projects, agents, models, providers, sessions, diffs, messages, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`). |
@@ -158,7 +158,10 @@ working. Agent/model/variant controls live in the compact shell header.
 ## 4. Data model & migrations
 
 Tables: `users`, `sessions`, `projects`, `lists`, `cards`, `agents`,
-`card_comments`, `coordinator_sessions`, `chat_messages`, `api_tokens`
+`card_comments`, `coordinator_sessions` (per-project coordinator settings +
+legacy pointer to the active upstream session), `coordinator_chat_sessions`
+(multiple coordinator chat sessions per project, one active; `chat_messages`
+rows carry `coordinator_session_id`), `chat_messages`, `api_tokens`
 (plus later `ALTER TABLE`s adding card columns such as `session_id`,
 `worktree_dir`, permission/landing/source-session fields).
 
