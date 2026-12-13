@@ -1,0 +1,115 @@
+// The embedded `opencode-board` skill, registered via `ctx.skill.transform` (autoinvoke).
+//
+// The skill teaches dispatched agents the board lifecycle and when to
+// prefer the board_* tools over the CLI. Wording here is workflow
+// content: changing it is a plugin minor, not a major.
+
+export const BOARD_SKILL_ID = "opencode-board";
+export const BOARD_SKILL_NAME = "OpenCode Board";
+export const BOARD_SKILL_DESCRIPTION =
+  "Manage OpenCode Board cards with the board_* tools (comment-before-Done, the Review gate, CLI fallback).";
+
+export const BOARD_SKILL_CONTENT = `# OpenCode Board workflow
+
+You are working in a session dispatched from the OpenCode Board. Manage
+cards with the \`board_*\` tools first; they reuse the per-card dispatch
+token automatically. The \`board\` CLI (prefix every call with
+\`BOARD_TOKEN=... BOARD_URL=...\`) remains the fallback — and the only v1
+path for image attachments (\`board upload/attachments/download\`) and
+\`board wait\`.
+
+## Card lifecycle
+
+Lists, in order: \`backlog -> ready -> in_progress -> review -> done\`,
+plus \`blocked\`.
+
+- **backlog -> ready** is a human move (drag or \`board move\`).
+- **ready** cards are dispatched by the coordinator: a worktree and this
+  session are created, and the card moves to \`in_progress\`.
+- **in_progress**: do the work, then report. Tools: \`board_list_cards\`,
+  \`board_get_card\`, \`board_create_card\`, \`board_update_card\`,
+  \`board_move_card\`, \`board_comment_card\`, \`board_assign_card\`,
+  \`board_status\`.
+- **review** is a human gate: nothing merges or completes automatically.
+  On approval the board's landing job merges and tests before Done; the
+  human may instead request changes (feedback arrives as a new prompt in
+  this session) or interrupt (card back to ready). Move your card to
+  \`review\` when the work is ready for that gate — do not try to land,
+  merge, or mark it done yourself unless told to.
+- **blocked** means a human or agent question is pending (or dispatch
+  failed). Answer via the board UI / CLI; Retry returns the card to ready.
+
+## The comment-before-Done rule
+
+**Comment your outcome before moving a card to \`done\` or \`blocked\`.**
+The per-card token is revoked the moment the card reaches those lists,
+so a comment written afterwards is impossible. Use
+\`board_comment_card\` (or \`board comment\`) first, then move.
+
+## Tokens and errors
+
+- Never print, log, or echo the BOARD_TOKEN. The plugin reads it from the
+  dispatch prompt; the CLI reads it from the environment prefix.
+- A 401 from any tool means the token expired or was revoked (revocation
+  also happens at done/blocked for the token's own card). The plugin
+  clears its cache and reports this; fall back to telling the user rather
+  than retrying. \`board_status\` shows health + token validity.
+- The token is scoped to one project and allows no delete operations.
+  Project resolution uses \`GET /api/projects\` and errors when zero or
+  more than one project is visible.
+
+## CLI fallback
+
+When a tool is unavailable or a capability is CLI-only, use:
+
+    BOARD_TOKEN=... BOARD_URL=... board list
+    BOARD_TOKEN=... BOARD_URL=... board get <card-id>
+    BOARD_TOKEN=... BOARD_URL=... board comment <card-id> "Outcome: ..."
+    BOARD_TOKEN=... BOARD_URL=... board move <card-id> review
+    BOARD_TOKEN=... BOARD_URL=... board wait <other-card-id> --timeout 600
+
+\`board wait\` exit codes: 0 = review, 2 = done, 3 = blocked,
+124 = timeout, 1 = error (including an expired or revoked token).
+`;
+
+export interface BoardSkillFactories {
+  id?: (value: string) => unknown;
+  name?: (value: string) => unknown;
+  path?: (value: string) => unknown;
+}
+
+export interface BoardSkillInfo {
+  id: unknown;
+  name: unknown;
+  description: string;
+  autoinvoke: boolean;
+  path: unknown;
+  content: string;
+}
+
+/**
+ * Build the embedded skill definition. `factories` are the branding
+ * helpers from `@opencode/plugin` (`Skill.ID.make`, …) when available;
+ * the plain strings are the same values at runtime.
+ */
+export function createBoardSkill(locationDirectory?: string, factories: BoardSkillFactories = {}): BoardSkillInfo {
+  const base = (locationDirectory ?? "").replace(/\/+$/, "");
+  const path = `${base}/.opencode/skills/${BOARD_SKILL_ID}/SKILL.md`;
+  return {
+    id: factories.id ? factories.id(BOARD_SKILL_ID) : BOARD_SKILL_ID,
+    name: factories.name ? factories.name(BOARD_SKILL_NAME) : BOARD_SKILL_NAME,
+    description: BOARD_SKILL_DESCRIPTION,
+    autoinvoke: true,
+    path: factories.path ? factories.path(path) : path,
+    content: BOARD_SKILL_CONTENT,
+  };
+}
+
+/** The slice of the V2 skill editor this plugin uses. */
+export interface SkillEditorLike {
+  add: (skill: BoardSkillInfo) => void;
+}
+
+export function addBoardSkill(editor: SkillEditorLike, skill: BoardSkillInfo): void {
+  editor.add(skill);
+}

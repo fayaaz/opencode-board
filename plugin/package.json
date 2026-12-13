@@ -1,0 +1,22 @@
+{
+  "name": "@fayaaz/opencode-board",
+  "version": "0.1.0",
+  "description": "Optional V2 OpenCode server plugin: a thin client for the OpenCode Board (board_* tools, /board command, opencode-board skill) reusing the per-card dispatch token.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.5.1"
+  },
+  "devDependencies": {
+    "typescript": "^5"
+  }
+}
