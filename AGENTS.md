@@ -1,0 +1,295 @@
+# AGENTS.md — instructions for agents working on this repo
+
+This file is the entry point for any agent (or human) asked to change the
+**OpenCode Board** codebase. Read it before writing code. It summarises the
+**architecture** (see §1) and — importantly — mandates that all work follows
+**TDD** (test-driven development, see §7). User/operator documentation
+(quickstart, configuration, troubleshooting) lives in `README.md`; this file
+is about how the code fits together and how to change it safely. When the two
+disagree about *behaviour*, trust the tests and the code, then fix the docs.
+
+## 1. Architecture
+
+OpenCode Board is a small Kanban board that acts as a front-end and
+coordinator for a host-local [OpenCode](https://opencode.ai) service (V2 API).
+Humans create cards on the board; a background **coordinator** loop picks up
+cards in **Ready**, creates a git worktree and an OpenCode session for each
+one, assigns an agent, and sends it the task as a prompt. When the session
+finishes the card moves to **Review** — a human gate — and approving it
+triggers the **landing** job, which merges the ticket branch into the main
+checkout and only moves the card to **Done** if the landing tests pass.
+
+```
+LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host networking)
+                        │  ├─ embedded static UI (static/, rust-embed)
+                        │  ├─ coordinator loop (background tokio task)
+                        │  └─ landing job (serialized, on approval)
+                        │◀─────────▶ volume board-data:/data
+                        │              └─ board.db (SQLite + WAL, sqlx)
+                        │ HTTP + Basic auth (password from the host's
+                        │ service.json, mounted read-only; see §6)
+                        ▼
+                      OpenCode service on the host (loopback only,
+                      e.g. http://127.0.0.1:49374 — port is dynamic)
+                        │ creates worktrees/sessions in project dirs
+                        ▼
+        bind mounts (identity paths, rw): ~/Documents (projects),
+        ~/.local/share/opencode/worktree (OpenCode worktrees)
+```
+
+### Components
+
+| Component | Where | Role |
+| --- | --- | --- |
+| HTTP server + all API/coordinator/landing logic | `src/lib.rs` | Single-module Axum app (~7.9k lines: routing, handlers, auth, coordinator, landing, OpenCode proxying). Entry point is `pub async fn build_app(Config)` (`src/lib.rs`, near the end). |
+| Binary / env parsing | `src/main.rs` | Thin `#[tokio::main]`: reads env vars into `Config`, calls `build_app`, binds `0.0.0.0:$PORT`. Almost no logic lives here. |
+| Web UI | `static/index.html`, `static/app.js`, `static/style.css` | Vanilla HTML/CSS/JS single-page app, **embedded at compile time** via `rust-embed` (`Assets` in `src/lib.rs`) and served at `/`, `/app.js`, `/style.css` with `Cache-Control: no-cache`. Talks to the JSON API and subscribes to live updates over WebSocket (`/api/ws`). |
+| Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0014_…`. |
+| Coordinator | `coordinator_tick_inner` / `coordinator_tick` in `src/lib.rs` | Background loop (spawned in `build_app` when `COORDINATOR_ENABLED`) and on-demand via `POST /api/coordinator/tick`. Detects pending agent questions, reconciles sessions, accepts dispatched cards, and dispatches Ready cards (`dispatch_to_opencode`). |
+| Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree: ensure a ticket branch (`board/<cardid8>` if detached), require a clean, on-branch main checkout, `git merge --no-ff --no-commit`, run `LANDING_TEST_COMMAND` (default `cargo test`) in the main checkout, and only then commit the merge and move the card to Done. Any dirty/conflict/test failure aborts the merge, leaves the card in Review with `landing_status="failed"` and an explanatory outcome comment. |
+| OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_delete_value` in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE`) for projects, agents, models, providers, sessions, diffs, messages, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`). |
+| Agent CLI | `tools/board` | Zero-dependency Python (stdlib only) CLI agents use to manage cards (`list/get/create/update/move/assign/comment/wait`). Installed to `~/.local/bin/board` on the host where OpenCode runs agents. Agents authenticate with a short-lived, project-scoped API token minted at dispatch (see §8). |
+| Deployment | `Dockerfile`, `docker-compose.yml` | Multi-stage Rust build (`rust:1-bookworm` builder → runtime, non-root `appuser` via `gosu` entrypoint). Compose uses **host networking** because OpenCode binds loopback only; there is no port mapping — the app binds `$PORT` (from `BOARD_PORT`, default 8787) directly on the host. |
+
+### Card lifecycle (the core flow)
+
+List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
+`backlog → ready → in_progress → review → done`, plus `blocked`.
+
+1. **Backlog → Ready** (human, drag or `board move`).
+2. **Dispatch** (coordinator tick): pick an agent (the card's pinned agent,
+   else the enabled custom agent with the fewest In Progress cards under its
+   `max_concurrent` cap, else the built-in `build` agent), then
+   `POST /api/worktree` (`task-<cardid8>`), `POST /api/session`,
+   `POST /api/session/{id}/agent` (+ `/model` for custom agents), and
+   `POST /api/session/{id}/prompt` with the card text, board-CLI instructions
+   and a fresh API token, plus checklist/landing/comment prompt sections when
+   relevant. Agent definition files (`.opencode/agents/<slug>.md` in the
+   project) are copied into the new worktree.
+3. **Reconcile** (each tick): a session seen active and now gone finishes the
+   card → **Review**. A card with a pending `question` tool call/form →
+   **Blocked** with the question in `last_error` (the session is paused, not
+   dead; answering from the UI's Agent questions inbox returns it to
+   In Progress). Dispatch errors → **Blocked** with `Retry` back to Ready.
+4. **Review is a human gate.** Nothing merges or completes automatically:
+   **Approve** runs the landing job (§1) and lands in Done on success;
+   **Request changes** sends feedback as a new prompt to the same session and
+   returns the card to In Progress; **Interrupt** stops the session and
+   returns the card to Ready.
+5. **Live updates:** mutations call `publish_board_changed`, which broadcasts
+   a `board_changed` JSON message on the `/api/ws` WebSocket; the UI refetches.
+
+### Deployment invariants (do not break these)
+
+- **Host networking** (`network_mode: host`) is required so the container can
+  reach the loopback-bound OpenCode service at `127.0.0.1`. The board binds
+  on all interfaces on `$PORT` — LAN-only, plain HTTP (see `README.md`
+  "Security notes").
+- **Identity mounts:** project directories are bind-mounted at the *same*
+  absolute path inside and outside the container (`PROJECTS_DIR`), and
+  `BOARD_PROJECT_ROOTS` is an allowlist of canonical host paths under which
+  projects must live. Remapping paths breaks sync, agent-file writes and
+  worktree sessions.
+- **Password file** (`service.json`) is mounted read-only and read once at
+  startup; the board authenticates to OpenCode with HTTP Basic auth.
+- `static/` and `migrations/` are **embedded at compile time**, which is why
+  the `Dockerfile` copies them before `cargo build`. A change to either is
+  invisible until the binary is rebuilt.
+
+### Repository map
+
+| Path | What it is |
+| --- | --- |
+| `src/lib.rs` | The entire backend (see Components). Start here; search it before adding anything. |
+| `src/main.rs` | Binary entry point: env → `Config` → `build_app` → serve. |
+| `static/` | Embedded frontend (`index.html`, `app.js`, `style.css`). |
+| `migrations/` | Numbered SQLite migrations, applied on startup. |
+| `tests/` | Integration tests (one file per area, e.g. `board.rs`, `coordinator.rs`, `landing.rs`). |
+| `tools/board` | Python `board` CLI for agents. |
+| `Dockerfile`, `docker-compose.yml` | Container build and deployment. |
+| `README.md` | Operator/user docs: quickstart, configuration, coordinator/agent/CLI details, troubleshooting. |
+
+## 2. Backend notes (`src/lib.rs`)
+
+- `build_app(Config)` opens the SQLite pool, runs migrations, builds
+  `AppState`, optionally spawns the coordinator loop, and returns the Axum
+  `Router`. **All routes are registered there** — grep that function for the
+  route table. Several routes have legacy aliases (e.g. multiple
+  `…/generate…` paths, `/api/board` ≡ `/api/board/all` ≡ …): preserve them,
+  tests and the UI depend on them.
+- `Config::for_test(database_url)` gives tests a coordinator-disabled app
+  with `landing_test_command = "true"`; integration tests use it with a fresh
+  temp SQLite file per test.
+- Auth is an Axum extractor, `AuthUser` (`FromRequestParts`), with two modes:
+  (a) `Authorization: Bearer <api-token>` for the `board` CLI — SHA-256-hashed
+  lookup in `api_tokens`, hard-scoped to one project, restricted to an
+  explicit route allowlist (`api_token_route_allowed`), 24 h TTL, revoked on
+  Done/Blocked/interrupt and rotated on follow-up prompts; (b) session-cookie
+  auth for humans — hashed token in the `sessions` table, `HttpOnly;
+  SameSite=Lax` cookie, passwords hashed with Argon2.
+- Data helpers follow a per-area layout (checklists, comments, agents,
+  permissions, questions, coordinator chat, landing). JSON responses are
+  built with `serde_json::json!` and row→JSON mappers (`card_json`,
+  `agent_json`, …); keep new fields additive and always present (tests assert
+  complete shapes, e.g. landing fields on every card).
+
+## 3. Frontend notes (`static/`)
+
+Vanilla JS, no build step. `app.js` is a single file (~3.7k lines) with small
+helpers (`fetchJson`, `escapeHtml`, …) — **escape all user/agent text before
+injecting it into the DOM**; live updates arrive over `/api/ws` and trigger
+refetches rather than fine-grained DOM patching. A JS syntax error kills the
+whole UI while the backend still serves fine, so `tests/js_syntax.rs`
+(`node --check`, falling back to `gjs`) guards parseability — run it after
+any `app.js` edit.
+
+## 4. Data model & migrations
+
+Tables: `users`, `sessions`, `projects`, `lists`, `cards`, `agents`,
+`card_comments`, `coordinator_sessions`, `chat_messages`, `api_tokens`
+(plus later `ALTER TABLE`s adding card columns such as `session_id`,
+`worktree_dir`, permission/landing/source-session fields).
+
+- Add schema changes as a **new** numbered migration
+  (`migrations/0015_…sql`); never edit or renumber an already-applied one —
+  deployed databases have run them. Migrations run automatically at startup.
+
+## 5. Configuration (environment variables)
+
+Parsed in `src/main.rs` into `Config` (plus `RUST_LOG` for `tracing`):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | SQLite database (WAL). |
+| `PORT` | `8787` | Listen port (compose: `PORT=${BOARD_PORT:-8787}`). |
+| `OPENCODE_URL` | `http://host.docker.internal:49374` | Host OpenCode service URL; port is dynamic (`opencode service status`). |
+| `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — (file wins) | OpenCode Basic-auth password: JSON `{"password": …}` file or raw/env value (`parse_opencode_password`). |
+| `BOARD_PROJECT_ROOTS` | — (empty) | Comma-separated allowlist of canonical project roots. |
+| `BOARD_URL` / `BOARD_PUBLIC_URL` | `http://127.0.0.1:$PORT` | URL advertised to dispatched agents for the `board` CLI. |
+| `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. |
+| `COORDINATOR_ENABLED` / `COORDINATOR_INTERVAL_SECS` | `true` / `30` | Background coordinator loop. |
+| `ACCEPTANCE_TIMEOUT_SECS` / `CHAT_REPLY_TIMEOUT_SECS` | `900` / `60` | Coordinator acceptance probe / coordinator-chat reply timeouts. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Command run (via `sh -c`) in the main checkout to gate landing. |
+
+## 6. Commands
+
+```sh
+cargo test                        # full suite (unit + integration) — the gate
+cargo test --test landing         # one integration-test file
+cargo test --test board filters   # filter tests within a file
+DATABASE_URL='sqlite:board.db?mode=rwc' \
+OPENCODE_URL='http://127.0.0.1:49374' \
+BOARD_PROJECT_ROOTS="$HOME/Documents" \
+cargo run                         # local run (override the docker defaults)
+docker compose up --build -d      # containerised run (see README.md)
+```
+
+## 7. Development workflow: follow TDD (mandatory)
+
+**Every behaviour change in this repo is done test-first (TDD).** Do not
+write production code for a feature or bugfix before a failing test proves
+the current behaviour is wrong/missing. The cycle is Red → Green → Refactor:
+
+1. **RED — write the failing test first.** Add a test that describes the
+   desired behaviour and run it to confirm it fails *for the expected
+   reason* (assertion failure showing the missing behaviour — not a typo or
+   harness bug):
+
+   ```sh
+   cargo test --test <area> <test_name>   # must FAIL before the fix
+   ```
+
+   Put the test in the existing integration file for the area under
+   `tests/` (`board.rs`, `coordinator.rs`, `landing.rs`, `agents.rs`,
+   `checklist.rs`, …) or a new `tests/<area>.rs` for a new area. Follow the
+   established harness pattern (copy the nearest file):
+   - in-process Axum app via `Config::for_test(<temp sqlite>)` + `build_app`,
+     driven with `tower::ServiceExt::oneshot` — no real network, no real
+     OpenCode;
+   - a **fake OpenCode server** (small Axum router on loopback returning
+     *real* upstream JSON shapes, asserting the Basic-auth header) when the
+     code under test proxies OpenCode — see `tests/opencode_proxy.rs`,
+     `tests/landing.rs`;
+   - real temp git repositories via `std::process::Command` for
+     worktree/landing behaviour;
+   - bootstrap a user through the real auth endpoints wherever auth matters.
+   Tests must be independent (fresh temp DB/dir per test) and must not depend
+   on test order or on external services.
+
+2. **GREEN — make it pass with the minimum change.** Implement the smallest
+   production change that turns the new test (and only it) green. Re-run the
+   targeted test, then the surrounding test file:
+
+   ```sh
+   cargo test --test <area>
+   ```
+
+3. **REFACTOR — clean up with tests green.** Only now rename/restructure/
+   deduplicate. If anything breaks, undo the refactor step, not the test.
+
+4. **Verify the whole suite** before considering the work done:
+
+   ```sh
+   cargo test
+   ```
+
+   A change is not finished while any test is red. Never weaken, delete, or
+   `#[ignore]` a failing test to make the suite pass — if a test itself is
+   wrong, say so explicitly and update it together with the behaviour it
+   guards.
+
+Edge cases:
+
+- **Docs-only changes** (like this file): TDD still applies — write the
+  guard test first (see `tests/agents_md.rs`, which asserts this file exists
+  and covers the architecture + this TDD section), watch it fail, then write
+  the docs. If a prose tweak genuinely has no testable assertion, keep it
+  minimal and say so in your summary.
+- **Frontend-only changes:** there may be no Rust-side behaviour to test;
+  still run `cargo test --test js_syntax` (and the relevant UI test file,
+  e.g. `ui_theme.rs`, `comments_ui.rs`) and exercise the change in the UI
+  when you can.
+- **Bugfixes** start with a RED test that reproduces the bug; include the
+  regression case even after the fix is obvious.
+- Tick off Markdown checklist items in your card description as you complete
+  them, and keep the test you wrote as part of the deliverable.
+
+## 8. Security invariants (do not regress)
+
+- Passwords: Argon2 hashes. Session and API tokens: only SHA-256 hashes are
+  stored; plaintext tokens exist only in the dispatch prompt to their own
+  session.
+- API (`board` CLI) tokens are project-scoped (cross-project = `403`),
+  route-allowlisted (`api_token_route_allowed` — notably **no delete**), and
+  expire after 24 h (`API_TOKEN_TTL_SECS`).
+- Project sync/creation is limited to canonical directories under
+  `BOARD_PROJECT_ROOTS`; agent slugs are validated and unique per project,
+  and agent definitions are written to `<project>/.opencode/agents/<slug>.md`.
+- The board is LAN-only plain HTTP by default; do not add unauthenticated
+  endpoints. First-user bootstrap is first-come-first-served until an admin
+  exists.
+
+## 9. Working conventions & pitfalls
+
+- `src/lib.rs` is one large module: **search for an existing helper before
+  writing a new one** (OpenCode access, checklist parsing, comment posting,
+  prompt sections, token minting/revoking already exist).
+- Real OpenCode payload shapes vary across endpoints: parsers in `src/lib.rs`
+  are deliberately tolerant — match that style and test against real shapes
+  (`tests/real_api_shapes.rs`, `tests/chat_real_shapes.rs`).
+- Preserve route aliases and additive-only JSON fields — the embedded UI, the
+  `board` CLI, and tests all consume them.
+- `static/` and `migrations/` are embedded in the binary: verify with a
+  rebuild/`cargo test`, not by reading the files alone.
+- Agents managing a card via the `board` CLI must **comment their outcome
+  before** moving the card to Done/Blocked — the card's token is revoked on
+  arrival there.
+
+## 10. Definition of done
+
+- [ ] A failing test was written first (RED), then the minimal fix (GREEN),
+      then any refactor kept the suite green.
+- [ ] `cargo test` passes in full.
+- [ ] No route aliases, JSON fields, or security invariants (§8) were removed.
+- [ ] Docs (`README.md` and/or this file) updated if behaviour, config, or
+      architecture changed.
