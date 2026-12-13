@@ -4024,8 +4024,14 @@ function renderCard(card, options) {
   // Animated border while the card's session is running: the server flags
   // `session_running` (session assigned + card in the In Progress list);
   // the list_kind/kind check is a fallback for payloads without the flag.
+  // Live descendant (subagent child) sessions also mean real work is
+  // running, even when the parent session itself has gone idle.
+  const liveChildSessionIds = Array.isArray(card.live_child_session_ids)
+    ? card.live_child_session_ids.filter((id) => typeof id === "string" && id)
+    : [];
   const sessionRunning =
     card.session_running === true ||
+    liveChildSessionIds.length > 0 ||
     (!!card.session_id &&
       (card.list_kind === "in_progress" || card.kind === "in_progress"));
   el.className =
@@ -4076,6 +4082,15 @@ function renderCard(card, options) {
     runningBadge.textContent = "● running";
     runningBadge.title = "Session running";
     meta.appendChild(runningBadge);
+  }
+  if (liveChildSessionIds.length > 0) {
+    const childBadge = document.createElement("span");
+    childBadge.className = "badge child-session-badge";
+    childBadge.textContent =
+      "● " + liveChildSessionIds.length + " subagent" + (liveChildSessionIds.length === 1 ? "" : "s") + " running";
+    childBadge.title = "Live subagent sessions: " + liveChildSessionIds.join(", ");
+    childBadge.dataset.liveChildSessions = liveChildSessionIds.join(",");
+    meta.appendChild(childBadge);
   }
   if (card.session_id) {
     const jumpBtn = document.createElement("button");
@@ -6825,6 +6840,15 @@ function sessionMessagesRunning(messages) {
   // In a child-session view the card's own running flag describes
   // the parent session; only the viewed messages count there.
   if (!viewedSessionId && currentCard && currentCard.session_running) return true;
+  // Live descendant (subagent child) sessions count as running too:
+  // the parent may be idle while its children are still working.
+  if (
+    !viewedSessionId &&
+    currentCard &&
+    Array.isArray(currentCard.live_child_session_ids) &&
+    currentCard.live_child_session_ids.length > 0
+  )
+    return true;
   for (const msg of messages || []) {
     if (!msg || !Array.isArray(msg.content)) continue;
     for (const part of msg.content) {

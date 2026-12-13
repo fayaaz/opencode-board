@@ -158,16 +158,34 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
 
 1. **Reconcile In Progress.** It fetches OpenCode's active sessions
    (`GET /api/session/active`). A card whose session has been seen active in
-   this In Progress residency and is now gone is considered finished — subject
-   to liveness (no still-running tool/subagent part in the transcript) and,
-   for git projects with a ticket worktree, git evidence: HEAD on the ticket
-   branch (not detached), a clean worktree, and at least one commit ahead of
-   the merge-base with the project base branch. Failing any gate (or producing
-   no assistant output) moves the card to **Blocked** with the failing gate
-   and remedy in `last_error` instead of **Review**; a failed transcript
-   fetch does not bypass the git gate. Non-git projects keep the
-   output-based Review. (If the active list cannot be fetched,
-   reconciliation is skipped for that tick.)
+   this In Progress residency and is now gone is considered finished —
+   subject to the finish gates below, in order. (If the active list cannot
+   be fetched, reconciliation is skipped for that tick.)
+   - **Stage 0, transitive liveness:** a card whose session went idle
+     upstream while background subagent (child) sessions it spawned are
+     still running stays In Progress — the finish transition is skipped
+     entirely while any descendant session is active, the card session's
+     latest transcript shows a pending/running tool part or an unfinished
+     step, or a `task`/`subagent` tool call is outstanding. Live child
+     session ids are surfaced on the card as `live_child_session_ids`
+     (and a badge in the UI). Only positive running signals block
+     finishing — absent/unknown status fields and failed discovery
+     fetches never wedge a card.
+   - **Stage 1, git evidence (git projects with a ticket worktree):**
+     HEAD on the ticket branch (not detached), a clean worktree, and at
+     least one commit ahead of the merge-base with the project base
+     branch. Failing this gate (or producing no assistant output) moves
+     the card to **Blocked** with the failing gate and remedy in
+     `last_error` instead of **Review**; a failed transcript fetch does
+     not bypass the git gate. Non-git projects keep the output-based
+     Review once liveness clears.
+   Ending a card's work (Interrupt, session Stop, manual move to
+   Blocked/Done, session abandonment on retry/redispatch, delete)
+   interrupts the whole session tree, descendants first, so no orphaned
+   subagent keeps writing into an abandoned worktree; and before a
+   re-dispatch creates the next attempt's worktree, a dirty prior
+   attempt worktree is named in a card comment (files + path) so its
+   uncommitted work can be rescued instead of silently orphaned.
 2. **Dispatch Ready cards**, in creation order. For each card it picks an
    agent: the card's pinned agent first, otherwise the enabled custom agent
    with the fewest In Progress cards that is under its `max_concurrent` cap.
