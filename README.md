@@ -258,12 +258,22 @@ project-wide across sessions. Existing single-session histories are
 migrated automatically on startup — the old conversation becomes the
 first session in the selector.
 
-A coordinator turn's reply is durable. If the reply capture times out
-(60s by default) the partial text and any board-actions it already
-contains are persisted with a `capture_timeout` chip, and the background
-coordinator tick later reconciles the same message: late text, tool parts
-and the remaining board-actions are applied exactly once instead of being
-dropped. The chip clears when the turn completes.
+A coordinator turn's reply is durable. The reply-capture deadline
+(60s by default) is an *idle* deadline, not a fixed budget from prompt
+start: it resets whenever the upstream turn makes progress (a new step,
+a tool call completing, streamed text/parts), up to an overall cap of
+10× the idle timeout, so long tool-using turns are captured whole with
+their board-actions applied in the same request. If the capture still
+times out (no progress for the idle window, or past the overall cap),
+the partial text and any board-actions it already contains are
+persisted with a `capture_timeout` chip, and the background coordinator
+tick later reconciles the same message: late text, tool parts and the
+remaining board-actions are applied exactly once instead of being
+dropped. The chip clears when the turn completes. A board-actions
+block whose string values contain triple backticks is parsed past the
+nested fence; a genuinely malformed/truncated block surfaces a
+`parse_block` chip and is re-surfaced in the next coordinator turn's
+prompt so the coordinator re-emits it.
 
 The coordinator does not act on a stale board snapshot from its first
 turn: each follow-up prompt carries a compact delta of what changed
@@ -553,6 +563,16 @@ creation/import is allowed only for project-scoped coordinator-session
 tokens (`card_id NULL`). Card-scoped dispatch tokens get `403`, and
 deleting an agent remains human-only (cookie auth) in v1.
 
+The import list (`opencode_agents` from `GET /api/projects/{id}/agents`, also
+served raw by `GET /api/projects/{id}/opencode/agents`) is scoped to the
+project directory: the board sends the host's `x-opencode-directory` header
+(the host API has no query-parameter scoping for `/api/agent`), so agents
+defined in `<project>/.opencode/agents/*.md` appear next to the host-global
+ones. Entries whose slug already exists as a board agent for that project
+are de-duplicated out of the list. Importing one
+(`POST /api/projects/{id}/agents/from-opencode`) materializes a normal agent
+profile with its parsed model (`provider/model#variant` preserved).
+
 Each custom agent in the Agents panel has a **Clone** button: it copies the
 agent's settings into the create-agent form (suggesting the slug
 `<slug>-copy`) so you can change any of them — e.g. the provider/model —
@@ -814,10 +834,14 @@ make clean            # cargo clean
   4. `docker compose logs board` for the upstream error text.
 - **Coordinator chat shows a reply but its board-actions do not apply.**
   Check the message's action chips first. A `capture_timeout` chip means
-  the 60s capture ended before the upstream turn finished: the partial
-  reply and its actions are already persisted and the background
-  coordinator tick reconciles the same message when the turn completes
-  (nothing needs to be re-sent). If NO action chips were persisted, the
+  the capture ended before the upstream turn finished (no progress for
+  the 60s idle window — progressing turns reset it — or past the 10×
+  overall cap): the partial reply and its actions are already persisted
+  and the background coordinator tick reconciles the same message when
+  the turn completes (nothing needs to be re-sent). A `parse_block`
+  chip means the board-actions block was malformed/truncated: any
+  complete actions were salvaged, and the failure is surfaced in the
+  next coordinator turn so it can be re-emitted. If NO action chips were persisted, the
   running board may predate the fix: rebuild/restart it from current main
   (`docker compose up --build -d`) and check the logs. Also make sure the
   `board` CLI on PATH is current (`board mark-landed --help` must list the

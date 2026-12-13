@@ -91,6 +91,11 @@ pub struct Config {
     /// Blocked after this many seconds instead of waiting for the full
     /// `acceptance_timeout_secs`.
     pub acceptance_grace_secs: u64,
+    /// Coordinator-chat reply capture *idle* timeout: resets whenever
+    /// the upstream turn makes progress (new steps, tool completions,
+    /// streamed parts), with an overall capture cap of 10x this value.
+    /// Expiry (no progress, or past the cap) persists the partial reply
+    /// with a `capture_timeout` chip for background reconciliation.
     pub chat_reply_timeout_secs: u64,
     /// Fallback landing test gate (env `LANDING_TEST_COMMAND`), used
     /// only when a project's AGENTS.md `## Landing` section lists no
@@ -506,8 +511,24 @@ fn bad_gateway(message: String) -> (StatusCode, Json<Value>) {
 
 impl AppState {
     async fn oc_get_value(&self, path: &str) -> Result<Value, String> {
+        self.oc_get_value_in_directory(path, None).await
+    }
+
+    /// GET an OpenCode API path, optionally scoped to a project directory via
+    /// the host's `x-opencode-directory` header. The host API has no query
+    /// parameter for this: directory-scoped endpoints (notably `/api/agent`)
+    /// read the header, so without it a project's file-defined resources are
+    /// invisible.
+    async fn oc_get_value_in_directory(
+        &self,
+        path: &str,
+        directory: Option<&str>,
+    ) -> Result<Value, String> {
         let url = format!("{}{}", self.opencode_url, path);
         let mut request = self.oc_client.get(&url);
+        if let Some(directory) = directory {
+            request = request.header("x-opencode-directory", directory);
+        }
         if let Some(password) = &self.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
@@ -594,6 +615,18 @@ impl AppState {
             .await
             .map_err(internal_error)?;
         Ok(count > 0)
+    }
+
+    /// Canonical project directory, or `None` when the project does not exist.
+    async fn project_directory(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+        sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal_error)
     }
 }
 
@@ -2391,9 +2424,20 @@ async fn agent_label_for_card(
     agent_label(pool, agent_id, agent_slug).await
 }
 
+fn agent_row_source(row: &sqlx::sqlite::SqliteRow) -> String {
+    row.try_get::<String, _>("source")
+        .unwrap_or_else(|_| "board".to_owned())
+}
+
 fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let tags_text: String = row.get::<String, _>("tags");
     let tags: Value = serde_json::from_str(&tags_text).unwrap_or_else(|_| json!([]));
+    let source = agent_row_source(row);
+    let orphaned = source == "file"
+        && match row.try_get::<Option<String>, _>("file_path") {
+            Ok(Some(path)) => !Path::new(&path).exists(),
+            _ => true,
+        };
     json!({
         "id": row.get::<String, _>("id"),
         "project_id": row.get::<String, _>("project_id"),
@@ -2411,6 +2455,8 @@ fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "tags": tags,
         "max_concurrent": row.get::<i64, _>("max_concurrent"),
         "enabled": row.get::<i64, _>("enabled") != 0,
+        "source": source,
+        "orphaned": orphaned,
         "file_path": row.get::<Option<String>, _>("file_path"),
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
@@ -4320,7 +4366,18 @@ async fn project_opencode_agents(
     _user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    project_opencode_passthrough(&state, &project_id, "/api/agent").await
+    // The host `/api/agent` API is directory-scoped by header, not query
+    // parameter: without `x-opencode-directory` it only lists host-global
+    // agents and silently omits the project's `.opencode/agents/*.md` files.
+    let Some(directory) = state.project_directory(&project_id).await? else {
+        return Err(not_found());
+    };
+    Ok(Json(
+        state
+            .oc_get_value_in_directory("/api/agent", Some(&directory))
+            .await
+            .map_err(bad_gateway)?,
+    ))
 }
 
 async fn project_opencode_models(
@@ -4339,8 +4396,13 @@ async fn project_opencode_providers(
     project_opencode_passthrough(&state, &project_id, "/api/provider").await
 }
 
-async fn fetch_opencode_agents(state: &AppState) -> Result<Vec<Value>, String> {
-    let upstream = state.oc_get_value("/api/agent").await?;
+async fn fetch_opencode_agents(
+    state: &AppState,
+    directory: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let upstream = state
+        .oc_get_value_in_directory("/api/agent", directory)
+        .await?;
     if let Some(array) = upstream.as_array() {
         return Ok(array.clone());
     }
@@ -4401,7 +4463,12 @@ async fn materialize_opencode_agent(
     if slug.is_empty() {
         return Err(bad_request("slug is required"));
     }
-    let entries = fetch_opencode_agents(state).await.map_err(bad_gateway)?;
+    let Some(directory) = state.project_directory(project_id).await? else {
+        return Err(not_found());
+    };
+    let entries = fetch_opencode_agents(state, Some(&directory))
+        .await
+        .map_err(bad_gateway)?;
     let Some(entry) = entries
         .iter()
         .find(|e| e.get("id").and_then(Value::as_str) == Some(slug))
@@ -5039,24 +5106,396 @@ async fn clone_agent(
     Ok((StatusCode::CREATED, Json(agent_json(&row))))
 }
 
+/// A parsed `.opencode/agents/<slug>.md` definition (PR: file-defined agents).
+struct ParsedAgentFile {
+    description: String,
+    mode: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    color: Option<String>,
+    steps: Option<i64>,
+    permission_preset: String,
+    system: String,
+}
+
+fn strip_yaml_scalar(raw: &str) -> String {
+    let value = raw.trim();
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value[1..value.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Parse the simple YAML-frontmatter subset OpenCode agent files use:
+/// top-level scalar keys plus a `permissions:` list of action/resource/effect
+/// maps. Anything else is ignored, mirroring the tolerant upstream parsing.
+fn parse_agent_markdown(content: &str) -> Result<ParsedAgentFile, String> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.first().map(|line| line.trim()) != Some("---") {
+        return Err("missing frontmatter opening ---".to_owned());
+    }
+    let close = lines[1..]
+        .iter()
+        .position(|line| line.trim() == "---")
+        .map(|index| index + 1)
+        .ok_or_else(|| "unterminated frontmatter: missing closing ---".to_owned())?;
+
+    let mut description = String::new();
+    let mut mode: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut color: Option<String> = None;
+    let mut steps: Option<i64> = None;
+    let mut permissions: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
+    let mut current: Option<(Option<String>, Option<String>, Option<String>)> = None;
+    let mut in_permissions = false;
+
+    for line in &lines[1..close] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_item = trimmed == "-" || trimmed.starts_with("- ");
+        if in_permissions && (is_item || line.starts_with(|c: char| c.is_whitespace())) {
+            let body = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
+            if is_item {
+                if let Some(item) = current.take() {
+                    permissions.push(item);
+                }
+                current = Some((None, None, None));
+            }
+            if let Some((key, value)) = body.split_once(':') {
+                let slot = current.get_or_insert((None, None, None));
+                match key.trim() {
+                    "action" => slot.0 = Some(strip_yaml_scalar(value)),
+                    "resource" => slot.1 = Some(strip_yaml_scalar(value)),
+                    "effect" => slot.2 = Some(strip_yaml_scalar(value)),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some(item) = current.take() {
+            permissions.push(item);
+        }
+        in_permissions = false;
+        if let Some((key, value)) = trimmed.split_once(':') {
+            match key.trim() {
+                "description" => description = strip_yaml_scalar(value),
+                "mode" => {
+                    let parsed = strip_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        mode = Some(parsed);
+                    }
+                }
+                "model" => {
+                    let parsed = strip_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        model = Some(parsed);
+                    }
+                }
+                "color" => {
+                    let parsed = strip_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        color = Some(parsed);
+                    }
+                }
+                "steps" => steps = value.trim().parse::<i64>().ok(),
+                "permissions" => in_permissions = true,
+                _ => {}
+            }
+        }
+    }
+    if let Some(item) = current.take() {
+        permissions.push(item);
+    }
+
+    let permission_preset = if permissions
+        .iter()
+        .any(|(a, r, e)| a.as_deref() == Some("*") && r.as_deref() == Some("*") && e.as_deref() == Some("allow"))
+    {
+        "full".to_owned()
+    } else if !permissions.is_empty()
+        && permissions.iter().all(|(a, _r, e)| {
+            e.as_deref() != Some("allow")
+                || matches!(a.as_deref(), Some("read") | Some("grep") | Some("glob") | Some("*"))
+        })
+    {
+        "readonly".to_owned()
+    } else {
+        "edit".to_owned()
+    };
+
+    let (provider_id, model_id, variant) = match &model {
+        Some(text) => parse_agent_model(&json!({ "model": text })),
+        None => (None, None, None),
+    };
+    let system = lines[close + 1..]
+        .join("\n")
+        .trim_matches(['\n', '\r'])
+        .to_owned();
+
+    Ok(ParsedAgentFile {
+        description,
+        mode: mode.unwrap_or_else(|| "all".to_owned()),
+        provider_id,
+        model_id,
+        variant,
+        color,
+        steps,
+        permission_preset,
+        system,
+    })
+}
+
+#[derive(Default)]
+struct AgentSyncReport {
+    created: i64,
+    updated: i64,
+    errors: Vec<Value>,
+    orphaned: Vec<Value>,
+    agent_files: Vec<Value>,
+}
+
+/// Scan `<project>/.opencode/agents/*.md` and upsert file-sourced agent rows.
+///
+/// Precedence: a board-sourced row is never overwritten by a rescan (the
+/// board writes that file itself via `render_agent_file` with only preset
+/// permissions, so file content must not clobber the board profile); a
+/// file-sourced row always tracks its file, keeping its DB id stable across
+/// edits. Deleted files keep their row and surface as orphaned, never a
+/// silent delete. Malformed files are reported per-file, never fatal.
+async fn sync_project_agent_files(
+    state: &AppState,
+    project_id: &str,
+    directory: &str,
+) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
+    let mut report = AgentSyncReport::default();
+    let agents_dir = Path::new(directory).join(".opencode").join("agents");
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().map(|ext| ext == "md").unwrap_or(false) {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+
+    let mut present_slugs: HashSet<String> = HashSet::new();
+    for path in &paths {
+        let slug = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        present_slugs.insert(slug.clone());
+        let file_path = path.display().to_string();
+        let error_entry = |message: String| {
+            json!({
+                "slug": slug,
+                "file_path": file_path,
+                "status": "error",
+                "error": message,
+            })
+        };
+        if !valid_slug(&slug) {
+            let entry = error_entry(format!("invalid agent slug: {slug}"));
+            report.errors.push(entry.clone());
+            report.agent_files.push(entry);
+            continue;
+        }
+        let parsed = match std::fs::read_to_string(path)
+            .map_err(|err| err.to_string())
+            .and_then(|content| parse_agent_markdown(&content))
+        {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                let entry = error_entry(message);
+                report.errors.push(entry.clone());
+                report.agent_files.push(entry);
+                continue;
+            }
+        };
+
+        let existing = sqlx::query(
+            "SELECT * FROM agents WHERE project_id = ? AND slug = ?",
+        )
+        .bind(project_id)
+        .bind(&slug)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+
+        let Some(row) = existing else {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "INSERT INTO agents \
+                 (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
+                  system, permission_preset, color, steps, tags, max_concurrent, enabled, source, file_path, \
+                  created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 3, 1, 'file', ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(project_id)
+            .bind(&slug)
+            .bind(&slug)
+            .bind(&parsed.description)
+            .bind(&parsed.mode)
+            .bind(&parsed.provider_id)
+            .bind(&parsed.model_id)
+            .bind(&parsed.variant)
+            .bind(&parsed.system)
+            .bind(&parsed.permission_preset)
+            .bind(&parsed.color)
+            .bind(parsed.steps)
+            .bind(&file_path)
+            .bind(&now)
+            .bind(&now)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            report.created += 1;
+            report.agent_files.push(json!({
+                "slug": slug,
+                "file_path": file_path,
+                "status": "synced",
+                "error": Value::Null,
+            }));
+            continue;
+        };
+
+        if agent_row_source(&row) == "board" {
+            report.agent_files.push(json!({
+                "slug": slug,
+                "file_path": file_path,
+                "status": "board_sourced",
+                "error": Value::Null,
+            }));
+            continue;
+        }
+
+        let unchanged = row.get::<String, _>("description") == parsed.description
+            && row.get::<String, _>("mode") == parsed.mode
+            && row.get::<Option<String>, _>("provider_id") == parsed.provider_id
+            && row.get::<Option<String>, _>("model_id") == parsed.model_id
+            && row.get::<Option<String>, _>("variant") == parsed.variant
+            && row.get::<String, _>("system") == parsed.system
+            && row.get::<String, _>("permission_preset") == parsed.permission_preset
+            && row.get::<Option<String>, _>("color") == parsed.color
+            && row.get::<Option<i64>, _>("steps") == parsed.steps
+            && row.get::<Option<String>, _>("file_path").as_deref() == Some(file_path.as_str());
+        if !unchanged {
+            let now = Utc::now().to_rfc3339();
+            let row_id: String = row.get("id");
+            sqlx::query(
+                "UPDATE agents SET description = ?, mode = ?, provider_id = ?, model_id = ?, \
+                 variant = ?, system = ?, permission_preset = ?, color = ?, steps = ?, \
+                 file_path = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&parsed.description)
+            .bind(&parsed.mode)
+            .bind(&parsed.provider_id)
+            .bind(&parsed.model_id)
+            .bind(&parsed.variant)
+            .bind(&parsed.system)
+            .bind(&parsed.permission_preset)
+            .bind(&parsed.color)
+            .bind(parsed.steps)
+            .bind(&file_path)
+            .bind(&now)
+            .bind(&row_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            report.updated += 1;
+        }
+        report.agent_files.push(json!({
+            "slug": slug,
+            "file_path": file_path,
+            "status": "synced",
+            "error": Value::Null,
+        }));
+    }
+
+    let file_rows =
+        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND source = 'file'")
+            .bind(project_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    for row in &file_rows {
+        let slug: String = row.get("slug");
+        if !present_slugs.contains(&slug) {
+            report.orphaned.push(json!(slug));
+        }
+    }
+    Ok(report)
+}
+
+async fn sync_agent_files(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
+    let Some(directory) = state.project_directory(&project_id).await? else {
+        return Err(not_found());
+    };
+    let report = sync_project_agent_files(&state, &project_id, &directory).await?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(json!({
+        "created": report.created,
+        "updated": report.updated,
+        "errors": report.errors,
+        "orphaned": report.orphaned,
+        "agent_files": report.agent_files,
+    })))
+}
+
 async fn list_agents(
     State(state): State<AppState>,
     user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     user.require_project_scope(&project_id)?;
-    if !state.project_exists(&project_id).await? {
+    let Some(directory) = state.project_directory(&project_id).await? else {
         return Err(not_found());
-    }
+    };
+    // File-defined agents appear instantly: sync .opencode/agents/*.md into
+    // board rows before listing (best-effort per file; malformed files are
+    // reported in agent_files rather than failing the list).
+    let sync_report = sync_project_agent_files(&state, &project_id, &directory).await?;
     let rows =
         sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
             .bind(&project_id)
             .fetch_all(&state.pool)
             .await
             .map_err(internal_error)?;
-    let opencode_agents = fetch_opencode_agents(&state).await.unwrap_or_default();
+    // The import list is directory-scoped (project-local agents included) and
+    // de-duplicated against the project's DB agents by slug, so an already
+    // imported agent is not offered again.
+    let existing_slugs: HashSet<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("slug"))
+        .collect();
+    let opencode_agents = fetch_opencode_agents(&state, Some(&directory))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| match entry.get("id").and_then(Value::as_str) {
+            Some(id) => !existing_slugs.contains(id),
+            None => true,
+        })
+        .collect::<Vec<Value>>();
     Ok(Json(json!({
         "agents": rows.iter().map(agent_json).collect::<Vec<Value>>(),
+        "agent_files": sync_report.agent_files,
         "opencode_agents": opencode_agents,
         "builtins": [
             { "id": "build", "name": "Build", "mode": "primary" },
@@ -11872,16 +12311,39 @@ fn find_fenced_block(text: &str, label: &str) -> Option<(usize, usize, String)> 
         .find('\n')
         .map(|idx| after + idx + 1)
         .unwrap_or(after);
-    if let Some(close_rel) = text[inner_start..].find("```") {
-        let close = inner_start + close_rel;
-        Some((start, close + 3, text[inner_start..close].to_owned()))
-    } else {
-        Some((
-            start,
-            text.len(),
-            text[inner_start.min(text.len())..].to_owned(),
-        ))
+    // A string value inside the JSON may itself contain a ``` sequence
+    // (e.g. a card description quoting a fenced block — the 2026-12-13
+    // recurrence): the first ``` is NOT necessarily the closing fence.
+    // Try each candidate closing fence in order and take the first one
+    // whose inner text parses as a complete actions block; a nested
+    // fence truncates mid-string (EOF error, no clean parse), the real
+    // closing fence parses cleanly. When no candidate parses cleanly,
+    // keep the candidate that salvages the most complete actions
+    // (earliest on ties, preserving the previous first-fence behaviour
+    // for genuinely malformed blocks).
+    let mut best: Option<(usize, String, usize)> = None;
+    let mut search_from = inner_start;
+    while let Some(close_rel) = text.get(search_from..).and_then(|rest| rest.find("```")) {
+        let close = search_from + close_rel;
+        let inner = text[inner_start..close].to_owned();
+        let parsed = parse_actions_block(&inner);
+        if parsed.error.is_none() {
+            return Some((start, close + 3, inner));
+        }
+        let salvaged = parsed.actions.len();
+        if best.as_ref().is_none_or(|(_, _, count)| salvaged > *count) {
+            best = Some((close + 3, inner, salvaged));
+        }
+        search_from = close + 3;
     }
+    if let Some((end, inner, _)) = best {
+        return Some((start, end, inner));
+    }
+    Some((
+        start,
+        text.len(),
+        text[inner_start.min(text.len())..].to_owned(),
+    ))
 }
 
 /// Actions parsed from a coordinator reply, plus an optional parse
@@ -11998,7 +12460,11 @@ fn parse_actions_block(inner: &str) -> ParsedReplyActions {
             },
             None => ParsedReplyActions {
                 actions: Vec::new(),
-                error: Some("missing actions array in board-actions block".to_owned()),
+                error: Some(
+                    "missing actions array in board-actions block — re-emit the block as \
+                     {\"actions\":[...]}"
+                        .to_owned(),
+                ),
             },
         },
         Err(err) => {
@@ -12016,14 +12482,23 @@ fn parse_actions_block(inner: &str) -> ParsedReplyActions {
             if salvaged.is_empty() {
                 ParsedReplyActions {
                     actions: Vec::new(),
-                    error: Some(err.to_string()),
+                    // Actionable, not just the serde error: the turn must
+                    // not end as if the (dropped) actions succeeded, and
+                    // the next coordinator turn is told to re-emit.
+                    error: Some(format!(
+                        "board-actions block failed to parse and no actions were applied from it \
+                         — re-emit the block as valid JSON (avoid literal triple backticks \
+                         inside string values): {err}"
+                    )),
                 }
             } else {
                 let recovered = salvaged.len();
                 ParsedReplyActions {
                     actions: salvaged,
                     error: Some(format!(
-                        "recovered {recovered} complete action(s) from malformed board-actions block: {err}"
+                        "recovered {recovered} complete action(s) from malformed board-actions block: {err}; \
+                         re-emit the remaining actions in a corrected board-actions block \
+                         (avoid literal triple backticks inside string values)"
                     )),
                 }
             }
@@ -13224,7 +13699,7 @@ async fn finalize_coordinator_turn(
         None
     } else {
         Some(format!(
-            "coordinator reply capture timed out after {}s; the captured reply may be incomplete and the upstream turn may still exist in the session transcript",
+            "coordinator reply capture timed out after {}s without upstream progress (or past the overall capture bound); the captured reply may be incomplete and the upstream turn may still exist in the session transcript",
             state.chat_reply_timeout_secs
         ))
     };
@@ -14601,6 +15076,45 @@ async fn fetch_stored_coordinator_messages(
     }
 }
 
+/// The `parse_block` error recorded on the LATEST stored coordinator
+/// message of a session, if any. Surfaced into the next turn's prompt
+/// so a malformed/truncated board-actions block is re-emitted instead
+/// of ending its turn as if the dropped actions had succeeded
+/// (2026-12-13 recurrence). Only the latest message counts: once a
+/// clean turn lands, the note stops repeating.
+async fn latest_coordinator_parse_error(
+    state: &AppState,
+    project_id: &str,
+    local_session_id: &str,
+) -> Option<String> {
+    let row = sqlx::query(
+        "SELECT actions_json FROM chat_messages \
+         WHERE project_id = ? AND coordinator_session_id = ? AND role = 'coordinator' \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(local_session_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()??;
+    let actions_text: String = row.get("actions_json");
+    let actions = serde_json::from_str::<Value>(&actions_text)
+        .ok()?
+        .as_array()?
+        .clone();
+    let errors: Vec<String> = actions
+        .iter()
+        .filter(|a| a.get("op").and_then(Value::as_str) == Some("parse_block"))
+        .filter_map(|a| a.get("error").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
 /// The board snapshot last successfully sent to (and acknowledged by a
 /// reply from) this local session's upstream session, if any.
 async fn fetch_primed_coordinator_snapshot(
@@ -15024,6 +15538,8 @@ async fn post_coordinator_chat(
     // or a silently-dead token, without re-sending the full prompt.
     let stored_messages =
         fetch_stored_coordinator_messages(&state, &project_id, &local_session_id).await;
+    let previous_parse_error =
+        latest_coordinator_parse_error(&state, &project_id, &local_session_id).await;
     let (upstream_user_texts, upstream_assistant_texts) =
         upstream_user_assistant_texts(&baseline_value);
     let priming_present = upstream_user_texts
@@ -15107,11 +15623,14 @@ async fn post_coordinator_chat(
                 &project_id,
             ));
             prompt.push_str(&format!(
-                "You can also manage cards directly with the board CLI: \
-                 BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
-                 (also board get/list/create/update/assign/comment/wait, and \
-                 board mark-landed <card-id> --commit <hash> when a failed landing \
-                 actually landed in another commit).\n"
+                "The board CLI token above is for read-only inspection during a turn \
+                 (BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board list/get). \
+                 Do not use the board CLI mid-turn to create, update, move (board move <card-id> ready), \
+                 assign or comment on cards — and do not use board mark-landed <card-id> --commit <hash> \
+                 mid-turn either; use the mark_landed board-actions op above instead — and do not repeat \
+                 a CLI mutation in your board-actions block: \
+                 perform each card mutation exactly once, in the single end-of-turn board-actions block \
+                 described above. Using both paths for the same outcome posts duplicate comments/cards.\n"
             ));
         }
         if !stored_messages.is_empty() {
@@ -15196,12 +15715,23 @@ async fn post_coordinator_chat(
                     &project_id,
                 ));
                 followup_context.push_str(&format!(
-                    "BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
-                     (also board get/list/create/update/assign/comment/wait).\n"
+                    "BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board list/get for \
+                     read-only inspection only. Do not use the board CLI mid-turn to mutate cards \
+                     (board move/create/comment): perform each mutation exactly once in your \
+                     end-of-turn board-actions block.\n"
                 ));
             }
         }
         prompt.push_str(&followup_context);
+    }
+    if let Some(error) = &previous_parse_error {
+        prompt.push_str(&format!(
+            "\nSystem note: the previous coordinator reply's board-actions block failed to parse \
+             (parse_block: {error}). Only actions reported as ok in that reply were applied; \
+             the rest were dropped. If the intended operation is still needed, re-emit the \
+             board-actions block as valid JSON in this reply; avoid literal triple backticks \
+             inside string values.\n"
+        ));
     }
     prompt.push_str(&format!("\nUser message: {message}"));
 
@@ -15330,8 +15860,20 @@ async fn post_coordinator_chat(
     // signals, extended to >= 40 polls for real-shaped steps still
     // listed active. The final reply is ALL new assistant texts since
     // the baseline joined with "\n".
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
+    //
+    // Capture deadline (2026-12-13 recurrence): `chat_reply_timeout_secs`
+    // is an IDLE deadline, not a fixed budget from prompt start. Every
+    // observed progress signal (new/changed assistant texts or parts —
+    // a new step, a tool call completing, reasoning streaming) resets
+    // it, so a long legitimate tool-using turn that keeps progressing
+    // is captured whole instead of being truncated at 60s and only
+    // reconciled ~a minute later. A hard cap of 10x the idle timeout
+    // bounds the total wait; expiry then means genuinely stuck/dead
+    // (or beyond the bound) and surfaces as `capture_timeout`.
+    let idle_timeout = std::time::Duration::from_secs(state.chat_reply_timeout_secs);
+    let capture_started = tokio::time::Instant::now();
+    let hard_deadline = capture_started + idle_timeout.saturating_mul(10);
+    let mut deadline = capture_started + idle_timeout;
     let mut reply_raw: Option<String> = None;
     let mut last_partial = String::new();
     // Full upstream parts/items of the turn as last seen: streamed
@@ -15387,6 +15929,9 @@ async fn post_coordinator_chat(
                     }),
                 );
                 last_partial_signature = partial_signature;
+                // Progress: reset the idle capture deadline (bounded by
+                // the hard cap), however long the turn has been running.
+                deadline = (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
                 if !joined_text.is_empty() {
                     // Durable progress (OPENCO-51): a reload (or the
                     // background reconciler after a restart) sees the
@@ -15411,6 +15956,9 @@ async fn post_coordinator_chat(
                     unchanged_polls += 1;
                 } else {
                     unchanged_polls = 0;
+                    // Snapshot changed (finish/tool status/step): also
+                    // progress the parts signature may not capture.
+                    deadline = (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
                 }
                 previous_snapshot = Some(snapshot);
                 if !joined.is_empty() {
@@ -15783,6 +16331,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/agents",
             get(list_agents).post(create_agent),
+        )
+        .route(
+            "/api/projects/{id}/agents/sync",
+            post(sync_agent_files),
         )
         .route(
             "/api/projects/{id}/agents/from-opencode",

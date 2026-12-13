@@ -185,7 +185,7 @@ Parsed in `src/main.rs` into `Config` (plus `RUST_LOG` for `tracing`):
 | `BOARD_URL` / `BOARD_PUBLIC_URL` | `http://127.0.0.1:$PORT` | URL advertised to dispatched agents for the `board` CLI. |
 | `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. |
 | `COORDINATOR_ENABLED` / `COORDINATOR_INTERVAL_SECS` | `true` / `30` | Background coordinator loop. |
-| `ACCEPTANCE_TIMEOUT_SECS` / `CHAT_REPLY_TIMEOUT_SECS` | `900` / `60` | Coordinator acceptance probe / coordinator-chat reply timeouts. |
+| `ACCEPTANCE_TIMEOUT_SECS` / `CHAT_REPLY_TIMEOUT_SECS` | `900` / `60` | Coordinator acceptance probe / coordinator-chat reply capture *idle* timeout (resets on upstream progress — new steps/tool completions/streamed parts — with an overall cap of 10×; `capture_timeout` only when no progress arrives within the window or the cap is hit). |
 | `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only (via `sh -c` in the isolated landing worktree), used when the discovered landing plan (local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no test-command. The plan's test-command(s) take precedence; there is no per-project board-side landing configuration (§11). |
 
 ## 6. Commands
@@ -290,6 +290,13 @@ Edge cases:
 - Project sync/creation is limited to canonical directories under
   `BOARD_PROJECT_ROOTS`; agent slugs are validated and unique per project,
   and agent definitions are written to `<project>/.opencode/agents/<slug>.md`.
+  File-defined agents sync into board rows on agents-list load (and via
+  `POST /api/projects/{id}/agents/sync`): `agents.source='file'` rows track
+  their file (stable DB id, edits reflected, deletions surface as
+  `orphaned:true` rows kept, malformed files reported in `agent_files`
+  without breaking the list), while `source='board'` rows are never
+  overwritten by a rescan — the board writes those files itself with only
+  preset permissions, so file content must not clobber the board profile.
 - The board is LAN-only plain HTTP by default; do not add unauthenticated
   endpoints. First-user bootstrap is first-come-first-served until an admin
   exists.
