@@ -92,8 +92,13 @@ struct FakeState {
     active: HashSet<String>,
     worktree_dir: String,
     project_list: Value,
-    /// Root reported as `location.directory` by `GET /api/agent`.
+    /// Root reported as `location.directory` by `GET /api/agent` when the
+    /// request carries no `x-opencode-directory` header.
     agent_location_dir: String,
+    /// Project-local agents keyed by the directory they belong to. The fake
+    /// only returns them when the request's `x-opencode-directory` header
+    /// matches, mirroring the real host API.
+    project_agents: Vec<(String, Value)>,
     // chat (coordinator_chat pattern)
     replies: VecDeque<String>,
     messages: Vec<(String, String)>,
@@ -403,31 +408,51 @@ async fn fake_default_model(
 }
 
 /// Global agent catalog. NOTE: `fast-explore` uses the STRING model form
-/// `"provider/model"` to exercise parser tolerance on import.
+/// `"provider/model"` to exercise parser tolerance on import. Project-local
+/// agents are appended only when the request scopes to their directory via
+/// `x-opencode-directory` (the real host API's behaviour).
 async fn fake_agent_catalog(
     State(state): State<Arc<Mutex<FakeState>>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let location_dir = {
+    let requested_dir = headers
+        .get("x-opencode-directory")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (location_dir, project_agents) = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push("GET /api/agent ".to_owned());
-        st.agent_location_dir.clone()
+        st.calls.push(format!(
+            "GET /api/agent dir={}",
+            requested_dir.as_deref().unwrap_or("")
+        ));
+        let location = requested_dir
+            .clone()
+            .unwrap_or_else(|| st.agent_location_dir.clone());
+        let extra = st
+            .project_agents
+            .iter()
+            .filter(|(dir, _)| requested_dir.as_deref() == Some(dir.as_str()))
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>();
+        (location, extra)
     };
+    let mut data = vec![
+        json!({ "id": "build", "name": "Build", "mode": "primary",
+                      "description": "default" }),
+        json!({ "id": "deep-reviewer", "name": "Deep Reviewer", "mode": "all",
+                      "description": "Thorough reviewer",
+                      "model": { "id": "claude-sonnet-5",
+                                 "providerID": "anthropic", "variant": "high" },
+                      "system": "Review deeply.", "color": "#3366ff" }),
+        json!({ "id": "fast-explore", "name": "Fast Explore", "mode": "subagent",
+                      "description": "Quick lookup",
+                      "model": "opencode-go/deepseek-v4.1-flash" }),
+    ];
+    data.extend(project_agents);
     Ok(Json(json!({
         "location": { "directory": location_dir },
-        "data": [
-            { "id": "build", "name": "Build", "mode": "primary",
-              "description": "default" },
-            { "id": "deep-reviewer", "name": "Deep Reviewer", "mode": "all",
-              "description": "Thorough reviewer",
-              "model": { "id": "claude-sonnet-5",
-                         "providerID": "anthropic", "variant": "high" },
-              "system": "Review deeply.", "color": "#3366ff" },
-            { "id": "fast-explore", "name": "Fast Explore", "mode": "subagent",
-              "description": "Quick lookup",
-              "model": "opencode-go/deepseek-v4.1-flash" }
-        ]
+        "data": data
     })))
 }
 
@@ -444,6 +469,7 @@ async fn spawn_fake_opencode(
         worktree_dir: worktree_dir.to_owned(),
         project_list: json!([]),
         agent_location_dir: root.display().to_string(),
+        project_agents: Vec::new(),
         replies: VecDeque::new(),
         messages: Vec::new(),
         fail_prompt: false,
@@ -662,6 +688,19 @@ async fn setup() -> Setup {
     let dir = project_dir(&root, "alpha");
     let worktree_dir = root.join("worktree-task-x").display().to_string();
     let (fake_url, fake) = spawn_fake_opencode(&root, &worktree_dir).await;
+    {
+        let mut st = fake.lock().expect("fake state lock");
+        st.project_agents.push((
+            dir.display().to_string(),
+            json!({
+                "id": "project-reviewer",
+                "name": "Project Reviewer",
+                "mode": "subagent",
+                "description": "Project-local reviewer",
+                "model": "opencode-go/muse-ember-1.1-free#high"
+            }),
+        ));
+    }
 
     let db_url = temp_database_url();
     let mut config = Config::for_test(&db_url);
@@ -981,6 +1020,119 @@ async fn list_includes_opencode_agents() {
             .iter()
             .any(|a| entry_id(a).as_deref() == Some("deep-reviewer")),
         "opencode_agents should contain id \"deep-reviewer\", got: {opencode_agents:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1b. project-local agents: directory scoping, dedupe, materialization
+// ---------------------------------------------------------------------------
+
+/// The host `/api/agent` API is directory-scoped through the
+/// `x-opencode-directory` header. Both the raw passthrough and the import list
+/// (`opencode_agents`) must therefore include the project's own file-defined
+/// agents, not just the host-global catalog.
+#[tokio::test]
+async fn project_agents_visible_in_import_list_and_passthrough() {
+    let s = setup().await;
+
+    let (status, _h, text) = request_raw(
+        s.app.clone(),
+        "GET",
+        &format!("/api/projects/{}/opencode/agents", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "agents passthrough should succeed, got body: {text}"
+    );
+    assert!(
+        text.contains("project-reviewer"),
+        "passthrough should include the project-local agent, got: {text}"
+    );
+
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let opencode_agents = body["opencode_agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.opencode_agents should be an array, got: {body}"));
+    assert!(
+        opencode_agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("project-reviewer")),
+        "import list should contain the project-local agent, got: {opencode_agents:?}"
+    );
+
+    // Evidence for HOW the project is scoped: the upstream call must carry the
+    // project directory header (the host API has no query-parameter scoping).
+    let calls = s.fake.lock().expect("fake state lock").calls.clone();
+    let expected = format!("dir={}", s.dir.display());
+    assert!(
+        calls.iter().any(|call| call.contains(&expected)),
+        "GET /api/agent should be directory-scoped with {expected:?}, got calls: {calls:?}"
+    );
+}
+
+/// A project-local agent imports into a correct DB row (provider/model/variant
+/// from the `provider/model#variant` string form preserved) and then disappears
+/// from the import list because the list de-duplicates against DB slugs.
+#[tokio::test]
+async fn import_project_agent_materializes_fields_and_dedupes_list() {
+    let s = setup().await;
+
+    let profile = import_ok(&s, &s.project_id, "project-reviewer").await;
+    assert_eq!(profile["slug"], json!("project-reviewer"), "profile: {profile}");
+    assert_eq!(profile["name"], json!("Project Reviewer"), "profile: {profile}");
+    assert_eq!(
+        profile["description"],
+        json!("Project-local reviewer"),
+        "profile: {profile}"
+    );
+    assert_eq!(profile["mode"], json!("subagent"), "profile: {profile}");
+    assert_eq!(profile["provider_id"], json!("opencode-go"), "profile: {profile}");
+    assert_eq!(profile["model_id"], json!("muse-ember-1.1-free"), "profile: {profile}");
+    assert_eq!(profile["variant"], json!("high"), "profile: {profile}");
+
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let opencode_agents = body["opencode_agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.opencode_agents should be an array, got: {body}"));
+    assert!(
+        !opencode_agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("project-reviewer")),
+        "imported slug should be de-duplicated out of the import list, got: {opencode_agents:?}"
+    );
+    assert!(
+        opencode_agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("deep-reviewer")),
+        "non-imported global agents should remain in the import list, got: {opencode_agents:?}"
+    );
+}
+
+/// Project-local agents belong to one project only: a second project sees the
+/// host-global catalog but not the first project's file-defined agents.
+#[tokio::test]
+async fn project_agents_scoped_to_their_project() {
+    let s = setup().await;
+    let second_id = create_project_ok(s.app.clone(), &s.cookie, &s.root, "beta", "Beta").await;
+
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &second_id).await;
+    let opencode_agents = body["opencode_agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.opencode_agents should be an array, got: {body}"));
+    assert!(
+        !opencode_agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("project-reviewer")),
+        "another project must not see alpha's project agent, got: {opencode_agents:?}"
+    );
+    assert!(
+        opencode_agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("deep-reviewer")),
+        "global agents should still be visible in the second project, got: {opencode_agents:?}"
     );
 }
 

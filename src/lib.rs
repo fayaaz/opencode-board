@@ -506,8 +506,24 @@ fn bad_gateway(message: String) -> (StatusCode, Json<Value>) {
 
 impl AppState {
     async fn oc_get_value(&self, path: &str) -> Result<Value, String> {
+        self.oc_get_value_in_directory(path, None).await
+    }
+
+    /// GET an OpenCode API path, optionally scoped to a project directory via
+    /// the host's `x-opencode-directory` header. The host API has no query
+    /// parameter for this: directory-scoped endpoints (notably `/api/agent`)
+    /// read the header, so without it a project's file-defined resources are
+    /// invisible.
+    async fn oc_get_value_in_directory(
+        &self,
+        path: &str,
+        directory: Option<&str>,
+    ) -> Result<Value, String> {
         let url = format!("{}{}", self.opencode_url, path);
         let mut request = self.oc_client.get(&url);
+        if let Some(directory) = directory {
+            request = request.header("x-opencode-directory", directory);
+        }
         if let Some(password) = &self.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
@@ -594,6 +610,18 @@ impl AppState {
             .await
             .map_err(internal_error)?;
         Ok(count > 0)
+    }
+
+    /// Canonical project directory, or `None` when the project does not exist.
+    async fn project_directory(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+        sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal_error)
     }
 }
 
@@ -4299,7 +4327,18 @@ async fn project_opencode_agents(
     _user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    project_opencode_passthrough(&state, &project_id, "/api/agent").await
+    // The host `/api/agent` API is directory-scoped by header, not query
+    // parameter: without `x-opencode-directory` it only lists host-global
+    // agents and silently omits the project's `.opencode/agents/*.md` files.
+    let Some(directory) = state.project_directory(&project_id).await? else {
+        return Err(not_found());
+    };
+    Ok(Json(
+        state
+            .oc_get_value_in_directory("/api/agent", Some(&directory))
+            .await
+            .map_err(bad_gateway)?,
+    ))
 }
 
 async fn project_opencode_models(
@@ -4318,8 +4357,13 @@ async fn project_opencode_providers(
     project_opencode_passthrough(&state, &project_id, "/api/provider").await
 }
 
-async fn fetch_opencode_agents(state: &AppState) -> Result<Vec<Value>, String> {
-    let upstream = state.oc_get_value("/api/agent").await?;
+async fn fetch_opencode_agents(
+    state: &AppState,
+    directory: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let upstream = state
+        .oc_get_value_in_directory("/api/agent", directory)
+        .await?;
     if let Some(array) = upstream.as_array() {
         return Ok(array.clone());
     }
@@ -4380,7 +4424,12 @@ async fn materialize_opencode_agent(
     if slug.is_empty() {
         return Err(bad_request("slug is required"));
     }
-    let entries = fetch_opencode_agents(state).await.map_err(bad_gateway)?;
+    let Some(directory) = state.project_directory(project_id).await? else {
+        return Err(not_found());
+    };
+    let entries = fetch_opencode_agents(state, Some(&directory))
+        .await
+        .map_err(bad_gateway)?;
     let Some(entry) = entries
         .iter()
         .find(|e| e.get("id").and_then(Value::as_str) == Some(slug))
@@ -4859,16 +4908,31 @@ async fn list_agents(
     AxumPath(project_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     user.require_project_scope(&project_id)?;
-    if !state.project_exists(&project_id).await? {
+    let Some(directory) = state.project_directory(&project_id).await? else {
         return Err(not_found());
-    }
+    };
     let rows =
         sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
             .bind(&project_id)
             .fetch_all(&state.pool)
             .await
             .map_err(internal_error)?;
-    let opencode_agents = fetch_opencode_agents(&state).await.unwrap_or_default();
+    // The import list is directory-scoped (project-local agents included) and
+    // de-duplicated against the project's DB agents by slug, so an already
+    // imported agent is not offered again.
+    let existing_slugs: HashSet<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("slug"))
+        .collect();
+    let opencode_agents = fetch_opencode_agents(&state, Some(&directory))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| match entry.get("id").and_then(Value::as_str) {
+            Some(id) => !existing_slugs.contains(id),
+            None => true,
+        })
+        .collect::<Vec<Value>>();
     Ok(Json(json!({
         "agents": rows.iter().map(agent_json).collect::<Vec<Value>>(),
         "opencode_agents": opencode_agents,
