@@ -23,7 +23,7 @@ RUN cargo build --release --locked
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
-FROM rust:1-bookworm-slim
+FROM rust:1-bookworm
 
 # curl: HEALTHCHECK (and debugging). ca-certificates: TLS roots.
 # gosu: entrypoint starts as root only to fix /data ownership, then drops
