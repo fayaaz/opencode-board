@@ -112,32 +112,35 @@
         <div id="board-columns" class="board-columns"></div>
       </div>
 
-      <section id="coordinator-chat-section">
-        <h2>Coordinator Chat</h2>
-        <div id="coordinator-chat-model-controls" class="coordinator-chat-model-controls">
-          <label>Provider
-            <select id="chat-provider-select"></select>
-          </label>
-          <label>Model
-            <select id="chat-model-select"></select>
-          </label>
-          <label>Variant <input id="chat-variant-input" type="text"></label>
-          <label>Agent
-            <select id="chat-agent-select"></select>
-          </label>
-          <button id="chat-model-save-btn" type="button">Save model</button>
+      <section id="coordinator-chat-section" class="chat-shell">
+        <div class="chat-shell-header coordinator-chat-header">
+          <h2>Coordinator Chat</h2>
+          <div id="coordinator-chat-model-controls" class="coordinator-chat-model-controls">
+            <label>Provider
+              <select id="chat-provider-select"></select>
+            </label>
+            <label>Model
+              <select id="chat-model-select"></select>
+            </label>
+            <label>Variant <input id="chat-variant-input" type="text"></label>
+            <label>Agent
+              <select id="chat-agent-select"></select>
+            </label>
+            <button id="chat-model-save-btn" type="button">Save model</button>
+          </div>
+          <button id="coordinator-chat-clear-btn" type="button">Clear chat</button>
+          <button id="coordinator-chat-toggle-btn" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
         </div>
-        <div id="coordinator-chat-messages" class="coordinator-chat-messages"></div>
-        <h3>Session transcript</h3>
-        <div id="coordinator-chat-transcript"></div>
-        <button id="coordinator-chat-clear-btn" type="button">Clear chat</button>
-        <form id="coordinator-chat-form">
-          <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
-          <input id="chat-attach-input" type="file" multiple>
-          <div id="chat-attach-chips"></div>
-          <button id="coordinator-chat-send-btn" type="submit">Send</button>
-          <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
-        </form>
+        <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
+          <div id="coordinator-chat-messages" class="coordinator-chat-messages chat-shell-transcript"></div>
+          <form id="coordinator-chat-form">
+            <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
+            <input id="chat-attach-input" type="file" multiple>
+            <div id="chat-attach-chips"></div>
+            <button id="coordinator-chat-send-btn" type="submit">Send</button>
+            <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
+          </form>
+        </div>
       </section>
     </main>
 

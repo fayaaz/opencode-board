@@ -21,9 +21,10 @@
 //!   `{"error": ...}` containing "no session"; otherwise passthrough of
 //!   upstream `GET /api/session/{sid}/message` verbatim with 200; upstream
 //!   failure -> 502.
-//! - Frontend: `GET /` contains `id="coordinator-chat-transcript"`; `/app.js`
-//!   contains "/coordinator-chat/transcript" (the chat panel can then render
-//!   the full transcript via the existing `renderSessionTranscript`).
+//! - Frontend: `/app.js` contains "/coordinator-chat/transcript" (the single
+//!   coordinator chat surface renders the full transcript via the shared
+//!   `renderSessionTranscript`; the formerly duplicated
+//!   `#coordinator-chat-transcript` section was removed in chat parity 6/6).
 //!
 //! Fake OpenCode (multi-step extension of tests/coordinator_chat_live.rs,
 //! real v2 shapes, ascending `time.created`):
@@ -836,10 +837,17 @@ async fn frontend_hooks() {
         StatusCode::OK,
         "GET / should succeed, got status {status}"
     );
+    // Chat parity 6/6: the duplicated "Session transcript" section was
+    // removed — coordinator chat is a single conversation rendered into
+    // #coordinator-chat-messages through the shared transcript renderer.
     assert!(
-        html.contains("id=\"coordinator-chat-transcript\""),
-        "index.html should contain id=\"coordinator-chat-transcript\" \
-         (container for the coordinator-chat full-transcript view)"
+        !html.contains("id=\"coordinator-chat-transcript\""),
+        "index.html should NOT contain id=\"coordinator-chat-transcript\" \
+         (duplicated transcript section removed in chat parity 6/6)"
+    );
+    assert!(
+        html.contains("id=\"coordinator-chat-messages\""),
+        "index.html should contain the single coordinator chat list"
     );
 
     let (status, _headers, js) = get_text(s.app.clone(), "/app.js", None).await;
@@ -851,6 +859,10 @@ async fn frontend_hooks() {
     assert!(
         js.contains("/coordinator-chat/transcript"),
         "app.js should reference \"/coordinator-chat/transcript\" \
-         (chat panel fetching the full transcript for renderSessionTranscript)"
+         (single coordinator surface fetching the transcript for renderSessionTranscript)"
+    );
+    assert!(
+        !js.contains("coordinator-chat-transcript"),
+        "app.js should not reference the removed duplicated transcript container"
     );
 }

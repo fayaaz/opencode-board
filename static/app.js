@@ -763,42 +763,68 @@ async function loadCoordinatorChat(projectId) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
   let chatSessionId = "";
+  let storedMessages = [];
   try {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
     chatSessionId = (data && data.session_id) || "";
-    const messages = asArray(data, ["messages"]);
-    listEl.innerHTML = "";
-    if (messages.length === 0) {
-      listEl.innerHTML = "<p>No messages yet.</p>";
-    } else {
-      for (const message of messages) {
-        listEl.appendChild(renderCoordinatorChatMessage(message));
-      }
-    }
-    fadeInNewChatMessages(listEl, ".coordinator-chat-message");
-    if (nearBottom) listEl.scrollTop = listEl.scrollHeight;
+    storedMessages = asArray(data, ["messages"]);
   } catch (e) {
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
-  // Full coordinator session transcript (tool calls / reasoning),
-  // rendered through the same view as "Jump into session". Any
-  // failure (e.g. no coordinator session yet) leaves it empty. This
-  // runs on every refresh, including after a chat POST completes.
-  const transcriptEl = $("coordinator-chat-transcript");
-  if (transcriptEl) {
-    try {
-      const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
-      const transcriptMessages = Array.isArray(transcript)
-        ? transcript
-        : asArray(transcript, ["messages", "data"]);
-      renderSessionTranscript(transcriptMessages, transcriptEl, {
+  // Chat parity 6/6: one conversation only. The full OpenCode session
+  // transcript is rendered through the same view as "Jump into session"
+  // into #coordinator-chat-messages — there is no second, diverging
+  // "Session transcript" section. Stored board-action chips are appended
+  // to that one transcript. Before a coordinator session exists (or when
+  // the transcript request fails), fall back to the stored chat messages.
+  let renderedTranscript = false;
+  try {
+    const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
+    const transcriptMessages = Array.isArray(transcript)
+      ? transcript
+      : asArray(transcript, ["messages", "data"]);
+    if (transcriptMessages.length > 0) {
+      renderSessionTranscript(transcriptMessages, listEl, {
         session_id: chatSessionId,
       });
-    } catch (e) {
-      transcriptEl.innerHTML = "";
+      appendCoordinatorActionChips(listEl, storedMessages);
+      renderedTranscript = true;
+    }
+  } catch (e) {
+    renderedTranscript = false;
+  }
+  if (!renderedTranscript) {
+    listEl.innerHTML = "";
+    if (storedMessages.length === 0) {
+      listEl.innerHTML = "<p>No messages yet.</p>";
+    } else {
+      for (const message of storedMessages) {
+        listEl.appendChild(renderCoordinatorChatMessage(message));
+      }
+      fadeInNewChatMessages(listEl, ".coordinator-chat-message");
     }
   }
+  if (nearBottom) listEl.scrollTop = listEl.scrollHeight;
   await loadCoordinatorChatSettings(pid);
+}
+
+function appendCoordinatorActionChips(listEl, storedMessages) {
+  if (!listEl) return;
+  for (const message of storedMessages || []) {
+    const actions = message && Array.isArray(message.actions) ? message.actions : [];
+    if (!actions.length) continue;
+    const chips = document.createElement("div");
+    chips.className = "coordinator-chat-actions";
+    for (const action of actions) {
+      const chip = document.createElement("span");
+      chip.className =
+        "badge coordinator-chat-action-chip coordinator-chat-action-" + (action.status || "");
+      chip.textContent = (action.op || "unknown") + ": " + (action.status || "");
+      if (action.error) chip.title = action.error;
+      chips.appendChild(chip);
+    }
+    listEl.appendChild(chips);
+  }
 }
 
 function populateChatProviderSelect(selected) {
@@ -4434,6 +4460,17 @@ function wireEvents() {
     chatAttachInput.addEventListener("change", async (event) => {
       await handleChatAttachmentSelection(event.target.files);
       event.target.value = "";
+    });
+  }
+
+  const coordinatorChatToggleBtn = $("coordinator-chat-toggle-btn");
+  if (coordinatorChatToggleBtn) {
+    coordinatorChatToggleBtn.addEventListener("click", () => {
+      const wrap = $("coordinator-chat-body-wrap");
+      if (!wrap) return;
+      wrap.hidden = !wrap.hidden;
+      coordinatorChatToggleBtn.textContent = wrap.hidden ? "Show chat" : "Hide chat";
+      coordinatorChatToggleBtn.setAttribute("aria-expanded", wrap.hidden ? "false" : "true");
     });
   }
 
