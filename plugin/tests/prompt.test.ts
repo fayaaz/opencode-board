@@ -44,6 +44,43 @@ describe("parseBoardCredentials", () => {
     const text = `BOARD_TOKEN=${VALID_TOKEN} BOARD_URL=${URL} old\nBOARD_TOKEN=${ROTATED_TOKEN} BOARD_URL=${URL} new`;
     expect(parseBoardCredentials(text)?.token).toBe(ROTATED_TOKEN);
   });
+
+  test("prefers the fenced board-context JSON block over the prefix fallback", () => {
+    const text =
+      "```board-context\n" +
+      JSON.stringify({ token: ROTATED_TOKEN, url: URL, card_id: "card-1", project_id: "proj-1" }) +
+      "\n```\n" +
+      `BOARD_TOKEN=${VALID_TOKEN} BOARD_URL=${URL} board list`;
+    expect(parseBoardCredentials(text)).toEqual({ token: ROTATED_TOKEN, url: URL });
+  });
+
+  test("the last valid board-context block wins (rotation)", () => {
+    const text =
+      "```board-context\n" +
+      JSON.stringify({ token: VALID_TOKEN, url: URL }) +
+      "\n```\n```board-context\n" +
+      JSON.stringify({ token: ROTATED_TOKEN, url: `${URL}/` }) +
+      "\n```";
+    expect(parseBoardCredentials(text)).toEqual({ token: ROTATED_TOKEN, url: URL });
+  });
+
+  test("falls back to the prefix when the JSON block is malformed or invalid", () => {
+    const malformed =
+      "```board-context\n{not json}\n```\n" + `BOARD_TOKEN=${VALID_TOKEN} BOARD_URL=${URL}`;
+    expect(parseBoardCredentials(malformed)).toEqual({ token: VALID_TOKEN, url: URL });
+    const badToken =
+      "```board-context\n" +
+      JSON.stringify({ token: "z".repeat(64), url: URL }) +
+      "\n```\n" +
+      `BOARD_TOKEN=${VALID_TOKEN} BOARD_URL=${URL}`;
+    expect(parseBoardCredentials(badToken)).toEqual({ token: VALID_TOKEN, url: URL });
+  });
+
+  test("uses the fallback url when a board-context block has none", () => {
+    const text = "```board-context\n" + JSON.stringify({ token: VALID_TOKEN }) + "\n```";
+    expect(parseBoardCredentials(text, URL)).toEqual({ token: VALID_TOKEN, url: URL });
+    expect(parseBoardCredentials(text)).toBeUndefined();
+  });
 });
 
 describe("SessionCredentialCache", () => {
@@ -93,6 +130,14 @@ describe("extractCredentialsFromMessages", () => {
       { type: "user", content: [{ type: "text", text: `again BOARD_TOKEN=${ROTATED_TOKEN} BOARD_URL=${URL}` }] },
     ];
     expect(extractCredentialsFromMessages(messages)?.token).toBe(ROTATED_TOKEN);
+  });
+
+  test("finds a board-context block in a nested message shape", () => {
+    const block =
+      "```board-context\n" + JSON.stringify({ token: ROTATED_TOKEN, url: URL, card_id: "card-1" }) + "\n```";
+    expect(
+      extractCredentialsFromMessages([{ parts: [{ text: `${block}\nBOARD_TOKEN=${VALID_TOKEN} BOARD_URL=${URL}` }] }])?.token,
+    ).toBe(ROTATED_TOKEN);
   });
 
   test("tolerates varied message shapes and returns undefined when absent", () => {

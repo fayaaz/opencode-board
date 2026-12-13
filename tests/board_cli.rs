@@ -1,8 +1,9 @@
 //! Tests for the agent `board` CLI and its Bearer API tokens.
 //!
 //! Contract under test:
-//! - Dispatch (and follow-up) prompts carry `BOARD_TOKEN=...` /
-//!   `BOARD_URL=...` plus `board` CLI instructions; tokens are minted
+//! - Dispatch (and follow-up) prompts carry a fenced ```board-context
+//!   JSON block (token, url, card/project ids) plus the `BOARD_TOKEN=...` /
+//!   `BOARD_URL=...` CLI prefix and `board` CLI instructions; tokens are minted
 //!   per session, hashed at rest in `api_tokens`, scoped to the card's
 //!   project, and revoked when the card reaches Done/Blocked (or when a
 //!   follow-up rotates them).
@@ -226,6 +227,21 @@ fn extract_token(prompt: &str) -> String {
         .unwrap_or_else(|| panic!("prompt should contain BOARD_TOKEN=, got: {prompt}"));
     let rest = &prompt[start + marker.len()..];
     rest.split_whitespace().next().expect("token first word").to_owned()
+}
+
+/// Parse the fenced ```board-context JSON block from a prompt.
+fn extract_board_context(prompt: &str) -> Value {
+    let fence = "```board-context";
+    let start = prompt
+        .find(fence)
+        .unwrap_or_else(|| panic!("prompt should contain a board-context block, got:\n{prompt}"));
+    let rest = &prompt[start + fence.len()..];
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let end = rest
+        .find("```")
+        .unwrap_or_else(|| panic!("board-context block should be fenced closed, got:\n{prompt}"));
+    serde_json::from_str(rest[..end].trim())
+        .unwrap_or_else(|err| panic!("board-context block should be valid JSON ({err}), got:\n{prompt}"))
 }
 
 fn extract_url(prompt: &str) -> String {
@@ -546,6 +562,14 @@ async fn dispatch_prompt_carries_token_and_instructions_and_token_works() {
     assert!(!token.is_empty());
     assert_eq!(extract_token(&prompt), token);
 
+    // The fenced JSON board-context block carries the same credentials
+    // (plus card/project ids) for the plugin, alongside the CLI prefix.
+    let context = extract_board_context(&prompt);
+    assert_eq!(context["token"], json!(token), "board-context token: {context}");
+    assert_eq!(context["url"], json!(extract_url(&prompt)), "board-context url: {context}");
+    assert_eq!(context["card_id"], json!(card_id), "board-context card_id: {context}");
+    assert_eq!(context["project_id"], json!(s.project_id), "board-context project_id: {context}");
+
     // Token works on its own project's card/board endpoints.
     let (status, body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &token).await;
     assert_eq!(status, StatusCode::OK, "token get own card: {body}");
@@ -747,6 +771,11 @@ async fn follow_up_reissues_token() {
     assert!(follow_prompt.contains("please fix the edge case"), "follow-up prompt should carry feedback: {follow_prompt}");
     let new_token = extract_token(&follow_prompt);
     assert_ne!(new_token, old_token, "follow-up should rotate the token");
+    // The follow-up's board-context block carries the rotated token too.
+    let context = extract_board_context(&follow_prompt);
+    assert_eq!(context["token"], json!(new_token), "follow-up board-context token: {context}");
+    assert_eq!(context["card_id"], json!(card_id), "follow-up board-context card_id: {context}");
+    assert_eq!(context["project_id"], json!(s.project_id), "follow-up board-context project_id: {context}");
 
     let (status, _body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &old_token).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "rotated-out token should be 401");

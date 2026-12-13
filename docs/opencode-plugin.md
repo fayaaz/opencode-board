@@ -148,22 +148,33 @@ existing board API:
    `ctx.skill.transform` (`autoinvoke: true` so dispatched card sessions see
    it).
 4. **Prompt hook for credentials.** `session.hook("prompt")` recognizes the
-   board's existing dispatch prefix and remembers the per-card token for that
-   session.
+   board's dispatch context block (with the dispatch prefix as fallback) and
+   remembers the per-card token for that session.
 
 ### Authentication: borrow the dispatch token, add no new auth
 
-The coordinator already emits this exact prefix in dispatch and follow-up
-prompts (`board_cli_prefix` / `board_cli_section` in `src/lib.rs`):
+The coordinator emits a fenced JSON context block in dispatch, follow-up
+and coordinator-priming prompts (`board_context_block` /
+`board_cli_section` in `src/lib.rs`), alongside the CLI prefix:
 
-```text
-BOARD_TOKEN=<64-hex> BOARD_URL=http://127.0.0.1:8787
+````text
+```board-context
+{"token":"<64-hex>","url":"http://127.0.0.1:8787","card_id":"<card-id>","project_id":"<project-id>"}
 ```
+BOARD_TOKEN=<64-hex> BOARD_URL=http://127.0.0.1:8787
+````
+
+The block carries only what the prefix already discloses (token + URL)
+plus the card/project ids; it never widens disclosure, and the token is
+never logged.
 
 The plugin:
 
-- registers `ctx.session.hook("prompt", ...)` and parses
-  `BOARD_TOKEN=(\S+) BOARD_URL=(\S+)` from the prompt text;
+- registers `ctx.session.hook("prompt", ...)` and parses the last valid
+  ```board-context` JSON block from the prompt text, preferring it over
+  the `BOARD_TOKEN=(\S+) BOARD_URL=(\S+)` prefix, which remains the
+  fallback for prompts issued by older board versions (in-flight
+  sessions started before the block existed keep working);
 - stores `{url, token}` in an in-memory map keyed by `sessionID`;
 - on a cache miss (e.g. OpenCode restarted), scans recent messages with
   `ctx.session.context` once, then caches;
@@ -233,7 +244,7 @@ plugin/
 ├── tsconfig.json         # typecheck only (`tsc --noEmit`), no build output
 ├── src/
 │   ├── index.ts          # Plugin.define({ id: "opencode-board", setup })
-│   ├── prompt.ts         # parse BOARD_TOKEN/BOARD_URL, per-session cache
+│   ├── prompt.ts         # parse board-context JSON (prefix fallback), per-session cache
 │   ├── board-client.ts   # fetch wrapper, error/401 handling, never logs token
 │   ├── tools.ts          # ctx.tool.transform: board_* namespace
 │   ├── commands.ts       # ctx.command.transform: /board
@@ -316,10 +327,12 @@ Behavioral contract for the implementation:
 | **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
 | **Backward compatibility** | The board and `board` CLI work exactly as before when the plugin is absent. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 
-The existing prompt contract is already pinned by tests
-(`tests/board_cli.rs`, `tests/coordinator_cli.rs`) — they extract the token
-after `BOARD_TOKEN=`. If the prompt format ever changes, those tests and the
-plugin parser must change together.
+The prompt contract is pinned by tests (`tests/board_cli.rs`,
+`tests/coordinator_cli.rs`) — they parse the fenced `board-context` JSON
+block and extract the token after `BOARD_TOKEN=` — and by the plugin
+prompt tests, which pin preferring the JSON block with the prefix as
+fallback. If the prompt format ever changes, those tests and the plugin
+parser must change together.
 
 ## 7. Test and verification plan
 
@@ -365,10 +378,12 @@ plugin parser must change together.
   float on `latest`.
 - **Attachments/wait as tools (resolved 2026-12-13):** implemented as native
   tools using the working-directory decision in §3. This is no longer an open
-  question; the CLI remains the fallback.- **Explicit machine-readable context:** the plugin parses the existing
-  `BOARD_TOKEN=... BOARD_URL=...` prefix. A future board change could emit a
-  fenced JSON context block instead; not needed for v1 because the current
-  prefix is already test-pinned.
+  question; the CLI remains the fallback.
+- **Explicit machine-readable context (resolved 2026-12-13):** the
+  coordinator now emits a fenced ```board-context` JSON block alongside
+  the `BOARD_TOKEN=... BOARD_URL=...` prefix, and the plugin parser
+  prefers the JSON block, keeping the prefix as a fallback during the
+  transition for older in-flight sessions.
 - **TUI affordance:** a later `./tui` part could add a footer status or
   "open board" command. Not in v1.
 - **npm publication:** only if GitHub installs prove insufficient; the package
