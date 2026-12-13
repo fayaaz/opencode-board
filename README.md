@@ -547,6 +547,16 @@ as described above. Slugs must be lowercase `[a-z0-9_-]` starting with a
 letter or digit, and unique per project. OpenCode's built-in agents
 (`build`, `plan`, `general`, `explore`) are listed alongside custom ones.
 
+The import list (`opencode_agents` from `GET /api/projects/{id}/agents`, also
+served raw by `GET /api/projects/{id}/opencode/agents`) is scoped to the
+project directory: the board sends the host's `x-opencode-directory` header
+(the host API has no query-parameter scoping for `/api/agent`), so agents
+defined in `<project>/.opencode/agents/*.md` appear next to the host-global
+ones. Entries whose slug already exists as a board agent for that project
+are de-duplicated out of the list. Importing one
+(`POST /api/projects/{id}/agents/from-opencode`) materializes a normal agent
+profile with its parsed model (`provider/model#variant` preserved).
+
 Each custom agent in the Agents panel has a **Clone** button: it copies the
 agent's settings into the create-agent form (suggesting the slug
 `<slug>-copy`) so you can change any of them — e.g. the provider/model —
