@@ -32,6 +32,73 @@ let coordinatorChatBuiltins = [];
 let coordinatorChatOpencodeAgents = [];
 let nearBottom = true;
 let sessionUpdateReloadTimer = null;
+// Chat parity (OPENCO-18): shared chat-shell state. Drafts are keyed per
+// card session / coordinator project so switching cards never leaks or
+// loses composer text; they also persist in localStorage.
+const sessionChatDrafts = {};
+let pendingSessionAttachments = [];
+let sessionChatSendInFlight = false;
+let sessionChatRunning = false;
+let sessionModalReturnFocusEl = null;
+let lastSessionDraftCardId = null;
+
+function loadChatDraftsFromStorage() {
+  try {
+    const raw = localStorage.getItem("opencode-board-chat-drafts");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") Object.assign(sessionChatDrafts, parsed);
+    }
+  } catch (e) { /* storage unavailable: in-memory drafts only */ }
+}
+
+function persistChatDrafts() {
+  try {
+    localStorage.setItem("opencode-board-chat-drafts", JSON.stringify(sessionChatDrafts));
+  } catch (e) { /* storage unavailable: in-memory drafts only */ }
+}
+
+function saveChatDraft(key, text, attachments) {
+  if (!key) return;
+  const atts = (attachments || []).map((a) => ({
+    name: a.name || "attachment",
+    mime: a.mime || "application/octet-stream",
+    data_base64: a.data_base64 || "",
+  }));
+  if ((text && String(text).trim()) || atts.length > 0) {
+    sessionChatDrafts[key] = { text: text || "", attachments: atts };
+  } else {
+    delete sessionChatDrafts[key];
+  }
+  persistChatDrafts();
+}
+
+function loadChatDraft(key) {
+  const draft = key ? sessionChatDrafts[key] : null;
+  if (!draft) return { text: "", attachments: [] };
+  return {
+    text: draft.text || "",
+    attachments: Array.isArray(draft.attachments) ? draft.attachments.slice() : [],
+  };
+}
+
+function clearChatDraft(key) {
+  if (!key) return;
+  delete sessionChatDrafts[key];
+  persistChatDrafts();
+}
+
+function sessionDraftKey(cardId) {
+  const id = cardId || (currentCard && currentCard.id) || lastSessionCardId;
+  return id ? "session:" + id : null;
+}
+
+function coordinatorDraftKey(projectId) {
+  const id = projectId || currentProjectId;
+  return id ? "coordinator:" + id : null;
+}
+
+loadChatDraftsFromStorage();
 
 // Board search / label / assigned-agent filters (client-side) and the
 // aggregated All-projects view. `currentBoard` always holds the unfiltered
@@ -115,6 +182,132 @@ function fadeInNewChatMessages(container, selector) {
     if (!seen.has(key)) el.classList.add("chat-enter");
     seen.add(key);
   });
+}
+
+// ---------------------------------------------------------------------------
+// Shared chat shell helpers (chat parity 2/6 + 3/6): one incremental
+// patching/scroll/composer behaviour for coordinator chat and card
+// sessions. Live updates arrive via the board WebSocket
+// (`session_update` / `chat_partial`, debounced reloads) with the 5s poll
+// as a fallback; patching preserves scroll position and open <details>
+// state so refreshes never steal the user's place.
+
+function chatShellNearBottom(el) {
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+}
+
+function chatShellScrollToBottom(el) {
+  if (el) el.scrollTop = el.scrollHeight;
+}
+
+function chatSigOf(value) {
+  let s = "";
+  try { s = typeof value === "string" ? value : JSON.stringify(value == null ? "" : value); }
+  catch (e) { s = String(value == null ? "" : value); }
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  }
+  return String(h) + ":" + s.length;
+}
+
+function setChatJumpLatestVisible(buttonId, visible) {
+  const btn = buttonId ? $(buttonId) : null;
+  if (btn) btn.hidden = !visible;
+}
+
+// Incrementally reconcile `container`'s message children with
+// `desiredNodes` (elements carrying dataset.chatKey/chatSig): unchanged
+// nodes are left untouched, changed nodes update in place (open
+// <details> state preserved), new nodes insert before the first
+// [data-chat-preserve] trailing slot (inline permissions/questions,
+// typing/optimistic nodes). Scroll is only forced when the user was
+// already near the bottom; otherwise a jump-to-latest affordance shows.
+function patchChatMessageList(container, desiredNodes, options) {
+  const opts = options || {};
+  if (!container) return { added: 0, wasNearBottom: true };
+  const wasNearBottom = chatShellNearBottom(container);
+  const desired = (desiredNodes || []).filter(Boolean);
+  const desiredKeys = new Set(desired.map((n) => n.dataset.chatKey || ""));
+  const existingByKey = new Map();
+  for (const child of Array.from(container.children)) {
+    const key = child.dataset ? child.dataset.chatKey : null;
+    if (key && !existingByKey.has(key)) existingByKey.set(key, child);
+  }
+  const anchor = container.querySelector(":scope > [data-chat-preserve]") || null;
+  let insertCursor = anchor;
+  let added = 0;
+  for (const node of desired) {
+    const key = node.dataset.chatKey || "";
+    const existing = key ? existingByKey.get(key) : null;
+    let placed = null;
+    if (existing) {
+      if ((existing.dataset.chatSig || "") !== (node.dataset.chatSig || "")) {
+        const openIndexes = [];
+        existing.querySelectorAll("details").forEach((d, i) => { if (d.open) openIndexes.push(i); });
+        existing.innerHTML = node.innerHTML;
+        existing.className = node.className;
+        const details = existing.querySelectorAll("details");
+        openIndexes.forEach((i) => { if (details[i]) details[i].open = true; });
+        existing.dataset.chatSig = node.dataset.chatSig || "";
+      }
+      placed = existing;
+    } else {
+      placed = node;
+      added += 1;
+      if (opts.enterClass) placed.classList.add(opts.enterClass);
+    }
+    if (insertCursor) container.insertBefore(placed, insertCursor);
+    else container.appendChild(placed);
+    insertCursor = placed.nextSibling;
+    // Never insert a following message before a preserve slot that was
+    // originally after the placed node: insertCursor tracking above (the
+    // placed node's next sibling) already respects DOM order.
+    if (insertCursor && insertCursor.dataset && insertCursor.hasAttribute("data-chat-preserve")) {
+      // keep anchor at the preserve slot for subsequent inserts
+      insertCursor = insertCursor;
+    }
+  }
+  // Remove stale message nodes (not desired, not preserved). Optimistic
+  // nodes survive while a send is in flight so they are not flickered
+  // away by a poll that lands before the server echo.
+  for (const child of Array.from(container.children)) {
+    if (!child.dataset || !child.dataset.chatKey) continue;
+    if (desiredKeys.has(child.dataset.chatKey)) continue;
+    if (child.hasAttribute("data-chat-preserve")) continue;
+    if (opts.keepOptimistic && child.hasAttribute("data-chat-optimistic")) continue;
+    child.remove();
+  }
+  if (container.id === "coordinator-chat-messages") {
+    nearBottom = chatShellNearBottom(container);
+  }
+  if (wasNearBottom) {
+    chatShellScrollToBottom(container);
+    if (opts.jumpButtonId) setChatJumpLatestVisible(opts.jumpButtonId, false);
+  } else if (added > 0 && opts.jumpButtonId) {
+    setChatJumpLatestVisible(opts.jumpButtonId, true);
+  }
+  return { added, wasNearBottom };
+}
+
+// Enter sends, Shift+Enter inserts a newline (chat parity 5/6). Bound
+// once per textarea; `onSend` is invoked directly (no form submit race).
+function bindChatComposerKeys(inputEl, onSend) {
+  if (!inputEl || inputEl.dataset.chatKeysBound) return;
+  inputEl.dataset.chatKeysBound = "1";
+  inputEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      onSend();
+    }
+  });
+}
+
+// Strip internal ```board-actions``` blocks from transcript text so the
+// coordinator's control payload never renders as conversation.
+function stripBoardActionsBlocks(text) {
+  return String(text == null ? "" : text).replace(/```board-actions[\s\S]*?```/g, "").trim();
 }
 
 // Robust list extraction: bare arrays, {data:[...]}, {agents:[...]}, etc.
@@ -592,6 +785,13 @@ function updateChatNearBottom(listEl) {
   return nearBottom;
 }
 
+function setCoordinatorChatStatus(running) {
+  const el = $("coordinator-chat-status");
+  if (!el) return;
+  el.textContent = running ? "● running" : "";
+  el.className = "chat-shell-status" + (running ? " is-running" : "");
+}
+
 function showCoordinatorChatTyping(text) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return null;
@@ -601,9 +801,12 @@ function showCoordinatorChatTyping(text) {
     el = document.createElement("div");
     el.className =
       "coordinator-chat-message coordinator-chat-message-coordinator coordinator-chat-typing";
+    el.setAttribute("data-chat-preserve", "true");
+    el.dataset.chatKey = "__typing__";
     listEl.appendChild(el);
   }
   el.textContent = text || "Coordinator is thinking…";
+  setCoordinatorChatStatus(true);
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return el;
 }
@@ -619,6 +822,9 @@ function appendOptimisticChatMessage(messageText) {
     body: messageText,
   });
   el.classList.add("coordinator-chat-optimistic");
+  el.setAttribute("data-chat-preserve", "true");
+  el.setAttribute("data-chat-optimistic", "true");
+  el.dataset.chatKey = "__optimistic__";
   listEl.appendChild(el);
   fadeInNewChatMessages(listEl, ".coordinator-chat-message");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
@@ -646,7 +852,9 @@ function queueChatMessage(message, files) {
 async function sendCoordinatorChatMessage(message, files) {
   coordinatorChatSendInFlight = true;
   setCoordinatorChatInterruptVisible(true);
+  setCoordinatorChatStatus(true);
   appendOptimisticChatMessage(message);
+  let ok = false;
   try {
     const payload = { message };
     if (files && files.length) payload.files = files;
@@ -654,6 +862,8 @@ async function sendCoordinatorChatMessage(message, files) {
       `/api/projects/${currentProjectId}/coordinator-chat`,
       jsonOptions("POST", payload)
     );
+    ok = true;
+    clearChatDraft(coordinatorDraftKey());
     // Both messages are persisted server-side now; drop the
     // optimistic/provisional nodes and reload history to reconcile
     // without duplicates.
@@ -668,12 +878,77 @@ async function sendCoordinatorChatMessage(message, files) {
   } finally {
     coordinatorChatSendInFlight = false;
     setCoordinatorChatInterruptVisible(false);
+    if (!coordinatorChatQueue.length) setCoordinatorChatStatus(false);
+    updateCoordinatorComposerState();
   }
   // Flush the next queued message regardless of this send's outcome.
   if (coordinatorChatQueue.length > 0) {
     const next = coordinatorChatQueue.shift();
     await sendCoordinatorChatMessage(next.message, next.files);
   }
+  return ok;
+}
+
+function updateCoordinatorComposerState() {
+  const input = $("coordinator-chat-input");
+  const sendBtn = $("coordinator-chat-send-btn");
+  if (sendBtn) {
+    const hasText = input && input.value.trim();
+    sendBtn.disabled = !hasText && pendingChatAttachments.length === 0;
+    sendBtn.textContent = coordinatorChatSendInFlight ? "Sending…" : "Send";
+  }
+}
+
+function restoreCoordinatorDraft() {
+  const input = $("coordinator-chat-input");
+  if (!input) return;
+  const key = coordinatorDraftKey();
+  if (!key) return;
+  const draft = loadChatDraft(key);
+  if (!input.value && draft.text) input.value = draft.text;
+  if (pendingChatAttachments.length === 0 && draft.attachments.length > 0) {
+    pendingChatAttachments = draft.attachments;
+    renderChatAttachmentChips();
+  }
+  updateCoordinatorComposerState();
+}
+
+function saveCoordinatorDraft() {
+  const input = $("coordinator-chat-input");
+  saveChatDraft(coordinatorDraftKey(), input ? input.value : "", pendingChatAttachments);
+  updateCoordinatorComposerState();
+}
+
+async function submitCoordinatorChatForm() {
+  if (!currentProjectId || isAllProjectsView) {
+    setMessage("Select a project first (Coordinator Chat is per-project, not available in the All projects view).");
+    return;
+  }
+  const input = $("coordinator-chat-input");
+  const message = input ? input.value.trim() : "";
+  if (!message) return;
+  const files = pendingChatAttachments.slice();
+  if (input) input.value = "";
+  pendingChatAttachments = [];
+  renderChatAttachmentChips();
+  const attachInput = $("chat-attach-input");
+  if (attachInput) attachInput.value = "";
+  updateCoordinatorComposerState();
+  // While a send is in flight, queue instead of disabling the form;
+  // queued messages flush sequentially on completion.
+  if (coordinatorChatSendInFlight) {
+    queueChatMessage(message, files);
+    return;
+  }
+  const ok = await sendCoordinatorChatMessage(message, files);
+  if (!ok) {
+    // Failed sends restore the draft so no text/attachments are lost.
+    if (input && !input.value) input.value = message;
+    pendingChatAttachments = files;
+    renderChatAttachmentChips();
+    saveCoordinatorDraft();
+  }
+  if (input) input.focus();
 }
 
 async function resendChatMessage(text) {
@@ -686,25 +961,73 @@ async function resendChatMessage(text) {
   await sendCoordinatorChatMessage(message, []);
 }
 
-function renderChatAttachmentChips() {
-  const container = $("chat-attach-chips");
+// Shared attachment-chip renderer (chat parity 2/6 + 5/6): used by both
+// the coordinator composer and the session composer.
+function renderChatAttachmentChipsFor(containerId, attachments, onRemove) {
+  const container = containerId ? $(containerId) : null;
   if (!container) return;
   container.innerHTML = "";
-  pendingChatAttachments.forEach((attachment, index) => {
+  (attachments || []).forEach((attachment, index) => {
     const chip = document.createElement("span");
     chip.className = "badge chat-attach-chip";
     chip.textContent = attachment.name || "attachment";
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.textContent = "×";
+    removeBtn.setAttribute("aria-label", "Remove attachment " + (attachment.name || ""));
     removeBtn.addEventListener("click", () => {
-      pendingChatAttachments.splice(index, 1);
-      renderChatAttachmentChips();
+      if (onRemove) onRemove(index);
     });
     chip.appendChild(document.createTextNode(" "));
     chip.appendChild(removeBtn);
     container.appendChild(chip);
   });
+}
+
+function renderChatAttachmentChips() {
+  renderChatAttachmentChipsFor("chat-attach-chips", pendingChatAttachments, (index) => {
+    pendingChatAttachments.splice(index, 1);
+    renderChatAttachmentChips();
+    saveCoordinatorDraft();
+  });
+}
+
+function renderSessionAttachmentChips() {
+  renderChatAttachmentChipsFor("session-chat-attach-chips", pendingSessionAttachments, (index) => {
+    pendingSessionAttachments.splice(index, 1);
+    renderSessionAttachmentChips();
+    saveSessionDraft();
+  });
+}
+
+function saveSessionDraft() {
+  const input = $("session-chat-input");
+  saveChatDraft(sessionDraftKey(), input ? input.value : "", pendingSessionAttachments);
+  updateSessionComposerState();
+}
+
+function restoreSessionDraft() {
+  const input = $("session-chat-input");
+  const key = sessionDraftKey();
+  if (!key) return;
+  const draft = loadChatDraft(key);
+  if (input) input.value = draft.text || "";
+  pendingSessionAttachments = draft.attachments;
+  renderSessionAttachmentChips();
+  updateSessionComposerState();
+}
+
+async function handleSessionAttachmentSelection(fileList) {
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    try {
+      pendingSessionAttachments.push(await readChatAttachmentFile(file));
+    } catch (e) {
+      setMessage("Failed to attach " + (file.name || "file") + ": " + e.message);
+    }
+  }
+  renderSessionAttachmentChips();
+  saveSessionDraft();
 }
 
 function readChatAttachmentFile(file) {
@@ -735,6 +1058,7 @@ async function handleChatAttachmentSelection(fileList) {
     }
   }
   renderChatAttachmentChips();
+  saveCoordinatorDraft();
 }
 
 function handleCoordinatorChatPartial(data) {
@@ -763,42 +1087,86 @@ async function loadCoordinatorChat(projectId) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
   let chatSessionId = "";
+  let storedMessages = [];
   try {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
     chatSessionId = (data && data.session_id) || "";
-    const messages = asArray(data, ["messages"]);
-    listEl.innerHTML = "";
-    if (messages.length === 0) {
-      listEl.innerHTML = "<p>No messages yet.</p>";
-    } else {
-      for (const message of messages) {
-        listEl.appendChild(renderCoordinatorChatMessage(message));
-      }
-    }
-    fadeInNewChatMessages(listEl, ".coordinator-chat-message");
-    if (nearBottom) listEl.scrollTop = listEl.scrollHeight;
+    storedMessages = asArray(data, ["messages"]);
   } catch (e) {
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
-  // Full coordinator session transcript (tool calls / reasoning),
-  // rendered through the same view as "Jump into session". Any
-  // failure (e.g. no coordinator session yet) leaves it empty. This
-  // runs on every refresh, including after a chat POST completes.
-  const transcriptEl = $("coordinator-chat-transcript");
-  if (transcriptEl) {
-    try {
-      const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
-      const transcriptMessages = Array.isArray(transcript)
-        ? transcript
-        : asArray(transcript, ["messages", "data"]);
-      renderSessionTranscript(transcriptMessages, transcriptEl, {
+  // One shared conversation (chat parity 6/6): the full OpenCode session
+  // transcript is the single surface, rendered through the same
+  // incremental transcript renderer as card sessions — no duplicated
+  // second transcript section below the chat. Stored-message board-action
+  // chips are appended to that one conversation; when no transcript is
+  // available yet (no coordinator session), fall back to stored messages.
+  let renderedTranscript = false;
+  try {
+    const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
+    const transcriptMessages = Array.isArray(transcript)
+      ? transcript
+      : asArray(transcript, ["messages", "data"]);
+    if (transcriptMessages.length > 0) {
+      renderSessionTranscript(transcriptMessages, listEl, {
         session_id: chatSessionId,
       });
-    } catch (e) {
-      transcriptEl.innerHTML = "";
+      appendCoordinatorActionChips(listEl, storedMessages);
+      renderedTranscript = true;
+    }
+  } catch (e) {
+    renderedTranscript = false;
+  }
+  if (!renderedTranscript) {
+    const nodes = storedMessages.map((message) => {
+      const el = renderCoordinatorChatMessage(message);
+      el.dataset.chatKey =
+        "c:" + (message.id || chatSigOf([message.role, message.created_at, message.body]));
+      el.dataset.chatSig = chatSigOf(message);
+      return el;
+    });
+    if (nodes.length === 0) {
+      const empty = document.createElement("p");
+      empty.textContent = "No messages yet.";
+      empty.dataset.chatKey = "__empty__";
+      empty.dataset.chatSig = "empty";
+      patchChatMessageList(listEl, [empty], {
+        jumpButtonId: "coordinator-chat-jump-latest",
+      });
+    } else {
+      patchChatMessageList(listEl, nodes, {
+        jumpButtonId: "coordinator-chat-jump-latest",
+        enterClass: "chat-enter",
+      });
     }
   }
   await loadCoordinatorChatSettings(pid);
+  restoreCoordinatorDraft();
+}
+
+function appendCoordinatorActionChips(listEl, storedMessages) {
+  if (!listEl) return;
+  listEl
+    .querySelectorAll(":scope > .coordinator-chat-actions")
+    .forEach((el) => el.remove());
+  for (const message of storedMessages || []) {
+    const actions = message && Array.isArray(message.actions) ? message.actions : [];
+    if (!actions.length) continue;
+    const chips = document.createElement("div");
+    chips.className = "coordinator-chat-actions";
+    chips.setAttribute("data-chat-preserve", "true");
+    chips.dataset.chatKey =
+      "actions:" + (message.id || chatSigOf([message.created_at, message.body]));
+    for (const action of actions) {
+      const chip = document.createElement("span");
+      chip.className =
+        "badge coordinator-chat-action-chip coordinator-chat-action-" + (action.status || "");
+      chip.textContent = (action.op || "unknown") + ": " + (action.status || "");
+      if (action.error) chip.title = action.error;
+      chips.appendChild(chip);
+    }
+    listEl.appendChild(chips);
+  }
 }
 
 function populateChatProviderSelect(selected) {
@@ -2015,6 +2383,20 @@ function renderCard(card, options) {
     runningBadge.title = "Session running";
     meta.appendChild(runningBadge);
   }
+  if (card.session_id) {
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "card-session-jump-btn";
+    jumpBtn.textContent = "Jump into session";
+    jumpBtn.title = "Open the agent session chat";
+    jumpBtn.setAttribute("data-card-id", card.id);
+    jumpBtn.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      await openSessionViewerForCard(card);
+    });
+    meta.appendChild(jumpBtn);
+  }
   if (card.ticket_key) {
     const ticketBadge = document.createElement("span");
     ticketBadge.className = "badge ticket-key-badge";
@@ -3159,6 +3541,123 @@ function sessionToolOutputText(state) {
   return "";
 }
 
+function sessionToolSummary(input) {
+  if (!input || typeof input !== "object") return "";
+  const candidate =
+    input.filePath || input.path || input.file ||
+    input.command ||
+    (input.pattern ? "pattern: " + input.pattern : "") ||
+    input.query || input.url || input.description || "";
+  const text = String(candidate || "").replace(/\s+/g, " ").trim();
+  return text.length > 140 ? text.slice(0, 140) + "…" : text;
+}
+
+function looksLikeDiff(text) {
+  if (!text || typeof text !== "string") return false;
+  let markers = 0;
+  for (const line of text.split("\n")) {
+    if (/^@@ /.test(line) || /^(\+\+\+|---) /.test(line) || /^[+-]\s/.test(line)) markers += 1;
+  }
+  return markers >= 2;
+}
+
+// Render a diff (before/after pair or a unified patch) OpenCode-style:
+// file header plus per-line +/-/context rows. Line-diff uses the common
+// prefix/suffix trim, which covers the single-hunk edits tools emit.
+function sessionDiffHtml(diff, fallbackFile) {
+  const d = diff && typeof diff === "object" ? diff : {};
+  const file =
+    d.file || d.filePath || d.path || d.filename || fallbackFile || "diff";
+  let lines = []; // {kind: "add"|"del"|"ctx", text}
+  const patch = typeof d.patch === "string" ? d.patch : typeof d.diff === "string" ? d.diff : "";
+  if (patch) {
+    for (const raw of patch.split("\n")) {
+      if (/^@@/.test(raw) || /^\+\+\+/.test(raw) || /^---/.test(raw)) {
+        lines.push({ kind: "ctx", text: raw });
+      } else if (raw.startsWith("+")) {
+        lines.push({ kind: "add", text: raw });
+      } else if (raw.startsWith("-")) {
+        lines.push({ kind: "del", text: raw });
+      } else {
+        lines.push({ kind: "ctx", text: raw });
+      }
+    }
+  } else {
+    const before = String(d.before != null ? d.before : d.oldString || "").split("\n");
+    const after = String(d.after != null ? d.after : d.newString || "").split("\n");
+    let start = 0;
+    while (start < before.length && start < after.length && before[start] === after[start]) start += 1;
+    let endBefore = before.length;
+    let endAfter = after.length;
+    while (
+      endBefore > start && endAfter > start &&
+      before[endBefore - 1] === after[endAfter - 1]
+    ) {
+      endBefore -= 1;
+      endAfter -= 1;
+    }
+    for (let i = 0; i < start; i++) lines.push({ kind: "ctx", text: " " + before[i] });
+    for (let i = start; i < endBefore; i++) lines.push({ kind: "del", text: "-" + before[i] });
+    for (let i = start; i < endAfter; i++) lines.push({ kind: "add", text: "+" + after[i] });
+    for (let i = endBefore; i < before.length; i++) lines.push({ kind: "ctx", text: " " + before[i] });
+  }
+  let html = '<div class="sv-diff"><div class="sv-diff-file">' + escapeHtml(String(file)) + "</div><pre>";
+  for (const line of lines) {
+    const cls = line.kind === "add" ? "diff-add" : line.kind === "del" ? "diff-del" : "diff-line";
+    html += '<span class="' + cls + '">' + escapeHtml(line.text || " ") + "</span>";
+  }
+  html += "</pre></div>";
+  return html;
+}
+
+function sessionDiffCandidate(part, state, input) {
+  const meta = (state && state.metadata && typeof state.metadata === "object") ? state.metadata : {};
+  const candidates = [
+    meta.diff,
+    part && part.metadata && typeof part.metadata === "object" ? part.metadata.diff : null,
+    state && state.diff,
+    part && part.diff,
+    input && typeof input === "object" ? input.diff : null,
+    input && typeof input === "object" && (input.oldString !== undefined || input.before !== undefined)
+      ? input
+      : null,
+  ];
+  for (const c of candidates) {
+    if (c && typeof c === "object" && (c.before !== undefined || c.after !== undefined || c.patch || c.diff || c.oldString !== undefined)) {
+      return c;
+    }
+  }
+  return null;
+}
+
+function sessionFileHtml(file) {
+  if (typeof file === "string") {
+    return '<span class="badge sv-file-chip">' + escapeHtml(file) + "</span>";
+  }
+  if (!file || typeof file !== "object") return "";
+  const name = file.name || file.filename || file.path || file.file || "attachment";
+  const mime = file.mime || file.type || file.contentType || "";
+  const source = (file.source && typeof file.source === "object") ? file.source : {};
+  let url = file.url || file.src || source.url || "";
+  let data = file.data || source.data || "";
+  if (!url && typeof data === "string" && data) {
+    if (data.startsWith("data:")) url = data;
+    else if (String(mime).startsWith("image/")) url = "data:" + mime + ";base64," + data;
+  }
+  let html = '<div class="sv-file">';
+  if (url && (String(mime).startsWith("image/") || /\.(png|jpe?g|gif|webp)(\?|$)/i.test(String(url)))) {
+    html += '<img class="sv-attachment-thumb" src="' + escapeHtml(String(url)) + '" alt="' + escapeHtml(String(name)) + '">';
+  }
+  html += '<span class="badge sv-file-chip">' + escapeHtml(String(name)) +
+    (mime ? " · " + escapeHtml(String(mime)) : "") + "</span></div>";
+  return html;
+}
+
+function sessionFilesHtml(files) {
+  if (!Array.isArray(files) || files.length === 0) return "";
+  return '<div class="sv-files">' + files.map(sessionFileHtml).join("") + "</div>";
+}
+
 function sessionToolHtml(part) {
   const state = (part && typeof part.state === "object" && part.state) || {};
   const status = String(state.status || part.status || "").trim();
@@ -3176,27 +3675,142 @@ function sessionToolHtml(part) {
     escapeHtml(icon + (status ? " " + status : "")) +
     '</span> <strong>' + escapeHtml(toolName) + "</strong>";
   if (title) html += ' <span>' + escapeHtml(title) + "</span>";
+  const input = state.input !== undefined ? state.input : part.input;
+  const summary = sessionToolSummary(input);
+  if (summary && !title) html += ' <span class="sv-tool-summary">' + escapeHtml(summary) + "</span>";
   html += "</div>";
   html += '<div class="sv-tool-body">';
-  const input = state.input !== undefined ? state.input : part.input;
-  if (input !== undefined) {
+  // Rich diff first when the tool carries one (metadata/input/output).
+  const diffCandidate = sessionDiffCandidate(part, state, input);
+  const outputText = sessionToolOutputText(state);
+  const outputContent = Array.isArray(state.content) ? state.content : [];
+  const outputDiffPart = outputContent.find(
+    (p) => p && typeof p === "object" && String(p.type || "").toLowerCase() === "diff"
+  );
+  let renderedDiff = false;
+  if (outputDiffPart) {
+    html += sessionDiffHtml(outputDiffPart, summary);
+    renderedDiff = true;
+  } else if (diffCandidate) {
+    html += sessionDiffHtml(diffCandidate, summary);
+    renderedDiff = true;
+  } else if (outputText && looksLikeDiff(outputText)) {
+    html += sessionDiffHtml({ patch: outputText, file: summary || "diff" });
+    renderedDiff = true;
+  }
+  if (input !== undefined && !renderedDiff) {
+    let inputText = "";
+    try { inputText = JSON.stringify(input, null, 2); } catch (e) { inputText = String(input); }
+    html += '<details class="sv-tool-input"><summary>Input</summary><pre>' + escapeHtml(inputText) + "</pre></details>";
+  } else if (input !== undefined && renderedDiff) {
     let inputText = "";
     try { inputText = JSON.stringify(input, null, 2); } catch (e) { inputText = String(input); }
     html += '<details class="sv-tool-input"><summary>Input</summary><pre>' + escapeHtml(inputText) + "</pre></details>";
   }
-  const outputText = sessionToolOutputText(state);
-  if (outputText) {
+  if (outputText && !renderedDiff) {
     html += "<details" + (statusLower === "error" ? " open" : "") + "><summary>Output</summary><pre>" +
       escapeHtml(outputText) + "</pre></details>";
   }
   if (state.error) {
     const errorText = typeof state.error === "string" ? state.error : (() => { try { return JSON.stringify(state.error, null, 2); } catch (e) { return String(state.error); } })();
     html += '<pre class="sv-tool-error-text">' + escapeHtml(errorText) + "</pre>";
-  } else if (statusLower === "error" && outputText) {
+  } else if (statusLower === "error" && outputText && !renderedDiff) {
     html += '<pre class="sv-tool-error-text">' + escapeHtml(outputText) + "</pre>";
   }
   html += "</div></div>";
   return html;
+}
+
+function sessionMessageKey(msg) {
+  if (msg && msg.id) return "s:" + msg.id;
+  const kind = String((msg && (msg.type || msg.role)) || "").toLowerCase();
+  const created = msg && msg.time ? msg.time.created : msg && msg.created_at;
+  return "s:" + kind + ":" + (created || "") + ":" + chatSigOf(sessionTextOf(msg));
+}
+
+function sessionMessageElement(msg, effectiveCard) {
+  if (!msg) return null;
+  const kind = String(msg.type || msg.role || "").toLowerCase();
+  // Terminal "idle" markers are session plumbing, not conversation.
+  if (kind === "idle") return null;
+  const key = sessionMessageKey(msg);
+  let html = "";
+  if (kind === "user") {
+    const text = sessionTextOf(msg);
+    html = '<div class="sv-user' + msgEnter(key) + '"><div class="sv-user-bubble"><div class="sv-text">' +
+      markdownLite(text) + "</div>";
+    const files = Array.isArray(msg.files) ? msg.files : (Array.isArray(msg.attachments) ? msg.attachments : []);
+    if (files.length > 0) {
+      html += '<div class="sv-user-files">' + sessionFilesHtml(files) + "</div>";
+    }
+    if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part && typeof part === "object" && String(part.type || "").toLowerCase() === "file") {
+          html += sessionFilesHtml([part]);
+        }
+      }
+    }
+    html += "</div></div>";
+  } else if (kind === "assistant") {
+    const agent = msg.agent || msg.agent_slug || msg.agent_name || "";
+    const modelRef = sessionModelRef(msg, effectiveCard);
+    const timeLabel = sessionTimeLabel(msg);
+    const metaParts = [];
+    if (agent) metaParts.push(String(agent));
+    if (modelRef) metaParts.push(String(modelRef));
+    if (timeLabel) metaParts.push(String(timeLabel));
+    html = '<div class="sv-assistant' + msgEnter(key) + '">';
+    if (metaParts.length > 0) {
+      html += '<div class="sv-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>";
+    }
+    if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (typeof part === "string") {
+          html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part)) + "</div>";
+          continue;
+        }
+        if (!part || typeof part !== "object") continue;
+        const partType = String(part.type || "").toLowerCase();
+        if (partType === "text") {
+          html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text || part.content || "")) + "</div>";
+        } else if (partType === "reasoning") {
+          html += '<details class="sv-reasoning"><summary>Reasoning</summary><pre>' +
+            escapeHtml(part.text || part.content || "") + "</pre></details>";
+        } else if (partType === "tool") {
+          html += sessionToolHtml(part);
+        } else if (partType === "diff") {
+          html += sessionDiffHtml(part);
+        } else if (partType === "file") {
+          html += sessionFilesHtml([part]);
+        } else if (typeof part.text === "string" && part.text) {
+          html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text)) + "</div>";
+        } else if (typeof part.content === "string" && part.content) {
+          html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.content)) + "</div>";
+        } else {
+          let raw = "";
+          try { raw = JSON.stringify(part, null, 2); } catch (e) { raw = String(part); }
+          html += '<details class="sv-unknown"><summary>' + escapeHtml(partType || "part") +
+            '</summary><pre>' + escapeHtml(raw) + "</pre></details>";
+        }
+      }
+    } else {
+      const text = sessionTextOf(msg);
+      if (text) html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(text)) + "</div>";
+    }
+    html += "</div>";
+  } else {
+    const label = kind || "message";
+    const otherText = sessionTextOf(msg);
+    html = '<div class="sv-system' + msgEnter(key) + '">' + escapeHtml(label) +
+      (otherText ? " — " + escapeHtml(otherText) : "") + "</div>";
+  }
+  const holder = document.createElement("div");
+  holder.innerHTML = html;
+  const el = holder.firstElementChild;
+  if (!el) return null;
+  el.dataset.chatKey = key;
+  el.dataset.chatSig = chatSigOf(msg);
+  return el;
 }
 
 function renderSessionTranscript(messages, container, card) {
@@ -3215,75 +3829,44 @@ function renderSessionTranscript(messages, container, card) {
     }
     return 0;
   });
-  if (!list || list.length === 0) {
-    el.innerHTML = '<p class="sv-empty">No messages yet.</p>';
-    fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
+  const jumpButtonId =
+    el.id === "coordinator-chat-messages"
+      ? "coordinator-chat-jump-latest"
+      : "session-viewer-jump-latest";
+  const nodes = [];
+  for (const msg of list) {
+    const node = sessionMessageElement(msg, effectiveCard);
+    if (node) nodes.push(node);
+  }
+  if (nodes.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "sv-empty";
+    empty.textContent = "No messages yet.";
+    empty.dataset.chatKey = "__empty__";
+    empty.dataset.chatSig = "empty";
+    patchChatMessageList(el, [empty], { jumpButtonId });
     return;
   }
-  let html = "";
-  for (const msg of list) {
-    if (!msg) continue;
-    const kind = String(msg.type || msg.role || "").toLowerCase();
-    if (kind === "user") {
-      const text = sessionTextOf(msg);
-      html += '<div class="sv-user' + msgEnter("s:" + msg.id) + '"><div class="sv-user-bubble"><div class="sv-text">' +
-        markdownLite(text) + "</div>";
-      const files = Array.isArray(msg.files) ? msg.files : (Array.isArray(msg.attachments) ? msg.attachments : []);
-      if (files.length > 0) {
-        const names = files.map((f) => {
-          if (typeof f === "string") return f;
-          return f.name || f.filename || f.path || f.id || (() => { try { return JSON.stringify(f); } catch (e) { return String(f); } })();
-        }).join(", ");
-        html += '<div class="sv-user-files">' + escapeHtml("Files: " + names) + "</div>";
-      }
-      html += "</div></div>";
-    } else if (kind === "assistant") {
-      const agent = msg.agent || msg.agent_slug || msg.agent_name || "";
-      const modelRef = sessionModelRef(msg, effectiveCard);
-      const timeLabel = sessionTimeLabel(msg);
-      const metaParts = [];
-      if (agent) metaParts.push(String(agent));
-      if (modelRef) metaParts.push(String(modelRef));
-      if (timeLabel) metaParts.push(String(timeLabel));
-      html += '<div class="sv-assistant' + msgEnter("s:" + msg.id) + '">';
-      if (metaParts.length > 0) {
-        html += '<div class="sv-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>";
-      }
-      if (Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (typeof part === "string") {
-            html += '<div class="sv-text">' + markdownLite(part) + "</div>";
-            continue;
-          }
-          if (!part || typeof part !== "object") continue;
-          const partType = String(part.type || "").toLowerCase();
-          if (partType === "text") {
-            html += '<div class="sv-text">' + markdownLite(part.text || part.content || "") + "</div>";
-          } else if (partType === "reasoning") {
-            html += '<details class="sv-reasoning"><summary>Reasoning</summary><pre>' +
-              escapeHtml(part.text || part.content || "") + "</pre></details>";
-          } else if (partType === "tool") {
-            html += sessionToolHtml(part);
-          } else {
-            let raw = "";
-            try { raw = JSON.stringify(part, null, 2); } catch (e) { raw = String(part); }
-            html += '<pre class="sv-unknown">' + escapeHtml(raw) + "</pre>";
-          }
-        }
-      } else {
-        const text = sessionTextOf(msg);
-        if (text) html += '<div class="sv-text">' + markdownLite(text) + "</div>";
-      }
-      html += "</div>";
-    } else {
-      const label = kind || "message";
-      const otherText = sessionTextOf(msg);
-      html += '<div class="sv-system' + msgEnter("s:" + msg.id) + '">' + escapeHtml(label) +
-        (otherText ? " — " + escapeHtml(otherText) : "") + "</div>";
+  patchChatMessageList(el, nodes, {
+    jumpButtonId,
+    keepOptimistic: sessionChatSendInFlight || coordinatorChatSendInFlight,
+  });
+}
+
+function sessionMessagesRunning(messages) {
+  if (currentCard && currentCard.session_running) return true;
+  for (const msg of messages || []) {
+    if (!msg || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") continue;
+      if (String(part.type || "").toLowerCase() !== "tool") continue;
+      const status = String(
+        (part.state && part.state.status) || part.status || ""
+      ).toLowerCase();
+      if (status === "running" || status === "streaming" || status === "pending") return true;
     }
   }
-  el.innerHTML = html;
-  fadeInNewChatMessages(el, ".sv-user, .sv-assistant, .sv-system");
+  return false;
 }
 
 function renderSessionPermissions(list, cardId) {
@@ -3302,7 +3885,7 @@ function renderSessionPermissions(list, cardId) {
     const requestId =
       perm.id || perm.requestID || perm.requestId || perm.request_id || "";
     const box = document.createElement("div");
-    box.className = "permission-request session-permission";
+    box.className = "permission-request session-permission chat-inline-permission";
 
     const heading = document.createElement("div");
     heading.textContent = "Waiting for permission";
@@ -3365,12 +3948,135 @@ function renderSessionPermissions(list, cardId) {
   }
 }
 
+function updateSessionComposerState() {
+  const input = $("session-chat-input");
+  const sendBtn = $("session-chat-send-btn");
+  const stopBtn = $("session-chat-stop-btn");
+  if (sendBtn) {
+    const hasText = input && input.value.trim();
+    sendBtn.disabled =
+      sessionChatSendInFlight || (!hasText && pendingSessionAttachments.length === 0);
+    sendBtn.textContent = sessionChatSendInFlight ? "Sending…" : "Send";
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !(sessionChatRunning || sessionChatSendInFlight);
+    stopBtn.disabled = sessionChatSendInFlight && !sessionChatRunning;
+  }
+}
+
+function updateSessionChatStatus(state) {
+  const opts = state || {};
+  sessionChatRunning = !!opts.running;
+  const statusEl = $("session-viewer-status");
+  const noteEl = $("session-chat-waiting-note");
+  const typingEl = $("session-chat-typing");
+  const waitingPermission = !!opts.waitingPermission;
+  const waitingQuestion = !!opts.waitingQuestion;
+  const waiting = waitingPermission || waitingQuestion;
+  let text = opts.running ? "● running" : "idle";
+  if (waitingPermission) text = "Waiting for permission";
+  else if (waitingQuestion) text = "Waiting for your answer";
+  if (statusEl) {
+    statusEl.textContent = text;
+    statusEl.className =
+      "chat-shell-status sv-status" +
+      (waiting ? " is-waiting" : opts.running ? " is-running" : "");
+  }
+  if (noteEl) {
+    noteEl.hidden = !waiting;
+    noteEl.textContent = waitingPermission
+      ? "The agent is waiting for a permission decision (inline above)."
+      : waitingQuestion
+        ? "The agent is waiting for your answer (inline above)."
+        : "";
+  }
+  if (typingEl) {
+    typingEl.hidden = !(opts.running && !waiting);
+    typingEl.textContent = "Agent is working…";
+  }
+  updateSessionComposerState();
+}
+
+function appendOptimisticSessionMessage(text, files) {
+  const bodyEl = $("session-viewer-body");
+  if (!bodyEl) return null;
+  const msg = {
+    type: "user",
+    id: "optimistic-" + Date.now(),
+    text: text || "",
+    files: (files || []).map((f) => ({ name: f.name, mime: f.mime })),
+  };
+  const el = sessionMessageElement(msg, currentCard);
+  if (!el) return null;
+  el.setAttribute("data-chat-optimistic", "true");
+  el.dataset.chatKey = "optimistic-" + Date.now();
+  bodyEl.appendChild(el);
+  chatShellScrollToBottom(bodyEl);
+  return el;
+}
+
+async function sendSessionChat() {
+  if (!currentCard || sessionChatSendInFlight) return;
+  const inputEl = $("session-chat-input");
+  const text = inputEl ? inputEl.value.trim() : "";
+  const files = pendingSessionAttachments.slice();
+  if (!text && files.length === 0) return;
+  const cardId = currentCard.id;
+  sessionChatSendInFlight = true;
+  sessionChatRunning = true;
+  updateSessionComposerState();
+  appendOptimisticSessionMessage(text, files);
+  try {
+    const payload = { text };
+    if (files.length) payload.files = files;
+    await fetchJson(`/api/cards/${cardId}/session-prompt`, jsonOptions("POST", payload));
+    if (inputEl) inputEl.value = "";
+    pendingSessionAttachments = [];
+    renderSessionAttachmentChips();
+    clearChatDraft(sessionDraftKey(cardId));
+    await loadSessionMessages(cardId);
+    const bodyEl = $("session-viewer-body");
+    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+  } catch (e) {
+    // Failed sends restore the draft (text + attachments) and show the error.
+    if (inputEl && !inputEl.value) inputEl.value = text;
+    pendingSessionAttachments = files;
+    renderSessionAttachmentChips();
+    saveSessionDraft();
+    setMessage("Failed to send session message: " + e.message);
+    if (inputEl) inputEl.focus();
+  } finally {
+    sessionChatSendInFlight = false;
+    updateSessionComposerState();
+  }
+}
+
+function renderSessionInlineQuestions(questions) {
+  const container = $("session-inline-questions");
+  if (!container) return;
+  container.innerHTML = "";
+  for (const question of questions || []) {
+    const el = renderQuestion(question, { inline: true });
+    el.classList.add("chat-inline-question");
+    container.appendChild(el);
+  }
+}
+
 async function loadSessionMessages(cardId) {
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
   if (!id) return;
+  const cardChanged = lastSessionCardId && String(lastSessionCardId) !== String(id);
   lastSessionCardId = id;
   const viewer = $("session-viewer");
-  if (viewer) viewer.hidden = false;
+  if (viewer && !viewer.hidden) {
+    const backdrop = $("session-chat-backdrop");
+    if (backdrop) backdrop.hidden = false;
+  }
+  if (cardChanged && viewer && !viewer.hidden) {
+    // Switching cards must not leak the previous card's draft.
+    lastSessionDraftCardId = null;
+    restoreSessionDraft();
+  }
   const cardForHeader = (currentCard && String(currentCard.id) === String(id)) ? currentCard : null;
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) {
@@ -3384,16 +4090,26 @@ async function loadSessionMessages(cardId) {
       : "";
     agentModelEl.textContent = [slug, modelLabel].filter(Boolean).join(" · ");
   }
+  const titleEl = $("session-viewer-title");
+  if (titleEl && cardForHeader) {
+    titleEl.textContent =
+      (cardForHeader.ticket_key ? cardForHeader.ticket_key + " · " : "") +
+      (cardForHeader.title || "Session");
+  }
   const bodyEl = $("session-viewer-body") || viewer;
+  let messages = [];
   try {
     const data = await fetchJson(`/api/cards/${id}/messages`);
-    const messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
+    messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
     renderSessionTranscript(messages, bodyEl, cardForHeader || currentCard);
-    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
   } catch (e) {
     if (bodyEl) {
-      bodyEl.innerHTML = '<div class="sv-error">' +
-        escapeHtml("Failed to load session messages: " + e.message) + "</div>";
+      const err = document.createElement("div");
+      err.className = "sv-error";
+      err.textContent = "Failed to load session messages: " + e.message;
+      err.dataset.chatKey = "__error__";
+      err.dataset.chatSig = chatSigOf(err.textContent);
+      patchChatMessageList(bodyEl, [err], { jumpButtonId: "session-viewer-jump-latest" });
     }
     setMessage("Failed to load session messages: " + e.message);
   }
@@ -3407,6 +4123,26 @@ async function loadSessionMessages(cardId) {
     sessionPermissions = [];
   }
   renderSessionPermissions(sessionPermissions, id);
+  // Inline agent questions for this session (chat parity 4/6); the
+  // sidebar inbox keeps working from the same endpoint.
+  let sessionQuestions = [];
+  try {
+    const questionData = await fetchJson("/api/opencode/questions");
+    const allQuestions = asArray(questionData, ["questions", "forms"]);
+    const sid = cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
+    sessionQuestions = allQuestions.filter((q) => {
+      const qsid = String(q.sessionID || q.sessionId || q.session_id || "");
+      return !sid || !qsid || qsid === sid;
+    });
+  } catch (e) {
+    sessionQuestions = [];
+  }
+  renderSessionInlineQuestions(sessionQuestions);
+  updateSessionChatStatus({
+    running: sessionMessagesRunning(messages),
+    waitingPermission: sessionPermissions.length > 0,
+    waitingQuestion: sessionQuestions.length > 0,
+  });
 }
 
 function stopSessionViewerAutoRefresh() {
@@ -3427,20 +4163,81 @@ function startSessionViewerAutoRefresh() {
   }, 5000);
 }
 
+function showSessionChatBackdrop() {
+  const backdrop = $("session-chat-backdrop");
+  if (backdrop) backdrop.hidden = false;
+}
+
 function closeSessionViewer() {
   const viewer = $("session-viewer");
+  saveSessionDraft();
   if (viewer) viewer.hidden = true;
+  const backdrop = $("session-chat-backdrop");
+  if (backdrop) backdrop.hidden = true;
+  document.body.classList.remove("chat-modal-open");
   stopSessionViewerAutoRefresh();
+  if (sessionModalReturnFocusEl && document.contains(sessionModalReturnFocusEl)) {
+    try { sessionModalReturnFocusEl.focus(); } catch (e) { /* ignore */ }
+  }
+  sessionModalReturnFocusEl = null;
 }
 
 function openSessionViewer() {
   if (!currentCard) return;
   const viewer = $("session-viewer");
+  sessionModalReturnFocusEl = document.activeElement;
   if (viewer) viewer.hidden = false;
+  showSessionChatBackdrop();
+  document.body.classList.add("chat-modal-open");
+  lastSessionDraftCardId = String(currentCard.id);
+  restoreSessionDraft();
   loadSessionMessages(currentCard.id);
   startSessionViewerAutoRefresh();
   const bodyEl = $("session-viewer-body");
   if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+  const input = $("session-chat-input");
+  if (input) input.focus();
+}
+
+// Card-face entry point (chat parity 1/6): jump straight into the agent
+// chat modal without opening the drawer first. Fetches a fresh card so
+// header/session state is current, then opens the modal.
+async function openSessionViewerForCard(card) {
+  if (!card || !card.id) return;
+  let fresh = card;
+  try {
+    const fetched = await fetchJson(`/api/cards/${card.id}`);
+    if (fetched && fetched.id) fresh = fetched;
+  } catch (e) { /* fall back to the board card */ }
+  currentCard = fresh;
+  currentCardKind = cardKindOf(fresh);
+  openSessionViewer();
+}
+
+function handleSessionModalKeydown(event) {
+  const viewer = $("session-viewer");
+  if (!viewer || viewer.hidden) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeSessionViewer();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    viewer.querySelectorAll(
+      'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => !el.hidden && el.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 // ---------------------------------------------------------------- create task from session
@@ -4147,7 +4944,8 @@ async function loadQuestions() {
   updateInboxCountBadge("questions-count-badge", questions.length);
 }
 
-function renderQuestion(question) {
+function renderQuestion(question, options) {
+  const inline = !!(options && options.inline);
   const box = document.createElement("div");
   box.className = "agent-question question-request";
   const sessionID = question.sessionID || question.sessionId || question.session_id || "";
@@ -4249,10 +5047,12 @@ function renderQuestion(question) {
         : String(selector.value || "").trim();
   }
 
-  const detail = document.createElement("pre");
-  detail.className = "output";
-  detail.textContent = JSON.stringify(question, null, 2);
-  box.appendChild(detail);
+  if (!inline) {
+    const detail = document.createElement("pre");
+    detail.className = "output";
+    detail.textContent = JSON.stringify(question, null, 2);
+    box.appendChild(detail);
+  }
 
   const actions = document.createElement("div");
   actions.className = "actions";
@@ -4275,6 +5075,10 @@ function renderQuestion(question) {
         jsonOptions("POST", { answer: answer }));
       setMessage("Answer sent to the agent.");
       await loadQuestions();
+      const viewer = $("session-viewer");
+      if (viewer && !viewer.hidden && lastSessionCardId) {
+        await loadSessionMessages(lastSessionCardId).catch(() => {});
+      }
       if (currentProjectId) await loadBoard(currentProjectId);
     } catch (e) {
       setMessage("Failed to answer agent question: " + e.message);
@@ -4389,27 +5193,42 @@ function wireEvents() {
   if (coordinatorChatForm) {
     coordinatorChatForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (!currentProjectId || isAllProjectsView) {
-        setMessage("Select a project first (Coordinator Chat is per-project, not available in the All projects view).");
-        return;
-      }
-      const input = $("coordinator-chat-input");
-      const message = input ? input.value.trim() : "";
-      if (!message) return;
-      const files = pendingChatAttachments.slice();
-      if (input) input.value = "";
-      pendingChatAttachments = [];
-      renderChatAttachmentChips();
-      const attachInput = $("chat-attach-input");
-      if (attachInput) attachInput.value = "";
-      // While a send is in flight, queue instead of disabling the
-      // form; queued messages flush sequentially on completion.
-      if (coordinatorChatSendInFlight) {
-        queueChatMessage(message, files);
-        return;
-      }
-      await sendCoordinatorChatMessage(message, files);
-      if (input) input.focus();
+      await submitCoordinatorChatForm();
+    });
+  }
+  const coordinatorChatInputEl = $("coordinator-chat-input");
+  if (coordinatorChatInputEl) {
+    bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); });
+    coordinatorChatInputEl.addEventListener("input", saveCoordinatorDraft);
+    coordinatorChatInputEl.addEventListener("paste", async (event) => {
+      const items = (event.clipboardData && event.clipboardData.items) || [];
+      const imageFiles = Array.from(items)
+        .filter((item) => item.type && item.type.startsWith("image/"))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (imageFiles.length === 0) return;
+      event.preventDefault();
+      await handleChatAttachmentSelection(imageFiles);
+    });
+    updateCoordinatorComposerState();
+  }
+
+  const coordinatorChatToggleBtn = $("coordinator-chat-toggle-btn");
+  if (coordinatorChatToggleBtn) {
+    coordinatorChatToggleBtn.addEventListener("click", () => {
+      const wrap = $("coordinator-chat-body-wrap");
+      if (!wrap) return;
+      wrap.hidden = !wrap.hidden;
+      coordinatorChatToggleBtn.textContent = wrap.hidden ? "Show chat" : "Hide chat";
+      coordinatorChatToggleBtn.setAttribute("aria-expanded", wrap.hidden ? "false" : "true");
+    });
+  }
+  const coordinatorJumpBtn = $("coordinator-chat-jump-latest");
+  if (coordinatorJumpBtn) {
+    coordinatorJumpBtn.addEventListener("click", () => {
+      const el = $("coordinator-chat-messages");
+      chatShellScrollToBottom(el);
+      setChatJumpLatestVisible("coordinator-chat-jump-latest", false);
     });
   }
 
@@ -4445,6 +5264,7 @@ function wireEvents() {
           coordinatorChatMessagesEl.scrollTop -
           coordinatorChatMessagesEl.clientHeight <
         80;
+      if (nearBottom) setChatJumpLatestVisible("coordinator-chat-jump-latest", false);
     });
   }
 
@@ -4964,15 +5784,9 @@ function wireEvents() {
   const viewSessionBtn = $("drawer-view-session-btn");
   if (viewSessionBtn) {
     viewSessionBtn.textContent = "Jump into session";
-    viewSessionBtn.addEventListener("click", async () => {
+    viewSessionBtn.addEventListener("click", () => {
       if (!currentCard) return;
-      const viewer = $("session-viewer");
-      if (viewer) viewer.hidden = false;
-      if (viewer) viewer.scrollIntoView({ behavior: "smooth", block: "start" });
-      await loadSessionMessages(currentCard.id);
-      startSessionViewerAutoRefresh();
-      const bodyEl = $("session-viewer-body");
-      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+      openSessionViewer();
     });
   }
 
@@ -5008,31 +5822,76 @@ function wireEvents() {
     });
   }
 
+  const sessionBackdrop = $("session-chat-backdrop");
+  if (sessionBackdrop) {
+    sessionBackdrop.addEventListener("click", () => {
+      closeSessionViewer();
+    });
+  }
+  document.addEventListener("keydown", handleSessionModalKeydown);
+
+  const sessionJumpBtn = $("session-viewer-jump-latest");
+  if (sessionJumpBtn) {
+    sessionJumpBtn.addEventListener("click", () => {
+      const el = $("session-viewer-body");
+      chatShellScrollToBottom(el);
+      setChatJumpLatestVisible("session-viewer-jump-latest", false);
+    });
+  }
+  const sessionBodyEl = $("session-viewer-body");
+  if (sessionBodyEl) {
+    sessionBodyEl.addEventListener("scroll", () => {
+      if (chatShellNearBottom(sessionBodyEl)) {
+        setChatJumpLatestVisible("session-viewer-jump-latest", false);
+      }
+    });
+  }
+
+  const sessionChatForm = $("session-chat-form");
+  if (sessionChatForm) {
+    sessionChatForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await sendSessionChat();
+    });
+  }
   const sessionChatInput = $("session-chat-input");
-  const sessionChatSendBtn = $("session-chat-send-btn");
-  async function sendSessionChat() {
-    if (!currentCard) return;
-    const inputEl = $("session-chat-input");
-    const text = inputEl ? inputEl.value : "";
-    if (!text.trim()) return;
-    try {
-      await fetchJson(`/api/cards/${currentCard.id}/session-prompt`, jsonOptions("POST", { text }));
-      if (inputEl) inputEl.value = "";
-      await loadSessionMessages(currentCard.id);
-      const bodyEl = $("session-viewer-body");
-      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
-    } catch (e) {
-      setMessage("Failed to send session message: " + e.message);
-    }
-  }
-  if (sessionChatSendBtn) {
-    sessionChatSendBtn.addEventListener("click", () => { sendSessionChat(); });
-  }
   if (sessionChatInput) {
-    sessionChatInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.shiftKey) {
-        event.preventDefault();
-        sendSessionChat();
+    bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); });
+    sessionChatInput.addEventListener("input", saveSessionDraft);
+    sessionChatInput.addEventListener("paste", async (event) => {
+      const items = (event.clipboardData && event.clipboardData.items) || [];
+      const imageFiles = Array.from(items)
+        .filter((item) => item.type && item.type.startsWith("image/"))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (imageFiles.length === 0) return;
+      event.preventDefault();
+      await handleSessionAttachmentSelection(imageFiles);
+    });
+    updateSessionComposerState();
+  }
+  const sessionChatAttachInput = $("session-chat-attach-input");
+  if (sessionChatAttachInput) {
+    sessionChatAttachInput.addEventListener("change", async (event) => {
+      await handleSessionAttachmentSelection(event.target.files);
+      event.target.value = "";
+    });
+  }
+  const sessionChatStopBtn = $("session-chat-stop-btn");
+  if (sessionChatStopBtn) {
+    sessionChatStopBtn.addEventListener("click", async () => {
+      if (!currentCard) return;
+      try {
+        await fetchJson(
+          `/api/cards/${currentCard.id}/session-interrupt`,
+          jsonOptions("POST", {})
+        );
+        setMessage("Session stopped.");
+        sessionChatRunning = false;
+        updateSessionComposerState();
+        await loadSessionMessages(currentCard.id).catch(() => {});
+      } catch (e) {
+        setMessage("Failed to stop session: " + e.message);
       }
     });
   }
