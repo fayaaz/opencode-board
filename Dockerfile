@@ -23,14 +23,19 @@ RUN cargo build --release --locked
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM rust:1-bookworm-slim
 
 # curl: HEALTHCHECK (and debugging). ca-certificates: TLS roots.
 # gosu: entrypoint starts as root only to fix /data ownership, then drops
 # privileges to appuser before exec'ing the board.
+# git + cargo: the safe-landing job merges ticket branches and runs
+# LANDING_TEST_COMMAND (default `cargo test`) inside the main checkout.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git gosu \
     && rm -rf /var/lib/apt/lists/*
+
+# Cargo cache on the persistent volume (writable by appuser via entrypoint chown).
+ENV CARGO_HOME=/data/cargo
 
 # The container user must match the host uid/gid that owns the bind-mounted
 # project directories: the board writes .opencode/agents/*.md (and worktrees
