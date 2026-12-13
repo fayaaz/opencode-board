@@ -113,32 +113,62 @@
       </div>
 
       <section id="coordinator-chat-section">
-        <h2>Coordinator Chat</h2>
-        <div id="coordinator-chat-model-controls" class="coordinator-chat-model-controls">
-          <label>Provider
-            <select id="chat-provider-select"></select>
-          </label>
-          <label>Model
-            <select id="chat-model-select"></select>
-          </label>
-          <label>Variant <input id="chat-variant-input" type="text"></label>
-          <label>Agent
-            <select id="chat-agent-select"></select>
-          </label>
-          <button id="chat-model-save-btn" type="button">Save model</button>
-        </div>
-        <div id="coordinator-chat-messages" class="coordinator-chat-messages"></div>
-        <h3>Session transcript</h3>
-        <div id="coordinator-chat-transcript"></div>
-        <button id="coordinator-chat-clear-btn" type="button">Clear chat</button>
-        <form id="coordinator-chat-form">
-          <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
-          <input id="chat-attach-input" type="file" multiple>
-          <div id="chat-attach-chips"></div>
-          <button id="coordinator-chat-send-btn" type="submit">Send</button>
-          <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
-        </form>
+        <!-- Mount point: populated from #chat-shell-template so coordinator
+             chat and the card-session modal share one markup contract. -->
+        <div id="coordinator-chat-host" class="chat-shell-host"></div>
       </section>
+
+      <!-- Single source of chat-shell markup. mountChatShell() clones this for
+           both surfaces and rewrites the ids for the card-session modal. -->
+      <template id="chat-shell-template">
+        <div class="chat-shell" data-chat-shell>
+          <header class="chat-shell-header">
+            <div class="chat-shell-identity">
+              <h3 id="coordinator-chat-title" class="chat-shell-title">Coordinator Chat</h3>
+              <span id="coordinator-chat-subtitle" class="chat-shell-subtitle"></span>
+            </div>
+            <div id="coordinator-chat-controls" class="chat-shell-controls">
+              <label class="chat-shell-control">Agent
+                <select id="chat-agent-select" class="chat-shell-select" aria-label="Chat agent"></select>
+              </label>
+              <label class="chat-shell-control">Model
+                <select id="chat-model-select" class="chat-shell-select" aria-label="Chat model"></select>
+              </label>
+              <label class="chat-shell-control">Provider
+                <select id="chat-provider-select" class="chat-shell-select" aria-label="Chat model provider"></select>
+              </label>
+              <label class="chat-shell-control">Variant
+                <input id="chat-variant-input" class="chat-shell-text" type="text" aria-label="Chat model variant">
+              </label>
+              <button id="chat-model-save-btn" class="chat-shell-action" type="button">Save</button>
+              <span id="coordinator-chat-model-status" class="chat-shell-status" role="status"></span>
+            </div>
+            <div class="chat-shell-header-actions">
+              <button id="coordinator-chat-clear-btn" class="chat-shell-action" type="button">Clear chat</button>
+            </div>
+          </header>
+          <div id="coordinator-chat-messages" class="chat-shell-transcript coordinator-chat-messages" role="log" aria-live="polite"></div>
+          <div id="session-permissions" class="chat-shell-permissions"></div>
+          <details id="coordinator-chat-transcript-details" class="chat-shell-transcript-details">
+            <summary>Session transcript</summary>
+            <div id="coordinator-chat-transcript" class="chat-shell-extras"></div>
+          </details>
+          <form id="coordinator-chat-form" class="chat-shell-composer">
+            <div id="chat-attach-chips" class="chat-shell-attachments"></div>
+            <div class="chat-shell-composer-row">
+              <textarea id="coordinator-chat-input" class="chat-shell-input" rows="2" placeholder="Ask the coordinator…"></textarea>
+              <div class="chat-shell-composer-actions">
+                <label class="chat-shell-attach" title="Attach an image">Attach
+                  <input id="chat-attach-input" class="chat-shell-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
+                </label>
+                <button id="coordinator-chat-send-btn" class="chat-shell-send" type="submit">Send</button>
+                <button id="coordinator-chat-interrupt-btn" class="chat-shell-stop" type="button" hidden>Stop</button>
+              </div>
+            </div>
+            <p id="coordinator-chat-error" class="chat-shell-error" role="alert" hidden></p>
+          </form>
+        </div>
+      </template>
     </main>
 
     <aside id="agents-panel" hidden>
@@ -279,26 +309,18 @@
       </form>
     </section>
 
-    <section id="session-viewer" class="session-viewer" hidden>
-      <div class="session-viewer-header">
-        <h3>Session</h3>
-        <span id="session-viewer-session-id" class="sv-session-id"></span>
-        <span id="session-viewer-agent-model" class="sv-agent-model"></span>
-        <button id="session-viewer-create-task-btn" class="session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
-        <button id="session-viewer-refresh-btn" type="button">Refresh</button>
-        <button id="session-viewer-close-btn" type="button">Close</button>
-      </div>
-      <div id="session-permissions"></div>
-      <div id="session-viewer-body" class="session-viewer-body"></div>
-      <div class="session-chat-composer">
-        <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
-        <button id="session-chat-send-btn" type="button">Send</button>
-      </div>
-    </section>
     <h3>Session diff</h3>
     <pre id="session-diff" class="output"></pre>
     <pre id="drawer-output" class="output"></pre>
   </aside>
+
+  <div id="session-chat-modal" class="chat-modal" hidden>
+    <div id="session-chat-backdrop" class="chat-modal-backdrop" data-chat-modal-close="1"></div>
+    <div class="chat-modal-panel" role="dialog" aria-modal="true" aria-labelledby="session-viewer-title">
+      <div id="session-viewer" class="session-viewer chat-shell-host"></div>
+      <button id="session-viewer-close-btn" class="chat-modal-close" type="button" aria-label="Close session chat">×</button>
+    </div>
+  </div>
 </div>
 <script src="/app.js"></script>
 </body>
