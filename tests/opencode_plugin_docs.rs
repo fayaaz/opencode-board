@@ -102,3 +102,60 @@ fn readme_links_to_the_plugin_design_note() {
         "README.md must link to docs/opencode-plugin.md"
     );
 }
+
+#[test]
+fn plugin_docs_document_the_release_process_and_rollback() {
+    let note = read_repo_file("docs/opencode-plugin.md");
+
+    // A maintainer must be able to cut, verify, and roll back a plugin
+    // release from this note alone. The plugin's tag/version is its own
+    // source of truth and independent of the Rust release workflow.
+    for needle in [
+        "Release process",
+        "plugin/package.json",
+        "plugin-vX.Y.Z",
+        "must match",
+        "release.yml",
+        "independent",
+        "@opencode/plugin",
+        "^2.5.1",
+        "Rollback",
+        "re-pin",
+        "bun test plugin",
+        "tsc --noEmit",
+    ] {
+        assert_contains_ci(&note, needle);
+    }
+}
+
+#[test]
+fn plugin_readme_covers_install_tests_and_sdk_compatibility() {
+    let readme = read_repo_file("plugin/README.md");
+
+    for needle in [
+        "opencode plugin add",
+        "plugin-v0.1.0",
+        "bun test plugin",
+        "bun run typecheck",
+        "compatibility",
+        "2.5.1",
+        "re-pin",
+    ] {
+        assert_contains_ci(&readme, needle);
+    }
+}
+
+#[test]
+fn readme_describes_the_shipped_plugin_and_how_to_test_it() {
+    let readme = read_repo_file("README.md");
+
+    assert!(
+        readme.contains("opencode plugin add 'github:fayaaz/opencode-board#main::path:plugin'"),
+        "README.md must show the implemented plugin's install command"
+    );
+    assert_contains_ci(&readme, "bun test plugin");
+    assert!(
+        !readme.contains("Implementation is a follow-up ticket"),
+        "README.md must not describe the shipped plugin as a future ticket"
+    );
+}

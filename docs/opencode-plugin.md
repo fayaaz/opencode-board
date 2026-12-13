@@ -1,11 +1,15 @@
 # OpenCode plugin: packaging and scope
 
-Status: **implemented** (design from research ticket `OPENCO-26`; attachments
-and wait added by the follow-up). This note is the source of truth for
-packaging, install, scope, and the attachment working-directory decision; the
-agent/human install, verify, update, uninstall, and troubleshooting procedure
-lives in [`docs/opencode-plugin-install.md`](opencode-plugin-install.md).
-Research baseline: OpenCode **v2.4.5** (V2 API), `@opencode/plugin` **2.5.1**
+Status: **implemented and verified** (design: research ticket `OPENCO-26`;
+implementation: `OPENCO-27`; install docs: `OPENCO-28`; end-to-end
+verification and release process: `OPENCO-29`; native attachment tools +
+`board_wait` follow-up: `OPENCO-36`). This note is the source of truth for
+packaging, install, release, scope, and the attachment working-directory
+decision; the agent/human install, verify, update, uninstall, and
+troubleshooting procedure lives in
+[`docs/opencode-plugin-install.md`](opencode-plugin-install.md). The package
+lives in [`plugin/`](../plugin/README.md); the Rust board and `board` CLI are
+unchanged when it is absent.Research baseline: OpenCode **v2.4.5** (V2 API), `@opencode/plugin` **2.5.1**
 (Dec 2026). Sources are listed at the end.
 
 ## 1. Decision summary
@@ -113,8 +117,8 @@ GitHub install work from a Rust-first repository.
 Server part only, loaded into OpenCode. It is a thin integration over the
 existing board API:
 
-1. **Native tool namespace `board`.** The plugin registers a namespace named
-   `board`; effective tool names are prefixed (`board_list_cards`, etc.):
+1. **Native `board_*` tools.** The plugin registers eight tools with the
+   stable `board_` prefix (they are not namespaced dynamically):
    - `board_list_cards` — list cards in the token's project, optional
      `list_kind`.
    - `board_get_card` — one card by ID.
@@ -135,9 +139,9 @@ existing board API:
      returning the CLI exit-code semantics as structured data.
    - `board_status` — board URL, reachability (`GET /healthz`), token validity
      (`GET /api/projects`).
-2. **`/board` command (read-only).** Shows connection/project status and the
-   current card. Optional subcommands: `/board cards [kind]` and
-   `/board <card-id>`. It never mutates the board; mutations are tools.
+2. **`/board` command (read-only).** Shows a read-only snapshot of the
+   token's project as JSON (all cards, or one list kind with
+   `/board in-progress`). It never mutates the board; mutations are tools.
 3. **Embedded `opencode-board` skill.** Short agent instructions covering the
    card lifecycle, tool names, the "comment before Done/Blocked" rule, the
    Review human gate, landing, and the CLI fallback. Registered with
@@ -169,9 +173,10 @@ The plugin:
   retrying with another credential;
 - never writes the token to logs, disk, plugin storage, or config.
 
-Plugin options are limited to `{ url?: string }`; there is deliberately no
-`token`, `password`, or cookie option. A board token only ever comes from the
-dispatch prompt, so no credential can be left in OpenCode config.
+Plugin options are limited to `{ url?: string }` (default
+`http://127.0.0.1:8787`); there is deliberately no `token`, `password`, or
+cookie option. A board token only ever comes from the dispatch prompt, so no
+credential can be left in OpenCode config.
 
 This preserves the existing **per-card, project-scoped, route-allowlisted,
 24 h, rotated/revoked** token model. The plugin adds no token-minting path, no
@@ -316,14 +321,15 @@ The existing prompt contract is already pinned by tests
 after `BOARD_TOKEN=`. If the prompt format ever changes, those tests and the
 plugin parser must change together.
 
-## 7. Test plan for the implementation ticket (TDD)
+## 7. Test and verification plan
 
-1. **RED first, Rust guard:** extend/add a guard test that asserts
-   `plugin/package.json` exists, has `type: module`, exports `"."`, depends on
-   `@opencode/plugin`, and that `plugin/src/index.ts` default-exports
-   `Plugin.define` with `id: "opencode-board"`.
-2. **RED first, behavior:** TypeScript tests with a tiny fake board HTTP
-   server (Bun test, matching OpenCode's runtime) covering:
+1. **Rust guard:** `tests/plugin_package.rs` and
+   `tests/opencode_plugin_docs.rs` assert `plugin/package.json` exists, has
+   `type: module`, exports `"."`, depends on `@opencode/plugin`, and that
+   `plugin/src/index.ts` default-exports `Plugin.define` with
+   `id: "opencode-board"`, plus the install/release docs below.
+2. **Behavior:** TypeScript tests with a tiny fake board HTTP server (Bun
+   test, matching OpenCode's runtime) covering:
    - prompt parsing and per-session token cache, including rotation;
    - 401 clears the cache and reports revoked/expired;
    - each tool's method/path/payload against the fake server;
@@ -332,23 +338,34 @@ plugin parser must change together.
    - `board_wait` outcomes (review/done/blocked/timeout), bounding, AbortSignal
      cancellation, and structured exit codes;
    - no token leakage in errors/logs.
-   Keep them runnable with `bun test plugin` (document it; `cargo test`
-   remains the landing gate).
-3. **GREEN:** implement the minimal server part and manifest.
-4. **Manual verification:** install with the exact GitHub command above,
-   confirm `opencode plugin list` shows `opencode-board`, run a dispatched card,
-   and exercise `/board` plus one `board_*` tool.
-5. Run the full `cargo test` suite; no Rust behavior should change.
+   Run with `bun test plugin`; typecheck with
+   `cd plugin && bun install && bun run typecheck`. `cargo test` remains the
+   landing gate.
+3. **Install verification:** from a clean OpenCode config, install the exact
+   GitHub spec above (and a pinned `plugin-vX.Y.Z` tag), confirm
+   `opencode plugin list` shows `opencode-board` with no errors, and confirm
+   `/api/plugin` reports it `active` with the `board` command and embedded
+   skill registered.
+4. **Live behavior:** in a board-dispatched session exercise `/board`,
+   `board_list_cards`, `board_get_card`, `board_move_card`/
+   `board_comment_card`, and `board_status`; confirm a session with no
+   dispatch token gets the actionable CLI-fallback error, and a
+   revoked/expired token reports "expired or revoked" and clears the cache
+   without retrying.
+5. **No regressions:** full `cargo test`, Docker Compose build/run, the
+   `board` CLI against the running server, and the plugin-absent case (board
+   and CLI unchanged).
 
 ## 8. Open questions (non-blocking)
 
-- **SDK compatibility window:** should the package support all OpenCode V2
-  releases, or only the latest minor? Proposal: pin to the tested line, add a
-  compatibility note to `plugin/README.md`, widen only with CI coverage.
+- **SDK compatibility window (resolved):** v1 supports the pinned, tested
+  `@opencode/plugin` line only (`^2.5.1` with OpenCode v2.4.5, V2 API). The
+  compatibility note is in `plugin/README.md`. Widen the range only with a
+  verification run against the new OpenCode release, in its own PR — do not
+  float on `latest`.
 - **Attachments/wait as tools (resolved 2026-12-13):** implemented as native
   tools using the working-directory decision in §3. This is no longer an open
-  question; the CLI remains the fallback.
-- **Explicit machine-readable context:** the plugin parses the existing
+  question; the CLI remains the fallback.- **Explicit machine-readable context:** the plugin parses the existing
   `BOARD_TOKEN=... BOARD_URL=...` prefix. A future board change could emit a
   fenced JSON context block instead; not needed for v1 because the current
   prefix is already test-pinned.
@@ -357,7 +374,70 @@ plugin parser must change together.
 - **npm publication:** only if GitHub installs prove insufficient; the package
   name is reserved for that future.
 
-## 9. Sources
+## 9. Release process (maintainers)
+
+The plugin has its own semver in `plugin/package.json`, **independent of the
+Rust crate and of `.github/workflows/release.yml`** (which releases the board
+binary from conventional commits on `main`). Plugin releases are git tags;
+nothing is published to npm, and installing the plugin does not rebuild or
+re-release the board.
+
+Preconditions:
+
+- The plugin change is already merged to `main` (the canary install spec).
+- `@opencode/plugin` is pinned to the SDK line tested with the target
+  OpenCode release — currently `^2.5.1`, verified against OpenCode v2.4.5.
+  Bump it deliberately in a PR that runs the verification below; never change
+  it to `latest` as part of a release.
+- The full plugin checks are green: `bun test plugin` from the repository
+  root, then `cd plugin && bun install && bun run typecheck` (`tsc --noEmit`).
+
+Steps:
+
+1. Bump the `version` in `plugin/package.json` using the semver policy in
+   §5: major for removing/renaming tools, commands, options, or auth
+   behaviour; minor for new tools/commands/workflow content; patch for fixes
+   and internal refactors.
+2. Re-run the checks above, plus `cargo test` (the board is unchanged, but
+   the landing gate is the Rust suite).
+3. Commit the version bump to `main` with a conventional subject, e.g.
+   `fix(plugin): release vX.Y.Z`.
+4. Create an annotated tag named exactly `plugin-vX.Y.Z`. The tag name
+   **must match** the `plugin/package.json` `version` exactly (for example
+   `"version": "0.1.0"` ⇒ `plugin-v0.1.0`), and it must point at the commit
+   that contains that version. Do not reuse or move a tag.
+5. Push the commit and the tag:
+   `git push origin main && git push origin plugin-vX.Y.Z`.
+6. Verify the release from a clean OpenCode config (fresh project or
+   temporary `HOME`/`XDG_CONFIG_HOME`):
+
+   ```sh
+   opencode plugin add 'github:fayaaz/opencode-board#plugin-vX.Y.Z::path:plugin'
+   opencode plugin list   # opencode-board, no errors
+   ```
+
+   Then exercise `/board` and `board_list_cards`, `board_get_card`,
+   `board_move_card`/`board_comment_card`, and `board_status` from a
+   board-dispatched session. Also confirm the failure modes: no dispatch
+   token gives the actionable CLI-fallback error, and a revoked/expired token
+   reports "expired or revoked" once and clears the cache (no retry loop).
+
+`main` remains the canary/default install: branch-based installs pick up the
+release automatically on OpenCode's next check (startup or every 24 hours).
+Tag installs stay pinned until `opencode plugin update` (or a new `plugin
+add` with another tag).
+
+**Rollback:** users re-pin to the previous release tag, e.g.
+
+```sh
+opencode plugin add 'github:fayaaz/opencode-board#plugin-vPREVIOUS::path:plugin'
+```
+
+Tags are immutable, so the previous release stays installable; never delete
+or force-move a published tag to undo a release. If a release is defective,
+cut a new patch tag with the fix and have users re-pin to it.
+
+## 10. Sources
 
 - OpenCode V2 plugin overview: <https://opencode.ai/docs/build/plugins>
 - Server part, hooks, tools, commands, skills:
