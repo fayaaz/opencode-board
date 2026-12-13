@@ -631,7 +631,6 @@ async fn seed_project_lists(
 #[derive(Clone)]
 struct ApiTokenScope {
     project_id: String,
-    #[allow(dead_code)]
     card_id: Option<String>,
     #[allow(dead_code)]
     session_id: Option<String>,
@@ -710,9 +709,17 @@ fn bearer_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> 
 /// that surface): tokens are limited to the card/board/comment (+ agent
 /// list, for slug resolution) endpoints the `board` CLI needs. In
 /// particular there is no delete surface for tokens in v1.
-fn api_token_route_allowed(method: &axum::http::Method, path: &str) -> bool {
+///
+/// `card_id` is the token's card binding (None for project-scoped
+/// coordinator-session tokens): agent creation/import is allowed only
+/// for the latter, so a card-scoped dispatch token never gains it.
+fn api_token_route_allowed(
+    method: &axum::http::Method,
+    path: &str,
+    card_id: Option<&str>,
+) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    matches!(
+    if matches!(
         (method.as_str(), segs.as_slice()),
         ("GET", ["api", "projects"])
             | ("GET", ["api", "projects", _, "board"])
@@ -727,6 +734,16 @@ fn api_token_route_allowed(method: &axum::http::Method, path: &str) -> bool {
             | ("GET", ["api", "cards", _, "attachments"])
             | ("POST", ["api", "cards", _, "attachments"])
             | ("GET", ["api", "cards", _, "attachments", _])
+    ) {
+        return true;
+    }
+    if card_id.is_some() {
+        return false;
+    }
+    matches!(
+        (method.as_str(), segs.as_slice()),
+        ("POST", ["api", "projects", _, "agents"])
+            | ("POST", ["api", "projects", _, "agents", "from-opencode"])
     )
 }
 
@@ -763,7 +780,11 @@ impl FromRequestParts<AppState> for AuthUser {
             if expires_at <= now {
                 return Err(unauthorized());
             }
-            if !api_token_route_allowed(&parts.method, parts.uri.path()) {
+            if !api_token_route_allowed(
+                &parts.method,
+                parts.uri.path(),
+                row.get::<Option<String>, _>("card_id").as_deref(),
+            ) {
                 return Err(forbidden());
             }
             let agent_slug: Option<String> = row.get("agent_slug");
@@ -4465,10 +4486,16 @@ async fn materialize_opencode_agent(
 
 async fn import_opencode_agent(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
+    if let Some(scope) = &user.api_token {
+        if scope.card_id.is_some() {
+            return Err(forbidden());
+        }
+    }
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
@@ -4500,14 +4527,130 @@ fn optional_string_field(payload: &Value, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-async fn create_agent(
-    State(state): State<AppState>,
-    _user: AuthUser,
-    AxumPath(project_id): AxumPath<String>,
-    Json(payload): Json<Value>,
-) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+/// A complete agent profile: the columns create/upsert persists and the
+/// values rendered into `<project>/.opencode/agents/<slug>.md`.
+struct AgentProfileFields {
+    slug: String,
+    name: String,
+    description: String,
+    mode: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    system: String,
+    permission_preset: String,
+    color: Option<String>,
+    steps: Option<i64>,
+    tags: String,
+    max_concurrent: i64,
+    enabled: i64,
+}
+
+/// Merge an agent payload over an existing row (`None` = a fresh agent).
+/// Absent keys keep the base value on an upsert and fall back to create
+/// defaults otherwise; explicit nulls clear optional fields. The slug is
+/// validated here, before any file or DB write.
+fn agent_profile_fields(
+    payload: &Value,
+    base: Option<&sqlx::sqlite::SqliteRow>,
+) -> Result<AgentProfileFields, (StatusCode, Json<Value>)> {
+    let slug = payload
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if !valid_slug(&slug) {
+        return Err(bad_request("invalid slug"));
+    }
+    let permission_preset = optional_string_field(payload, "permission_preset")
+        .or_else(|| base.map(|row| row.get::<String, _>("permission_preset")))
+        .unwrap_or_else(|| "edit".to_owned());
+    if !matches!(permission_preset.as_str(), "readonly" | "edit" | "full") {
+        return Err(bad_request("unknown permission_preset"));
+    }
+    let name = optional_string_field(payload, "name")
+        .or_else(|| base.map(|row| row.get::<String, _>("name")))
+        .unwrap_or_else(|| slug.clone());
+    let description = match payload.get("description") {
+        Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(bad_request("description must be a string")),
+        None => base
+            .map(|row| row.get::<String, _>("description"))
+            .unwrap_or_default(),
+    };
+    let mode = optional_string_field(payload, "mode")
+        .or_else(|| base.map(|row| row.get::<String, _>("mode")))
+        .unwrap_or_else(|| "all".to_owned());
+    let base_provider: Option<String> = base.and_then(|row| row.get("provider_id"));
+    let provider_id = cloned_optional_string(payload, "provider_id", &base_provider);
+    let base_model: Option<String> = base.and_then(|row| row.get("model_id"));
+    let model_id = cloned_optional_string(payload, "model_id", &base_model);
+    let base_variant: Option<String> = base.and_then(|row| row.get("variant"));
+    let variant = cloned_optional_string(payload, "variant", &base_variant);
+    let base_system = base
+        .map(|row| row.get::<String, _>("system"))
+        .unwrap_or_default();
+    let system = cloned_string(payload, "system", &base_system);
+    let base_color: Option<String> = base.and_then(|row| row.get("color"));
+    let color = cloned_optional_string(payload, "color", &base_color);
+    let base_steps: Option<i64> = base.and_then(|row| row.get("steps"));
+    let steps = match payload.get("steps") {
+        None => base_steps,
+        Some(Value::Null) => None,
+        Some(value) => value.as_i64().or(base_steps),
+    };
+    let mut tags = base
+        .map(|row| row.get::<String, _>("tags"))
+        .unwrap_or_else(|| "[]".to_owned());
+    match payload.get("tags") {
+        Some(Value::Null) => tags = "[]".to_owned(),
+        Some(value) if value.is_array() => tags = value.to_string(),
+        _ => {}
+    }
+    let max_concurrent = payload
+        .get("max_concurrent")
+        .and_then(Value::as_i64)
+        .or_else(|| base.and_then(|row| row.get("max_concurrent")))
+        .unwrap_or(3);
+    let enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .map(|flag| if flag { 1 } else { 0 })
+        .or_else(|| base.map(|row| row.get("enabled")))
+        .unwrap_or(1);
+    Ok(AgentProfileFields {
+        slug,
+        name,
+        description,
+        mode,
+        provider_id,
+        model_id,
+        variant,
+        system,
+        permission_preset,
+        color,
+        steps,
+        tags,
+        max_concurrent,
+        enabled,
+    })
+}
+
+/// Create or deliberately overwrite (upsert by slug) an agent profile:
+/// validates the slug/preset, renders `<project>/.opencode/agents/<slug>.md`,
+/// writes the DB row and publishes `board_changed`. Without `overwrite` an
+/// existing slug is an explicit 409 conflict, never a silent clobber of an
+/// agent a human may have edited in the UI.
+async fn upsert_agent_profile(
+    state: &AppState,
+    project_id: &str,
+    payload: &Value,
+    overwrite: bool,
+) -> Result<(sqlx::sqlite::SqliteRow, bool), (StatusCode, Json<Value>)> {
     let project_row = sqlx::query("SELECT id, directory FROM projects WHERE id = ?")
-        .bind(&project_id)
+        .bind(project_id)
         .fetch_optional(&state.pool)
         .await
         .map_err(internal_error)?;
@@ -4525,126 +4668,169 @@ async fn create_agent(
     if !valid_slug(&slug) {
         return Err(bad_request("invalid slug"));
     }
-
-    let permission_preset = payload
-        .get("permission_preset")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "edit".to_owned());
-    if !matches!(permission_preset.as_str(), "readonly" | "edit" | "full") {
-        return Err(bad_request("unknown permission_preset"));
+    let existing = sqlx::query("SELECT * FROM agents WHERE project_id = ? AND slug = ?")
+        .bind(project_id)
+        .bind(&slug)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    if existing.is_some() && !overwrite {
+        return Err(conflict(
+            "agent slug already exists (pass overwrite:true to replace it)",
+        ));
     }
+    let fields = agent_profile_fields(payload, existing.as_ref())?;
 
-    let duplicate: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE project_id = ? AND slug = ?")
-            .bind(&project_id)
-            .bind(&slug)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    if duplicate > 0 {
-        return Err(conflict("agent slug already exists"));
-    }
-
-    let name = optional_string_field(&payload, "name").unwrap_or_else(|| slug.clone());
-    let description = payload
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mode = optional_string_field(&payload, "mode").unwrap_or_else(|| "all".to_owned());
-    let provider_id = optional_string_field(&payload, "provider_id");
-    let model_id = optional_string_field(&payload, "model_id");
-    let variant = optional_string_field(&payload, "variant");
-    let system = payload
-        .get("system")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let color = optional_string_field(&payload, "color");
-    let steps: Option<i64> = payload.get("steps").and_then(Value::as_i64);
-    let tags_text = match payload.get("tags") {
-        Some(value) if value.is_array() => value.to_string(),
-        _ => "[]".to_owned(),
-    };
-    let max_concurrent: i64 = payload
-        .get("max_concurrent")
-        .and_then(Value::as_i64)
-        .unwrap_or(3);
-    let enabled: i64 = payload
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .map(|flag| if flag { 1 } else { 0 })
-        .unwrap_or(1);
-
-    let file_path = Path::new(&directory)
-        .join(".opencode")
-        .join("agents")
-        .join(format!("{slug}.md"));
-    let file_path_str = file_path.display().to_string();
+    let file_path_str = existing
+        .as_ref()
+        .and_then(|row| row.get::<Option<String>, _>("file_path"))
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| {
+            Path::new(&directory)
+                .join(".opencode")
+                .join("agents")
+                .join(format!("{}.md", fields.slug))
+                .display()
+                .to_string()
+        });
+    let file_path = Path::new(&file_path_str);
     let content = render_agent_file(
-        &description,
-        &mode,
-        &provider_id,
-        &model_id,
-        &variant,
-        &color,
-        &steps,
-        &permission_preset,
-        &system,
+        &fields.description,
+        &fields.mode,
+        &fields.provider_id,
+        &fields.model_id,
+        &fields.variant,
+        &fields.color,
+        &fields.steps,
+        &fields.permission_preset,
+        &fields.system,
     );
     if let Some(parent) = file_path.parent() {
         std::fs::create_dir_all(parent).map_err(internal_error)?;
     }
-    std::fs::write(&file_path, &content).map_err(internal_error)?;
+    std::fs::write(file_path, &content).map_err(internal_error)?;
 
-    let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
-    let result = sqlx::query(
-        "INSERT INTO agents \
-         (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
-          system, permission_preset, color, steps, tags, max_concurrent, enabled, file_path, \
-          created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&id)
-    .bind(&project_id)
-    .bind(&slug)
-    .bind(&name)
-    .bind(&description)
-    .bind(&mode)
-    .bind(&provider_id)
-    .bind(&model_id)
-    .bind(&variant)
-    .bind(&system)
-    .bind(&permission_preset)
-    .bind(&color)
-    .bind(steps)
-    .bind(&tags_text)
-    .bind(max_concurrent)
-    .bind(enabled)
-    .bind(&file_path_str)
-    .bind(&now)
-    .bind(&now)
-    .execute(&state.pool)
-    .await;
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(&file_path);
-        if err.to_string().contains("UNIQUE") {
-            return Err(conflict("agent slug already exists"));
+    let row = if let Some(existing) = &existing {
+        let id: String = existing.get("id");
+        // Keep the previous file content so a failed DB update can restore it.
+        let previous_content = render_agent_file(
+            &existing.get::<String, _>("description"),
+            &existing.get::<String, _>("mode"),
+            &existing.get::<Option<String>, _>("provider_id"),
+            &existing.get::<Option<String>, _>("model_id"),
+            &existing.get::<Option<String>, _>("variant"),
+            &existing.get::<Option<String>, _>("color"),
+            &existing.get::<Option<i64>, _>("steps"),
+            &existing.get::<String, _>("permission_preset"),
+            &existing.get::<String, _>("system"),
+        );
+        let result = sqlx::query(
+            "UPDATE agents SET name = ?, description = ?, mode = ?, provider_id = ?, \
+             model_id = ?, variant = ?, system = ?, permission_preset = ?, color = ?, \
+             steps = ?, tags = ?, max_concurrent = ?, enabled = ?, file_path = ?, \
+             updated_at = ? WHERE id = ? AND project_id = ?",
+        )
+        .bind(&fields.name)
+        .bind(&fields.description)
+        .bind(&fields.mode)
+        .bind(&fields.provider_id)
+        .bind(&fields.model_id)
+        .bind(&fields.variant)
+        .bind(&fields.system)
+        .bind(&fields.permission_preset)
+        .bind(&fields.color)
+        .bind(fields.steps)
+        .bind(&fields.tags)
+        .bind(fields.max_concurrent)
+        .bind(fields.enabled)
+        .bind(&file_path_str)
+        .bind(&now)
+        .bind(&id)
+        .bind(project_id)
+        .execute(&state.pool)
+        .await;
+        if let Err(err) = result {
+            let _ = std::fs::write(file_path, previous_content);
+            return Err(internal_error(err));
         }
-        return Err(internal_error(err));
-    }
-
-    let row = fetch_agent_row(&state.pool, &id)
-        .await
-        .map_err(internal_error)?;
-    let Some(row) = row else {
-        return Err(internal_error("agent disappeared after insert"));
+        fetch_agent_row(&state.pool, &id)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| internal_error("agent disappeared after update"))?
+    } else {
+        let id = uuid::Uuid::new_v4().to_string();
+        let result = sqlx::query(
+            "INSERT INTO agents \
+             (id, project_id, slug, name, description, mode, provider_id, model_id, variant, \
+              system, permission_preset, color, steps, tags, max_concurrent, enabled, file_path, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(&fields.slug)
+        .bind(&fields.name)
+        .bind(&fields.description)
+        .bind(&fields.mode)
+        .bind(&fields.provider_id)
+        .bind(&fields.model_id)
+        .bind(&fields.variant)
+        .bind(&fields.system)
+        .bind(&fields.permission_preset)
+        .bind(&fields.color)
+        .bind(fields.steps)
+        .bind(&fields.tags)
+        .bind(fields.max_concurrent)
+        .bind(fields.enabled)
+        .bind(&file_path_str)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(file_path);
+            if err.to_string().contains("UNIQUE") {
+                return Err(conflict("agent slug already exists"));
+            }
+            return Err(internal_error(err));
+        }
+        fetch_agent_row(&state.pool, &id)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| internal_error("agent disappeared after insert"))?
     };
-    publish_board_changed(&state, &project_id, None);
-    Ok((StatusCode::CREATED, Json(agent_json(&row))))
+    publish_board_changed(state, project_id, None);
+    Ok((row, existing.is_none()))
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
+    // Agent creation is a coordinator-session (project-scoped) capability:
+    // card-scoped dispatch tokens must never gain it even though the route
+    // itself is allowlisted for project-scoped tokens.
+    if let Some(scope) = &user.api_token {
+        if scope.card_id.is_some() {
+            return Err(forbidden());
+        }
+    }
+    let overwrite = payload
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (row, created) = upsert_agent_profile(&state, &project_id, &payload, overwrite).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(agent_json(&row))))
 }
 
 /// Clone override for an optional string column: an absent key copies the
@@ -12731,6 +12917,86 @@ async fn apply_update_landing_status_action(
     .await
 }
 
+/// Map a `create_agent` board action onto the same payload shape as
+/// `POST /api/projects/{id}/agents`: `agent_slug` is a slug alias and a
+/// `model:"provider/model#variant"` string fills the model fields when no
+/// explicit provider/model is given.
+fn agent_payload_from_action(action: &Value) -> Value {
+    let mut payload = serde_json::Map::new();
+    if let Some(slug) = action_str_first(action, &["slug", "agent_slug"]) {
+        payload.insert("slug".to_owned(), Value::String(slug.trim().to_owned()));
+    }
+    for key in [
+        "name",
+        "description",
+        "mode",
+        "provider_id",
+        "model_id",
+        "variant",
+        "system",
+        "permission_preset",
+        "color",
+        "steps",
+        "tags",
+        "max_concurrent",
+        "enabled",
+        "overwrite",
+    ] {
+        if let Some(value) = action.get(key) {
+            payload.insert(key.to_owned(), value.clone());
+        }
+    }
+    if !payload.contains_key("provider_id")
+        && !payload.contains_key("model_id")
+        && action.get("model").is_some_and(Value::is_string)
+    {
+        let (provider, model, variant) = parse_agent_model(action);
+        if let Some(provider) = provider {
+            payload.insert("provider_id".to_owned(), Value::String(provider));
+        }
+        if let Some(model) = model {
+            payload.insert("model_id".to_owned(), Value::String(model));
+        }
+        if let Some(variant) = variant {
+            payload.insert("variant".to_owned(), Value::String(variant));
+        }
+    }
+    Value::Object(payload)
+}
+
+/// `create_agent{slug, ...profile fields, overwrite?}`: the coordinator-chat
+/// counterpart of `POST /api/projects/{id}/agents`, writing the DB row and
+/// the `<slug>.md` file through the same core. An existing slug is an
+/// explicit error unless `overwrite:true` (never a silent clobber).
+async fn apply_create_agent_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let payload = agent_payload_from_action(action);
+    let overwrite = payload
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (row, created) = upsert_agent_profile(state, project_id, &payload, overwrite)
+        .await
+        .map_err(|(_, body)| {
+            body.0
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("agent write failed")
+                .to_owned()
+        })?;
+    Ok(json!({
+        "op": "create_agent",
+        "status": "ok",
+        "agent_id": row.get::<String, _>("id"),
+        "slug": row.get::<String, _>("slug"),
+        "created": created,
+        "updated": !created,
+    }))
+}
+
 async fn apply_chat_action(
     state: &AppState,
     project_id: &str,
@@ -12760,6 +13026,9 @@ async fn apply_chat_action(
         "delete_card" => apply_delete_card_action(state, project_id, action)
             .await
             .unwrap_or_else(|err| action_error("delete_card", err)),
+        "create_agent" => apply_create_agent_action(state, project_id, action)
+            .await
+            .unwrap_or_else(|err| action_error("create_agent", err)),
         "mark_landed" => apply_mark_landed_action(state, project_id, action)
             .await
             .unwrap_or_else(|err| action_error("mark_landed", err)),
@@ -14814,6 +15083,7 @@ async fn post_coordinator_chat(
              assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
              add_comment{card_id,body}, \
              delete_card{card_id}, \
+             create_agent{slug,name?,description?,mode?,provider_id?,model_id?,variant?,system?,permission_preset?,color?,steps?,tags?,max_concurrent?,enabled?,overwrite?} (upsert by slug: without overwrite an existing slug is an explicit error, never a silent clobber; overwrite:true deliberately replaces it — the agent file is rewritten too), \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",

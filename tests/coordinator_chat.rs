@@ -1552,3 +1552,132 @@ async fn frontend_hooks() {
     );
     let _ = (&s.root, &s.dir);
 }
+
+// ---------------------------------------------------------------------------
+// 10. create_agent board-action
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn chat_create_agent_action_creates_upserts_and_refuses_silent_clobber() {
+    let s = setup().await;
+    let agent_file = s
+        .dir
+        .join(".opencode")
+        .join("agents")
+        .join("chat-coder.md");
+
+    // Create (from a `model` string alias) writes the DB row and the file.
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Created the agent.",
+            json!([{
+                "op": "create_agent",
+                "slug": "chat-coder",
+                "description": "first pass",
+                "mode": "subagent",
+                "model": "opencode-go/deepseek-v4.1-flash#high",
+                "permission_preset": "readonly",
+                "system": "Be nice."
+            }]),
+        )],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "create chat-coder").await;
+    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("create_agent"), "applied: {applied:?}");
+    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
+    assert_eq!(applied[0]["created"], json!(true), "applied: {applied:?}");
+    let agent_id = applied[0]["agent_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("agent_id should be a string: {applied:?}"))
+        .to_owned();
+
+    let content = std::fs::read_to_string(&agent_file).expect("agent file should be written");
+    assert!(content.contains("description: first pass"), "file: {content}");
+    assert!(
+        content.contains("model: opencode-go/deepseek-v4.1-flash#high"),
+        "file: {content}"
+    );
+    assert!(content.contains("Be nice."), "file: {content}");
+
+    let (status, _h, listing) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/agents", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list agents: {listing}");
+    assert!(
+        listing["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .any(|agent| agent["id"] == json!(agent_id)),
+        "the chat-created agent should be listed: {listing}"
+    );
+
+    // Same slug without overwrite: an explicit per-action error, and the
+    // existing (possibly UI-edited) agent/file is left untouched.
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Tried again.",
+            json!([{ "op": "create_agent", "slug": "chat-coder", "description": "second pass" }]),
+        )],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "create it again").await;
+    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
+    let applied = actions_applied(&body);
+    assert_eq!(applied[0]["status"], json!("error"), "applied: {applied:?}");
+    assert!(
+        applied[0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already exists"),
+        "conflict error should be explicit: {applied:?}"
+    );
+    let content = std::fs::read_to_string(&agent_file).expect("agent file");
+    assert!(
+        content.contains("description: first pass"),
+        "a refused overwrite must not clobber the file: {content}"
+    );
+
+    // overwrite:true deliberately updates the same agent id.
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Overwrote it.",
+            json!([{
+                "op": "create_agent",
+                "slug": "chat-coder",
+                "description": "second pass",
+                "overwrite": true
+            }]),
+        )],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "overwrite it").await;
+    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
+    let applied = actions_applied(&body);
+    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
+    assert_eq!(applied[0]["updated"], json!(true), "applied: {applied:?}");
+    assert_eq!(applied[0]["agent_id"], json!(agent_id), "applied: {applied:?}");
+    let content = std::fs::read_to_string(&agent_file).expect("agent file");
+    assert!(content.contains("description: second pass"), "file: {content}");
+
+    // Invalid slug: a per-action error, never a failed chat turn.
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Bad slug.",
+            json!([{ "op": "create_agent", "slug": "Bad Slug!" }]),
+        )],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "bad slug").await;
+    assert_eq!(status, StatusCode::OK, "coordinator-chat: {body}");
+    let applied = actions_applied(&body);
+    assert_eq!(applied[0]["status"], json!("error"), "applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("create_agent"), "applied: {applied:?}");
+}
+
