@@ -12568,6 +12568,509 @@ fn validated_prompt_files(
     Ok(chat_files)
 }
 
+/// One card's worth of the board snapshot last sent to a coordinator
+/// upstream session. Follow-up turns diff the live board against the
+/// stored snapshot and send only the changed cards (a compact delta),
+/// instead of re-sending the full snapshot every turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoordinatorCardSnap {
+    id: String,
+    title: String,
+    ticket_key: Option<String>,
+    kind: String,
+    landing_status: Option<String>,
+    landing_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoordinatorBoardSnapshot {
+    cards: Vec<CoordinatorCardSnap>,
+    agents: Vec<String>,
+}
+
+impl CoordinatorBoardSnapshot {
+    fn to_json(&self) -> String {
+        let cards: Vec<Value> = self
+            .cards
+            .iter()
+            .map(|card| {
+                json!({
+                    "id": card.id,
+                    "title": card.title,
+                    "ticket_key": card.ticket_key,
+                    "kind": card.kind,
+                    "landing_status": card.landing_status,
+                    "landing_commit": card.landing_commit,
+                })
+            })
+            .collect();
+        json!({ "cards": cards, "agents": self.agents })
+            .to_string()
+    }
+
+    fn from_json(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let mut cards = Vec::new();
+        for card in value.get("cards")?.as_array()? {
+            cards.push(CoordinatorCardSnap {
+                id: card.get("id")?.as_str()?.to_owned(),
+                title: card
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                ticket_key: card
+                    .get("ticket_key")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty()),
+                kind: card
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                landing_status: card
+                    .get("landing_status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty()),
+                landing_commit: card
+                    .get("landing_commit")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty()),
+            });
+        }
+        let agents = value
+            .get("agents")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self { cards, agents })
+    }
+}
+
+fn coordinator_card_line(card: &CoordinatorCardSnap, note: Option<&str>) -> String {
+    let mut line = match &card.ticket_key {
+        Some(ticket_key) => format!(
+            "- [{}] {} {} \"{}\"",
+            card.kind, ticket_key, card.id, card.title
+        ),
+        None => format!("- [{}] {} \"{}\"", card.kind, card.id, card.title),
+    };
+    if let Some(status) = &card.landing_status {
+        line.push_str(&format!(" landing_status={status}"));
+        if let Some(commit) = &card.landing_commit {
+            line.push_str(&format!(" landing_commit={commit}"));
+        }
+    }
+    if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+        line.push_str(&format!(" ({note})"));
+    }
+    line
+}
+
+fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> String {
+    let mut out = String::from("Lists/cards:\n");
+    for card in &snapshot.cards {
+        out.push_str(&coordinator_card_line(card, None));
+        out.push('\n');
+    }
+    out.push_str(&format!("Agents: {}\n", snapshot.agents.join(", ")));
+    out
+}
+
+/// Compact delta lines describing how `current` differs from the
+/// snapshot the coordinator last saw: created/deleted/moved/completed
+/// cards, retitles and landing changes, plus agent additions/removals.
+fn coordinator_board_delta_lines(
+    previous: &CoordinatorBoardSnapshot,
+    current: &CoordinatorBoardSnapshot,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for card in &current.cards {
+        let Some(old) = previous.cards.iter().find(|c| c.id == card.id) else {
+            lines.push(coordinator_card_line(card, Some("created")));
+            continue;
+        };
+        let mut changes: Vec<String> = Vec::new();
+        if old.kind != card.kind {
+            if card.kind == "done" {
+                changes.push(format!("moved {}->{} (completed)", old.kind, card.kind));
+            } else {
+                changes.push(format!("moved {}->{}", old.kind, card.kind));
+            }
+        }
+        if old.title != card.title {
+            changes.push("title changed".to_owned());
+        }
+        if old.landing_status != card.landing_status {
+            changes.push(format!(
+                "landing_status={} (was {})",
+                card.landing_status.as_deref().unwrap_or("none"),
+                old.landing_status.as_deref().unwrap_or("none")
+            ));
+        } else if old.landing_commit != card.landing_commit {
+            changes.push(format!(
+                "landing_commit={}",
+                card.landing_commit.as_deref().unwrap_or("none")
+            ));
+        }
+        if !changes.is_empty() {
+            lines.push(coordinator_card_line(card, Some(&changes.join("; "))));
+        }
+    }
+    for old in &previous.cards {
+        if !current.cards.iter().any(|c| c.id == old.id) {
+            lines.push(format!(
+                "- [deleted] {} \"{}\" (deleted)",
+                old.id, old.title
+            ));
+        }
+    }
+    let added_agents: Vec<&str> = current
+        .agents
+        .iter()
+        .map(String::as_str)
+        .filter(|slug| !previous.agents.iter().any(|old| old == slug))
+        .collect();
+    if !added_agents.is_empty() {
+        lines.push(format!("Agent added: {}", added_agents.join(", ")));
+    }
+    let removed_agents: Vec<&str> = previous
+        .agents
+        .iter()
+        .map(String::as_str)
+        .filter(|slug| !current.agents.iter().any(|now| now == slug))
+        .collect();
+    if !removed_agents.is_empty() {
+        lines.push(format!("Agent removed: {}", removed_agents.join(", ")));
+    }
+    lines
+}
+
+async fn fetch_coordinator_board_snapshot(
+    state: &AppState,
+    project_id: &str,
+) -> Result<CoordinatorBoardSnapshot, (StatusCode, Json<Value>)> {
+    let card_rows = sqlx::query(
+        "SELECT c.id AS id, c.title AS title, c.ticket_key AS ticket_key, \
+         c.landing_status AS landing_status, c.landing_commit AS landing_commit, \
+         l.kind AS kind FROM cards c \
+         JOIN lists l ON l.id = c.list_id WHERE c.project_id = ? \
+         ORDER BY l.position ASC, c.position ASC, c.created_at ASC, c.rowid ASC",
+    )
+    .bind(project_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let cards = card_rows
+        .iter()
+        .map(|row| CoordinatorCardSnap {
+            id: row.get::<String, _>("id"),
+            title: row.get::<String, _>("title"),
+            ticket_key: row
+                .try_get::<Option<String>, _>("ticket_key")
+                .ok()
+                .flatten()
+                .filter(|key| !key.trim().is_empty()),
+            landing_status: row
+                .try_get::<Option<String>, _>("landing_status")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+            landing_commit: row
+                .try_get::<Option<String>, _>("landing_commit")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+            kind: row.get::<String, _>("kind"),
+        })
+        .collect();
+    let agent_rows = sqlx::query(
+        "SELECT slug FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(project_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let agents = agent_rows
+        .iter()
+        .map(|row| row.get::<String, _>("slug"))
+        .collect();
+    Ok(CoordinatorBoardSnapshot { cards, agents })
+}
+
+/// (role, body) pairs of the stored board-side transcript for one local
+/// coordinator session, oldest first.
+async fn fetch_stored_coordinator_messages(
+    state: &AppState,
+    project_id: &str,
+    local_session_id: &str,
+) -> Vec<(String, String)> {
+    let rows = sqlx::query(
+        "SELECT role, body FROM chat_messages \
+         WHERE project_id = ? AND coordinator_session_id = ? \
+         ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(project_id)
+    .bind(local_session_id)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("role"),
+                    row.get::<String, _>("body"),
+                )
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!("failed to load stored coordinator messages: {err}");
+            Vec::new()
+        }
+    }
+}
+
+/// The board snapshot last successfully sent to (and acknowledged by a
+/// reply from) this local session's upstream session, if any.
+async fn fetch_primed_coordinator_snapshot(
+    state: &AppState,
+    project_id: &str,
+    local_session_id: &str,
+) -> Option<CoordinatorBoardSnapshot> {
+    let row = sqlx::query(
+        "SELECT primed_snapshot_json FROM coordinator_chat_sessions \
+         WHERE project_id = ? AND id = ?",
+    )
+    .bind(project_id)
+    .bind(local_session_id)
+    .fetch_optional(&state.pool)
+    .await;
+    match row {
+        Ok(Some(row)) => row
+            .get::<Option<String>, _>("primed_snapshot_json")
+            .and_then(|text| CoordinatorBoardSnapshot::from_json(&text)),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!("failed to load primed coordinator snapshot: {err}");
+            None
+        }
+    }
+}
+
+/// Persist the board snapshot the coordinator has now seen (refreshed
+/// after its reply's actions were applied, so its own actions are not
+/// re-reported as external changes on the next turn). Best-effort.
+async fn persist_primed_coordinator_snapshot(
+    state: &AppState,
+    project_id: &str,
+    local_session_id: &str,
+    snapshot: &CoordinatorBoardSnapshot,
+) {
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) = sqlx::query(
+        "UPDATE coordinator_chat_sessions \
+         SET primed_snapshot_json = ?, primed_at = ? \
+         WHERE project_id = ? AND id = ?",
+    )
+    .bind(snapshot.to_json())
+    .bind(&now)
+    .bind(project_id)
+    .bind(local_session_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!("failed to persist primed coordinator snapshot: {err}");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordinatorTokenStatus {
+    Valid,
+    ExpiredOrRevoked,
+    Missing,
+}
+
+/// Validity of the coordinator session's board token as it stands in
+/// the upstream context. A token expiring within five minutes counts
+/// as expired: the turn that would straddle the expiry must re-prime
+/// instead of failing silently mid-turn.
+async fn coordinator_cli_token_status(
+    state: &AppState,
+    session_id: &str,
+) -> CoordinatorTokenStatus {
+    let row = sqlx::query(
+        "SELECT expires_at, revoked_at FROM api_tokens \
+         WHERE session_id = ? AND card_id IS NULL \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.pool)
+    .await;
+    match row {
+        Ok(Some(row)) => {
+            if row.get::<Option<String>, _>("revoked_at").is_some() {
+                return CoordinatorTokenStatus::ExpiredOrRevoked;
+            }
+            let expires_at: String = row.get("expires_at");
+            let threshold = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+            if expires_at <= threshold {
+                CoordinatorTokenStatus::ExpiredOrRevoked
+            } else {
+                CoordinatorTokenStatus::Valid
+            }
+        }
+        Ok(None) => CoordinatorTokenStatus::Missing,
+        Err(err) => {
+            tracing::warn!("failed to check coordinator CLI token status: {err}");
+            CoordinatorTokenStatus::Missing
+        }
+    }
+}
+
+/// Revoke any unrevoked tokens for this coordinator session and mint a
+/// fresh project-scoped one. Best-effort (returns `None` on failure,
+/// like the priming path before it).
+async fn mint_coordinator_cli_token(
+    state: &AppState,
+    project_id: &str,
+    session_id: &str,
+) -> Option<String> {
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) = sqlx::query(
+        "UPDATE api_tokens SET revoked_at = ? \
+         WHERE session_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(session_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!("failed to revoke prior coordinator CLI tokens for session {session_id}: {err}");
+        return None;
+    }
+    match mint_api_token(&state.pool, project_id, None, Some(session_id), None).await {
+        Ok(token) => Some(token),
+        Err(err) => {
+            tracing::warn!("failed to mint coordinator CLI token for session {session_id}: {err}");
+            None
+        }
+    }
+}
+
+/// User and assistant texts of an upstream `/message` payload, oldest
+/// first (same ordering/extraction as the reply polling).
+fn upstream_user_assistant_texts(value: &Value) -> (Vec<String>, Vec<String>) {
+    let mut user_texts = Vec::new();
+    let mut assistant_texts = Vec::new();
+    for item in sorted_message_items(value) {
+        let Some(text) = assistant_text_from_item(item) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let is_user = item.get("role").and_then(Value::as_str) == Some("user")
+            || item.get("type").and_then(Value::as_str) == Some("user");
+        if is_user {
+            user_texts.push(text);
+        } else if item_is_assistant(item) {
+            assistant_texts.push(text);
+        }
+    }
+    (user_texts, assistant_texts)
+}
+
+fn first_line_excerpt(text: &str, max_chars: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    line.chars().take(max_chars).collect()
+}
+
+/// Compare the stored board transcript against the upstream transcript
+/// and report divergences that must be surfaced to the coordinator
+/// instead of silently trusted. `priming_lost` is set when the
+/// upstream context no longer contains the original priming prompt
+/// (compaction, reset, or the sliding newest-window dropping it), in
+/// which case the coordinator must be fully re-primed.
+fn coordinator_transcript_divergence(
+    stored: &[(String, String)],
+    upstream_user_texts: &[String],
+    upstream_assistant_texts: &[String],
+    priming_present: bool,
+) -> (Vec<String>, bool) {
+    let mut notes = Vec::new();
+    if stored.is_empty() {
+        return (notes, false);
+    }
+    let mut priming_lost = false;
+    if upstream_user_texts.is_empty() && upstream_assistant_texts.is_empty() {
+        priming_lost = true;
+        notes.push(format!(
+            "upstream transcript is empty but the board stores {} message(s) for this session (upstream compaction/reset)",
+            stored.len()
+        ));
+    } else if !priming_present {
+        priming_lost = true;
+        notes.push(
+            "the original priming prompt is no longer in the upstream transcript (compaction or sliding message window)"
+                .to_owned(),
+        );
+    }
+    // Last stored coordinator reply must still be visible upstream.
+    if let Some((_, body)) = stored
+        .iter()
+        .rev()
+        .find(|(role, body)| role == "coordinator" && !body.trim().is_empty())
+    {
+        let probe = first_line_excerpt(body, 80);
+        if !probe.is_empty()
+            && !upstream_assistant_texts
+                .iter()
+                .any(|text| text.contains(&probe) || probe.contains(&first_line_excerpt(text, 80)))
+        {
+            notes.push(
+                "the last stored coordinator reply is missing from the upstream transcript"
+                    .to_owned(),
+            );
+        }
+    }
+    // A newer upstream assistant reply with no stored counterpart
+    // (e.g. a turn that timed out on capture but completed upstream).
+    if let Some(newest) = upstream_assistant_texts.last() {
+        let probe = first_line_excerpt(newest, 80);
+        let stored_bodies: Vec<&str> = stored
+            .iter()
+            .filter(|(role, _)| role == "coordinator")
+            .map(|(_, body)| body.as_str())
+            .collect();
+        if !probe.is_empty()
+            && !stored_bodies.is_empty()
+            && !stored_bodies.iter().any(|body| {
+                body.contains(&probe) || first_line_excerpt(body, 80) == probe
+            })
+        {
+            notes.push(
+                "the upstream transcript has a newer coordinator reply that is not in the stored board messages"
+                    .to_owned(),
+            );
+        }
+    }
+    (notes, priming_lost)
+}
+
 async fn post_coordinator_chat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -12747,154 +13250,52 @@ async fn post_coordinator_chat(
         .map_err(bad_gateway)?;
     let baseline = ReplyBaseline::from_value(&baseline_value);
 
-    // The upstream session is primed once: it keeps the coordinator
-    // instructions, board snapshot and board-CLI token from its first
-    // turn. Follow-ups therefore only send the new user message.
-    let first_prompt = created_new_session || message_items(&baseline_value).is_empty();
+    // Context strategy (OPENCO-35 follow-up): the full system prompt is
+    // sent only when the upstream session is new or has lost its
+    // priming turn (compaction/reset, or the sliding newest-window
+    // dropping it). Ordinary follow-ups instead receive a compact
+    // DELTA of board changes since the snapshot stored after the last
+    // successful turn (created/moved/completed cards, landing and
+    // agent changes), a compact fresh snapshot when no stored snapshot
+    // or a transcript divergence makes a delta impossible, and a fresh
+    // board-CLI token when the primed token has expired/been revoked
+    // (24h TTL) — so a long conversation never acts on a stale board
+    // or a silently-dead token, without re-sending the full prompt.
+    let stored_messages =
+        fetch_stored_coordinator_messages(&state, &project_id, &local_session_id).await;
+    let (upstream_user_texts, upstream_assistant_texts) =
+        upstream_user_assistant_texts(&baseline_value);
+    let priming_present = upstream_user_texts
+        .iter()
+        .any(|text| text.contains("You are the board coordinator"));
+    let (divergence_notes, priming_lost) = coordinator_transcript_divergence(
+        &stored_messages,
+        &upstream_user_texts,
+        &upstream_assistant_texts,
+        priming_present,
+    );
+    let full_prime = created_new_session
+        || message_items(&baseline_value).is_empty()
+        || priming_lost;
 
-    // Mint the coordinator session's board-CLI token only while priming
-    // the upstream session: revoke any stale unrevoked tokens for this
-    // session, then mint a fresh project-scoped token (card_id=NULL) for
-    // inclusion in the prompt. It is never rotated on follow-ups, so the
-    // token already present in the upstream context stays valid.
-    // Best-effort: on failure, warn and omit the CLI section rather than
-    // failing chat.
-    let coordinator_cli_token: Option<String> = if first_prompt {
-        let now = Utc::now().to_rfc3339();
-        let revoke_result = sqlx::query(
-            "UPDATE api_tokens SET revoked_at = ? \
-             WHERE session_id = ? AND revoked_at IS NULL",
-        )
-        .bind(&now)
-        .bind(&session_id)
-        .execute(&state.pool)
-        .await;
-        match revoke_result {
-            Ok(_) => {
-                match mint_api_token(
-                    &state.pool,
-                    &project_id,
-                    None,
-                    Some(&session_id),
-                    None,
-                )
-                .await
-                {
-                    Ok(token) => Some(token),
-                    Err(err) => {
-                        tracing::warn!(
-                            "failed to mint coordinator CLI token for session {session_id}: {err}"
-                        );
-                        None
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "failed to revoke prior coordinator CLI tokens for session {session_id}: {err}"
-                );
-                None
-            }
-        }
+    let board_snapshot = fetch_coordinator_board_snapshot(&state, &project_id).await?;
+    let previous_snapshot =
+        fetch_primed_coordinator_snapshot(&state, &project_id, &local_session_id).await;
+
+    // Token: mint on a full prime (as before) and whenever the primed
+    // token is expired, revoked or missing — a follow-up after the
+    // 24h TTL re-primes credentials and says so in the prompt below.
+    // A still-valid token is left alone (no churn on ordinary turns).
+    let token_status = coordinator_cli_token_status(&state, &session_id).await;
+    let token_expiry_note = !full_prime && token_status != CoordinatorTokenStatus::Valid;
+    let coordinator_cli_token: Option<String> = if full_prime
+        || token_status != CoordinatorTokenStatus::Valid
+    {
+        mint_coordinator_cli_token(&state, &project_id, &session_id).await
     } else {
         None
     };
 
-    // Build prompt with board context.
-    let mut prompt = String::new();
-    prompt.push_str(
-        "You are the board coordinator. Help the user manage this board and respond naturally. \
-         To create/update/move/assign/comment/delete cards include exactly one fenced block \
-         ```board-actions\n{\"actions\":[...]}\n``` with ops: \
-         create_card{title,list_kind?,description?,priority?,labels?,provider_id?,model_id?,variant?}, \
-         update_card{card_id,...}, move_card{card_id,to}, \
-         assign_agent{card_id,agent_slug}, \
-         assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
-         add_comment{card_id,body}, \
-         delete_card{card_id}, \
-         mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done), \
-         update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
-         Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
-    );
-    prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
-    prompt.push_str("Lists/cards:\n");
-    let card_rows = sqlx::query(
-        "SELECT c.id AS id, c.title AS title, c.ticket_key AS ticket_key, \
-         c.landing_status AS landing_status, c.landing_commit AS landing_commit, \
-         l.kind AS kind FROM cards c \
-         JOIN lists l ON l.id = c.list_id WHERE c.project_id = ? \
-         ORDER BY l.position ASC, c.position ASC, c.created_at ASC, c.rowid ASC",
-    )
-    .bind(&project_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_error)?;
-    for row in &card_rows {
-        let ticket_key: Option<String> = row
-            .try_get::<Option<String>, _>("ticket_key")
-            .ok()
-            .flatten()
-            .filter(|key| !key.trim().is_empty());
-        // Landing context (only when a landing was attempted): lets the
-        // coordinator see a failed pill and the commit a manual
-        // mark-landed should record.
-        let landing_suffix: String = {
-            let status: Option<String> = row
-                .try_get::<Option<String>, _>("landing_status")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            match status {
-                Some(status) => {
-                    let commit: Option<String> = row
-                        .try_get::<Option<String>, _>("landing_commit")
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty());
-                    match commit {
-                        Some(commit) => {
-                            format!(
-                                " landing_status={} landing_commit={}",
-                                status.trim(),
-                                commit.trim()
-                            )
-                        }
-                        None => format!(" landing_status={}", status.trim()),
-                    }
-                }
-                None => String::new(),
-            }
-        };
-        match ticket_key {
-            Some(ticket_key) => prompt.push_str(&format!(
-                "- [{}] {} {} \"{}\"{}\n",
-                row.get::<String, _>("kind"),
-                ticket_key,
-                row.get::<String, _>("id"),
-                row.get::<String, _>("title"),
-                landing_suffix
-            )),
-            None => prompt.push_str(&format!(
-                "- [{}] {} \"{}\"{}\n",
-                row.get::<String, _>("kind"),
-                row.get::<String, _>("id"),
-                row.get::<String, _>("title"),
-                landing_suffix
-            )),
-        }
-    }
-    let agent_rows = sqlx::query(
-        "SELECT slug FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
-    )
-    .bind(&project_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal_error)?;
-    let slugs: Vec<String> = agent_rows
-        .iter()
-        .map(|r| r.get::<String, _>("slug"))
-        .collect();
-    prompt.push_str(&format!("Agents: {}\n", slugs.join(", ")));
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -12907,23 +13308,126 @@ async fn post_coordinator_chat(
                 .filter(|value| !value.is_empty())
         })
         .unwrap_or_else(|| "localhost:8787".to_owned());
-    prompt.push_str(&format!(
-        "Board URL: http://{host}/ — share this link with the user when they ask for a link to the board.\n"
-    ));
-    if let Some(cli_token) = &coordinator_cli_token {
+
+    // Build prompt with board context.
+    let mut prompt = String::new();
+    if full_prime {
+        prompt.push_str(
+            "You are the board coordinator. Help the user manage this board and respond naturally. \
+             To create/update/move/assign/comment/delete cards include exactly one fenced block \
+             ```board-actions\n{\"actions\":[...]}\n``` with ops: \
+             create_card{title,list_kind?,description?,priority?,labels?,provider_id?,model_id?,variant?}, \
+             update_card{card_id,...}, move_card{card_id,to}, \
+             assign_agent{card_id,agent_slug}, \
+             assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
+             add_comment{card_id,body}, \
+             delete_card{card_id}, \
+             mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done), \
+             update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
+             Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
+        );
+        prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
+        prompt.push_str(&format_coordinator_snapshot_lines(&board_snapshot));
         prompt.push_str(&format!(
-            "You can also manage cards directly with the board CLI: \
-             BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
-             (also board get/list/create/update/assign/comment/wait, and \
-             board mark-landed <card-id> --commit <hash> when a failed landing \
-             actually landed in another commit).\n"
+            "Board URL: http://{host}/ — share this link with the user when they ask for a link to the board.\n"
         ));
-    }
-    // Follow-ups carry only the new user message: the upstream session
-    // already holds the coordinator instructions, board snapshot and the
-    // (unrotated) board-CLI token from its priming turn.
-    if !first_prompt {
-        prompt.clear();
+        if token_status == CoordinatorTokenStatus::ExpiredOrRevoked && !stored_messages.is_empty() {
+            prompt.push_str(
+                "Board CLI token update: your previous board CLI token has expired or been revoked \
+                 (tokens last 24h), so it no longer works; use the fresh token below instead.\n",
+            );
+        }
+        if let Some(cli_token) = &coordinator_cli_token {
+            prompt.push_str(&format!(
+                "You can also manage cards directly with the board CLI: \
+                 BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
+                 (also board get/list/create/update/assign/comment/wait, and \
+                 board mark-landed <card-id> --commit <hash> when a failed landing \
+                 actually landed in another commit).\n"
+            ));
+        }
+        if !stored_messages.is_empty() {
+            // Re-prime after compaction/reset/session switch: say what
+            // the board retained and what upstream may have lost, and
+            // surface any stored-vs-upstream divergence.
+            prompt.push_str(&format!(
+                "Context note: this coordinator session was re-primed with the current board snapshot above \
+                 because the upstream context was compacted/reset or its priming turn is no longer in the \
+                 upstream transcript. Retained: the board still stores {} earlier chat message(s) for this \
+                 session, and the snapshot above is the current board state. Lost: earlier upstream-only \
+                 context (including the original priming turn) may no longer be available to you upstream; \
+                 do not rely on remembering details that are not in this prompt or the retained transcript.\n",
+                stored_messages.len()
+            ));
+            if !divergence_notes.is_empty() {
+                prompt.push_str(&format!(
+                    "Transcript divergence detected (stored board messages vs upstream transcript): {}. \
+                     The fresh snapshot above replaces any stale upstream board state.\n",
+                    divergence_notes.join("; ")
+                ));
+            }
+        }
+    } else {
+        // Follow-up turn: compact delta (or fresh snapshot) only — no
+        // system prompt resend. With no changes, a valid token and no
+        // divergence this stays empty, exactly as before OPENCO-35.
+        let delta_lines = previous_snapshot.as_ref().map(|previous| {
+            coordinator_board_delta_lines(previous, &board_snapshot)
+        });
+        let mut followup_context = String::new();
+        if !divergence_notes.is_empty() {
+            followup_context.push_str(&format!(
+                "Transcript divergence detected and reconciled: stored board messages and the upstream \
+                 transcript disagree ({}). A compact fresh board snapshot follows instead of a delta; \
+                 trust it over any earlier upstream board state.\n",
+                divergence_notes.join("; ")
+            ));
+            followup_context.push_str(&format_coordinator_snapshot_lines(&board_snapshot));
+        } else {
+            match &delta_lines {
+                Some(lines) if !lines.is_empty() => {
+                    followup_context.push_str(
+                        "Board changes since your last turn (delta):\n",
+                    );
+                    for line in lines {
+                        followup_context.push_str(line);
+                        followup_context.push('\n');
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    followup_context.push_str(
+                        "Board snapshot (no stored snapshot from your last turn, so a compact fresh \
+                         snapshot is sent instead of a delta; the coordinator instructions from \
+                         earlier in this session are unchanged):\n",
+                    );
+                    // Avoid the "Lists/cards:" full-snapshot header here:
+                    // the lines below are the same compact card lines.
+                    for card in &board_snapshot.cards {
+                        followup_context.push_str(&coordinator_card_line(card, None));
+                        followup_context.push('\n');
+                    }
+                    followup_context.push_str(&format!(
+                        "Agents: {}\n",
+                        board_snapshot.agents.join(", ")
+                    ));
+                }
+            }
+        }
+        if token_expiry_note {
+            followup_context.push_str(
+                "Board CLI token update: your previous board CLI token has expired or been revoked \
+                 (tokens last 24h), so continued use of it would fail; it no longer works. \
+                 Use this fresh token instead:\n",
+            );
+            if let Some(cli_token) = &coordinator_cli_token {
+                followup_context.push_str(&format!(
+                    "BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 board move <card-id> ready \
+                     (also board get/list/create/update/assign/comment/wait).\n"
+                ));
+            }
+        }
+        prompt.push_str(&followup_context);
     }
     prompt.push_str(&format!("\nUser message: {message}"));
 
@@ -13210,6 +13714,25 @@ async fn post_coordinator_chat(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
+
+    // Refresh the primed snapshot now that this turn's actions are
+    // applied: the next turn's delta is computed against the board as
+    // the coordinator last saw it (its own actions included), so only
+    // genuinely external changes are reported then.
+    match fetch_coordinator_board_snapshot(&state, &project_id).await {
+        Ok(fresh_snapshot) => {
+            persist_primed_coordinator_snapshot(
+                &state,
+                &project_id,
+                &local_session_id,
+                &fresh_snapshot,
+            )
+            .await;
+        }
+        Err(err) => {
+            tracing::warn!("failed to refresh primed coordinator snapshot: {err:?}");
+        }
+    }
 
     publish_json(
         &state,

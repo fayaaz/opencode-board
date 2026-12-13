@@ -242,6 +242,17 @@ project-wide across sessions. Existing single-session histories are
 migrated automatically on startup — the old conversation becomes the
 first session in the selector.
 
+The coordinator does not act on a stale board snapshot from its first
+turn: each follow-up prompt carries a compact delta of what changed
+since its last turn (created/moved/completed cards, landing-status
+changes, agent additions/removals) against the snapshot stored for
+that session, without re-sending the full coordinator instructions.
+If the primed board-CLI token has expired (24h) it is rotated and the
+coordinator is told; if the upstream transcript has lost its priming
+turn (compaction/reset or the sliding message window) or disagrees
+with the stored board messages, the session is re-primed with a fresh
+snapshot and a note saying what was retained vs lost.
+
 ### Picking a model for a ticket
 
 As well as pinning an agent, a ticket can pick its own model. In the card
