@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCode Board
+GenericName=Kanban board for OpenCode
+Comment=Local Kanban board that dispatches cards to OpenCode agents (serves on http://127.0.0.1:8787)
+Exec=opencode-board
+Icon=opencode-board
+Terminal=true
+Categories=Development;Utility;
+Keywords=opencode;kanban;board;agent;

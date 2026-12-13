@@ -7164,9 +7164,8 @@ async fn get_coordinator_chat_messages(
             .fetch_optional(&state.pool)
             .await
             .map_err(internal_error)?;
-    let session_id: Option<String> = session_row
-        .map(|row| row.get::<Option<String>, _>("session_id"))
-        .flatten();
+    let session_id: Option<String> =
+        session_row.and_then(|row| row.get::<Option<String>, _>("session_id"));
     let rows = sqlx::query(
         "SELECT id, role, author_name, body, actions_json, created_at \
          FROM chat_messages WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
@@ -7261,8 +7260,7 @@ async fn put_coordinator_chat_settings(
             .await
             .map_err(internal_error)?;
     let existing_session_id: Option<String> = existing_row
-        .map(|row| row.get::<Option<String>, _>("session_id"))
-        .flatten()
+        .and_then(|row| row.get::<Option<String>, _>("session_id"))
         .filter(|s| !s.trim().is_empty());
     let now = Utc::now().to_rfc3339();
     sqlx::query(
