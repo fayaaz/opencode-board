@@ -8221,6 +8221,177 @@ fn count_assistant_messages(value: &Value) -> usize {
     count
 }
 
+fn message_items(value: &Value) -> Vec<&Value> {
+    if let Some(items) = value.as_array() {
+        return items.iter().collect();
+    }
+    if let Some(items) = value.get("data").and_then(Value::as_array) {
+        return items.iter().collect();
+    }
+    Vec::new()
+}
+
+fn is_assistant_item(item: &Value) -> bool {
+    if let Some(role) = item.get("role").and_then(Value::as_str) {
+        return role == "assistant";
+    }
+    if let Some(kind) = item.get("type").and_then(Value::as_str) {
+        return kind == "assistant";
+    }
+    false
+}
+
+/// Assistant items in the same oldest-first order
+/// `extract_assistant_texts` uses (stable sort by `time.created` when
+/// any timestamps are present).
+fn sorted_assistant_items(value: &Value) -> Vec<&Value> {
+    let created = |item: &Value| {
+        item.get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(Value::as_f64)
+    };
+    let mut items: Vec<&Value> = message_items(value)
+        .into_iter()
+        .filter(|item| is_assistant_item(item))
+        .collect();
+    if items.iter().any(|item| created(item).is_some()) {
+        items.sort_by(|a, b| match (created(a), created(b)) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    }
+    items
+}
+
+fn count_idle_items(value: &Value) -> usize {
+    message_items(value)
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("idle"))
+        .count()
+}
+
+fn assistant_item_parts(item: &Value) -> Vec<&Value> {
+    for key in ["content", "parts"] {
+        if let Some(parts) = item.get(key).and_then(Value::as_array) {
+            return parts.iter().collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Snapshot of everything that counts as progress toward the reply:
+/// item ids/types, finish markers, completion timestamps and every
+/// content part's type, text (including reasoning), tool name and
+/// tool state. A tool executing inside an existing item (live bug:
+/// status text + running `shell` part in one item, counts unchanged
+/// for seconds) therefore still changes/resets the snapshot's
+/// stability window via the in-flight check below, and reasoning
+/// streaming resets it here.
+fn chat_messages_snapshot(value: &Value, joined_texts: &str) -> String {
+    let mut snapshot = joined_texts.to_owned();
+    for item in message_items(value) {
+        snapshot.push('|');
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            snapshot.push_str(id);
+        }
+        snapshot.push(':');
+        for key in ["type", "role", "finish"] {
+            if let Some(text) = item.get(key).and_then(Value::as_str) {
+                snapshot.push_str(text);
+                snapshot.push('/');
+            }
+        }
+        let completed = item
+            .get("time")
+            .and_then(|time| time.get("completed"))
+            .is_some();
+        snapshot.push_str(if completed { "C" } else { "-" });
+        for part in assistant_item_parts(item) {
+            snapshot.push('[');
+            if let Some(kind) = part.get("type").and_then(Value::as_str) {
+                snapshot.push_str(kind);
+            }
+            snapshot.push(':');
+            snapshot.push_str(&text_from_content_part(part));
+            if let Some(name) = part.get("name").and_then(Value::as_str) {
+                snapshot.push('#');
+                snapshot.push_str(name);
+            }
+            if let Some(status) = part
+                .get("state")
+                .and_then(|state| state.get("status"))
+                .and_then(Value::as_str)
+            {
+                snapshot.push('#');
+                snapshot.push_str(status);
+            }
+            snapshot.push(']');
+        }
+    }
+    snapshot
+}
+
+/// Whether an assistant step is still in flight (more of the same
+/// turn is coming): `finish:"tool-calls"`, a tool part that has not
+/// completed, or a real-shaped step (tool/reasoning parts or a finish
+/// marker) with no `time.completed` yet. Legacy text-only items carry
+/// none of these signals and are never in flight.
+fn assistant_step_in_flight(item: &Value) -> bool {
+    match item.get("finish").and_then(Value::as_str) {
+        Some("tool-calls") => return true,
+        Some("stop") => return false,
+        _ => {}
+    }
+    let parts = assistant_item_parts(item);
+    let mut has_tool = false;
+    let mut has_reasoning = false;
+    for part in &parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("tool") => {
+                has_tool = true;
+                match part
+                    .get("state")
+                    .and_then(|state| state.get("status"))
+                    .and_then(Value::as_str)
+                {
+                    Some("completed") | Some("error") | Some("failed") => {}
+                    _ => return true,
+                }
+            }
+            Some("reasoning") => has_reasoning = true,
+            _ => {}
+        }
+    }
+    let completed = item
+        .get("time")
+        .and_then(|time| time.get("completed"))
+        .is_some();
+    !completed && (has_tool || has_reasoning || item.get("finish").is_some())
+}
+
+/// Whether an assistant step carries any real-v2 progress signals
+/// (finish marker, completion timestamp, tool/reasoning parts).
+/// Legacy text-only steps have none; their completion may safely use
+/// the short stability window even if an active set still lists the
+/// session.
+fn assistant_step_has_progress_signals(item: &Value) -> bool {
+    if item.get("finish").is_some() {
+        return true;
+    }
+    if item
+        .get("time")
+        .and_then(|time| time.get("completed"))
+        .is_some()
+    {
+        return true;
+    }
+    assistant_item_parts(item)
+        .iter()
+        .any(|part| matches!(part.get("type").and_then(Value::as_str), Some("tool" | "reasoning")))
+}
+
 fn extract_assistant_texts(value: &Value) -> Vec<String> {
     let items: &[Value] = if let Some(array) = value.as_array() {
         array
@@ -9639,32 +9810,27 @@ async fn post_coordinator_chat(
 
     // Poll for a new assistant reply beyond the baseline. Stream partial
     // text over WS as it changes. A multi-step reply (status text ->
-    // tool call -> follow-up text) reports `time.completed` on each
-    // intermediate step, and may then go quiet (no new TEXT) for a long
-    // tool/thinking gap, so neither completion nor a few stable text
-    // polls may finish the reply: keep polling until the chat session
-    // is no longer in `GET /api/session/active` AND at least one new
-    // assistant text exists, and take ALL new assistant texts since
-    // the baseline joined with "\n" as the final reply.
-    //
-    // Idle detection is snapshot-based: each poll records
-    // (joined new texts, total message count, assistant count) from
-    // the raw messages response. Any snapshot change — in particular
-    // a new tool/thinking assistant item appearing mid-gap — resets
-    // the idle counter. If the active fetch fails (or yields an
-    // unrecognised shape), fall back to requiring the new texts
-    // non-empty AND the snapshot unchanged for >= 8 consecutive polls
-    // (~2 s at the 250 ms poll interval) so legacy upstreams/fakes
-    // without `/api/session/active` still complete well before the
-    // deadline. The same sustained-snapshot window is the escape
-    // hatch for a recognised-but-active session (real long gaps
-    // change the snapshot, resetting the window), so upstreams whose
-    // active set never clears a finished session still terminate.
+    // tool call -> follow-up text) may go quiet (no new TEXT) for a long
+    // tool/thinking gap — including a tool executing inside the SAME
+    // item as the status text, where text and item counts do not
+    // change at all (live bug: the reply was truncated to the first
+    // step and its later board-actions dropped). So stability alone
+    // never finishes a reply whose newest step is still in flight.
+    // Completion requires at least one new assistant text plus any of:
+    // the session leaving `GET /api/session/active`; a real-v2
+    // terminal marker (new trailing `type:"idle"` item, or the newest
+    // step's `finish:"stop"`); or the stability fallback (snapshot
+    // unchanged >= 8 polls ≈ 2 s) when the active fetch is
+    // unavailable/unrecognised or the step carries no progress
+    // signals, extended to >= 40 polls for real-shaped steps still
+    // listed active. The final reply is ALL new assistant texts since
+    // the baseline joined with "\n".
+    let baseline_idle = count_idle_items(&baseline_value);
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(state.chat_reply_timeout_secs);
     let mut reply_raw: Option<String> = None;
     let mut last_partial = String::new();
-    let mut previous_snapshot: Option<(String, usize, usize)> = None;
+    let mut previous_snapshot: Option<String> = None;
     let mut unchanged_polls: usize = 0;
     loop {
         if let Ok(value) = state
@@ -9687,16 +9853,7 @@ async fn post_coordinator_chat(
                     );
                     last_partial = joined.clone();
                 }
-                let total_messages_len = value
-                    .as_array()
-                    .or_else(|| value.get("data").and_then(Value::as_array))
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                let snapshot = (
-                    joined.clone(),
-                    total_messages_len,
-                    count_assistant_messages(&value),
-                );
+                let snapshot = chat_messages_snapshot(&value, &joined);
                 if !new_texts.is_empty() && previous_snapshot.as_ref() == Some(&snapshot) {
                     unchanged_polls += 1;
                 } else {
@@ -9704,26 +9861,28 @@ async fn post_coordinator_chat(
                 }
                 previous_snapshot = Some(snapshot);
                 if !joined.is_empty() {
-                    // Primary completion criterion: the session has
-                    // left the active set (checked each poll) and at
-                    // least one new assistant text exists. While the
-                    // session is still reported active, require the
-                    // sustained unchanged-snapshot window (>= 8 polls)
-                    // rather than breaking on a short stable/completed
-                    // step; a failed/unrecognised active fetch uses
-                    // that same window as its fallback.
                     let active: Option<HashSet<String>> =
                         match state.oc_get_value("/api/session/active").await {
                             Ok(active_value) => parse_active_sessions(&active_value),
                             Err(_) => None,
                         };
-                    let finished = match &active {
-                        Some(active_set) if !active_set.contains(&session_id) => {
-                            !new_texts.is_empty()
-                        }
-                        _ => unchanged_polls >= 8,
-                    };
-                    if finished {
+                    let session_left = matches!(&active, Some(set) if !set.contains(&session_id));
+                    // Newest assistant step overall (same ordering as
+                    // the texts): its finish/tool/completion signals
+                    // describe whether THIS turn is still running.
+                    let newest_step = sorted_assistant_items(&value).last().copied();
+                    let terminal = count_idle_items(&value) > baseline_idle
+                        || newest_step
+                            .and_then(|item| item.get("finish"))
+                            .and_then(Value::as_str)
+                            == Some("stop");
+                    let in_flight = newest_step.is_some_and(assistant_step_in_flight);
+                    let has_signals =
+                        newest_step.is_some_and(assistant_step_has_progress_signals);
+                    let stability = !in_flight
+                        && unchanged_polls >= 8
+                        && (active.is_none() || !has_signals || unchanged_polls >= 40);
+                    if session_left || terminal || stability {
                         reply_raw = Some(joined);
                         break;
                     }
