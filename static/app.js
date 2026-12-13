@@ -25,6 +25,11 @@ let liveDebounceTimer = null;
 let livePendingEvent = null;
 let liveIntentionalClose = false;
 let coordinatorChatSendInFlight = false;
+// True while the coordinator-chat POST has returned 202 pending: the
+// turn is still running upstream (e.g. a silent tool/command), so the
+// live transcript and busy state must stay visible until the
+// reconciler's chat_message completion arrives.
+let coordinatorChatPendingTurn = false;
 let coordinatorChatReloadTimer = null;
 let coordinatorChatQueue = [];
 // Bumped on every coordinator-chat project switch and at the start of
@@ -2178,14 +2183,25 @@ async function sendCoordinatorChatMessage(message, files, target) {
     appendOptimisticChatMessage(message);
   }
   let ok = false;
+  // 202 pending: the turn is still running upstream (typically a
+  // silent tool/command with no finalized reply text yet). The live
+  // transcript streamed via chat_partial (running tool block plus any
+  // preceding blocks) and the busy state must stay on screen until
+  // the reconciler publishes the finalized chat_message — clearing
+  // provisional UI here is what made the turn look stopped/blank.
+  let chatPending = false;
   try {
     const payload = { message };
     if (files && files.length) payload.files = files;
-    await fetchJson(
+    const result = await fetchJson(
       `/api/projects/${pid}/coordinator-chat`,
       jsonOptions("POST", payload)
     );
     ok = true;
+    chatPending = !!(result && result.status === "pending");
+    if (chatPending && isCurrentTarget()) {
+      coordinatorChatPendingTurn = true;
+    }
     // Clear only the captured target's draft (unless the user has
     // typed a follow-up into the still-selected project's composer
     // while this send was in flight).
@@ -2193,7 +2209,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
     if (!isCurrentTarget() || !composerInput || !composerInput.value) {
       clearChatDraft(coordinatorDraftKey(pid, captured.coordinatorSessionId));
     }
-    if (isCurrentTarget()) {
+    if (!chatPending && isCurrentTarget()) {
       // Both messages are persisted server-side now; drop the
       // optimistic/provisional nodes and reload history to reconcile
       // without duplicates.
@@ -2205,22 +2221,38 @@ async function sendCoordinatorChatMessage(message, files, target) {
       }
     }
   } catch (e) {
+    chatPending = false;
     if (isCurrentTarget()) {
+      coordinatorChatPendingTurn = false;
       clearCoordinatorChatProvisional();
       setMessage("Coordinator Chat failed: " + e.message);
       await loadCoordinatorChat(pid).catch(() => {});
     }
   } finally {
-    coordinatorChatSendInFlight = false;
-    if (isCurrentTarget()) {
-      setCoordinatorChatInterruptVisible(false);
-      if (!coordinatorChatQueue.length) setCoordinatorChatStatus(false);
+    if (chatPending && isCurrentTarget()) {
+      // Still running upstream: keep the send marked in flight and
+      // the status/interrupt visible. handleCoordinatorChatMessageEvent
+      // clears this when the finalized chat_message arrives.
+      coordinatorChatSendInFlight = true;
+      setCoordinatorChatInterruptVisible(true);
+      setCoordinatorChatStatus(true);
       updateCoordinatorComposerState();
+    } else {
+      coordinatorChatSendInFlight = false;
+      if (isCurrentTarget()) {
+        setCoordinatorChatInterruptVisible(false);
+        if (!coordinatorChatQueue.length && !coordinatorChatPendingTurn) {
+          setCoordinatorChatStatus(false);
+        }
+        updateCoordinatorComposerState();
+      }
     }
   }
   // Flush the next queued message regardless of this send's outcome,
-  // to ITS captured target.
-  if (coordinatorChatQueue.length > 0) {
+  // to ITS captured target — unless this turn is still running
+  // upstream (pending), in which case the queue flushes when the
+  // turn actually completes.
+  if (coordinatorChatQueue.length > 0 && !coordinatorChatPendingTurn) {
     const next = coordinatorChatQueue.shift();
     renderCoordinatorChatQueue();
     await sendCoordinatorChatMessage(next.message, next.files, next);
@@ -2469,9 +2501,30 @@ function handleCoordinatorChatMessageEvent(data) {
     coordinatorChatReloadTimer = null;
     // While our own send is in flight the POST completion handler
     // reconciles the list; reloading here would clobber the
-    // provisional typing bubble.
-    if (coordinatorChatSendInFlight) return;
+    // provisional typing bubble. A pending turn is the exception:
+    // its POST already returned 202, so this finalized chat_message
+    // (published by the reconciler) is the completion signal that
+    // clears the pending/live state and returns the surface to idle.
+    if (coordinatorChatSendInFlight && !coordinatorChatPendingTurn) return;
+    const wasPending = coordinatorChatPendingTurn;
+    if (wasPending) {
+      coordinatorChatPendingTurn = false;
+      coordinatorChatSendInFlight = false;
+      clearCoordinatorChatProvisional();
+    }
     await loadCoordinatorChat(pid).catch(() => {});
+    if (wasPending) {
+      if (!coordinatorChatQueue.length) {
+        setCoordinatorChatStatus(false);
+        setCoordinatorChatInterruptVisible(false);
+      }
+      updateCoordinatorComposerState();
+      if (coordinatorChatQueue.length > 0) {
+        const next = coordinatorChatQueue.shift();
+        renderCoordinatorChatQueue();
+        await sendCoordinatorChatMessage(next.message, next.files, next);
+      }
+    }
   }, 250);
 }
 
@@ -2535,6 +2588,17 @@ function beginCoordinatorChatProjectSwitch() {
   if (coordinatorChatReloadTimer) {
     clearTimeout(coordinatorChatReloadTimer);
     coordinatorChatReloadTimer = null;
+  }
+  // A pending turn belongs to the old project's surface; abandoning it
+  // must also release the busy flag it kept set, before the composer
+  // stash/clear below reads it — otherwise the new project's surface is
+  // stuck "Queue" forever. Only a pending turn is cleared here: a
+  // normal in-flight POST (pendingTurn false) still owns the flag and
+  // its finally settles/flushes it for its captured target.
+  const abandoningPendingTurn = coordinatorChatPendingTurn;
+  coordinatorChatPendingTurn = false;
+  if (abandoningPendingTurn) {
+    coordinatorChatSendInFlight = false;
   }
   if (currentProjectId && !isAllProjectsView) {
     stashCoordinatorDraftAndClearComposer();
@@ -8537,6 +8601,23 @@ function wireEvents() {
           jsonOptions("POST", {})
         );
         if (coordinatorChatIsCurrent(pid)) setMessage("Coordinator Chat interrupted.");
+        // Interrupting a pending (still-running) turn ends its busy
+        // state directly instead of waiting for a reconciler event
+        // that a stopped, text-less turn may never publish.
+        if (coordinatorChatPendingTurn && coordinatorChatIsCurrent(pid)) {
+          coordinatorChatPendingTurn = false;
+          coordinatorChatSendInFlight = false;
+          clearCoordinatorChatProvisional();
+          setCoordinatorChatStatus(false);
+          setCoordinatorChatInterruptVisible(false);
+          updateCoordinatorComposerState();
+          await loadCoordinatorChat(pid).catch(() => {});
+          if (coordinatorChatQueue.length > 0) {
+            const next = coordinatorChatQueue.shift();
+            renderCoordinatorChatQueue();
+            await sendCoordinatorChatMessage(next.message, next.files, next);
+          }
+        }
       } catch (e) {
         if (coordinatorChatIsCurrent(pid)) {
           setMessage("Failed to interrupt Coordinator Chat: " + e.message);

@@ -307,3 +307,69 @@ async fn coordinator_draft_key_never_mixes_project_and_stale_session() {
          project's id; body:\n{key_fn}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5. Abandoning a pending turn on project switch must not strand the new
+//    project's coordinator surface (in-flight stuck true)
+// ---------------------------------------------------------------------------
+
+/// RED: when a coordinator chat turn is pending (POST returned 202,
+/// `coordinatorChatPendingTurn` is true and `coordinatorChatSendInFlight` was
+/// deliberately kept true by the send finally), switching projects must abandon
+/// that old-surface busy state completely. `beginCoordinatorChatProjectSwitch`
+/// already clears `coordinatorChatPendingTurn` but currently forgets to clear
+/// `coordinatorChatSendInFlight`, so the new project's surface is stuck: the
+/// send button shows "Queue", messages queue but never flush, session
+/// switch/new-session are refused, and the interrupt button is hidden (recovery
+/// only by reload). Worse, switching back makes the finalized chat_message
+/// handler ignore the completion because it sees inFlight && !pendingTurn.
+///
+/// The clear MUST be gated on the pending turn: a normal in-flight POST
+/// (pendingTurn false, the fetch is still awaiting) owns inFlight and its
+/// finally will settle it; clearing inFlight unconditionally would let a new
+/// project's send race the old POST and let the old finally clobber the new
+/// send's inFlight/queue state.
+#[tokio::test]
+async fn project_switch_clears_inflight_when_abandoning_pending_turn() {
+    let js = app_js().await;
+    let begin = function_body(&js, "function beginCoordinatorChatProjectSwitch()");
+
+    // Sanity: this function is the one that already owns the pending-turn
+    // abandonment (it clears the pending flag and hides interrupt/status).
+    assert!(
+        begin.contains("coordinatorChatPendingTurn"),
+        "beginCoordinatorChatProjectSwitch should reference coordinatorChatPendingTurn; body:\n{begin}"
+    );
+
+    // RED (current bug): abandoning a pending turn must also clear the busy
+    // in-flight flag so the new project's composer/session controls are usable.
+    assert!(
+        begin.contains("coordinatorChatSendInFlight = false"),
+        "beginCoordinatorChatProjectSwitch must clear coordinatorChatSendInFlight \
+         when abandoning a pending turn, otherwise the new project surface is stuck \
+         (send shows 'Queue', messages never flush, session switch/new-session \
+         refused, interrupt hidden). Function body:\n{begin}"
+    );
+
+    // The inFlight clear must be conditional on a pending turn being abandoned.
+    // Unconditionally clearing inFlight would break a normal (non-pending)
+    // in-flight POST: its finally still needs to own/settle inFlight and flush
+    // the captured-target queue, and clearing early would let a new project's
+    // send run concurrently and be clobbered by the old finally.
+    let guarded_on_pending = begin.contains("if (coordinatorChatPendingTurn)")
+        || begin.contains("if(coordinatorChatPendingTurn)")
+        || begin.contains("if (abandoningPendingTurn)")
+        || begin.contains("if(abandoningPendingTurn)")
+        || begin.contains("if (wasPendingTurn)")
+        || begin.contains("if(wasPendingTurn)")
+        || begin.contains("if (wasPending)")
+        || begin.contains("if(wasPending");
+    assert!(
+        guarded_on_pending,
+        "beginCoordinatorChatProjectSwitch must gate coordinatorChatSendInFlight = false \
+         on the pending turn (only clear when abandoning a pending turn). \
+         A normal in-flight POST's finally owns inFlight; unconditional clearing would \
+         race a concurrent new-project send and let the old finally clobber it. \
+         Function body:\n{begin}"
+    );
+}
