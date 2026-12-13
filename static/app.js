@@ -241,6 +241,91 @@ function setChatJumpLatestVisible(buttonId, visible) {
   if (btn) btn.hidden = !visible;
 }
 
+// Keyboard access for the scrollable transcript regions on both surfaces:
+// End jumps to the latest message, Home returns to the top, and native
+// <details>/<summary> keeps expand/collapse reachable with Enter/Space.
+function bindTranscriptKeyboard(el, jumpButtonId) {
+  if (!el || el.dataset.transcriptKeysBound) return;
+  el.dataset.transcriptKeysBound = "1";
+  el.addEventListener("keydown", (event) => {
+    const target = event.target;
+    if (
+      target && target.closest &&
+      target.closest("input, textarea, select, [contenteditable='true']")
+    ) return;
+    if (event.key === "End") {
+      event.preventDefault();
+      chatShellScrollToBottom(el);
+      setChatJumpLatestVisible(jumpButtonId, false);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      el.scrollTop = 0;
+    }
+  });
+}
+
+// Clipboard helper for code-block copy buttons (navigator.clipboard with a
+// hidden-textarea fallback for insecure LAN HTTP contexts).
+function copyTextToClipboard(text) {
+  const value = String(text == null ? "" : text);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(value);
+  }
+  return new Promise((resolve, reject) => {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "readonly");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      const ok = document.execCommand("copy");
+      area.remove();
+      if (ok) resolve();
+      else reject(new Error("copy command failed"));
+    } catch (e) {
+      area.remove();
+      reject(e);
+    }
+  });
+}
+
+// chat-pure:patch:start
+// Pure decision step for incremental transcript patching: given the current
+// (key, signature) pairs and the desired ones, say which desired entries are
+// reused untouched, which change in place, which are new, and which stale
+// entries disappear. No DOM access, so the long-transcript guard test can
+// prove a poll never re-renders unchanged messages.
+function chatPatchDecisions(existingPairs, desiredPairs) {
+  const existing = new Map();
+  for (const pair of existingPairs || []) {
+    if (!pair || !pair.key) continue;
+    if (!existing.has(pair.key)) existing.set(pair.key, pair.sig || "");
+  }
+  const decisions = [];
+  for (const pair of desiredPairs || []) {
+    const key = pair && pair.key ? pair.key : "";
+    const sig = pair && pair.sig ? pair.sig : "";
+    if (!key || !existing.has(key)) decisions.push({ key, action: "add" });
+    else if (existing.get(key) !== sig) decisions.push({ key, action: "update" });
+    else decisions.push({ key, action: "reuse" });
+  }
+  const desiredKeys = new Set();
+  for (const pair of desiredPairs || []) if (pair && pair.key) desiredKeys.add(pair.key);
+  const remove = [];
+  for (const key of existing.keys()) if (!desiredKeys.has(key)) remove.push(key);
+  return { decisions, remove };
+}
+
+// A message node can be left exactly as-is when its rendered signature still
+// matches: no Markdown re-render, no innerHTML parse, no DOM work.
+function chatNodeReusable(existingSig, desiredSig) {
+  const existing = String(existingSig || "");
+  return existing !== "" && existing === String(desiredSig || "");
+}
+// chat-pure:patch:end
+
 // Incrementally reconcile `container`'s message children with
 // `desiredNodes` (elements carrying dataset.chatKey/chatSig): unchanged
 // nodes are left untouched, changed nodes update in place (open
@@ -250,25 +335,48 @@ function setChatJumpLatestVisible(buttonId, visible) {
 // already near the bottom; otherwise a jump-to-latest affordance shows.
 function patchChatMessageList(container, desiredNodes, options) {
   const opts = options || {};
-  if (!container) return { added: 0, changed: [], wasNearBottom: true };
+  if (!container) return { added: 0, updated: 0, reused: 0, removed: 0, changed: [], wasNearBottom: true };
   const wasNearBottom = chatShellNearBottom(container);
   const desired = (desiredNodes || []).filter(Boolean);
-  const desiredKeys = new Set(desired.map((n) => n.dataset.chatKey || ""));
   const existingByKey = new Map();
+  const existingPairs = [];
   for (const child of Array.from(container.children)) {
     const key = child.dataset ? child.dataset.chatKey : null;
-    if (key && !existingByKey.has(key)) existingByKey.set(key, child);
+    if (!key || child.hasAttribute("data-chat-preserve")) continue;
+    if (existingByKey.has(key)) continue;
+    existingByKey.set(key, child);
+    existingPairs.push({ key, sig: child.dataset.chatSig || "" });
   }
+  const desiredPairs = desired.map((node) => ({
+    key: node.dataset.chatKey || "",
+    sig: node.dataset.chatSig || "",
+  }));
+  const plan = chatPatchDecisions(existingPairs, desiredPairs);
   const anchor = container.querySelector(":scope > [data-chat-preserve]") || null;
+  // Common case: the current messages are already a prefix of the desired
+  // order (steady-state poll or an append). Then reuse/update in place and
+  // only insert the new tail before the preserve slot -- no node moves.
+  const existingKeys = existingPairs.map((pair) => pair.key);
+  const removalIsHarmless = (key) => {
+    const child = existingByKey.get(key);
+    return !child || child.hasAttribute("data-chat-preserve") ||
+      (opts.keepOptimistic && child.hasAttribute("data-chat-optimistic"));
+  };
+  const orderedPrefix =
+    plan.remove.every(removalIsHarmless) &&
+    existingKeys.length <= desired.length &&
+    existingKeys.every((key, index) => (desired[index].dataset.chatKey || "") === key);
   let insertCursor = anchor;
   let added = 0;
+  let updated = 0;
+  let reused = 0;
   const changed = [];
-  for (const node of desired) {
+  desired.forEach((node, index) => {
+    const decision = plan.decisions[index] || { action: "add" };
     const key = node.dataset.chatKey || "";
     const existing = key ? existingByKey.get(key) : null;
-    let placed = null;
     if (existing) {
-      if ((existing.dataset.chatSig || "") !== (node.dataset.chatSig || "")) {
+      if (decision.action === "update") {
         const openIndexes = [];
         existing.querySelectorAll("details").forEach((d, i) => { if (d.open) openIndexes.push(i); });
         existing.innerHTML = node.innerHTML;
@@ -276,34 +384,33 @@ function patchChatMessageList(container, desiredNodes, options) {
         const details = existing.querySelectorAll("details");
         openIndexes.forEach((i) => { if (details[i]) details[i].open = true; });
         existing.dataset.chatSig = node.dataset.chatSig || "";
+        updated += 1;
         changed.push(existing);
+      } else {
+        reused += 1;
       }
-      placed = existing;
-    } else {
-      placed = node;
-      added += 1;
-      if (opts.enterClass) placed.classList.add(opts.enterClass);
+      if (!orderedPrefix) {
+        container.insertBefore(existing, insertCursor);
+        insertCursor = existing.nextSibling;
+      }
+      return;
     }
-    if (insertCursor) container.insertBefore(placed, insertCursor);
-    else container.appendChild(placed);
-    insertCursor = placed.nextSibling;
-    // Never insert a following message before a preserve slot that was
-    // originally after the placed node: insertCursor tracking above (the
-    // placed node's next sibling) already respects DOM order.
-    if (insertCursor && insertCursor.dataset && insertCursor.hasAttribute("data-chat-preserve")) {
-      // keep anchor at the preserve slot for subsequent inserts
-      insertCursor = insertCursor;
-    }
-  }
+    added += 1;
+    if (opts.enterClass) node.classList.add(opts.enterClass);
+    container.insertBefore(node, insertCursor);
+    insertCursor = node.nextSibling;
+  });
   // Remove stale message nodes (not desired, not preserved). Optimistic
   // nodes survive while a send is in flight so they are not flickered
   // away by a poll that lands before the server echo.
-  for (const child of Array.from(container.children)) {
-    if (!child.dataset || !child.dataset.chatKey) continue;
-    if (desiredKeys.has(child.dataset.chatKey)) continue;
+  let removed = 0;
+  for (const key of plan.remove) {
+    const child = existingByKey.get(key);
+    if (!child) continue;
     if (child.hasAttribute("data-chat-preserve")) continue;
     if (opts.keepOptimistic && child.hasAttribute("data-chat-optimistic")) continue;
     child.remove();
+    removed += 1;
   }
   if (container.id === "coordinator-chat-messages") {
     nearBottom = chatShellNearBottom(container);
@@ -314,7 +421,7 @@ function patchChatMessageList(container, desiredNodes, options) {
   } else if (added > 0 && opts.jumpButtonId) {
     setChatJumpLatestVisible(opts.jumpButtonId, true);
   }
-  return { added, changed, wasNearBottom };
+  return { added, updated, reused, removed, changed, wasNearBottom };
 }
 
 // Message/code copy affordances (transcript UX): one clipboard helper with
@@ -4140,6 +4247,7 @@ function toggleChecklistItemInMarkdown(markdown, index) {
   return setChecklistItemChecked(markdown, index, !item.checked);
 }
 
+// chat-pure:markdown:start
 function markdownLiteSafeUrl(url) {
   const u = String(url == null ? "" : url).trim().replace(/&amp;/g, "&");
   if (!u) return null;
@@ -4148,54 +4256,291 @@ function markdownLiteSafeUrl(url) {
   return null;
 }
 
-function markdownLite(text, options) {
-  const opts = options || {};
-  // Always escape HTML first; every transform below works on the escaped
-  // text, so user-authored markup can never become live HTML.
-  let html = escapeHtml(text == null ? "" : text);
-  const codeBlocks = [];
-  html = html.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (match, lang, code) => {
-    codeBlocks.push({ lang: lang || "", code });
-    return "\u0000" + (codeBlocks.length - 1) + "\u0000";
-  });
-  html = html.replace(/^#{1,6}\s+([^\n]+)$/gm, "<h4>$1</h4>");
-  // Task-list items before generic bullets. In the description preview
-  // (opts.interactiveChecklist) these are clickable checkboxes carrying
-  // data-checklist-index; elsewhere (session viewer) they render disabled.
-  let checklistIndex = 0;
-  html = html.replace(
-    /^([ \t]*)(?:[-*+])[ \t]+\[([ xX])\][ \t]?([^\n]*)$/gm,
-    (match, indent, mark, itemText) => {
-      const idx = checklistIndex;
-      checklistIndex += 1;
-      const checked = mark === "x" || mark === "X";
-      return (
-        '<div class="task-list-item checklist-item' +
-        (checked ? " is-done done" : "") +
-        '" data-checklist-index="' + idx + '" data-checked="' + checked + '">' +
-        '<input type="checkbox" class="checklist-checkbox task-list-checkbox"' +
-        ' data-checklist-index="' + idx + '"' +
-        (checked ? " checked" : "") +
-        (opts.interactiveChecklist ? "" : " disabled") +
-        "> " +
-        '<span class="task-list-text">' + (itemText || "") + "</span></div>"
-      );
+// Lightweight syntax highlighting for fenced code. Rules are sticky regexes
+// applied left to right exactly once per character, so highlighting is
+// linear in the code length, and every token is escaped before it becomes
+// markup. Unknown languages render as plain escaped code.
+const CODE_KEYWORDS = {
+  js: "async await break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static super switch this throw try typeof var void while yield",
+  ts: "abstract any as async await boolean break case catch class const continue declare default delete do else enum export extends finally for from function if implements import in instanceof interface let namespace new number of private protected public readonly return static string super switch this throw try type typeof var void while yield",
+  rust: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+  python: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield",
+  go: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
+  bash: "if then else elif fi for while do done case esac function in return local export echo cd",
+  sh: "if then else elif fi for while do done case esac function in return local export echo cd",
+  sql: "select from where insert into values update set delete create table drop alter add index join left right inner outer on group by order having limit offset as and or not null is distinct union all",
+};
+
+const CODE_GRAMMAR_CACHE = new Map();
+
+function codeWordPattern(words) {
+  return String(words || "").trim().split(/\s+/).filter(Boolean).join("|");
+}
+
+function codeStickyRule(pattern, cls) {
+  return { re: new RegExp(pattern, "y"), cls };
+}
+
+function codeGrammar(lang) {
+  const language = String(lang || "").toLowerCase();
+  if (CODE_GRAMMAR_CACHE.has(language)) return CODE_GRAMMAR_CACHE.get(language);
+  const rules = [];
+  const words = CODE_KEYWORDS[language] || "";
+  const hashComments = ["python", "bash", "sh", "yaml", "yml", "toml", "ruby"].includes(language);
+  const markup = ["html", "xml", "svg", "vue"].includes(language);
+  if (markup) {
+    rules.push(codeStickyRule("<!--[\\s\\S]*?-->", "tok-comment"));
+    rules.push(codeStickyRule("</?[a-zA-Z][a-zA-Z0-9-]*", "tok-tag"));
+    rules.push(codeStickyRule("\"(?:[^\"\\\\]|\\\\.)*\"", "tok-string"));
+    rules.push(codeStickyRule("'(?:[^'\\\\]|\\\\.)*'", "tok-string"));
+    rules.push(codeStickyRule("[a-zA-Z-]+(?=\\s*=)", "tok-attr"));
+  } else {
+    if (hashComments) rules.push(codeStickyRule("#[^\\n]*", "tok-comment"));
+    else if (language === "sql") rules.push(codeStickyRule("--[^\\n]*", "tok-comment"));
+    else if (language !== "json") {
+      rules.push(codeStickyRule("//[^\\n]*", "tok-comment"));
+      rules.push(codeStickyRule("/\\*[\\s\\S]*?\\*/", "tok-comment"));
     }
-  );
-  html = html.replace(/^\s*[-*]\s+([^\n]+)$/gm, "• $1");
-  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
+    if (language === "json") {
+      rules.push(codeStickyRule("\"(?:[^\"\\\\]|\\\\.)*\"(?=\\s*:)", "tok-key"));
+      rules.push(codeStickyRule("\\b(?:true|false|null)\\b", "tok-bool"));
+    }
+    rules.push(codeStickyRule("\"(?:[^\"\\\\\\n]|\\\\.)*\"", "tok-string"));
+    rules.push(codeStickyRule("'(?:[^'\\\\\\n]|\\\\.)*'", "tok-string"));
+    rules.push(codeStickyRule("`(?:[^`\\\\]|\\\\.)*`", "tok-string"));
+    rules.push(codeStickyRule("\\b\\d+(?:\\.\\d+)?\\b", "tok-number"));
+    if (words) rules.push(codeStickyRule("\\b(?:" + codeWordPattern(words) + ")\\b", "tok-keyword"));
+  }
+  CODE_GRAMMAR_CACHE.set(language, rules);
+  return rules;
+}
+
+function highlightCode(code, lang) {
+  const source = String(code == null ? "" : code);
+  const rules = codeGrammar(lang);
+  if (!rules.length) return escapeHtml(source);
+  let out = "";
+  let plain = "";
+  let i = 0;
+  while (i < source.length) {
+    let matched = null;
+    for (const rule of rules) {
+      rule.re.lastIndex = i;
+      const m = rule.re.exec(source);
+      if (m && m.index === i && m[0].length > 0) { matched = { rule, text: m[0] }; break; }
+    }
+    if (matched) {
+      if (plain) { out += escapeHtml(plain); plain = ""; }
+      out += '<span class="' + matched.rule.cls + '">' + escapeHtml(matched.text) + "</span>";
+      i += matched.text.length;
+    } else {
+      plain += source[i];
+      i += 1;
+    }
+  }
+  if (plain) out += escapeHtml(plain);
+  return out;
+}
+
+// Inline formatting for already-escaped text. Code spans are pulled out
+// first so emphasis/link rules never rewrite their contents.
+function markdownInline(html) {
+  const codeSpans = [];
+  let out = String(html == null ? "" : html).replace(/`([^`\n]+)`/g, (match, code) => {
+    codeSpans.push(code);
+    return "\u0001" + (codeSpans.length - 1) + "\u0001";
+  });
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
     const safe = markdownLiteSafeUrl(url);
     if (!safe) return match;
     return '<a class="sv-link" href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
   });
-  html = html.replace(/\u0000(\d+)\u0000/g, (match, idx) => {
-    const block = codeBlocks[Number(idx)] || { lang: "", code: "" };
-    return '<pre class="sv-code" data-lang="' + escapeHtml(block.lang) + '">' + block.code + "</pre>";
-  });
-  return html;
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+  out = out.replace(/\u0001(\d+)\u0001/g, (match, index) => "<code>" + (codeSpans[Number(index)] || "") + "</code>");
+  return out;
 }
+
+function markdownTableCells(line) {
+  let text = String(line == null ? "" : line).trim();
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|")) text = text.slice(0, -1);
+  return text.split("|").map((cell) => cell.trim());
+}
+
+function markdownTableAlign(cell) {
+  const value = String(cell || "").trim();
+  if (!/^:?-+:?$/.test(value)) return "";
+  if (value.startsWith(":") && value.endsWith(":")) return "center";
+  if (value.endsWith(":")) return "right";
+  if (value.startsWith(":")) return "left";
+  return "";
+}
+
+function markdownTableHtml(headerLine, alignLine, bodyLines) {
+  const headers = markdownTableCells(headerLine);
+  const aligns = markdownTableCells(alignLine).map(markdownTableAlign);
+  const row = (cells, tag) =>
+    "<tr>" +
+    headers
+      .map((_, index) => {
+        const align = aligns[index] ? ' style="text-align:' + aligns[index] + '"' : "";
+        return "<" + tag + align + ">" + markdownInline(cells[index] || "") + "</" + tag + ">";
+      })
+      .join("") +
+    "</tr>";
+  let html = '<div class="sv-table-wrap"><table class="sv-table"><thead>' + row(headers, "th") + "</thead><tbody>";
+  for (const line of bodyLines) html += row(markdownTableCells(line), "td");
+  return html + "</tbody></table></div>";
+}
+
+const MD_LARGE_CODE_CHARS = 4000;
+
+function markdownCodeBlockHtml(lang, code) {
+  const language = String(lang || "").trim().toLowerCase();
+  const label = language || "text";
+  const value = String(code == null ? "" : code);
+  const body = '<pre class="sv-code"><code>' + highlightCode(value, language) + "</code></pre>";
+  const large = value.length >= MD_LARGE_CODE_CHARS;
+  return (
+    '<div class="sv-code-block" data-lang="' + escapeHtml(language) + '">' +
+    '<div class="sv-code-head"><span class="sv-code-lang">' + escapeHtml(label) + "</span>" +
+    '<button type="button" class="sv-code-copy" aria-label="Copy code">Copy</button></div>' +
+    (large
+      ? '<details class="sv-code-details"><summary>' +
+        value.split("\n").length + " lines · " + Math.round(value.length / 1024) +
+        " KB · expand</summary>" + body + "</details>"
+      : body) +
+    "</div>"
+  );
+}
+
+function markdownLite(text, options) {
+  const opts = options || {};
+  const source = String(text == null ? "" : text);
+  const codeBlocks = [];
+  // Pull fenced code out before anything else, so block/inline rules never
+  // touch its contents (it is escaped by the code renderer instead).
+  let html = source.replace(/```([a-zA-Z0-9_+-]*)[^\n]*\n?([\s\S]*?)```/g, (match, lang, code) => {
+    codeBlocks.push({ lang: lang || "", code: code });
+    return "\n\u0000CB" + (codeBlocks.length - 1) + "\u0000\n";
+  });
+  // Always escape HTML before producing markup; every rule below works on
+  // the escaped text, so user-authored markup can never become live HTML.
+  html = escapeHtml(html);
+
+  const lines = html.split("\n");
+  const out = [];
+  let paragraph = [];
+  let listTag = "";
+  let listItems = [];
+  let quote = [];
+  let checklistIndex = 0;
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    out.push(paragraph.map(markdownInline).join("<br>"));
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!listItems.length) return;
+    const tag = listTag || "ul";
+    out.push(
+      "<" + tag + ">" +
+      listItems.map((item) => "<li>" + markdownInline(item) + "</li>").join("") +
+      "</" + tag + ">"
+    );
+    listItems = [];
+    listTag = "";
+  };
+  const flushQuote = () => {
+    if (!quote.length) return;
+    out.push("<blockquote>" + quote.map(markdownInline).join("<br>") + "</blockquote>");
+    quote = [];
+  };
+  const flushAll = () => { flushParagraph(); flushList(); flushQuote(); };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) { flushAll(); continue; }
+    if (/^\u0000CB\d+\u0000$/.test(trimmed)) { flushAll(); out.push(trimmed); continue; }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed);
+    if (heading) {
+      flushAll();
+      const level = heading[1].length;
+      if (level <= 3) {
+        out.push("<h4>" + markdownInline(heading[2]) + "</h4>");
+      } else {
+        out.push("<h" + level + ">" + markdownInline(heading[2]) + "</h" + level + ">");
+      }
+      continue;
+    }
+    if (/^(?:---|\*\*\*|___)$/.test(trimmed)) { flushAll(); out.push("<hr>"); continue; }
+    // Task-list items before generic bullets. In the description preview
+    // (opts.interactiveChecklist) these are clickable checkboxes carrying
+    // data-checklist-index; elsewhere (session viewer) they render disabled.
+    const checklist = /^([ \t]*)(?:[-*+])[ \t]+\[([ xX])\][ \t]?([^\n]*)$/.exec(line);
+    if (checklist) {
+      flushAll();
+      const index = checklistIndex;
+      checklistIndex += 1;
+      const checked = checklist[2] === "x" || checklist[2] === "X";
+      out.push(
+        '<div class="task-list-item checklist-item' +
+        (checked ? " is-done done" : "") +
+        '" data-checklist-index="' + index + '" data-checked="' + checked + '">' +
+        '<input type="checkbox" class="checklist-checkbox task-list-checkbox"' +
+        ' data-checklist-index="' + index + '"' +
+        (checked ? " checked" : "") +
+        (opts.interactiveChecklist ? "" : " disabled") +
+        "> " +
+        '<span class="task-list-text">' + (checklist[3] || "") + "</span></div>"
+      );
+      continue;
+    }
+    if (
+      trimmed.includes("|") && i + 1 < lines.length &&
+      /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[i + 1])
+    ) {
+      flushAll();
+      const body = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes("|")) {
+        body.push(lines[j]);
+        j += 1;
+      }
+      out.push(markdownTableHtml(line, lines[i + 1], body));
+      i = j - 1;
+      continue;
+    }
+    if (/^\s*&gt;\s?/.test(line)) {
+      flushParagraph(); flushList();
+      quote.push(line.replace(/^\s*&gt;\s?/, ""));
+      continue;
+    }
+    const ordered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (ordered || bullet) {
+      flushParagraph(); flushQuote();
+      const tag = ordered ? "ol" : "ul";
+      if (listTag && listTag !== tag) flushList();
+      listTag = tag;
+      listItems.push((ordered ? ordered[1] : bullet[1]) || "");
+      continue;
+    }
+    flushList(); flushQuote();
+    paragraph.push(line);
+  }
+  flushAll();
+
+  return out.join("\n").replace(/\u0000CB(\d+)\u0000/g, (match, index) => {
+    const block = codeBlocks[Number(index)] || { lang: "", code: "" };
+    return markdownCodeBlockHtml(block.lang, block.code);
+  });
+}
+// chat-pure:markdown:end
 
 // ---------------------------------------------------------------------------
 // Description editor: Write / Preview tabs + clickable checklist preview
@@ -4474,7 +4819,25 @@ function sessionDiffLines(diff) {
   return lines;
 }
 
-function sessionDiffHtml(diff, fallbackFile) {
+// Very large tool payloads stay collapsed behind <details> so a long session
+// never lays out megabytes of diff/output inline; expanding is on demand.
+const LARGE_TOOL_OUTPUT_CHARS = 4000;
+const LARGE_TOOL_OUTPUT_LINES = 80;
+const LARGE_DIFF_LINES = 120;
+
+function toolOutputIsLarge(text) {
+  const value = String(text == null ? "" : text);
+  return value.length >= LARGE_TOOL_OUTPUT_CHARS || value.split("\n").length >= LARGE_TOOL_OUTPUT_LINES;
+}
+
+function toolOutputSizeLabel(text) {
+  const value = String(text == null ? "" : text);
+  const lines = value ? value.split("\n").length : 0;
+  const kb = value.length / 1024;
+  return lines + " lines · " + (kb >= 10 ? Math.round(kb) : kb.toFixed(1)) + " KB";
+}
+
+function sessionDiffHtml(diff, fallbackFile, options) {
   const d = diff && typeof diff === "object" ? diff : {};
   const file =
     d.file || d.filePath || d.path || d.filename || fallbackFile || "diff";
@@ -4491,7 +4854,11 @@ function sessionDiffHtml(diff, fallbackFile) {
     html += '<span class="' + cls + '">' + escapeHtml(line.text || " ") + "</span>";
   }
   html += "</pre></div>";
-  return html;
+  const opts = options || {};
+  if (opts.collapse === false || lines.length < LARGE_DIFF_LINES) return html;
+  return '<details class="sv-diff-details"><summary>Diff · ' + escapeHtml(String(file)) +
+    ' · <span class="sv-diff-add">+' + additions + '</span> <span class="sv-diff-del">-' +
+    deletions + "</span> · " + lines.length + " lines (expand)</summary>" + html + "</details>";
 }
 
 function sessionDiffCandidate(part, state, input) {
@@ -4655,8 +5022,14 @@ function sessionToolHtml(part) {
     (outputText.trim().startsWith("{") || outputText.trim().startsWith("["))
   );
   if (outputText && !renderedDiff && !outputIsTodoJson) {
-    html += "<details" + (statusLower === "error" ? " open" : "") + "><summary>Output</summary><pre>" +
-      escapeHtml(outputText) + "</pre></details>";
+    const largeOutput = toolOutputIsLarge(outputText);
+    const openAttr = statusLower === "error" && !largeOutput ? " open" : "";
+    html += '<details class="sv-tool-output' + (largeOutput ? " sv-tool-output-large" : "") + '"' + openAttr + ">" +
+      "<summary>Output" +
+      (largeOutput
+        ? ' <span class="sv-tool-output-size">' + escapeHtml(toolOutputSizeLabel(outputText)) + "</span> · expand"
+        : "") +
+      "</summary><pre>" + escapeHtml(outputText) + "</pre></details>";
   }
   if (state.error) {
     const errorText = typeof state.error === "string" ? state.error : (() => { try { return JSON.stringify(state.error, null, 2); } catch (e) { return String(state.error); } })();
@@ -5564,9 +5937,23 @@ function renderSessionTranscript(messages, container, card) {
     el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder
       ? "coordinator-chat-jump-latest"
       : "session-viewer-jump-latest";
-  const nodes = [];
   const isCoordinator = el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder;
+  const existingByKey = new Map();
+  for (const child of Array.from(el.children)) {
+    const key = child.dataset ? child.dataset.chatKey : "";
+    if (key && !child.hasAttribute("data-chat-preserve")) existingByKey.set(key, child);
+  }
+    const nodes = [];
   for (const msg of list) {
+    const key = sessionMessageKey(msg);
+    const sig = sessionMessageSignature(msg);
+    const existing = existingByKey.get(key);
+    if (existing && chatNodeReusable(existing.dataset.chatSig, sig)) {
+      // Unchanged message: reuse the live node instead of re-rendering its
+      // Markdown and re-parsing its HTML on every poll.
+      nodes.push(existing);
+      continue;
+    }
     const node = sessionMessageElement(msg, effectiveCard);
     if (node) {
       // Surface-specific key attributes (parity 3/6 incremental patching).
@@ -7194,7 +7581,25 @@ function wireEvents() {
         80;
       if (nearBottom) setChatJumpLatestVisible("coordinator-chat-jump-latest", false);
     });
+    bindTranscriptKeyboard(coordinatorChatMessagesEl, "coordinator-chat-jump-latest");
   }
+
+  // Copy buttons on fenced code blocks (delegated: transcripts re-render).
+  document.addEventListener("click", async (event) => {
+    const target = event.target;
+    const btn = target && target.closest ? target.closest(".sv-code-copy") : null;
+    if (!btn) return;
+    const block = btn.closest(".sv-code-block");
+    const codeEl = block ? block.querySelector("pre.sv-code code") : null;
+    const original = btn.textContent || "Copy";
+    try {
+      await copyTextToClipboard(codeEl ? codeEl.textContent : "");
+      btn.textContent = "Copied";
+    } catch (e) {
+      btn.textContent = "Copy failed";
+    }
+    setTimeout(() => { btn.textContent = original; }, 1200);
+  });
 
   const coordinatorChatSessionSelect = $("coordinator-chat-session-select");
   if (coordinatorChatSessionSelect) {
@@ -7899,6 +8304,7 @@ function wireEvents() {
         openChildSession(btn.dataset.childSessionId || btn.getAttribute("data-child-session-id"));
       }
     });
+    bindTranscriptKeyboard(sessionBodyEl, "session-viewer-jump-latest");
   }
 
   const sessionBackBtn = $("session-viewer-back-btn");
