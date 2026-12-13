@@ -7574,6 +7574,16 @@ async function loadAgents(projectId) {
   if (agents.length === 0) {
     listEl.innerHTML = "<p>No custom agents yet.</p>";
   }
+  const agentFiles = (data && Array.isArray(data.agent_files)) ? data.agent_files : [];
+  for (const file of agentFiles) {
+    if (file && file.status === "error") {
+      const errEl = document.createElement("div");
+      errEl.className = "agent-file-error";
+      const slugText = file.slug || file.file_path || "agent file";
+      errEl.textContent = slugText + ": " + (file.error || "failed to parse agent file");
+      listEl.appendChild(errEl);
+    }
+  }
 
   const builtinsEl = $("builtins-list");
   builtinsEl.innerHTML = "";
@@ -7676,6 +7686,20 @@ function renderAgent(agent, projectId) {
   const title = document.createElement("strong");
   title.textContent = agent.slug || agent.name || agent.id;
   box.appendChild(title);
+
+  const isFileAgent = agent.source === "file";
+  const sourceBadge = document.createElement("span");
+  sourceBadge.className = "badge agent-source-badge " + (isFileAgent ? "agent-source-file" : "agent-source-board");
+  sourceBadge.textContent = isFileAgent ? "File" : "Board";
+  box.appendChild(document.createTextNode(" "));
+  box.appendChild(sourceBadge);
+  if (agent.orphaned) {
+    const orphanBadge = document.createElement("span");
+    orphanBadge.className = "badge agent-source-orphaned";
+    orphanBadge.textContent = "orphaned";
+    box.appendChild(document.createTextNode(" "));
+    box.appendChild(orphanBadge);
+  }
 
   const details = document.createElement("div");
   const bits = [];
@@ -8705,6 +8729,23 @@ function wireEvents() {
   if (allProjectsBtn) {
     allProjectsBtn.addEventListener("click", () => {
       selectAllProjects();
+    });
+  }
+
+  const agentsSyncBtn = $("agents-sync-btn");
+  if (agentsSyncBtn) {
+    agentsSyncBtn.addEventListener("click", async () => {
+      const pid = currentProjectId;
+      if (!pid) {
+        setMessage("Select a project first before syncing agents.");
+        return;
+      }
+      try {
+        await fetchJson(`/api/projects/${pid}/agents/sync`, jsonOptions("POST", {}));
+        await loadAgents(pid);
+      } catch (e) {
+        setMessage("Failed to sync agents: " + e.message);
+      }
     });
   }
 

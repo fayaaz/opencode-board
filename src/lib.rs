@@ -595,6 +595,18 @@ impl AppState {
             .map_err(internal_error)?;
         Ok(count > 0)
     }
+
+    /// The project's directory, or `None` when the project does not exist.
+    async fn project_directory(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+        sqlx::query_scalar("SELECT directory FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal_error)
+    }
 }
 
 async fn seed_project_lists(
