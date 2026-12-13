@@ -40,6 +40,17 @@ let coordinatorChatBuiltins = [];
 let coordinatorChatOpencodeAgents = [];
 let nearBottom = true;
 let sessionUpdateReloadTimer = null;
+// Live per-part chat streaming (both chat surfaces). Each surface keeps
+// its last full transcript plus the pure-reducer stream state; the
+// coordinator surface additionally tracks the upstream session id so an
+// event only ever merges into the transcript whose session it belongs to.
+let sessionTranscriptMessages = [];
+let sessionStreamState = chatStreamStateInit("");
+let coordinatorTranscriptMessages = [];
+let coordinatorStreamState = chatStreamStateInit("");
+let coordinatorUpstreamSessionId = "";
+let liveHasConnected = false;
+let sessionGatesRefreshTimer = null;
 // Chat parity (OPENCO-18): shared chat-shell state. Drafts are keyed per
 // card session / coordinator project so switching cards never leaks or
 // loses composer text; they also persist in localStorage.
@@ -215,10 +226,11 @@ function fadeInNewChatMessages(container, selector) {
 // ---------------------------------------------------------------------------
 // Shared chat shell helpers (chat parity 2/6 + 3/6): one incremental
 // patching/scroll/composer behaviour for coordinator chat and card
-// sessions. Live updates arrive via the board WebSocket
-// (`session_update` / `chat_partial`, debounced reloads) with the 5s poll
-// as a fallback; patching preserves scroll position and open <details>
-// state so refreshes never steal the user's place.
+// sessions. The fast live path merges per-part `session_event`s into each
+// surface's transcript; `session_update` / `chat_partial`, gap/epoch resyncs
+// and the slow safety-net poll only reconcile the full history. Patching
+// preserves scroll position and open <details> state so refreshes never
+// steal the user's place.
 
 function chatShellNearBottom(el) {
   if (!el) return true;
@@ -1220,7 +1232,9 @@ function handleSessionUpdate(data) {
   sessionUpdateReloadTimer = setTimeout(async () => {
     sessionUpdateReloadTimer = null;
     await loadSessionMessages(targetCardId).catch(() => {});
-  }, 300);
+    // Slow fallback only: live per-part session_event merges drive the
+    // fast path, so a bare session_update just reconciles eventually.
+  }, chatStreamFallbackDelayMs());
 }
 
 function connectLive() {
@@ -1239,6 +1253,10 @@ function connectLive() {
   socket.onopen = () => {
     liveReconnectDelayMs = 1000;
     setLiveIndicator("Live");
+    // Missed events during a drop are unrecoverable: resync the open
+    // chat surfaces on reconnect only (first connect has nothing cached).
+    if (liveHasConnected) resyncOpenChatSurfaces();
+    liveHasConnected = true;
   };
   socket.onmessage = (event) => {
     let data = null;
@@ -1251,6 +1269,10 @@ function connectLive() {
       handleCoordinatorChatPartial(data);
     } else if (data && data.type === "chat_message") {
       handleCoordinatorChatMessageEvent(data);
+    } else if (data && data.type === "session_event") {
+      handleSessionStreamEvent(data);
+    } else if (data && data.type === "stream_reset") {
+      handleStreamReset();
     } else if (data && data.type === "session_update") {
       handleSessionUpdate(data);
     } else if (data && data.type === "board_changed") {
@@ -1480,6 +1502,322 @@ const SESSION_CHAT_ID_MAP = {
   "coordinator-chat-interrupt-btn": "session-chat-stop-btn",
   "coordinator-chat-clear-btn": "session-viewer-close-btn",
 };
+
+// BEGIN chat-stream-pure
+// Pure, DOM-free reducer for live per-part chat streaming. It is kept
+// deliberately self-contained (no references to globals defined outside
+// this block) so tests/stream_logic.rs can extract and exercise it under
+// gjs/node without a browser. All functions are plain global declarations
+// for that harness.
+function chatStreamStateInit(epoch) {
+  return { epoch: String(epoch || ""), lastSeq: 0, maxSeq: 0, versions: {} };
+}
+
+function chatStreamStateObserve(state, event) {
+  var current = state || chatStreamStateInit("");
+  if (!event || typeof event !== "object") {
+    return { kind: "ignore", state: current };
+  }
+  var seq = Number(event.seq);
+  if (!isFinite(seq) || seq <= 0) {
+    return { kind: "ignore", state: current };
+  }
+  var eventEpoch = String(event.epoch || "");
+  if (!current.epoch) {
+    var adopted = chatStreamStateInit(eventEpoch);
+    adopted.lastSeq = seq - 1;
+    adopted.maxSeq = Math.max(0, seq - 1);
+    current = adopted;
+  } else if (eventEpoch && eventEpoch !== String(current.epoch)) {
+    return { kind: "epoch", state: chatStreamStateInit(eventEpoch) };
+  }
+  if (seq <= current.lastSeq) {
+    return { kind: "duplicate", state: current };
+  }
+  if (seq === current.lastSeq + 1) {
+    current.lastSeq = seq;
+    current.maxSeq = Math.max(current.maxSeq, seq);
+    return { kind: "apply", state: current };
+  }
+  current.maxSeq = Math.max(current.maxSeq, seq);
+  return { kind: "gap", state: current };
+}
+
+function chatStreamStateResync(state, maxSeq) {
+  var current = state || chatStreamStateInit("");
+  var target = Number(maxSeq);
+  if (!isFinite(target) || target < 0) target = 0;
+  current.lastSeq = Math.max(current.lastSeq, target);
+  current.maxSeq = Math.max(current.maxSeq, current.lastSeq);
+  return current;
+}
+
+function chatStreamCompareVersion(a, b) {
+  if (a === undefined || a === null || b === undefined || b === null) {
+    return a === b ? 0 : null;
+  }
+  var na = Number(a);
+  var nb = Number(b);
+  if (isFinite(na) && isFinite(nb) && String(a) !== "" && String(b) !== "") {
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return 0;
+  }
+  if (String(a) === String(b)) return 0;
+  return null;
+}
+
+function chatStreamAcceptPart(state, event) {
+  if (!state || !event) return true;
+  if (!state.versions || typeof state.versions !== "object") state.versions = {};
+  var key = String(event.message_id) + "|" + String(event.part_id);
+  var incoming = event.version;
+  var hasVersion = incoming !== undefined && incoming !== null;
+  if (Object.prototype.hasOwnProperty.call(state.versions, key)) {
+    var cmp = chatStreamCompareVersion(incoming, state.versions[key]);
+    if (cmp !== null && cmp <= 0) return false;
+  }
+  if (hasVersion) state.versions[key] = incoming;
+  return true;
+}
+
+function chatStreamMergePart(messages, event, state) {
+  if (!Array.isArray(messages) || !event || typeof event !== "object") return false;
+  var messageId = event.message_id;
+  var partId = event.part_id;
+  if (messageId === undefined || messageId === null || String(messageId) === "") return false;
+  if (partId === undefined || partId === null || String(partId) === "") return false;
+  // Validate the payload before mutating anything: status-only events (no
+  // part and no delta) must not create an empty message or record a version
+  // that could suppress a later real part update.
+  var hasPart = !!(event.part && typeof event.part === "object" && !Array.isArray(event.part));
+  var hasDelta = typeof event.delta === "string" && !!event.delta;
+  if (!hasPart && !hasDelta) return false;
+  if (state && !chatStreamAcceptPart(state, event)) return false;
+  var messageKey = String(messageId);
+  var partKey = String(partId);
+  var message = null;
+  for (var i = 0; i < messages.length; i += 1) {
+    if (messages[i] && String(messages[i].id) === messageKey) {
+      message = messages[i];
+      break;
+    }
+  }
+  if (!message) {
+    message = { id: messageKey, role: "assistant", content: [] };
+    messages.push(message);
+  }
+  if (!Array.isArray(message.content)) message.content = [];
+  var index = -1;
+  for (var j = 0; j < message.content.length; j += 1) {
+    if (message.content[j] && String(message.content[j].id) === partKey) {
+      index = j;
+      break;
+    }
+  }
+  var part;
+  if (hasPart) {
+    part = event.part;
+    if (part.id === undefined || part.id === null) part.id = partKey;
+  } else {
+    if (index >= 0) {
+      part = message.content[index];
+      part.text = (typeof part.text === "string" ? part.text : "") + event.delta;
+    } else {
+      part = {
+        id: partKey,
+        messageID: messageKey,
+        type: event.part_type || "text",
+        text: event.delta,
+      };
+    }
+  }
+  if (index >= 0) message.content[index] = part;
+  else message.content.push(part);
+  return true;
+}
+
+function chatStreamStepLabel(event) {
+  if (!event || typeof event !== "object") return "";
+  var part = event.part && typeof event.part === "object" ? event.part : null;
+  var tool = (part && (part.tool || part.name)) || "tool";
+  switch (String(event.status || "")) {
+    case "thinking": return "Thinking…";
+    case "responding": return "Responding…";
+    case "tool-pending": return "Preparing " + tool + "…";
+    case "tool-running": return "Running " + tool + "…";
+    case "tool-completed": return tool + " finished";
+    case "tool-error": return tool + " failed";
+    case "waiting-permission": return "Waiting for permission";
+    case "waiting-answer": return "Waiting for your answer";
+    case "running": return "Working…";
+    default: return "";
+  }
+}
+
+function chatStreamMatchesSession(event, sessionId) {
+  if (!event || !sessionId) return false;
+  var id = event.session_id;
+  if (id === undefined || id === null) return false;
+  var target = String(sessionId);
+  if (target === "") return false;
+  return String(id) === target;
+}
+
+function chatStreamStopDisabled(opts) {
+  var options = opts || {};
+  return !!options.sendInFlight && !options.running;
+}
+
+function chatStreamFallbackDelayMs() {
+  return 30000;
+}
+
+function chatStreamResyncKind(kind) {
+  return kind === "gap" || kind === "epoch";
+}
+// END chat-stream-pure
+
+// ----------------------------------------------------- live chat streaming
+// Wiring around the pure reducer above: WS `session_event` messages drive
+// incremental per-part merges into the card-session and coordinator-chat
+// transcripts; full refetches stay as a slow fallback and on gap/epoch.
+
+// Clear the cached live stream state for one surface ("session",
+// "coordinator" or "all"). Called when the session modal closes and when
+// the coordinator-chat project switches so no transcript from one card or
+// project can leak into another.
+function resetChatStreamCaches(surface) {
+  const scope = surface || "all";
+  if (scope === "session" || scope === "all") {
+    sessionTranscriptMessages = [];
+    sessionStreamState = chatStreamStateInit("");
+  }
+  if (scope === "coordinator" || scope === "all") {
+    coordinatorTranscriptMessages = [];
+    coordinatorStreamState = chatStreamStateInit("");
+    coordinatorUpstreamSessionId = "";
+  }
+}
+
+// Reconnect hygiene: after a WS drop the missed events are unrecoverable,
+// so a reconnect does one full refetch of whichever chat surfaces are
+// open. The first connect is unchanged (nothing to resync yet).
+function resyncOpenChatSurfaces() {
+  const viewer = $("session-viewer");
+  if (viewer && !viewer.hidden && lastSessionCardId) {
+    loadSessionMessages(lastSessionCardId).catch(() => {});
+  }
+  if (currentProjectId && !isAllProjectsView) {
+    loadCoordinatorChat(currentProjectId).catch(() => {});
+  }
+}
+
+function handleStreamReset() {
+  resetChatStreamCaches("all");
+  resyncOpenChatSurfaces();
+}
+
+function scheduleSessionGatesRefresh(cardId) {
+  if (!cardId) return;
+  if (sessionGatesRefreshTimer) clearTimeout(sessionGatesRefreshTimer);
+  sessionGatesRefreshTimer = setTimeout(async () => {
+    sessionGatesRefreshTimer = null;
+    const viewer = $("session-viewer");
+    if (!viewer || viewer.hidden) return;
+    const cardForHeader =
+      currentCard && String(currentCard.id) === String(cardId) ? currentCard : null;
+    await loadSessionGates(cardId, cardForHeader).catch(() => {});
+  }, 250);
+}
+
+function handleSessionStreamEvent(data) {
+  if (!data || data.type !== "session_event") return;
+  // Card session surface: only the modal, and only for the exact
+  // session id it is showing.
+  const viewer = $("session-viewer");
+  const currentSessionId = currentCard ? currentCard.session_id : "";
+  if (viewer && !viewer.hidden && chatStreamMatchesSession(data, currentSessionId)) {
+    const observed = chatStreamStateObserve(sessionStreamState, data);
+    sessionStreamState = observed.state;
+    if (observed.kind === "apply") {
+      // A live part makes a pending full refetch redundant (and would
+      // clobber the incremental merge), so cancel it.
+      if (sessionUpdateReloadTimer) {
+        clearTimeout(sessionUpdateReloadTimer);
+        sessionUpdateReloadTimer = null;
+      }
+      chatStreamMergePart(sessionTranscriptMessages, data, sessionStreamState);
+      renderSessionTranscript(
+        sessionTranscriptMessages,
+        $("session-viewer-body"),
+        currentCard
+      );
+      const stepLabel = chatStreamStepLabel(data);
+      updateSessionChatStatus({
+        running: data.status !== "idle",
+        waitingPermission: data.status === "waiting-permission",
+        waitingQuestion: data.status === "waiting-answer",
+        step: stepLabel,
+      });
+      if (
+        data.status === "waiting-permission" ||
+        data.status === "waiting-answer"
+      ) {
+        scheduleSessionGatesRefresh(currentCard && currentCard.id);
+      }
+    }
+    if (chatStreamResyncKind(observed.kind)) {
+      const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+      if (cardId) {
+        if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+        sessionUpdateReloadTimer = setTimeout(async () => {
+          sessionUpdateReloadTimer = null;
+          await loadSessionMessages(cardId).catch(() => {});
+        }, 300);
+      }
+    }
+  }
+  // Coordinator chat surface: only when the event belongs to the
+  // transcript currently on screen (explicit upstream session id match).
+  if (
+    coordinatorUpstreamSessionId &&
+    chatStreamMatchesSession(data, coordinatorUpstreamSessionId)
+  ) {
+    const observed = chatStreamStateObserve(coordinatorStreamState, data);
+    coordinatorStreamState = observed.state;
+    if (observed.kind === "apply") {
+      chatStreamMergePart(
+        coordinatorTranscriptMessages,
+        data,
+        coordinatorStreamState
+      );
+      renderSessionTranscript(
+        coordinatorTranscriptMessages,
+        $("coordinator-chat-messages"),
+        { session_id: coordinatorUpstreamSessionId }
+      );
+      setCoordinatorChatStatus(data.status !== "idle", chatStreamStepLabel(data));
+      if (
+        data.status === "waiting-permission" ||
+        data.status === "waiting-answer"
+      ) {
+        loadPermissions();
+        loadQuestions();
+      }
+    }
+    if (chatStreamResyncKind(observed.kind)) {
+      const pid = currentProjectId;
+      if (pid && !isAllProjectsView) {
+        if (coordinatorChatReloadTimer) clearTimeout(coordinatorChatReloadTimer);
+        coordinatorChatReloadTimer = setTimeout(async () => {
+          coordinatorChatReloadTimer = null;
+          await loadCoordinatorChat(pid).catch(() => {});
+        }, 300);
+      }
+    }
+  }
+}
 
 function normalizeChatMessage(message) {
   if (message === null || message === undefined) return null;
@@ -1743,10 +2081,11 @@ function updateChatNearBottom(listEl) {
   return nearBottom;
 }
 
-function setCoordinatorChatStatus(running) {
+function setCoordinatorChatStatus(running, label) {
   const el = $("coordinator-chat-status");
   if (!el) return;
-  el.textContent = running ? "● running" : "";
+  const text = running ? "● " + (label || "running") : "";
+  el.textContent = text;
   el.className = "chat-shell-status" + (running ? " is-running" : "");
 }
 
@@ -2202,6 +2541,10 @@ function beginCoordinatorChatProjectSwitch() {
   }
   activeCoordinatorSessionId = null;
   coordinatorChatSessions = [];
+  // Drop the coordinator surface's live stream cache (transcript, reducer
+  // state and upstream session id) so no event from the old project can
+  // merge into the new project's transcript.
+  resetChatStreamCaches("coordinator");
   const select = $("coordinator-chat-session-select");
   if (select) select.innerHTML = "";
   const listEl = $("coordinator-chat-messages");
@@ -2293,6 +2636,8 @@ async function loadCoordinatorChat(projectId) {
     const transcriptMessages = Array.isArray(transcript)
       ? transcript
       : asArray(transcript, ["messages", "data"]);
+    coordinatorTranscriptMessages = transcriptMessages;
+    coordinatorUpstreamSessionId = chatSessionId;
     if (transcriptMessages.length > 0) {
       renderSessionTranscript(transcriptMessages, listEl, {
         session_id: chatSessionId,
@@ -2300,6 +2645,12 @@ async function loadCoordinatorChat(projectId) {
       appendCoordinatorActionChips(listEl, storedMessages);
       renderedTranscript = true;
     }
+    // A full fetch reconciles the reducer: events up to its max seq are
+    // already reflected in what we just stored.
+    coordinatorStreamState = chatStreamStateResync(
+      coordinatorStreamState,
+      coordinatorStreamState.maxSeq
+    );
   } catch (e) {
     if (!isCurrent()) return;
     renderedTranscript = false;
@@ -6525,10 +6876,15 @@ function updateSessionComposerState() {
         sessionChatSendInFlight || sessionChatRunning ? "Queue" : "Send";
   }
   if (stopBtn) {
-    // Stop interrupts the card's own session, so it is hidden while
-    // a child session is being viewed.
-    stopBtn.hidden = !!viewedSessionId || !(sessionChatRunning || sessionChatSendInFlight);
-    stopBtn.disabled = sessionChatSendInFlight && !sessionChatRunning;
+      // Stop interrupts the card's own session, so it is hidden while
+      // a child session is being viewed. It stays usable mid-tool-call
+      // (running without a send in flight); only a send that has not
+      // yet started the run disables it.
+      stopBtn.hidden = !!viewedSessionId || !(sessionChatRunning || sessionChatSendInFlight);
+      stopBtn.disabled = chatStreamStopDisabled({
+        sendInFlight: sessionChatSendInFlight,
+        running: sessionChatRunning,
+      });
   }
   const streamingEl = $("session-streaming-indicator");
   if (streamingEl) {
@@ -6564,7 +6920,11 @@ function updateSessionChatStatus(state) {
   const waitingPermission = !!opts.waitingPermission;
   const waitingQuestion = !!opts.waitingQuestion;
   const waiting = waitingPermission || waitingQuestion;
-  let text = opts.running ? "● running" : "idle";
+  // Live stream events carry a real step label ("Running bash…", etc.);
+  // waiting states still win over the running step.
+  const stepLabel =
+    typeof opts.step === "string" ? opts.step : chatStreamStepLabel(opts.step);
+  let text = opts.running ? (stepLabel ? "● " + stepLabel : "● running") : "idle";
   if (waitingPermission) text = "Waiting for permission";
   else if (waitingQuestion) text = "Waiting for your answer";
   if (statusEl) {
@@ -6576,7 +6936,7 @@ function updateSessionChatStatus(state) {
   updateSessionWaitingState(opts);
   if (typingEl) {
     typingEl.hidden = !(opts.running && !waiting);
-    typingEl.textContent = "Agent is working…";
+    typingEl.textContent = stepLabel || "Agent is working…";
   }
   updateSessionComposerState();
   // The turn finished: deliver the oldest queued follow-up, in order.
@@ -6725,6 +7085,40 @@ function renderSessionQuestions(questions) {
   renderSessionInlineQuestions(questions);
 }
 
+async function loadSessionGates(cardId, cardForHeader) {
+  const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
+  if (!id) return { sessionPermissions: [], sessionQuestions: [] };
+  const card =
+    cardForHeader ||
+    (currentCard && String(currentCard.id) === String(id) ? currentCard : null);
+  let sessionPermissions = [];
+  try {
+    const permissionData = await fetchJson(`/api/cards/${id}/session-permissions`);
+    sessionPermissions = Array.isArray(permissionData)
+      ? permissionData
+      : asArray(permissionData, ["permissions", "data"]);
+  } catch (e) {
+    sessionPermissions = [];
+  }
+  renderSessionPermissions(sessionPermissions, id);
+  // Inline agent questions for this session (chat parity 4/6); the
+  // sidebar inbox keeps working from the same endpoint.
+  let sessionQuestions = [];
+  try {
+    const questionData = await fetchJson("/api/opencode/questions");
+    const allQuestions = asArray(questionData, ["questions", "forms"]);
+    const sid = card && card.session_id ? String(card.session_id) : "";
+    sessionQuestions = allQuestions.filter((q) => {
+      const qsid = String(q.sessionID || q.sessionId || q.session_id || "");
+      return !sid || !qsid || qsid === sid;
+    });
+  } catch (e) {
+    sessionQuestions = [];
+  }
+  renderSessionQuestions(sessionQuestions);
+  return { sessionPermissions, sessionQuestions };
+}
+
 async function loadSessionMessages(cardId, options) {
   const opts = options || {};
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
@@ -6784,7 +7178,14 @@ async function loadSessionMessages(cardId, options) {
       : `/api/cards/${id}/messages`;
     const data = await fetchJson(messagesUrl);
     messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
-    renderSessionTranscript(messages, bodyEl, cardForHeader || currentCard);
+    // Shared live-stream cache: part events merge into this same array.
+    sessionTranscriptMessages = messages;
+    renderSessionTranscript(sessionTranscriptMessages, bodyEl, cardForHeader || currentCard);
+    // A full fetch reconciles the reducer up to the highest seq seen.
+    sessionStreamState = chatStreamStateResync(
+      sessionStreamState,
+      sessionStreamState.maxSeq
+    );
   } catch (e) {
     if (bodyEl) {
       const err = document.createElement("div");
@@ -6797,31 +7198,11 @@ async function loadSessionMessages(cardId, options) {
     setMessage("Failed to load session messages: " + e.message);
   }
   updateSessionViewNav();
-  let sessionPermissions = [];
-  try {
-    const permissionData = await fetchJson(`/api/cards/${id}/session-permissions`);
-    sessionPermissions = Array.isArray(permissionData)
-      ? permissionData
-      : asArray(permissionData, ["permissions", "data"]);
-  } catch (e) {
-    sessionPermissions = [];
-  }
-  renderSessionPermissions(sessionPermissions, id);
-  // Inline agent questions for this session (chat parity 4/6); the
-  // sidebar inbox keeps working from the same endpoint.
-  let sessionQuestions = [];
-  try {
-    const questionData = await fetchJson("/api/opencode/questions");
-    const allQuestions = asArray(questionData, ["questions", "forms"]);
-    const sid = cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
-    sessionQuestions = allQuestions.filter((q) => {
-      const qsid = String(q.sessionID || q.sessionId || q.session_id || "");
-      return !sid || !qsid || qsid === sid;
-    });
-  } catch (e) {
-    sessionQuestions = [];
-  }
-  renderSessionQuestions(sessionQuestions);
+  // Gates load even when the transcript fetch failed: a pending
+  // permission/question is exactly what the user needs to see.
+  const gates = await loadSessionGates(id, cardForHeader);
+  const sessionPermissions = gates.sessionPermissions || [];
+  const sessionQuestions = gates.sessionQuestions || [];
   updateSessionChatStatus({
     running: sessionMessagesRunning(messages),
     waitingPermission: sessionPermissions.length > 0,
@@ -6844,7 +7225,9 @@ function startSessionViewerAutoRefresh() {
     if (!lastSessionCardId) return;
     if (currentCard && String(currentCard.id) !== String(lastSessionCardId)) return;
     loadSessionMessages(lastSessionCardId);
-  }, 5000);
+    // Slow safety-net poll: live per-part session_event merges drive the
+    // fast path, so this only guards against missed events.
+  }, chatStreamFallbackDelayMs());
 }
 
 function showSessionChatBackdrop() {
@@ -6861,6 +7244,16 @@ function closeSessionViewer() {
   if (backdrop) backdrop.hidden = true;
   document.body.classList.remove("chat-modal-open");
   stopSessionViewerAutoRefresh();
+  if (sessionUpdateReloadTimer) {
+    clearTimeout(sessionUpdateReloadTimer);
+    sessionUpdateReloadTimer = null;
+  }
+  if (sessionGatesRefreshTimer) {
+    clearTimeout(sessionGatesRefreshTimer);
+    sessionGatesRefreshTimer = null;
+  }
+  // Nothing from this card's live stream may leak into the next modal.
+  resetChatStreamCaches("session");
   if (sessionModalReturnFocusEl && document.contains(sessionModalReturnFocusEl)) {
     try { sessionModalReturnFocusEl.focus(); } catch (e) { /* ignore */ }
   }

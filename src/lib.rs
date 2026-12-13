@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -168,14 +168,54 @@ fn extract_session_id_from_value(value: &Value) -> Option<String> {
     None
 }
 
-fn session_id_for_event_line(line: &str) -> Option<String> {
+/// The JSON payload of an upstream SSE `data:` line, if any.
+fn sse_event_value(line: &str) -> Option<Value> {
     let payload = line.trim().strip_prefix("data:")?.trim();
     if payload.is_empty() || payload == "[DONE]" {
         return None;
     }
-    let value: Value = serde_json::from_str(payload).ok()?;
-    let sid = extract_session_id_from_value(&value)?;
-    let event_type = value
+    serde_json::from_str(payload).ok()
+}
+
+/// Session id for the legacy `session_update` message, preserving the
+/// original "session-ish" gate (any event carrying a non-empty id qualifies).
+fn session_id_for_event_value(value: &Value) -> Option<String> {
+    let sid = extract_session_id_from_value(value)?;
+    let event_type = event_type_of(value);
+    let sessionish =
+        event_type.starts_with("session.") || event_type == "permission.asked" || !sid.is_empty();
+    sessionish.then_some(sid)
+}
+
+/// First non-empty string field named by `keys` on `value`, its `data` or its
+/// `properties` object (real OpenCode payload shapes vary).
+fn lookup_event_string(value: &Value, keys: &[&str]) -> Option<String> {
+    for obj in [Some(value), value.get("data"), value.get("properties")]
+        .into_iter()
+        .flatten()
+    {
+        for key in keys {
+            if let Some(text) = obj.get(*key).and_then(Value::as_str) {
+                if !text.is_empty() {
+                    return Some(text.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The full part of an upstream event, under `part`, `data.part` or
+/// `properties.part`.
+fn event_part(value: &Value) -> Option<&Value> {
+    value
+        .get("part")
+        .or_else(|| value.get("data").and_then(|data| data.get("part")))
+        .or_else(|| value.get("properties").and_then(|props| props.get("part")))
+}
+
+fn event_type_of(value: &Value) -> &str {
+    value
         .get("type")
         .and_then(Value::as_str)
         .or_else(|| {
@@ -184,15 +224,192 @@ fn session_id_for_event_line(line: &str) -> Option<String> {
                 .and_then(|data| data.get("type"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or("");
-    // Session-ish events: `session.*`, `permission.asked`, or any event
-    // carrying a session id (the tolerant fallback real shapes need).
-    let sessionish =
-        event_type.starts_with("session.") || event_type == "permission.asked" || !sid.is_empty();
-    if sessionish {
-        Some(sid)
-    } else {
-        None
+        .unwrap_or("")
+}
+
+/// Normalize a raw version into something with a useful ordering: numeric
+/// strings become numbers, everything else is compared by value (equal means
+/// duplicate).
+fn version_value(raw: &Value) -> Value {
+    match raw {
+        Value::String(text) => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| raw.clone()),
+        _ => raw.clone(),
+    }
+}
+
+/// A part's version: `time.updated`, else `state.time.end`, else
+/// `state.time.start`, else its serialized content.
+fn part_version(part: &Value) -> Value {
+    let state_time = part.get("state").and_then(|state| state.get("time"));
+    let raw = [
+        part.get("time").and_then(|time| time.get("updated")),
+        state_time.and_then(|time| time.get("end")),
+        state_time.and_then(|time| time.get("start")),
+    ]
+    .into_iter()
+    .flatten()
+    .next();
+    match raw {
+        Some(raw) => version_value(raw),
+        None => Value::String(serde_json::to_string(part).unwrap_or_default()),
+    }
+}
+
+fn version_is_newer(previous: &Value, next: &Value) -> bool {
+    match (previous.as_f64(), next.as_f64()) {
+        (Some(previous), Some(next)) => next > previous,
+        _ => previous != next,
+    }
+}
+
+/// Derived per-part status for the board WS.
+fn status_of_event(
+    value: &Value,
+    part: Option<&Value>,
+    event_type: &str,
+    part_type: Option<&str>,
+) -> Option<&'static str> {
+    match event_type {
+        "permission.asked" => return Some("waiting-permission"),
+        "session.idle" => return Some("idle"),
+        "session.status" => {
+            let status = [Some(value), value.get("data"), value.get("properties")]
+                .into_iter()
+                .flatten()
+                .find_map(|obj| obj.get("status"));
+            let busy = status.and_then(Value::as_str) == Some("busy")
+                || status
+                    .and_then(|status| status.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("busy");
+            return busy.then_some("running");
+        }
+        _ => {}
+    }
+    if event_type.contains("question") {
+        return Some("waiting-answer");
+    }
+    if part_type == Some("tool") {
+        let tool_status = part
+            .and_then(|part| part.get("state"))
+            .and_then(|state| state.get("status"))
+            .and_then(Value::as_str);
+        return match tool_status {
+            Some("pending") => Some("tool-pending"),
+            Some("running") => Some("tool-running"),
+            Some("completed") => Some("tool-completed"),
+            Some("error") => Some("tool-error"),
+            _ => None,
+        };
+    }
+    match part_type {
+        Some("reasoning") => Some("thinking"),
+        Some("text") => Some("responding"),
+        _ => None,
+    }
+}
+
+/// Normalizes upstream OpenCode SSE events into per-part board WS messages,
+/// with a per-connection epoch, per-session sequence numbers and
+/// duplicate/stale part suppression.
+struct StreamEventNormalizer {
+    epoch: String,
+    seq: HashMap<String, u64>,
+    versions: HashMap<(String, String, String), Value>,
+}
+
+impl StreamEventNormalizer {
+    fn new() -> Self {
+        Self {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            seq: HashMap::new(),
+            versions: HashMap::new(),
+        }
+    }
+
+    fn observe(&mut self, value: &Value) -> Option<Value> {
+        let part = event_part(value);
+        let session_id = extract_session_id_from_value(value).or_else(|| {
+            part.and_then(|part| {
+                lookup_event_string(part, &["sessionID", "sessionId", "session_id"])
+            })
+        })?;
+        let event_type = event_type_of(value).to_owned();
+        let part_id = part
+            .and_then(|part| lookup_event_string(part, &["id", "partID", "partId", "part_id"]))
+            .or_else(|| lookup_event_string(value, &["partID", "partId", "part_id"]));
+        let message_id = part
+            .and_then(|part| lookup_event_string(part, &["messageID", "messageId", "message_id"]))
+            .or_else(|| lookup_event_string(value, &["messageID", "messageId", "message_id"]));
+        let part_type = part
+            .and_then(|part| part.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let delta = lookup_event_string(value, &["delta"]);
+
+        // Only full part updates carry a version; delta events always emit.
+        let version = match (part, &part_id) {
+            (Some(part), Some(part_id)) => {
+                let version = part_version(part);
+                let key = (
+                    session_id.clone(),
+                    message_id.clone().unwrap_or_default(),
+                    part_id.clone(),
+                );
+                if self
+                    .versions
+                    .get(&key)
+                    .is_some_and(|previous| !version_is_newer(previous, &version))
+                {
+                    return None;
+                }
+                self.versions.insert(key, version.clone());
+                Some(version)
+            }
+            _ => None,
+        };
+
+        let seq = {
+            let next = self.seq.entry(session_id.clone()).or_insert(0);
+            *next += 1;
+            *next
+        };
+        let status = status_of_event(value, part, &event_type, part_type.as_deref());
+
+        let mut event = json!({
+            "type": "session_event",
+            "epoch": self.epoch,
+            "seq": seq,
+            "session_id": session_id,
+            "event_type": event_type,
+        });
+        if let Some(message_id) = message_id {
+            event["message_id"] = Value::String(message_id);
+        }
+        if let Some(part_id) = part_id {
+            event["part_id"] = Value::String(part_id);
+        }
+        if let Some(part_type) = part_type {
+            event["part_type"] = Value::String(part_type);
+        }
+        if let Some(version) = version {
+            event["version"] = version;
+        }
+        if let Some(part) = part {
+            event["part"] = part.clone();
+        }
+        if let Some(delta) = delta {
+            event["delta"] = Value::String(delta);
+        }
+        if let Some(status) = status {
+            event["status"] = Value::String(status.to_owned());
+        }
+        Some(event)
     }
 }
 
@@ -209,6 +426,9 @@ async fn relay_opencode_events(state: AppState) {
             Ok(response) if response.status().is_success() => {
                 let mut stream = response.bytes_stream();
                 let mut buffer = String::new();
+                // A fresh epoch (and seq/version state) per upstream
+                // connection, so clients can detect a relay reconnect.
+                let mut normalizer = StreamEventNormalizer::new();
                 while let Some(chunk) = stream.next().await {
                     let bytes = match chunk {
                         Ok(bytes) => bytes,
@@ -218,11 +438,18 @@ async fn relay_opencode_events(state: AppState) {
                     while let Some(pos) = buffer.find('\n') {
                         let line: String = buffer[..pos].trim_end_matches('\r').to_owned();
                         buffer.drain(..=pos);
-                        if let Some(sid) = session_id_for_event_line(&line) {
-                            publish_json(
-                                &state,
-                                json!({ "type": "session_update", "session_id": sid }),
-                            );
+                        if let Some(payload) = sse_event_value(&line) {
+                            // Legacy message first, so existing WS consumers
+                            // see the same update before the normalized one.
+                            if let Some(sid) = session_id_for_event_value(&payload) {
+                                publish_json(
+                                    &state,
+                                    json!({ "type": "session_update", "session_id": sid }),
+                                );
+                            }
+                            if let Some(event) = normalizer.observe(&payload) {
+                                publish_json(&state, event);
+                            }
                         }
                     }
                 }
