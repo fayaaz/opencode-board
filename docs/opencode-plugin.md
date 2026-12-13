@@ -312,8 +312,10 @@ Behavioral contract for the implementation:
   - minor: new tools, commands, or skill content that changes workflow;
   - patch: fixes and internal refactors.
 - `@opencode/plugin` is pinned to the SDK line tested with the target OpenCode
-  release (currently `^2.5.1`). Bump it deliberately in a PR that exercises
-  the plugin against the new OpenCode version; do not float on `latest` in a
+  release (currently `^2.5.1`). The supported window is the latest tested
+  SDK/OpenCode minor only: widen the pinned window only once CI coverage
+  exists against the new OpenCode version, in its own deliberate PR that
+  exercises the plugin against that version; never float on `latest` in a
   release.
 
 ## 6. Deployment invariants (must stay true)
@@ -372,10 +374,11 @@ parser must change together.
 ## 8. Open questions (non-blocking)
 
 - **SDK compatibility window (resolved):** v1 supports the pinned, tested
-  `@opencode/plugin` line only (`^2.5.1` with OpenCode v2.4.5, V2 API). The
-  compatibility note is in `plugin/README.md`. Widen the range only with a
-  verification run against the new OpenCode release, in its own PR — do not
-  float on `latest`.
+  `@opencode/plugin` line only (`^2.5.1` with OpenCode v2.4.5, V2 API) — the
+  supported window is the latest tested SDK/OpenCode minor only. The
+  compatibility note is in `plugin/README.md`. Widen the pinned window only
+  once CI coverage exists against the new OpenCode version, in its own
+  deliberate PR — never float on `latest` in a release.
 - **Attachments/wait as tools (resolved 2026-12-13):** implemented as native
   tools using the working-directory decision in §3. This is no longer an open
   question; the CLI remains the fallback.

@@ -47,8 +47,10 @@ actionable error and should use the `board` CLI fallback.
 
 The package targets the OpenCode **V2** plugin API only (V1 packages do not
 run in V2). It is pinned to `@opencode/plugin ^2.5.1` and verified against
-OpenCode **v2.4.5**. Bump the SDK line deliberately with a verification run
-against the new OpenCode release — never float on `latest`.
+OpenCode **v2.4.5**. The supported window is the latest tested SDK/OpenCode
+minor only: widening the window requires CI coverage against the new
+OpenCode version first, in its own deliberate PR — never float on `latest`
+in a release.
 
 ## Tests
 

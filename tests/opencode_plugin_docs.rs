@@ -25,6 +25,19 @@ fn assert_contains_ci(content: &str, needle: &str) {
     );
 }
 
+/// Slice a Markdown section: from `heading` up to (excluding) the next `next`
+/// heading.
+fn markdown_section<'a>(content: &'a str, heading: &str, next: &str) -> &'a str {
+    let start = content
+        .find(heading)
+        .unwrap_or_else(|| panic!("must contain a `{heading}` heading"));
+    let end = content[start..]
+        .find(next)
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("must contain a `{next}` heading after `{heading}`"));
+    &content[start..end]
+}
+
 #[test]
 fn plugin_design_note_pins_packaging_and_install() {
     let note = read_repo_file("docs/opencode-plugin.md");
@@ -158,4 +171,29 @@ fn readme_describes_the_shipped_plugin_and_how_to_test_it() {
         !readme.contains("Implementation is a follow-up ticket"),
         "README.md must not describe the shipped plugin as a future ticket"
     );
+}
+
+#[test]
+fn plugin_docs_state_the_supported_sdk_window_and_widening_gate() {
+    let readme = read_repo_file("plugin/README.md");
+
+    // README must state the supported window and the widening gate.
+    for needle in [
+        "supported window",
+        "latest tested",
+        "CI coverage",
+        "float on",
+        "2.5.1",
+        "v2.4.5",
+    ] {
+        assert_contains_ci(&readme, needle);
+    }
+
+    let note = read_repo_file("docs/opencode-plugin.md");
+
+    // §5 (versioning) must state the CI-coverage widening gate.
+    assert_contains_ci(markdown_section(&note, "## 5.", "## 6."), "ci coverage");
+
+    // §8 (open questions) must stay consistent with the same gate.
+    assert_contains_ci(markdown_section(&note, "## 8.", "## 9."), "ci coverage");
 }
