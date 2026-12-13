@@ -12964,11 +12964,17 @@ async fn post_coordinator_chat(
                     // fetch so a slow/hung active call can never delay
                     // recognising a finished turn.
                     let newest_step = sorted_assistant_items(&value).last().copied();
-                    let terminal = has_new_idle_item(&value, &baseline)
-                        || newest_step
-                            .and_then(|item| item.get("finish"))
-                            .and_then(Value::as_str)
-                            == Some("stop");
+                    let in_flight = newest_step.is_some_and(assistant_step_in_flight);
+                    // A terminal marker never ends the turn while the
+                    // newest step is still in flight: an idle item can
+                    // appear between steps, and finishing early drops
+                    // the later step carrying the board-actions block.
+                    let terminal = !in_flight
+                        && (has_new_idle_item(&value, &baseline)
+                            || newest_step
+                                .and_then(|item| item.get("finish"))
+                                .and_then(Value::as_str)
+                                == Some("stop"));
                     if terminal {
                         reply_raw = Some(joined);
                         break;
@@ -12983,13 +12989,25 @@ async fn post_coordinator_chat(
                         _ => None,
                     };
                     let session_left = matches!(&active, Some(set) if !set.contains(&session_id));
-                    let in_flight = newest_step.is_some_and(assistant_step_in_flight);
                     let has_signals =
                         newest_step.is_some_and(assistant_step_has_progress_signals);
+                    // Never finish while the newest step is in flight —
+                    // not on the session leaving the active set (it can
+                    // lag/vanish between steps) and not on stability.
+                    // When the active set is recognised and still lists
+                    // the session, a plain completed text step carries
+                    // no progress signals yet more steps may follow
+                    // after a long thinking gap, so the short stability
+                    // window only applies when the active fetch is
+                    // unavailable (legacy upstreams); otherwise require
+                    // the extended window.
                     let stability = !in_flight
                         && unchanged_polls >= 8
-                        && (active.is_none() || !has_signals || unchanged_polls >= 40);
-                    if session_left || stability {
+                        && match &active {
+                            None => !has_signals || unchanged_polls >= 40,
+                            Some(_) => unchanged_polls >= 40,
+                        };
+                    if (session_left && !in_flight) || stability {
                         reply_raw = Some(joined);
                         break;
                     }
@@ -13004,17 +13022,60 @@ async fn post_coordinator_chat(
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    let Some(reply_raw) = reply_raw else {
-        tracing::warn!(
-            session_id = %session_id,
-            baseline_texts = baseline.assistant_texts,
-            timeout_secs = state.chat_reply_timeout_secs,
-            "coordinator chat reply timed out; upstream turn may still exist in the session transcript"
-        );
-        return Err((
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(json!({ "error": "coordinator did not reply in time" })),
-        ));
+    // On deadline, never silently drop a captured reply: take one
+    // final snapshot (the completed turn may have landed just after
+    // the last poll) and, if any new assistant text was captured,
+    // persist it below — applying any board-actions it carries — with
+    // a visible `capture_timeout` error chip when the turn had not
+    // reached a terminal marker. Only a turn with no captured text at
+    // all keeps the bare 504.
+    let mut capture_timed_out = false;
+    let reply_raw = match reply_raw {
+        Some(reply_raw) => reply_raw,
+        None => {
+        let mut captured = last_partial.clone();
+        let mut completed_on_final_fetch = false;
+        if let Ok(Ok(value)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.oc_get_value(&format!("/api/session/{session_id}/message")),
+        )
+        .await
+        {
+            let final_texts = assistant_texts_since(&value, &baseline);
+            if !final_texts.is_empty() {
+                captured = final_texts.join("\n");
+                let newest_step = sorted_assistant_items(&value).last().copied();
+                let in_flight = newest_step.is_some_and(assistant_step_in_flight);
+                completed_on_final_fetch = !in_flight
+                    && (has_new_idle_item(&value, &baseline)
+                        || newest_step
+                            .and_then(|item| item.get("finish"))
+                            .and_then(Value::as_str)
+                            == Some("stop"));
+            }
+        }
+        if captured.trim().is_empty() {
+            tracing::warn!(
+                session_id = %session_id,
+                baseline_texts = baseline.assistant_texts,
+                timeout_secs = state.chat_reply_timeout_secs,
+                "coordinator chat reply timed out; upstream turn may still exist in the session transcript"
+            );
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({ "error": "coordinator did not reply in time" })),
+            ));
+        }
+        capture_timed_out = !completed_on_final_fetch;
+        if capture_timed_out {
+            tracing::warn!(
+                session_id = %session_id,
+                timeout_secs = state.chat_reply_timeout_secs,
+                "coordinator chat reply capture timed out with a partial reply; persisting the captured text and its actions with a capture_timeout chip"
+            );
+        }
+        captured
+        }
     };
 
     let (reply_text, parsed_actions) = parse_reply_actions(&reply_raw);
@@ -13025,6 +13086,16 @@ async fn post_coordinator_chat(
             "op": "parse_block",
             "status": "error",
             "error": error,
+        }));
+    }
+    if capture_timed_out {
+        actions_applied.push(json!({
+            "op": "capture_timeout",
+            "status": "error",
+            "error": format!(
+                "coordinator reply capture timed out after {}s; the captured reply may be incomplete and the upstream turn may still exist in the session transcript",
+                state.chat_reply_timeout_secs
+            ),
         }));
     }
 
