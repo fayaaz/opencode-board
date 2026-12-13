@@ -6235,6 +6235,82 @@ function wireEvents() {
       coordinatorChatToggleBtn.setAttribute("aria-expanded", wrap.hidden ? "false" : "true");
     });
   }
+
+  // Resizable coordinator chat: drag (or keyboard-adjust) the handle at the
+  // bottom edge of the fixed-height frame to make it taller/shorter; the
+  // chosen height persists in localStorage across reloads. Double-clicking
+  // the handle resets the default height.
+  function initCoordinatorChatResize() {
+    const section = $("coordinator-chat-section");
+    const handle = $("coordinator-chat-resize-handle");
+    if (!section || !handle) return;
+    const STORAGE_KEY = "opencode-board-coordinator-chat-height";
+    const MIN_HEIGHT = 200;
+    const DEFAULT_HEIGHT = 360;
+    const maxHeight = () => Math.max(MIN_HEIGHT, Math.floor(window.innerHeight * 0.85));
+    const clampHeight = (height) =>
+      Math.min(maxHeight(), Math.max(MIN_HEIGHT, Math.round(height)));
+    function applyHeight(height, persist) {
+      const clamped = clampHeight(height);
+      section.style.setProperty("--coordinator-chat-height", `${clamped}px`);
+      handle.setAttribute("aria-valuemax", String(maxHeight()));
+      handle.setAttribute("aria-valuenow", String(clamped));
+      if (persist) {
+        try { localStorage.setItem(STORAGE_KEY, String(clamped)); } catch (e) { /* storage unavailable */ }
+      }
+      return clamped;
+    }
+    let stored = null;
+    try { stored = localStorage.getItem(STORAGE_KEY); } catch (e) { stored = null; }
+    const storedHeight = stored ? Number(stored) : NaN;
+    applyHeight(Number.isFinite(storedHeight) ? storedHeight : DEFAULT_HEIGHT, false);
+
+    let dragging = false;
+    let dragStartY = 0;
+    let dragStartHeight = 0;
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== undefined && event.button !== 0) return;
+      dragging = true;
+      dragStartY = event.clientY;
+      dragStartHeight = section.getBoundingClientRect().height;
+      handle.classList.add("chat-resize-dragging");
+      if (handle.setPointerCapture) {
+        try { handle.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+      }
+      event.preventDefault();
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (!dragging) return;
+      applyHeight(dragStartHeight + (event.clientY - dragStartY), false);
+    });
+    const endDrag = (event) => {
+      if (!dragging) return;
+      dragging = false;
+      handle.classList.remove("chat-resize-dragging");
+      if (handle.releasePointerCapture && event && event.pointerId !== undefined) {
+        try { handle.releasePointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+      }
+      applyHeight(section.getBoundingClientRect().height, true);
+    };
+    handle.addEventListener("pointerup", endDrag);
+    handle.addEventListener("pointercancel", endDrag);
+    handle.addEventListener("dblclick", () => applyHeight(DEFAULT_HEIGHT, true));
+    handle.addEventListener("keydown", (event) => {
+      const current = section.getBoundingClientRect().height;
+      const step = event.shiftKey ? 48 : 16;
+      let next = null;
+      if (event.key === "ArrowDown") next = current + step;
+      else if (event.key === "ArrowUp") next = current - step;
+      else if (event.key === "PageDown") next = current + 80;
+      else if (event.key === "PageUp") next = current - 80;
+      else if (event.key === "Home") next = MIN_HEIGHT;
+      else if (event.key === "End") next = maxHeight();
+      else return;
+      event.preventDefault();
+      applyHeight(next, true);
+    });
+  }
+  initCoordinatorChatResize();
   const coordinatorJumpBtn = $("coordinator-chat-jump-latest");
   if (coordinatorJumpBtn) {
     coordinatorJumpBtn.addEventListener("click", () => {
