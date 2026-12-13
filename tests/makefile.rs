@@ -1,7 +1,7 @@
 //! Guard test for the top-level `Makefile`.
 //!
 //! The Makefile is the entry point for the documented developer/operator
-//! workflows (build, test, run, Docker lifecycle, packaging), so it must
+//! workflows (build, test, run, Docker lifecycle), so it must
 //! actually expose those targets with recipes that invoke the underlying
 //! tools — a bare or stale stub would mislead every contributor. Like
 //! `tests/agents_md.rs`, the assertions are about substantive content
@@ -67,7 +67,6 @@ fn makefile_exposes_the_documented_targets() {
     for target in [
         "help",
         "build",
-        "release",
         "test",
         "lint",
         "fmt",
@@ -79,9 +78,6 @@ fn makefile_exposes_the_documented_targets() {
         "logs",
         "ps",
         "clean",
-        "dist",
-        "deb",
-        "appimage",
     ] {
         assert!(
             content.lines().any(|line| {
@@ -109,9 +105,7 @@ fn makefile_exposes_the_documented_targets() {
         .filter(|line| line.starts_with(".PHONY"))
         .collect::<Vec<_>>()
         .join("\n");
-    for target in [
-        "build", "release", "test", "run", "dist", "deb", "appimage", "clean",
-    ] {
+    for target in ["build", "test", "run", "clean"] {
         assert!(
             phony.split_whitespace().any(|word| word == target),
             ".PHONY must declare `{target}`"
@@ -128,15 +122,9 @@ fn makefile_exposes_the_documented_targets() {
 fn makefile_recipes_run_the_underlying_tools() {
     let content = makefile();
 
-    // `build` is the release entry point: it packages the .deb and the
-    // AppImage into dist/ (the convention from the maintainer's modV
-    // Makefile), on top of the plain cargo release build in `release`.
-    assert_recipe_contains(&content, "release", &["$(CARGO)", "build --release"]);
-    assert_recipe_contains(
-        &content,
-        "build",
-        &["deb", "appimage", "$(DIST_DIR)"],
-    );
+    // The board is run by agents via cargo/Docker; `build` is the
+    // plain release build. There is deliberately no packaging here.
+    assert_recipe_contains(&content, "build", &["$(CARGO)", "build --release"]);
     assert_recipe_contains(&content, "test", &["$(CARGO)", "test $(ARGS)"]);
     // Lint gates the lib/bin with clippy only for now: the test targets
     // carry pre-existing clippy warnings and the tree is not
@@ -161,31 +149,35 @@ fn makefile_recipes_run_the_underlying_tools() {
     assert_recipe_contains(&content, "up", &["$(DOCKER_COMPOSE)", "up --build"]);
     assert_recipe_contains(&content, "down", &["$(DOCKER_COMPOSE)", "down"]);
     assert_recipe_contains(&content, "logs", &["$(DOCKER_COMPOSE)", "logs"]);
-    assert_recipe_contains(&content, "clean", &["$(DIST_DIR)"]);
-
-    // Packaging targets produce the .deb and the AppImage under dist/.
-    assert_recipe_contains(&content, "deb", &["dpkg-deb", ".deb"]);
-    assert_recipe_contains(&content, "appimage", &["appimagetool", ".AppImage"]);
-    assert_recipe_contains(&content, "dist", &["deb", "appimage"]);
+    assert_recipe_contains(&content, "clean", &["$(CARGO)", "clean"]);
 }
 
 #[test]
-fn packaging_templates_exist_and_readme_documents_make() {
-    for name in [
-        "packaging/opencode-board.desktop",
-        "packaging/AppRun.sh",
-        "packaging/deb-control",
-        "packaging/icon.png",
-    ] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
-        assert!(path.is_file(), "packaging template `{name}` must exist");
+fn makefile_has_no_packaging_and_readme_documents_make() {
+    // No .deb/AppImage packaging: this board is run by agents via
+    // cargo and Docker, not installed from packages.
+    let content = makefile().to_ascii_lowercase();
+    for needle in ["appimage", "dpkg-deb", "appimagetool", "deb-control"] {
+        assert!(
+            !content.contains(needle),
+            "Makefile must not mention packaging (`{needle}`)"
+        );
     }
+    let packaging_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging");
+    assert!(
+        !packaging_dir.exists(),
+        "packaging/ templates must not exist (no .deb/AppImage packaging)"
+    );
 
-    let readme = read_repo_file("README.md");
-    for needle in ["make test", "make build", "make up", "Makefile"] {
+    let readme = read_repo_file("README.md").to_ascii_lowercase();
+    for needle in ["make test", "make build", "make up", "makefile"] {
         assert!(
             readme.contains(needle),
             "README.md must document `{needle}`"
         );
     }
+    assert!(
+        !readme.contains("appimage") && !readme.contains("dpkg-deb"),
+        "README.md must not advertise .deb/AppImage packaging"
+    );
 }

@@ -351,11 +351,9 @@ can branch on it:
 
 The `Makefile` is a thin wrapper around the commands below — one
 spelling per workflow (`make help` lists every target). `make test`
-and `cargo test` are interchangeable; `make build` is the release
-entry point and writes the `.deb` and the AppImage into `dist/` for
-hosts that run the binary directly (Docker Compose remains the
-primary deployment). `make release` is the plain
-`cargo build --release` without packaging.
+and `cargo test` are interchangeable, as are `make build` and
+`cargo build --release`. The board is run via cargo or Docker
+Compose; there is no installable-package build.
 
 ```sh
 make test             # full test suite (unit + integration)
@@ -369,10 +367,9 @@ BOARD_PROJECT_ROOTS="$HOME/Documents" \
 cargo run
 make up               # docker compose up --build -d
 make down             # docker compose down (keeps the board-data volume)
-make build            # .deb + AppImage into dist/ (fresh artifacts)
-make release          # cargo build --release only (no packaging)
+make build            # cargo build --release
 make lint             # clippy -D warnings on lib/bin (see Makefile NOTE)
-make clean            # cargo clean + remove dist/
+make clean            # cargo clean
 ```
 
 `static/` and `migrations/` are embedded at compile time (`rust-embed` /

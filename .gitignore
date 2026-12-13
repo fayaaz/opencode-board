@@ -1,4 +1,3 @@
 target/
-dist/
 board.db*
 .env
