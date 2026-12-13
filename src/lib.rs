@@ -11163,6 +11163,20 @@ async fn post_coordinator_chat(
              actually landed in another commit).\n"
         ));
     }
+    // The upstream session keeps the coordinator instructions and board
+    // snapshot from its first turn. Follow-ups send only the new user
+    // message (plus the current CLI token, which rotates each turn so the
+    // board CLI remains usable) instead of repeating the full prompt.
+    let first_prompt = created_new_session || message_items(&baseline_value).is_empty();
+    if !first_prompt {
+        prompt.clear();
+        if let Some(cli_token) = &coordinator_cli_token {
+            prompt.push_str(&format!(
+                "Board CLI: BOARD_TOKEN={cli_token} BOARD_URL=http://127.0.0.1:8787 \
+                 board move <card-id> ready (also board get/list/create/update/assign/comment/wait).\n"
+            ));
+        }
+    }
     prompt.push_str(&format!("\nUser message: {message}"));
 
     let mut prompt_body = serde_json::Map::new();

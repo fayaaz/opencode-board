@@ -281,6 +281,10 @@ fn fake_last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
     fake.lock().expect("fake state lock").last_prompt_text.clone()
 }
 
+fn fake_prompt_texts(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
+    fake.lock().expect("fake state lock").prompt_texts.clone()
+}
+
 fn fake_session_create_count(fake: &Arc<Mutex<FakeState>>) -> usize {
     fake.lock().expect("fake state lock").session_create_count
 }
@@ -1368,6 +1372,137 @@ async fn validation() {
         status,
         StatusCode::UNAUTHORIZED,
         "unauth chat messages should be 401, got status {status} body: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8b. coordinator_prompt_sent_once_per_session
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn coordinator_prompt_sent_once_per_session() {
+    let s = setup().await;
+    // A non-empty board makes the first-turn snapshot meaningful: it must
+    // be sent on the first turn and never repeated on follow-ups.
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Existing card",
+        "already on the board",
+    )
+    .await;
+    let card_id = id_of(&card, "existing card");
+
+    queue_replies(
+        &s.fake,
+        vec![
+            "first reply".to_owned(),
+            "second reply".to_owned(),
+            "fresh session reply".to_owned(),
+        ],
+    );
+
+    let (status, body) = post_chat(&s, &s.project_id, "first turn").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "first coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "second turn").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(
+        prompts.len(),
+        2,
+        "two coordinator chat turns should send exactly two upstream prompts, got: {prompts:?}"
+    );
+
+    // First turn: the full coordinator system prompt + board snapshot.
+    assert!(
+        prompts[0].contains("You are the board coordinator"),
+        "first turn should carry the coordinator instructions, got:\n{}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].contains("Lists/cards:"),
+        "first turn should carry the board snapshot, got:\n{}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].contains(&card_id),
+        "first turn board snapshot should list {card_id}, got:\n{}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].contains("first turn"),
+        "first turn should carry its user message, got:\n{}",
+        prompts[0]
+    );
+
+    // Follow-up: only the new user message, no repeated system prompt.
+    assert!(
+        prompts[1].contains("second turn"),
+        "follow-up should carry the new user message, got:\n{}",
+        prompts[1]
+    );
+    assert!(
+        !prompts[1].contains("You are the board coordinator"),
+        "follow-up must NOT resend the coordinator instructions, got:\n{}",
+        prompts[1]
+    );
+    assert!(
+        !prompts[1].contains("Lists/cards:"),
+        "follow-up must NOT resend the board snapshot, got:\n{}",
+        prompts[1]
+    );
+    assert!(
+        !prompts[1].contains("first turn"),
+        "follow-up must NOT resend the previous user message, got:\n{}",
+        prompts[1]
+    );
+
+    // A new coordinator session (fresh upstream session) is primed again,
+    // exactly once, before its own follow-ups.
+    let (status, _headers, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat/sessions", s.project_id),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CREATED,
+        "starting a new coordinator session should succeed, got status {status} body: {body}"
+    );
+
+    let (status, body) = post_chat(&s, &s.project_id, "fresh session turn").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "first turn of the new session should succeed, got status {status} body: {body}"
+    );
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(
+        prompts.len(),
+        3,
+        "new session first turn should send exactly one more prompt, got: {prompts:?}"
+    );
+    assert!(
+        prompts[2].contains("You are the board coordinator"),
+        "a new coordinator session must be primed with the coordinator instructions, got:\n{}",
+        prompts[2]
+    );
+    assert!(
+        prompts[2].contains("fresh session turn"),
+        "new session first turn should carry its user message, got:\n{}",
+        prompts[2]
     );
 }
 
