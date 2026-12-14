@@ -6744,7 +6744,19 @@ async fn coordinator_tick_inner(
                     list_info.as_ref(),
                     &transcript_children,
                 );
-                let known_live_children: Vec<String> = descendants
+                // OPENCO-69's discovery (session-list parent chain +
+                // transcript links, outstanding children included) is
+                // the live-children source; corroboration filters out
+                // children positively known idle in the session list.
+                let liveness = card_session_liveness(
+                    state,
+                    &session_id,
+                    Some(&active),
+                    transcript_value.as_ref(),
+                )
+                .await;
+                let known_live_children: Vec<String> = liveness
+                    .live_children
                     .iter()
                     .filter(|child| {
                         active.contains(*child) || !session_list_known(&list_info, child)
