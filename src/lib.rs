@@ -129,6 +129,12 @@ struct AppState {
     cookie_secure: bool,
     project_roots: Vec<PathBuf>,
     oc_client: reqwest::Client,
+    /// Long-lived streaming client for the upstream `/api/event` SSE relay.
+    /// It must NOT set a total request timeout: reqwest's `.timeout` also
+    /// covers reading the response body, which would abort a healthy SSE
+    /// stream every 15s. Header waits and stream idle gaps are bounded
+    /// separately in `relay_opencode_events`.
+    oc_event_client: reqwest::Client,
     opencode_url: String,
     opencode_password: Option<String>,
     coordinator_enabled: bool,
@@ -694,25 +700,37 @@ impl StreamEventNormalizer {
 async fn relay_opencode_events(state: AppState) {
     use futures_util::StreamExt as _;
     let url = format!("{}/api/event", state.opencode_url.trim_end_matches('/'));
-    let mut backoff = std::time::Duration::from_secs(1);
+    let initial_backoff = std::time::Duration::from_secs(1);
+    let max_backoff = std::time::Duration::from_secs(5);
+    let header_timeout = std::time::Duration::from_secs(15);
+    // OpenCode sends an SSE keepalive comment every 15s; only an idle gap
+    // longer than 45s means the upstream stream is stalled and should be
+    // reconnected (matching OpenCode's own client default).
+    let idle_timeout = std::time::Duration::from_secs(45);
+    let mut backoff = initial_backoff;
     loop {
-        let mut request = state.oc_client.get(&url);
+        let mut request = state.oc_event_client.get(&url);
         if let Some(password) = &state.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
-        match request.send().await {
-            Ok(response) if response.status().is_success() => {
+        let sent = tokio::time::timeout(header_timeout, request.send()).await;
+        match sent {
+            Ok(Ok(response)) if response.status().is_success() => {
+                // A successful connection resets the reconnect backoff so a
+                // later drop retries at the initial delay, not the cap.
+                backoff = initial_backoff;
                 let mut stream = response.bytes_stream();
                 let mut buffer = String::new();
                 // A fresh epoch (and seq/version state) per upstream
                 // connection, so clients can detect a relay reconnect.
                 let mut normalizer = StreamEventNormalizer::new();
-                while let Some(chunk) = stream.next().await {
-                    let bytes = match chunk {
-                        Ok(bytes) => bytes,
-                        Err(_) => break,
+                loop {
+                    let next = tokio::time::timeout(idle_timeout, stream.next()).await;
+                    let chunk = match next {
+                        Ok(Some(Ok(bytes))) => bytes,
+                        Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
                     };
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    buffer.push_str(&String::from_utf8_lossy(&chunk));
                     while let Some(pos) = buffer.find('\n') {
                         let line: String = buffer[..pos].trim_end_matches('\r').to_owned();
                         buffer.drain(..=pos);
@@ -732,10 +750,10 @@ async fn relay_opencode_events(state: AppState) {
                     }
                 }
             }
-            Ok(_) | Err(_) => {}
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
         }
         tokio::time::sleep(backoff).await;
-        backoff = std::cmp::min(backoff * 2, std::time::Duration::from_secs(5));
+        backoff = std::cmp::min(backoff * 2, max_backoff);
     }
 }
 
@@ -17325,6 +17343,11 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     let oc_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
+    // Separate client for the long-lived SSE relay: no total request timeout
+    // (it would abort the streaming body every 15s), only a connect timeout.
+    let oc_event_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()?;
     let opencode_url = config.opencode_url.trim().trim_end_matches('/').to_owned();
     // URL advertised to dispatched agents for the `board` CLI. The board's
     // own listen port is only known to `main`, which sets BOARD_URL from
@@ -17355,6 +17378,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         cookie_secure: config.cookie_secure,
         project_roots: config.project_roots,
         oc_client,
+        oc_event_client,
         opencode_url,
         opencode_password: config.opencode_password,
         coordinator_enabled: config.coordinator_enabled,
