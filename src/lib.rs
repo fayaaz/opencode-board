@@ -5537,13 +5537,122 @@ async fn dispatch_to_opencode(
     Ok((session_id, worktree_dir, branch, warning))
 }
 
-/// Stage-0 liveness (transcript part): true when any tool/subagent
-/// part in the transcript is still `running`/`pending`. The card's own
-/// session being out of the active set is not enough to finish while
-/// such a part shows the agent still working (OPENCO-64/65 shape);
-/// descendant-session liveness (OPENCO-69) slots in alongside this
-/// check, before any finish transition is considered.
-fn transcript_has_running_tool(value: &Value) -> bool {
+/// Stage-0 liveness (transcript part): collect every tool part in the
+/// transcript that is still `running`/`pending`, together with the
+/// child session it links to (when any). The card's own session being
+/// out of the active set is not enough to finish while such a part
+/// shows the agent still working (OPENCO-64/65 shape) — but async
+/// subagent (`task`) parts are the exception that wedged cards
+/// forever (OPENCO-70): the spawning part stays `running`
+/// ("working in the background, you will receive a background-result
+/// when it goes idle") even after the child session completes,
+/// because completion is delivered as a separate message and never
+/// mutates the original part. A running part that links to a child
+/// session is therefore corroborated against live session state:
+/// only a child still in the active set keeps it blocking, while an
+/// idle/gone child makes the part stale. A running part with no child
+/// link is a synchronous tool executing in the owning session itself
+/// and keeps blocking (fail-safe: there is no session to corroborate
+/// it against). Descendant sessions discovered from the session
+/// list's `parentID` chain (OPENCO-69's enumeration, reusing its
+/// shapes) are checked against the active set alongside this.
+fn session_string(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// The child session a tool/subtask part links to. Mirrors the
+/// frontend's `sessionSubtaskChildId`: `task.ts` stores the child as
+/// `state.metadata.sessionId`; direct child-id keys and the same keys
+/// on part/state metadata are accepted, and the owning session itself
+/// (bare `sessionID` on a part) is never reported as its own child.
+fn part_child_session_id(part: &Value, owning: &str) -> Option<String> {
+    let candidate = |value: Option<String>| value.filter(|s| s != owning && !s.trim().is_empty());
+    if let Some(found) = candidate(session_string(
+        part,
+        &[
+            "childSessionID",
+            "childSessionId",
+            "child_session_id",
+            "subtaskSessionID",
+            "subtaskSessionId",
+            "subtask_session_id",
+            "delegateSessionID",
+            "delegateSessionId",
+        ],
+    )) {
+        return Some(found);
+    }
+    let mut containers: Vec<&Value> = Vec::new();
+    if let Some(metadata) = part.get("metadata") {
+        containers.push(metadata);
+    }
+    if let Some(state) = part.get("state") {
+        if let Some(metadata) = state.get("metadata") {
+            containers.push(metadata);
+        }
+        containers.push(state);
+    }
+    for container in containers {
+        if let Some(found) = candidate(session_string(
+            container,
+            &[
+                "childSessionID",
+                "childSessionId",
+                "child_session_id",
+                "sessionId",
+                "sessionID",
+                "session_id",
+            ],
+        )) {
+            return Some(found);
+        }
+    }
+    candidate(session_string(part, &["sessionId"]))
+}
+
+fn collect_transcript_child_sessions(value: &Value, owning: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(_) => {
+            let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "tool" | "subtask") {
+                if let Some(child) = part_child_session_id(value, owning) {
+                    if !out.contains(&child) {
+                        out.push(child);
+                    }
+                }
+            }
+            for child in value.as_object().map(|m| m.values()).into_iter().flatten() {
+                collect_transcript_child_sessions(child, owning, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_transcript_child_sessions(item, owning, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every descendant session id linked from a transcript's
+/// task/subtask tool parts, de-duplicated (order preserved).
+fn transcript_child_sessions(value: &Value, owning: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_transcript_child_sessions(value, owning, &mut out);
+    out
+}
+
+/// A still-`running`/`pending` tool part and the child session it
+/// links to, when it names one.
+struct RunningToolPart {
+    child_session_id: Option<String>,
+}
+
+fn collect_running_tool_parts(value: &Value, owning: &str, out: &mut Vec<RunningToolPart>) {
     match value {
         Value::Object(map) => {
             if map.get("type").and_then(Value::as_str) == Some("tool") {
@@ -5552,45 +5661,188 @@ fn transcript_has_running_tool(value: &Value) -> bool {
                     .and_then(|state| state.get("status"))
                     .and_then(Value::as_str);
                 if matches!(status, Some("running") | Some("pending")) {
-                    return true;
+                    out.push(RunningToolPart {
+                        child_session_id: part_child_session_id(value, owning),
+                    });
                 }
             }
-            map.values().any(transcript_has_running_tool)
+            for child in map.values() {
+                collect_running_tool_parts(child, owning, out);
+            }
         }
-        Value::Array(items) => items.iter().any(transcript_has_running_tool),
-        _ => false,
+        Value::Array(items) => {
+            for item in items {
+                collect_running_tool_parts(item, owning, out);
+            }
+        }
+        _ => {}
     }
+}
+
+/// Whether any still-running tool part is corroborated by live
+/// session state (OPENCO-70): a child-linked part blocks only while
+/// its child session is in the active set; a part with no child link
+/// (a synchronous tool in the owning session) always blocks.
+fn transcript_has_corroborated_running_tool(
+    value: &Value,
+    owning: &str,
+    active: &HashSet<String>,
+) -> bool {
+    let mut parts = Vec::new();
+    collect_running_tool_parts(value, owning, &mut parts);
+    parts.iter().any(|part| match &part.child_session_id {
+        Some(child) => active.contains(child),
+        None => true,
+    })
+}
+
+/// Child -> parent map from a session-list
+/// payload (`GET /api/session`, real shape
+/// `{"data": [{id, parentID?, ...}]}`; tolerant of a bare array, a
+/// `data` object keyed by session id, and `parentId`/`parent_id`/
+/// `parent` spellings — the OPENCO-69 discovery shapes).
+#[derive(Clone)]
+struct SessionListInfo {
+    parent_of: std::collections::HashMap<String, String>,
+}
+
+fn parse_session_list_info(value: &Value) -> SessionListInfo {
+    let mut entries: Vec<(Option<String>, &Value)> = Vec::new();
+    match value.as_array() {
+        Some(items) => entries.extend(items.iter().map(|item| (None, item))),
+        None => match value.get("data") {
+            Some(Value::Array(items)) => {
+                entries.extend(items.iter().map(|item| (None, item)))
+            }
+            Some(Value::Object(map)) => {
+                entries.extend(map.iter().map(|(id, item)| (Some(id.clone()), item)))
+            }
+            _ => {}
+        },
+    }
+    let mut parent_of = std::collections::HashMap::new();
+    for (key_id, item) in entries {
+        let Some(id) = session_string(item, &["id", "sessionID", "sessionId", "session_id"])
+            .or(key_id)
+        else {
+            continue;
+        };
+        if let Some(parent) =
+            session_string(item, &["parentID", "parentId", "parent_id", "parent"])
+        {
+            if parent != id {
+                parent_of.insert(id, parent);
+            }
+        }
+    }
+    SessionListInfo { parent_of }
+}
+
+/// Fetch the session list for descendant discovery. Best-effort: a
+/// failed fetch yields `None` (unknown) and callers fall back to the
+/// transcript links and the active set alone — discovery failure must
+/// never break a coordinator tick.
+async fn fetch_session_list_info(state: &AppState) -> Option<SessionListInfo> {
+    match state.oc_get_value("/api/session").await {
+        Ok(value) => Some(parse_session_list_info(&value)),
+        Err(_) => None,
+    }
+}
+
+/// Per-tick memoised session list: fetched lazily on first use (only
+/// ticks with an idle card session pay for it) and shared by every
+/// card reconciled in the tick.
+async fn cached_session_list_info(
+    state: &AppState,
+    cache: &mut Option<Option<SessionListInfo>>,
+) -> Option<SessionListInfo> {
+    if cache.is_none() {
+        *cache = Some(fetch_session_list_info(state).await);
+    }
+    cache.as_ref().and_then(|info| info.clone())
+}
+
+/// All descendant session ids of `root`: the session-list `parentID`
+/// chain plus children linked from the root transcript's
+/// task/subtask parts (and their descendants in the list),
+/// breadth-first, de-duplicated.
+fn descendant_session_ids(
+    root: &str,
+    list_info: Option<&SessionListInfo>,
+    transcript_children: &[String],
+) -> Vec<String> {
+    let mut children_of: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if let Some(info) = list_info {
+        for (child, parent) in &info.parent_of {
+            children_of.entry(parent.clone()).or_default().push(child.clone());
+        }
+    }
+    for child in transcript_children {
+        let entry = children_of.entry(root.to_owned()).or_default();
+        if !entry.contains(child) {
+            entry.push(child.clone());
+        }
+    }
+    let mut visited: HashSet<String> = HashSet::from([root.to_owned()]);
+    let mut out: Vec<String> = Vec::new();
+    let mut frontier: Vec<String> = vec![root.to_owned()];
+    while let Some(current) = frontier.first().cloned() {
+        frontier.remove(0);
+        if let Some(children) = children_of.get(&current) {
+            for child in children {
+                if visited.insert(child.clone()) {
+                    out.push(child.clone());
+                    frontier.push(child.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Outcome of the git-evidence gate (OPENCO-68), distinguishing
+/// "the gate does not apply" from "real evidence was checked and
+/// passed" — the finish loop's seen-active backstop (OPENCO-70) may
+/// only lean on the latter.
+enum TicketGitEvidence {
+    /// Non-git project / no worktree / fake non-git fixture worktree:
+    /// legacy output-based behaviour applies.
+    NotApplicable,
+    /// Real git evidence was checked and passes (on the ticket
+    /// branch, clean, ≥1 commit ahead of the merge-base).
+    Pass,
+    /// Real git evidence was checked and failed; the message names
+    /// the failing gate and its remedy.
+    Failure(String),
 }
 
 /// Git-evidence gate for the finish transition (OPENCO-68): when the
 /// card has a ticket worktree in a git project, Review must be earned
 /// by evidence in that worktree — HEAD on a ticket branch (not
 /// detached), a clean tree, and at least one commit ahead of the
-/// branch's merge-base with the project base branch. Returns
-/// `Some(last_error)` naming the failing gate and its remedy, or
-/// `None` when the evidence passes or the gate does not apply
-/// (non-git project / no worktree / fake non-git fixture worktree).
-/// A transcript fetch failure never bypasses this gate: callers run
-/// it for both the output and fetch-failure outcomes.
-async fn ticket_worktree_git_failure(
+/// branch's merge-base with the project base branch. A transcript
+/// fetch failure never bypasses this gate: callers run it for both
+/// the output and fetch-failure outcomes.
+async fn ticket_worktree_git_evidence(
     project_directory: &str,
     worktree_dir: &str,
     card_id: &str,
-) -> Option<String> {
+) -> TicketGitEvidence {
     let worktree = worktree_dir.trim();
     if worktree.is_empty() || project_directory.trim().is_empty() {
-        return None;
+        return TicketGitEvidence::NotApplicable;
     }
     let (project_real_git, _) = run_git(project_directory, &["rev-parse", "--git-dir"]).await;
     if !project_real_git && !is_git_dir(project_directory) {
         // Non-git project: legacy output-based behaviour.
-        return None;
+        return TicketGitEvidence::NotApplicable;
     }
     let worktree_git_entry = Path::new(worktree).join(".git").exists();
     if !worktree_git_entry && !project_real_git {
         // Fake fixture (`.git` placeholder project + plain mkdir
         // worktree): no real git evidence exists to judge.
-        return None;
+        return TicketGitEvidence::NotApplicable;
     }
 
     let expected_branch = format!("board/{}", card_id8(card_id));
@@ -5598,7 +5850,7 @@ async fn ticket_worktree_git_failure(
     // (1) HEAD must be on the ticket branch, not detached.
     let (ok, out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     if !ok {
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "could not verify ticket worktree evidence in {worktree}: {} — check that the \
              ticket worktree exists and is a git worktree on the ticket branch \
              {expected_branch}, then Retry",
@@ -5607,7 +5859,7 @@ async fn ticket_worktree_git_failure(
     }
     let current_branch = out.trim().to_owned();
     if current_branch == "HEAD" || current_branch.is_empty() {
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "ticket worktree is in detached HEAD state (not on the ticket branch \
              {expected_branch}) — check out {expected_branch} in the ticket worktree, \
              commit all work there and leave the worktree clean, then Retry"
@@ -5617,7 +5869,7 @@ async fn ticket_worktree_git_failure(
     // (2) The worktree must be clean.
     let (ok, out) = run_git(worktree, &["status", "--porcelain"]).await;
     if !ok {
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "could not verify ticket worktree is clean in {worktree}: {} — check that the \
              ticket worktree exists and is still a git worktree, then Retry",
             out.trim()
@@ -5635,7 +5887,7 @@ async fn ticket_worktree_git_failure(
                 }
             })
             .collect();
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "ticket worktree is dirty: {} — commit all work on the ticket branch \
              {expected_branch} and leave the worktree clean, then Retry",
             files.join(", ")
@@ -5646,14 +5898,14 @@ async fn ticket_worktree_git_failure(
     // its merge-base with the project base branch.
     let base_ref = project_base_ref(project_directory, worktree).await;
     let Some(base_ref) = base_ref else {
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "could not determine the project base branch for ticket worktree {worktree} — \
              check that the main checkout is a git checkout on a branch, then Retry"
         ));
     };
     let (ok, out) = run_git(worktree, &["merge-base", &base_ref, "HEAD"]).await;
     if !ok || out.trim().is_empty() {
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "could not determine the merge-base of {current_branch} and the project base \
              branch {base_ref}: {} — check that the ticket branch shares history with \
              {base_ref}, commit all work on the ticket branch and leave the worktree \
@@ -5665,7 +5917,7 @@ async fn ticket_worktree_git_failure(
     let ahead_arg = format!("{merge_base}..HEAD");
     let (ok, out) = run_git(worktree, &["rev-list", "--count", &ahead_arg]).await;
     if !ok {
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "could not count commits on {current_branch} ahead of its merge-base: {} — \
              check that the ticket worktree is still a git worktree, then Retry",
             out.trim()
@@ -5673,7 +5925,7 @@ async fn ticket_worktree_git_failure(
     }
     let ahead: i64 = out.trim().parse().unwrap_or(0);
     if ahead == 0 {
-        return Some(format!(
+        return TicketGitEvidence::Failure(format!(
             "session ended before any commit on {expected_branch}: branch \
              {current_branch} has no commits ahead of its merge-base with the project \
              base branch {base_ref} (zero commits ahead) — commit all work on the \
@@ -5681,7 +5933,20 @@ async fn ticket_worktree_git_failure(
              clean, then Retry"
         ));
     }
-    None
+    TicketGitEvidence::Pass
+}
+
+/// `Some(last_error)` when real git evidence fails, `None` when it
+/// passes or the gate does not apply.
+async fn ticket_worktree_git_failure(
+    project_directory: &str,
+    worktree_dir: &str,
+    card_id: &str,
+) -> Option<String> {
+    match ticket_worktree_git_evidence(project_directory, worktree_dir, card_id).await {
+        TicketGitEvidence::Failure(message) => Some(message),
+        TicketGitEvidence::NotApplicable | TicketGitEvidence::Pass => None,
+    }
 }
 
 /// The project base ref for the git-evidence gate: the main checkout's
@@ -6061,6 +6326,9 @@ async fn coordinator_tick_inner(
         .fetch_all(&state.pool)
         .await
         .map_err(internal_error)?;
+        // Session list for descendant discovery, fetched lazily on the
+        // first idle card session and shared across this tick's cards.
+        let mut session_list_cache: Option<Option<SessionListInfo>> = None;
         for row in &rows {
             let card_id: String = row.get("id");
             // Cards accepted via the transcript probe this tick finish on
@@ -6085,7 +6353,7 @@ async fn coordinator_tick_inner(
                     .await
                     .map_err(internal_error)?;
                 }
-            } else if seen != 0 {
+            } else {
                 let agent_id: Option<String> = row.get("agent_id");
                 let agent_slug: Option<String> = row.get("agent_slug");
                 let attempts: i64 = row.get("attempts");
@@ -6097,15 +6365,74 @@ async fn coordinator_tick_inner(
                 let transcript_value = state
                     .oc_get_value(&format!("/api/session/{session_id}/message"))
                     .await;
-                // Stage 0 (liveness): the card's own session is idle
-                // (checked above via the active set), but a still-running
-                // tool/subagent part in the transcript means the agent is
-                // working — skip the finish transition entirely this tick.
-                // Descendant-session liveness (OPENCO-69) joins this stage
-                // before the git-evidence gate below.
-                if matches!(&transcript_value, Ok(value) if transcript_has_running_tool(value))
+                // Stage 0 (liveness, corroborated — OPENCO-69/70): the
+                // card's own session is idle (checked above via the
+                // active set), but descendant sessions may still be
+                // working, and a still-running tool part only counts
+                // when live state corroborates it. Async subagent
+                // parts stay `running` forever after their child
+                // completes, so an uncorroborated stale part must not
+                // wedge the card in_progress.
+                let list_info =
+                    cached_session_list_info(state, &mut session_list_cache).await;
+                let transcript_children = transcript_value
+                    .as_ref()
+                    .map(|value| transcript_child_sessions(value, &session_id))
+                    .unwrap_or_default();
+                let descendants = descendant_session_ids(
+                    &session_id,
+                    list_info.as_ref(),
+                    &transcript_children,
+                );
+                if descendants.iter().any(|child| active.contains(child)) {
+                    // Descendant activity counts as residency activity:
+                    // a short final parent turn between ticks can be
+                    // missed entirely, so a busy descendant must prime
+                    // the finish transition for when it goes idle.
+                    if seen == 0 {
+                        sqlx::query(
+                            "UPDATE cards SET session_seen_active = 1, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                    }
+                    continue;
+                }
+                if matches!(&transcript_value, Ok(value) if transcript_has_corroborated_running_tool(value, &session_id, &active))
                 {
                     continue;
+                }
+                if seen == 0 {
+                    // Backstop (OPENCO-70): the parent was never seen
+                    // active in this residency (e.g. a short final
+                    // turn between ticks), yet every known descendant
+                    // session is idle, the transcript has output, and
+                    // real git evidence passes — finish instead of
+                    // wedging in_progress forever. Without known
+                    // descendants or proven git evidence the manual
+                    // re-entry guard below still applies.
+                    let worktree_dir: String = row
+                        .get::<Option<String>, _>("worktree_dir")
+                        .unwrap_or_default();
+                    let project_directory: String = row
+                        .get::<Option<String>, _>("project_directory")
+                        .unwrap_or_default();
+                    let has_output = matches!(&transcript_value, Ok(value) if !extract_assistant_texts(value).is_empty());
+                    let git_passes = matches!(
+                        ticket_worktree_git_evidence(
+                            &project_directory,
+                            &worktree_dir,
+                            &card_id,
+                        )
+                        .await,
+                        TicketGitEvidence::Pass
+                    );
+                    if descendants.is_empty() || !has_output || !git_passes {
+                        continue;
+                    }
                 }
                 let transcript_texts =
                     transcript_value.map(|value| extract_assistant_texts(&value));
@@ -6210,11 +6537,14 @@ async fn coordinator_tick_inner(
                     completed += 1;
                 }
             }
-            // Otherwise (not active, never seen active in this residency):
-            // stay in_progress. `session_seen_active` is only set when
-            // the session is actually observed active above, so a card
+            // Otherwise (not active, never seen active in this residency
+            // and no backstop evidence): stay in_progress.
+            // `session_seen_active` is set when the session — or any
+            // descendant — is actually observed active above, so a card
             // manually moved back into in_progress is not primed into a
-            // finish transition on the following tick.
+            // finish transition on the following tick, while a card
+            // whose descendants ran during the residency still finishes
+            // when they (and the parent) go idle.
         }
 
         // Permission reconcile: fetch pending requests once; any failure

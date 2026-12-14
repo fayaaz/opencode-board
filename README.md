@@ -159,7 +159,15 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
 1. **Reconcile In Progress.** It fetches OpenCode's active sessions
    (`GET /api/session/active`). A card whose session has been seen active in
    this In Progress residency and is now gone is considered finished — subject
-   to liveness (no still-running tool/subagent part in the transcript) and,
+   to corroborated liveness (no descendant session still active, and no
+   still-running tool part that live session state corroborates: an async
+   subagent part stays `running` in the transcript forever after its child
+   completes, so it only blocks while its linked child session is still
+   active; a synchronous tool part with no child link always blocks.
+   Descendant activity also counts toward seen-active, and a card whose
+   parent was never seen active this residency still finishes when every
+   known descendant is idle, the transcript has output, and the git
+   evidence below passes) and,
    for git projects with a ticket worktree, git evidence: HEAD on the ticket
    branch (not detached), a clean worktree, and at least one commit ahead of
    the merge-base with the project base branch. Failing any gate (or producing
