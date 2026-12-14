@@ -32,6 +32,13 @@ let coordinatorChatSendInFlight = false;
 let coordinatorChatPendingTurn = false;
 let coordinatorChatReloadTimer = null;
 let coordinatorChatQueue = [];
+// Durable id of the pending turn (from the POST response or restored from
+// the server's `turns`), so the optimistic bubble and Stop state survive a
+// reload instead of living only in memory.
+let coordinatorChatPendingTurnId = null;
+// Server-backed queue: upstream inbox items for the visible session,
+// proxied through the board and rendered alongside the local queue.
+let coordinatorChatInboxItems = [];
 // Bumped on every coordinator-chat project switch and at the start of
 // every loadCoordinatorChat: a load whose captured generation is no
 // longer current must drop its late results instead of rendering one
@@ -134,6 +141,56 @@ function coordinatorDraftKey(projectId, coordinatorSessionId) {
     ? coordinatorSessionId
     : (String(id) === String(currentProjectId || "") ? activeCoordinatorSessionId : null);
   return sid ? "coordinator:" + id + ":" + sid : "coordinator:" + id;
+}
+
+// The coordinator queue is a durable outbox: each entry captures its own
+// project/session target at submit time, so persisting the whole queue and
+// restoring it after a reload keeps messages that were typed while a turn
+// was running (they flush, in order, to their captured target).
+const COORDINATOR_QUEUE_STORAGE_KEY = "opencode-board-coordinator-queues";
+
+function newCoordinatorQueueEntryId() {
+  try {
+    if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  } catch (e) { /* fall through to the time-based id */ }
+  return "q" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+}
+
+function loadCoordinatorQueuesFromStorage() {
+  try {
+    const raw = localStorage.getItem(COORDINATOR_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveCoordinatorChatQueue() {
+  try {
+    localStorage.setItem(
+      COORDINATOR_QUEUE_STORAGE_KEY,
+      JSON.stringify(coordinatorChatQueue)
+    );
+  } catch (e) { /* storage unavailable: in-memory queue only */ }
+}
+
+function restoreCoordinatorChatQueue() {
+  const stored = loadCoordinatorQueuesFromStorage();
+  if (!stored.length) return;
+  const known = new Set(
+    coordinatorChatQueue.map((entry) => entry && entry.id).filter(Boolean)
+  );
+  let added = false;
+  stored.forEach((entry) => {
+    if (!entry || !entry.message || !entry.projectId) return;
+    if (entry.id && known.has(entry.id)) return;
+    if (entry.id) known.add(entry.id);
+    coordinatorChatQueue.push(entry);
+    added = true;
+  });
+  if (added) renderCoordinatorChatQueue();
 }
 
 loadChatDraftsFromStorage();
@@ -980,11 +1037,30 @@ function queuedEntryLabel(text, files) {
 }
 
 function renderCoordinatorChatQueue() {
-  renderChatQueuedList(
-    "coordinator-chat-queue",
-    coordinatorChatQueue.map((q) => ({ label: queuedEntryLabel(q.message, q.files) })),
-    (i) => { coordinatorChatQueue.splice(i, 1); renderCoordinatorChatQueue(); }
-  );
+  // Local outbox entries first, then the upstream inbox items (the
+  // server-backed queue). Removing an inbox chip cancels it upstream.
+  const entries = coordinatorChatQueue.map((q) => ({
+    label: queuedEntryLabel(q.message, q.files),
+    kind: "local",
+  }));
+  coordinatorChatInboxItems.forEach((item) => {
+    entries.push({
+      label: queuedEntryLabel(item.message, []),
+      kind: "inbox",
+      itemId: item.id,
+    });
+  });
+  renderChatQueuedList("coordinator-chat-queue", entries, (i) => {
+    const entry = entries[i];
+    if (!entry) return;
+    if (entry.kind === "inbox") {
+      cancelCoordinatorInboxItem(entry.itemId);
+      return;
+    }
+    coordinatorChatQueue.splice(i, 1);
+    saveCoordinatorChatQueue();
+    renderCoordinatorChatQueue();
+  });
 }
 
 function renderSessionChatQueue() {
@@ -1733,6 +1809,13 @@ function scheduleSessionGatesRefresh(cardId) {
 
 function handleSessionStreamEvent(data) {
   if (!data || data.type !== "session_event") return;
+  // Inbox events have no transcript part: they only change the
+  // server-backed queue, so refresh the coordinator inbox and never feed
+  // them to the part reducer.
+  if (String(data.event_type || "").indexOf("session.inbox.") === 0) {
+    handleCoordinatorInboxEvent(data);
+    return;
+  }
   // Card session surface: only the modal, and only for the exact
   // session id it is showing.
   const viewer = $("session-viewer");
@@ -2108,7 +2191,7 @@ function showCoordinatorChatTyping(text) {
   return el;
 }
 
-function appendOptimisticChatMessage(messageText) {
+function appendOptimisticChatMessage(messageText, key) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return null;
   const stickToBottom = updateChatNearBottom(listEl);
@@ -2121,12 +2204,35 @@ function appendOptimisticChatMessage(messageText) {
   el.classList.add("coordinator-chat-optimistic");
   el.setAttribute("data-chat-preserve", "true");
   el.setAttribute("data-chat-optimistic", "true");
-  el.dataset.chatKey = "__optimistic__";
+  // Durable key: a client-minted id first, re-keyed to the server turn id
+  // once the POST responds, so the durable echo reconciles instead of
+  // duplicating the optimistic bubble.
+  el.dataset.chatKey = key || "__optimistic__";
   listEl.appendChild(el);
   fadeInNewChatMessages(listEl, ".coordinator-chat-message");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return typing;
+}
+
+function coordinatorOptimisticNodes() {
+  const listEl = $("coordinator-chat-messages");
+  return listEl
+    ? Array.from(listEl.querySelectorAll(":scope > .coordinator-chat-optimistic"))
+    : [];
+}
+
+function rekeyCoordinatorChatOptimistic(oldKey, newKey) {
+  if (!newKey) return;
+  coordinatorOptimisticNodes().forEach((el) => {
+    if (!oldKey || el.dataset.chatKey === oldKey) el.dataset.chatKey = newKey;
+  });
+}
+
+function removeCoordinatorChatOptimistic(key) {
+  coordinatorOptimisticNodes().forEach((el) => {
+    if (!key || el.dataset.chatKey === key) el.remove();
+  });
 }
 
 function clearCoordinatorChatProvisional() {
@@ -2176,11 +2282,13 @@ function queueChatMessage(message, files, target) {
   // flush must never be retargeted to a project selected later.
   const captured = target && target.projectId ? target : captureCoordinatorChatTarget();
   coordinatorChatQueue.push({
+    id: newCoordinatorQueueEntryId(),
     message,
     files: files || [],
     projectId: captured.projectId,
     coordinatorSessionId: captured.coordinatorSessionId || null,
   });
+  saveCoordinatorChatQueue();
   renderCoordinatorChatQueue();
 }
 
@@ -2195,10 +2303,15 @@ async function sendCoordinatorChatMessage(message, files, target) {
   const isCurrentTarget = () =>
     !!pid && !isAllProjectsView && String(pid) === String(currentProjectId || "");
   coordinatorChatSendInFlight = true;
+  // Client-minted admission key for the optimistic bubble. It is re-keyed
+  // to the durable server turn id as soon as the POST responds, so the
+  // bubble can be reconciled (and survives a reload via the turn row).
+  const optimisticKey = "local:" + newCoordinatorQueueEntryId();
+  coordinatorChatPendingTurnId = optimisticKey;
   if (isCurrentTarget()) {
     setCoordinatorChatInterruptVisible(true);
     setCoordinatorChatStatus(true);
-    appendOptimisticChatMessage(message);
+    appendOptimisticChatMessage(message, optimisticKey);
   }
   let ok = false;
   // 202 pending: the turn is still running upstream (typically a
@@ -2217,6 +2330,14 @@ async function sendCoordinatorChatMessage(message, files, target) {
     );
     ok = true;
     chatPending = !!(result && result.status === "pending");
+    // Durable admission id: the board turn id (always present) or the
+    // upstream message id it recorded. Keying the optimistic node by it
+    // lets the durable echo replace the bubble instead of duplicating it.
+    const turnId = result && result.turn_id ? String(result.turn_id) : "";
+    if (turnId) {
+      coordinatorChatPendingTurnId = "turn:" + turnId;
+      rekeyCoordinatorChatOptimistic(optimisticKey, coordinatorChatPendingTurnId);
+    }
     if (chatPending && isCurrentTarget()) {
       coordinatorChatPendingTurn = true;
     }
@@ -2240,6 +2361,10 @@ async function sendCoordinatorChatMessage(message, files, target) {
     }
   } catch (e) {
     chatPending = false;
+    // Rejection rolls the optimistic bubble back (never leave a phantom
+    // user message behind) before restoring history.
+    coordinatorChatPendingTurnId = null;
+    removeCoordinatorChatOptimistic(optimisticKey);
     if (isCurrentTarget()) {
       coordinatorChatPendingTurn = false;
       clearCoordinatorChatProvisional();
@@ -2257,6 +2382,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
       updateCoordinatorComposerState();
     } else {
       coordinatorChatSendInFlight = false;
+      coordinatorChatPendingTurnId = null;
       if (isCurrentTarget()) {
         setCoordinatorChatInterruptVisible(false);
         if (!coordinatorChatQueue.length && !coordinatorChatPendingTurn) {
@@ -2272,6 +2398,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
   // turn actually completes.
   if (coordinatorChatQueue.length > 0 && !coordinatorChatPendingTurn) {
     const next = coordinatorChatQueue.shift();
+    saveCoordinatorChatQueue();
     renderCoordinatorChatQueue();
     await sendCoordinatorChatMessage(next.message, next.files, next);
   }
@@ -2284,8 +2411,10 @@ function updateCoordinatorComposerState() {
   if (sendBtn) {
     const hasText = input && input.value.trim();
     sendBtn.disabled = !hasText && pendingChatAttachments.length === 0;
-    // While busy the button queues instead of refusing to send.
-    sendBtn.textContent = coordinatorChatSendInFlight ? "Queue" : "Send";
+    // While busy (an in-flight POST or a restored pending turn) the
+    // button queues instead of refusing to send.
+    const busy = coordinatorChatSendInFlight || coordinatorChatPendingTurn;
+    sendBtn.textContent = busy ? "Queue" : "Send";
   }
 }
 
@@ -2340,9 +2469,10 @@ async function submitCoordinatorChatForm() {
   const attachInput = $("chat-attach-input");
   if (attachInput) attachInput.value = "";
   updateCoordinatorComposerState();
-  // While a send is in flight, queue instead of disabling the form;
-  // queued messages flush sequentially on completion.
-  if (coordinatorChatSendInFlight) {
+  // While a send is in flight (or a durable turn is still pending),
+  // queue instead of disabling the form; queued messages flush
+  // sequentially on completion.
+  if (coordinatorChatSendInFlight || coordinatorChatPendingTurn) {
     queueChatMessage(message, files, target);
     return;
   }
@@ -2364,7 +2494,7 @@ async function resendChatMessage(text) {
   const message = String(text || "").trim();
   if (!message || !currentProjectId || isAllProjectsView) return;
   const target = captureCoordinatorChatTarget();
-  if (coordinatorChatSendInFlight) {
+  if (coordinatorChatSendInFlight || coordinatorChatPendingTurn) {
     queueChatMessage(message, [], target);
     return;
   }
@@ -2528,6 +2658,7 @@ function handleCoordinatorChatMessageEvent(data) {
     if (wasPending) {
       coordinatorChatPendingTurn = false;
       coordinatorChatSendInFlight = false;
+      coordinatorChatPendingTurnId = null;
       clearCoordinatorChatProvisional();
     }
     await loadCoordinatorChat(pid).catch(() => {});
@@ -2539,11 +2670,123 @@ function handleCoordinatorChatMessageEvent(data) {
       updateCoordinatorComposerState();
       if (coordinatorChatQueue.length > 0) {
         const next = coordinatorChatQueue.shift();
+        saveCoordinatorChatQueue();
         renderCoordinatorChatQueue();
         await sendCoordinatorChatMessage(next.message, next.files, next);
       }
     }
   }, 250);
+}
+
+// Restore the server-backed pending turn after a reload/reconnect: the
+// durable `turns` array from the messages endpoint is the source of truth
+// for the busy state, Stop button and pending user bubble. Keyed by the
+// turn id so it reconciles with the durable echo instead of duplicating it.
+function restoreCoordinatorChatTurnState(turns, userTexts) {
+  const list = Array.isArray(turns) ? turns : [];
+  const pending = list.filter(
+    (turn) =>
+      turn &&
+      ["pending", "partial", "finalizing"].indexOf(String(turn.status || "")) !== -1
+  );
+  if (!pending.length) {
+    // No durable pending turn: only clear state this function owns (never
+    // a live in-flight POST, whose finally handler settles it).
+    if (!coordinatorChatSendInFlight) {
+      coordinatorChatPendingTurn = false;
+      coordinatorChatPendingTurnId = null;
+      setCoordinatorChatInterruptVisible(false);
+      setCoordinatorChatStatus(false);
+      updateCoordinatorComposerState();
+    }
+    return;
+  }
+  const turn = pending[pending.length - 1];
+  coordinatorChatPendingTurn = true;
+  coordinatorChatSendInFlight = true;
+  coordinatorChatPendingTurnId = "turn:" + String(turn.id || turn.user_message_id || "");
+  setCoordinatorChatInterruptVisible(true);
+  setCoordinatorChatStatus(true);
+  updateCoordinatorComposerState();
+  const body = turn.user_message_body;
+  if (!body) return;
+  const key = coordinatorChatPendingTurnId;
+  const already = coordinatorOptimisticNodes().some(
+    (el) => el.dataset.chatKey === key
+  );
+  if (already) return;
+  appendOptimisticChatMessage(body, key);
+  // The stored/transcript echo may already represent this text: drop the
+  // restored bubble in that case (same rule as a live optimistic node).
+  dropCoordinatorChatOptimisticIfRepresented($("coordinator-chat-messages"), userTexts || []);
+}
+
+function coordinatorInboxActiveItems() {
+  return coordinatorChatInboxItems.filter((item) => {
+    const status = String((item && item.status) || "").toLowerCase();
+    return ["cancelled", "canceled", "completed", "failed", "done"].indexOf(status) === -1;
+  });
+}
+
+async function refreshCoordinatorChatInbox(projectId) {
+  const pid = projectId || currentProjectId;
+  if (!pid || isAllProjectsView) return;
+  if (String(pid) !== String(currentProjectId || "")) return;
+  try {
+    const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/inbox`);
+    if (String(pid) !== String(currentProjectId || "") || isAllProjectsView) return;
+    coordinatorChatInboxItems = Array.isArray(data && data.items) ? data.items : [];
+  } catch (e) {
+    // An older upstream (or a transient proxy failure) must not break the
+    // chat: keep the local queue authoritative when the inbox is unknown.
+    coordinatorChatInboxItems = [];
+  }
+  renderCoordinatorChatQueue();
+  const hasInbox = coordinatorInboxActiveItems().length > 0;
+  if (hasInbox) {
+    // Inbox items mean upstream still has queued work: show the busy
+    // state and Stop, and let the composer queue (it checks the pending
+    // flag too). The POST/turn handlers own the in-flight flag.
+    coordinatorChatPendingTurn = true;
+    setCoordinatorChatInterruptVisible(true);
+    setCoordinatorChatStatus(true);
+  } else if (!coordinatorChatSendInFlight && !coordinatorChatPendingTurnId) {
+    coordinatorChatPendingTurn = false;
+    setCoordinatorChatInterruptVisible(false);
+    setCoordinatorChatStatus(false);
+  }
+  updateCoordinatorComposerState();
+}
+
+async function cancelCoordinatorInboxItem(itemId) {
+  const pid = currentProjectId;
+  if (!pid || !itemId) return;
+  try {
+    await fetchJson(
+      `/api/projects/${pid}/coordinator-chat/inbox/${encodeURIComponent(itemId)}/cancel`,
+      jsonOptions("POST", {})
+    );
+    setMessage("Cancelled queued coordinator message.");
+  } catch (e) {
+    setMessage("Failed to cancel queued message: " + e.message);
+  }
+  await refreshCoordinatorChatInbox(pid).catch(() => {});
+}
+
+// Upstream `session.inbox.*` events carry no transcript part; they only
+// change the server-backed queue. Refresh the inbox (and with it the
+// pending/Stop state) instead of feeding them to the part reducer.
+function handleCoordinatorInboxEvent(data) {
+  const eventType = String((data && data.event_type) || "");
+  if (eventType.indexOf("session.inbox.") !== 0) return false;
+  if (
+    coordinatorUpstreamSessionId &&
+    chatStreamMatchesSession(data, coordinatorUpstreamSessionId)
+  ) {
+    const pid = currentProjectId;
+    if (pid && !isAllProjectsView) refreshCoordinatorChatInbox(pid).catch(() => {});
+  }
+  return true;
 }
 
 function populateCoordinatorChatSessionSelect(sessions, activeId) {
@@ -2615,6 +2858,8 @@ function beginCoordinatorChatProjectSwitch() {
   // its finally settles/flushes it for its captured target.
   const abandoningPendingTurn = coordinatorChatPendingTurn;
   coordinatorChatPendingTurn = false;
+  coordinatorChatPendingTurnId = null;
+  coordinatorChatInboxItems = [];
   if (abandoningPendingTurn) {
     coordinatorChatSendInFlight = false;
   }
@@ -2688,11 +2933,13 @@ async function loadCoordinatorChat(projectId) {
   if (!listEl) return;
   let chatSessionId = "";
   let storedMessages = [];
+  let storedTurns = [];
   try {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
     if (!isCurrent()) return;
     chatSessionId = (data && data.session_id) || "";
     storedMessages = asArray(data, ["messages"]);
+    storedTurns = data && Array.isArray(data.turns) ? data.turns : [];
     coordinatorChatSessions =
       data && Array.isArray(data.sessions) ? data.sessions : [];
     activeCoordinatorSessionId =
@@ -2779,6 +3026,19 @@ async function loadCoordinatorChat(projectId) {
     }
   }
   if (!isCurrent()) return;
+  // Server-backed pending/inbox state: a reload mid-turn restores the
+  // pending bubble, running status, Stop button and queue mode from the
+  // durable turn rows (plus the persisted local outbox and upstream inbox)
+  // instead of looking idle.
+  const userTexts = storedMessages
+    .filter(
+      (message) =>
+        String((message && (message.role || message.type)) || "").toLowerCase() === "user"
+    )
+    .map((message) => message.body || message.text || "");
+  restoreCoordinatorChatTurnState(storedTurns, userTexts);
+  restoreCoordinatorChatQueue();
+  refreshCoordinatorChatInbox(pid).catch(() => {});
   await loadCoordinatorChatSettings(pid, generation);
   if (!isCurrent()) return;
   restoreCoordinatorDraft();
@@ -8422,13 +8682,17 @@ function wireEvents() {
         if (coordinatorChatPendingTurn && coordinatorChatIsCurrent(pid)) {
           coordinatorChatPendingTurn = false;
           coordinatorChatSendInFlight = false;
+          coordinatorChatPendingTurnId = null;
+          coordinatorChatInboxItems = [];
           clearCoordinatorChatProvisional();
           setCoordinatorChatStatus(false);
           setCoordinatorChatInterruptVisible(false);
+          renderCoordinatorChatQueue();
           updateCoordinatorComposerState();
           await loadCoordinatorChat(pid).catch(() => {});
           if (coordinatorChatQueue.length > 0) {
             const next = coordinatorChatQueue.shift();
+            saveCoordinatorChatQueue();
             renderCoordinatorChatQueue();
             await sendCoordinatorChatMessage(next.message, next.files, next);
           }

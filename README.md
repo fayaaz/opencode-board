@@ -318,6 +318,23 @@ an unknown op) surfaces an actionable error chip; both are re-surfaced
 in the next coordinator turn's prompt so the coordinator can re-emit a
 corrected block without applying anything twice.
 
+The pending turn is also the UI's source of truth across reloads. `POST
+…/coordinator-chat` returns the durable `turn_id` (plus the stored
+`user_message_id` and, when OpenCode returned one, the upstream prompt
+admission id `upstream_message_id`) on both the completed `200` and the
+`202 {status:"pending"}` response, and `GET …/messages` includes
+non-completed `turns` with those ids and the user message body. The UI
+keys its optimistic user bubble by that id (re-keying it from the POST
+response, rolling it back on rejection), restores the pending bubble,
+running status, **Stop** button and queue mode after a refresh, and keeps
+queued composer messages in a local outbox that is restored on reload.
+When the upstream exposes its inbox, `GET …/coordinator-chat/inbox`
+proxies `GET /api/session/{id}/inbox` (normalized to
+`{id,message,status,raw}` items, degrading to an empty list on older
+OpenCode versions), `POST …/coordinator-chat/inbox/{itemId}/cancel`
+proxies the matching upstream delete, and `session.inbox.*` events
+refresh the inbox so Send queues/steers instead of appearing idle.
+
 The coordinator does not act on a stale board snapshot from its first
 turn: each follow-up prompt carries a compact delta of what changed
 since its last turn (created/moved/completed cards, landing-status
