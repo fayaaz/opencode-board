@@ -14601,6 +14601,26 @@ fn coordinator_turn_from_row(row: &sqlx::sqlite::SqliteRow) -> CoordinatorTurn {
     }
 }
 
+/// Durable admission id from an upstream prompt response. Real OpenCode
+/// v2 admits prompts optimistically and echoes the client-minted message
+/// id, but envelope/key naming varies across versions, so the same
+/// tolerant lookup used for events applies here (`data`/`properties`
+/// envelopes included).
+fn coordinator_admission_id(value: &Value) -> Option<String> {
+    lookup_event_string(
+        value,
+        &[
+            "messageID",
+            "messageId",
+            "message_id",
+            "inboxID",
+            "inboxId",
+            "inbox_id",
+            "id",
+        ],
+    )
+}
+
 async fn fetch_coordinator_turn(
     state: &AppState,
     turn_id: &str,
@@ -15498,7 +15518,9 @@ async fn get_coordinator_chat_messages(
     // user message with no reply state.
     let turn_rows = sqlx::query(
         "SELECT id, status, upstream_session_id, coordinator_session_id, user_message_id, \
-         reply_text, actions_json, error, created_at, updated_at \
+         upstream_message_id, reply_text, actions_json, error, created_at, updated_at, \
+         (SELECT body FROM chat_messages cm WHERE cm.id = coordinator_turns.user_message_id) \
+             AS user_message_body \
          FROM coordinator_turns \
          WHERE project_id = ? AND coordinator_session_id = ? AND status != 'completed' \
          ORDER BY created_at ASC, rowid ASC",
@@ -15522,6 +15544,8 @@ async fn get_coordinator_chat_messages(
                 "upstream_session_id": row.get::<String, _>("upstream_session_id"),
                 "coordinator_session_id": row.get::<String, _>("coordinator_session_id"),
                 "user_message_id": row.get::<Option<String>, _>("user_message_id"),
+                "user_message_body": row.get::<Option<String>, _>("user_message_body"),
+                "upstream_message_id": row.get::<Option<String>, _>("upstream_message_id"),
                 "reply_text": row.get::<String, _>("reply_text"),
                 "actions": actions,
                 "error": row.get::<Option<String>, _>("error"),
@@ -15570,6 +15594,187 @@ async fn get_coordinator_chat_transcript(
         .oc_get(&format!("/api/session/{session_id}/message"))
         .await?;
     Ok(Json(value))
+}
+
+/// Resolve the coordinator session a chat request targets: the named local
+/// session (activated nowhere here) or the project's active one.
+async fn coordinator_chat_target(
+    state: &AppState,
+    project_id: &str,
+    coordinator_session_id: Option<&str>,
+) -> Result<CoordinatorSessionInfo, (StatusCode, Json<Value>)> {
+    match coordinator_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(local_id) => fetch_coordinator_session(state, project_id, local_id)
+            .await?
+            .ok_or_else(not_found),
+        None => ensure_active_coordinator_session(state, project_id).await,
+    }
+}
+
+/// Raw inbox entries from an upstream inbox listing. OpenCode envelopes its
+/// payload as `{data: [...]}` (or `{data:{items:[...]}}`) and older builds
+/// have no inbox at all, so every plausible location is checked.
+fn upstream_inbox_items(value: &Value) -> Vec<Value> {
+    let data = value.get("data");
+    let candidates = [
+        Some(value),
+        data,
+        value.get("items"),
+        value.get("inbox"),
+        data.and_then(|data| data.get("items")),
+        data.and_then(|data| data.get("inbox")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(items) = candidate.as_array() {
+            return items.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// Normalize one upstream inbox entry into the additive board shape
+/// `{id, message, status, raw}`. Shapes vary across OpenCode versions, so
+/// the same tolerant lookup used for events applies.
+fn normalize_inbox_item(item: &Value) -> Value {
+    if !item.is_object() {
+        return json!({
+            "id": "",
+            "message": item.as_str().unwrap_or_default(),
+            "status": "",
+            "raw": item,
+        });
+    }
+    let id = lookup_event_string(
+        item,
+        &[
+            "id",
+            "itemID",
+            "itemId",
+            "item_id",
+            "messageID",
+            "messageId",
+            "message_id",
+            "inboxID",
+            "inboxId",
+            "inbox_id",
+        ],
+    )
+    .unwrap_or_default();
+    let status = lookup_event_string(item, &["status", "state", "kind"]).unwrap_or_default();
+    let message = lookup_event_string(item, &["message", "text", "prompt", "body", "content"])
+        .or_else(|| {
+            item.get("message")
+                .and_then(|message| lookup_event_string(message, &["text", "body", "content"]))
+        })
+        .or_else(|| {
+            item.get("parts").and_then(Value::as_array).map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect::<String>()
+            })
+        })
+        .unwrap_or_default();
+    json!({ "id": id, "message": message, "status": status, "raw": item })
+}
+
+/// An upstream that predates the inbox answers 404/405; that is a missing
+/// capability, not a board failure.
+fn upstream_endpoint_missing(err: &str) -> bool {
+    err.contains("opencode 404") || err.contains("opencode 405")
+}
+
+/// Percent-encode one path segment (RFC 3986 unreserved bytes pass through)
+/// so an opaque inbox item id can never inject extra path segments into the
+/// proxied upstream URL.
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+async fn get_coordinator_chat_inbox(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<CoordinatorChatSessionQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let target = coordinator_chat_target(
+        &state,
+        &project_id,
+        query.coordinator_session_id.as_deref(),
+    )
+    .await?;
+    let Some(session_id) = target.session_id else {
+        return Ok(Json(json!({ "session_id": Value::Null, "items": [] })));
+    };
+    match state
+        .oc_get_value(&format!("/api/session/{session_id}/inbox"))
+        .await
+    {
+        Ok(value) => Ok(Json(json!({
+            "session_id": session_id,
+            "items": upstream_inbox_items(&value).iter().map(normalize_inbox_item).collect::<Vec<_>>(),
+        }))),
+        Err(err) if upstream_endpoint_missing(&err) => Ok(Json(json!({
+            "session_id": session_id,
+            "items": [],
+        }))),
+        Err(err) => Err(bad_gateway(err)),
+    }
+}
+
+async fn post_coordinator_chat_inbox_cancel(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, item_id)): AxumPath<(String, String)>,
+    Query(query): Query<CoordinatorChatSessionQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let target = coordinator_chat_target(
+        &state,
+        &project_id,
+        query.coordinator_session_id.as_deref(),
+    )
+    .await?;
+    let Some(session_id) = target.session_id else {
+        return Err(bad_request(
+            "no session for this project's coordinator chat",
+        ));
+    };
+    match state
+        .oc_delete_value(&format!(
+            "/api/session/{session_id}/inbox/{}",
+            encode_path_segment(&item_id)
+        ))
+        .await
+    {
+        Ok(upstream) => Ok(Json(json!({
+            "cancelled": true,
+            "item_id": item_id,
+            "upstream": upstream,
+        }))),
+        Err(err) if upstream_endpoint_missing(&err) => Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "upstream does not support inbox cancellation" })),
+        )),
+        Err(err) => Err(bad_gateway(err)),
+    }
 }
 
 /// "Clear chat" now starts a NEW coordinator session instead of deleting
@@ -16920,32 +17125,40 @@ async fn post_coordinator_chat(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
-    let prompt_result = state
+    let prompt_response = match state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
             &Value::Object(prompt_body),
         )
-        .await;
-    if let Err(err) = prompt_result {
-        let (status, body) = bad_gateway(err);
-        let now = Utc::now().to_rfc3339();
-        let _ = sqlx::query(
-            "UPDATE coordinator_turns SET status = 'failed', error = ?, updated_at = ? \
-             WHERE id = ?",
-        )
-        .bind(
-            body.0
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("prompt failed")
-                .to_owned(),
-        )
-        .bind(&now)
-        .bind(&turn_id)
-        .execute(&state.pool)
-        .await;
-        return Err((status, body));
-    }
+        .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            let (status, body) = bad_gateway(err);
+            let now = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                "UPDATE coordinator_turns SET status = 'failed', error = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(
+                body.0
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("prompt failed")
+                    .to_owned(),
+            )
+            .bind(&now)
+            .bind(&turn_id)
+            .execute(&state.pool)
+            .await;
+            return Err((status, body));
+        }
+    };
+    // The upstream admission id ties the optimistic user bubble to the
+    // durable echo (and is what an inbox-aware upstream queues the
+    // prompt under). Missing ids are tolerated: the board turn id is
+    // still a durable admission handle for the UI.
+    let upstream_message_id = coordinator_admission_id(&prompt_response);
 
     // Persist the user message now that the prompt succeeded.
     let user_message_id = uuid::Uuid::new_v4().to_string();
@@ -16965,13 +17178,17 @@ async fn post_coordinator_chat(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
-    sqlx::query("UPDATE coordinator_turns SET user_message_id = ?, updated_at = ? WHERE id = ?")
-        .bind(&user_message_id)
-        .bind(&now)
-        .bind(&turn_id)
-        .execute(&state.pool)
-        .await
-        .map_err(internal_error)?;
+    sqlx::query(
+        "UPDATE coordinator_turns SET user_message_id = ?, upstream_message_id = ?, \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(&user_message_id)
+    .bind(&upstream_message_id)
+    .bind(&now)
+    .bind(&turn_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
     // Seed the session title from its first user message and bump activity.
     let title_seed = truncate_session_label(message.trim(), 60);
     sqlx::query(
@@ -17229,6 +17446,8 @@ async fn post_coordinator_chat(
                     Json(json!({
                         "status": "pending",
                         "turn_id": turn_id,
+                        "user_message_id": user_message_id,
+                        "upstream_message_id": upstream_message_id,
                         "reply": Value::Null,
                         "actions_applied": [],
                         "session_id": session_id,
@@ -17308,6 +17527,9 @@ async fn post_coordinator_chat(
             "reply": reply_text,
             "parts": captured_parts,
             "actions_applied": actions_applied,
+            "turn_id": turn_id,
+            "user_message_id": user_message_id,
+            "upstream_message_id": upstream_message_id,
             "session_id": session_id,
             "coordinator_session_id": local_session_id,
         })),
@@ -17479,6 +17701,14 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/coordinator-chat/interrupt",
             post(interrupt_coordinator_chat),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/inbox",
+            get(get_coordinator_chat_inbox),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/inbox/{itemId}/cancel",
+            post(post_coordinator_chat_inbox_cancel),
         )
         .route(
             "/api/projects/{id}/coordinator-chat/sessions",
@@ -17925,5 +18155,32 @@ mod landing_instructions_tests {
             "conflict policy should mention union resolution: {:?}",
             parsed.conflict_policy
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_event_tests {
+    use super::*;
+
+    #[test]
+    fn inbox_events_are_relayed_as_session_events() {
+        // The UI depends on `session.inbox.*` reaching the board WS: it
+        // carries no transcript part, so the normalizer must still emit a
+        // session event (the frontend refreshes the proxied inbox from it).
+        let mut normalizer = StreamEventNormalizer::new();
+        let relayed = normalizer
+            .observe(&json!({
+                "type": "session.inbox.enqueued",
+                "properties": {
+                    "sessionID": "ses_inbox",
+                    "itemID": "inbox_1",
+                    "message": { "text": "queued hello" },
+                },
+            }))
+            .expect("inbox event should be relayed");
+        assert_eq!(relayed["type"], "session_event");
+        assert_eq!(relayed["event_type"], "session.inbox.enqueued");
+        assert_eq!(relayed["session_id"], "ses_inbox");
+        assert_eq!(relayed["seq"], 1);
     }
 }
