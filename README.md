@@ -161,16 +161,24 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
    this In Progress residency and is now gone is considered finished —
    subject to the finish gates below, in order. (If the active list cannot
    be fetched, reconciliation is skipped for that tick.)
-   - **Stage 0, transitive liveness:** a card whose session went idle
-     upstream while background subagent (child) sessions it spawned are
-     still running stays In Progress — the finish transition is skipped
-     entirely while any descendant session is active, the card session's
-     latest transcript shows a pending/running tool part or an unfinished
-     step, or a `task`/`subagent` tool call is outstanding. Live child
-     session ids are surfaced on the card as `live_child_session_ids`
-     (and a badge in the UI). Only positive running signals block
-     finishing — absent/unknown status fields and failed discovery
-     fetches never wedge a card.
+   - **Stage 0, transitive liveness (corroborated):** a card whose session
+     went idle upstream while background subagent (child) sessions it
+     spawned are still running stays In Progress — the finish transition is
+     skipped entirely while any descendant session is active, the card
+     session's latest transcript shows a corroborated running tool part or
+     an unfinished step, or a `task`/`subagent` tool call is outstanding
+     whose child session is active or unknown to the session list. Async
+     subagent parts stay `running` in the transcript forever after their
+     child completes, so a child-linked part whose child is known from the
+     session list and idle is stale and does not block; a synchronous tool
+     part with no child link always blocks. Descendant activity also counts
+     toward seen-active, and a parent never seen active this residency
+     still finishes when every known descendant is idle, the transcript has
+     output, and stage-1 git evidence passes. Live child session ids are
+     surfaced on the card as `live_child_session_ids` (and a badge in the
+     UI). Only positive, corroborated running signals block finishing —
+     absent/unknown status fields and failed discovery fetches never wedge
+     a card on their own.
    - **Stage 1, git evidence (git projects with a ticket worktree):**
      HEAD on the ticket branch (not detached), a clean worktree, and at
      least one commit ahead of the merge-base with the project base

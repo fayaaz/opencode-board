@@ -69,17 +69,26 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
    project) are copied into the new worktree.
 3. **Reconcile** (each tick): a session seen active in this In Progress
    residency and now gone finishes the card → **Review** — but only after
-   stage-0 liveness (no still-running tool/subagent part in the transcript;
-   descendant-session liveness is OPENCO-69) and, for cards with a ticket
-   worktree in a git project, the git-evidence gate: HEAD on the ticket
-   branch (not detached), a clean worktree, and at least one commit ahead
-   of the merge-base with the project base branch. Any failing gate (or a
-   transcript with no assistant output) moves the card to **Blocked** with
-   the failing gate and remedy in `last_error` instead — including when
-   the transcript fetch fails. Non-git projects with no worktree keep the
-   output-based Review. `session_seen_active` resets whenever a card
-   enters or leaves In Progress, so a manually moved-back card is not
-   instantly reconciled before its session is seen active again. A card
+   stage-0 liveness, corroborated against live session state: no
+   descendant session (session-list `parentID` chain / task-part metadata
+   links, OPENCO-69's enumeration) is still in the active set, and no
+   still-running tool part is corroborated — an async subagent part stays
+   `running` in the transcript forever after its child completes
+   (OPENCO-70), so it blocks only while its linked child is still active,
+   while a synchronous tool part with no child link always blocks — and,
+   for cards with a ticket worktree in a git project, the git-evidence
+   gate: HEAD on the ticket branch (not detached), a clean worktree, and
+   at least one commit ahead of the merge-base with the project base
+   branch. Any failing gate (or a transcript with no assistant output)
+   moves the card to **Blocked** with the failing gate and remedy in
+   `last_error` instead — including when the transcript fetch fails.
+   Non-git projects with no worktree keep the output-based Review.
+   `session_seen_active` resets whenever a card enters or leaves In
+   Progress, so a manually moved-back card is not instantly reconciled
+   before its session is seen active again — but descendant activity
+   counts toward seen-active, and a never-seen parent still finishes via
+   a backstop when every known descendant is idle, the transcript has
+   output, and real git evidence passes. A card
    with a pending `question` tool call/form →
    **Blocked** with the question in `last_error` (the session is paused, not
    dead; answering from the UI's Agent questions inbox returns it to

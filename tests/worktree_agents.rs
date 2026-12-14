@@ -23,9 +23,15 @@
 //!   branch (not detached), a clean worktree, and >=1 commit ahead of
 //!   the merge-base with the project base branch; any failure -> Blocked
 //!   naming the gate/remedy (fetch failure does not bypass it). A
-//!   still-running tool part in the transcript skips the finish entirely
-//!   (stage-0 liveness). `session_seen_active` resets on entering/
-//!   leaving In Progress. Non-git projects keep legacy Review.
+//!   corroborated still-running tool part in the transcript skips the
+//!   finish entirely (stage-0 liveness): async subagent parts stay
+//!   `running` forever once their child completes (OPENCO-70), so they
+//!   block only while the linked child session is active, descendant
+//!   sessions (session-list `parentID` chain) block while busy and count
+//!   toward seen-active, and a never-seen parent finishes when known
+//!   descendants are idle + output exists + real git evidence passes.
+//!   `session_seen_active` resets on entering/leaving In Progress.
+//!   Non-git projects keep legacy Review.
 //! - `docker-compose.yml` mounts the host worktree dir identity-rw:
 //!   contains ".local/share/opencode/worktree" twice (host:container same
 //!   path).
@@ -197,6 +203,17 @@ struct FakeState {
     /// When true, the transcript carries a still-running tool part
     /// (stage-0 liveness: the agent is still working).
     running_tool: bool,
+    /// Payload for `GET /api/session` (the session list): real shape
+    /// `{"data": [{id, parentID?, ...}]}`.
+    session_list: Value,
+    /// When true, `GET /api/session` returns 500.
+    fail_session_list: bool,
+    /// When set, assistant items carry an async `task` tool part that is
+    /// permanently `running` ("working in the background…") and links to
+    /// this child session via `state.metadata.sessionId` (the real
+    /// task.ts shape) — completion arrives as a separate message and
+    /// never mutates the original part (OPENCO-70).
+    task_child_session_id: Option<String>,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -429,6 +446,27 @@ async fn fake_session_active(
     Ok(Json(json!({ "data": Value::Object(map) })))
 }
 
+/// Session list endpoint (`GET /api/session`): real shape is
+/// `{"data": [{id, parentID?, ...}]}`; descendants hang off `parentID`.
+async fn fake_session_list(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let (fail, list) = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push("GET /api/session ".to_owned());
+        (st.fail_session_list, st.session_list.clone())
+    };
+    if fail {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "boom" })),
+        ));
+    }
+    Ok(Json(list))
+}
+
 /// Transcript endpoint driven by `state.assistant_texts` / `fail_messages`:
 /// normal = one assistant SUMMARY text, no_output = zero assistant texts
 /// (still a successful fetch), fail = 500.
@@ -438,7 +476,7 @@ async fn fake_session_messages(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let (fail, texts, running_tool) = {
+    let (fail, texts, running_tool, task_child) = {
         let mut st = state.lock().expect("fake state lock");
         st.calls
             .push(format!("GET /api/session/{id}/message "));
@@ -446,6 +484,7 @@ async fn fake_session_messages(
             st.fail_messages,
             st.assistant_texts.clone(),
             st.running_tool,
+            st.task_child_session_id.clone(),
         )
     };
     if fail {
@@ -465,6 +504,22 @@ async fn fake_session_messages(
                 "type": "tool",
                 "tool": "task",
                 "state": { "status": "running", "input": {} }
+            }));
+        }
+        if let Some(child) = &task_child {
+            // Async subagent spawn (OPENCO-70): the part stays `running`
+            // forever; the child's completion is a separate message.
+            content.push(json!({
+                "type": "tool",
+                "tool": "task",
+                "name": "task",
+                "callID": "call_task_child",
+                "state": {
+                    "status": "running",
+                    "input": { "description": "background work", "subagent_type": "explore" },
+                    "output": "working in the background, you will receive a background-result when it goes idle",
+                    "metadata": { "sessionId": child }
+                }
             }));
         }
         data.push(json!({
@@ -565,10 +620,14 @@ async fn spawn_fake_opencode(
         assistant_texts: vec![SUMMARY.to_owned()],
         fail_messages: false,
         running_tool: false,
+        session_list: json!({ "data": [] }),
+        fail_session_list: false,
+        task_child_session_id: None,
     }));
     let app = Router::new()
         .route("/api/worktree", post(fake_worktree))
         .route("/api/session", post(fake_create_session))
+        .route("/api/session", get(fake_session_list))
         .route("/api/session/active", get(fake_session_active))
         .route("/api/session/{id}/agent", post(fake_session_agent))
         .route("/api/session/{id}/model", post(fake_session_model))
@@ -1132,6 +1191,22 @@ fn set_session_active(fake: &Arc<Mutex<FakeState>>, session_id: &str, active: bo
     } else {
         st.active.remove(session_id);
     }
+}
+
+/// Link an async `task` tool part (permanently `running`) to a child
+/// session id in the fake transcript.
+fn set_task_child(fake: &Arc<Mutex<FakeState>>, child: Option<&str>) {
+    fake.lock().expect("fake state lock").task_child_session_id =
+        child.map(str::to_owned);
+}
+
+/// Session-list shape with `children` hanging off `parent` via `parentID`.
+fn set_session_list(fake: &Arc<Mutex<FakeState>>, parent: &str, children: &[&str]) {
+    let mut data = vec![json!({ "id": parent, "projectID": "oc-1" })];
+    for child in children {
+        data.push(json!({ "id": child, "projectID": "oc-1", "parentID": parent }));
+    }
+    fake.lock().expect("fake state lock").session_list = json!({ "data": data });
 }
 
 /// Manually PATCH a card into the named list kind (human drag / move).
@@ -1841,5 +1916,200 @@ async fn manual_move_back_to_in_progress_stays_until_seen_active() {
         card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
         "review",
         "card should finish to Review after being seen active again in this residency"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Stale async subagent parts must not wedge the finish loop
+//     (OPENCO-70): a `task` tool part stays `running` forever after its
+//     child session completes. Running signals are corroborated against
+//     live session state (the active set + the session list's parent
+//     chain): an idle/gone child makes the part stale, a busy child
+//     keeps the card In Progress, and descendant activity counts toward
+//     residency seen-active.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stale_running_subagent_part_with_idle_descendant_finishes_to_review() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Stale subagent part work").await;
+
+    // Earned evidence: on the ticket branch, committed, clean.
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
+    // Parent idle; its transcript carries the permanently-running async
+    // task part linked to a child that is idle in the session list.
+    set_message_mode_normal(&s.fake);
+    set_task_child(&s.fake, Some("ses_child_idle"));
+    set_session_list(&s.fake, &session_id, &["ses_child_idle"]);
+    set_session_active(&s.fake, &session_id, false);
+
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick["completed"], json!(1), "tick: {tick}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "stale running subagent part with an idle descendant must not block Review"
+    );
+}
+
+#[tokio::test]
+async fn descendant_busy_in_session_list_stays_then_finishes_when_idle() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Busy descendant work").await;
+
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
+    // Parent idle and transcript clean, but a descendant session is
+    // still busy upstream (session list parent chain + active set).
+    set_message_mode_normal(&s.fake);
+    set_session_list(&s.fake, &session_id, &["ses_child_busy"]);
+    set_session_active(&s.fake, &session_id, false);
+    set_session_active(&s.fake, "ses_child_busy", true);
+
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick["completed"], json!(0), "tick: {tick}");
+    assert_eq!(tick["failed"], json!(0), "tick: {tick}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "in_progress",
+        "card with a busy descendant session must stay in_progress"
+    );
+
+    // Once the descendant goes idle, the same evidence earns Review.
+    set_session_active(&s.fake, "ses_child_busy", false);
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["completed"], json!(1), "tick2: {tick2}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "card should move to Review once every descendant is idle"
+    );
+}
+
+#[tokio::test]
+async fn parent_never_seen_active_descendants_completed_finishes() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Missed final turn work").await;
+
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
+    // First residency finishes normally to Review.
+    set_message_mode_normal(&s.fake);
+    let _tick = finish_tick(&s, &session_id).await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "precondition: card should be in Review after first completion"
+    );
+
+    // Manual move back into In Progress starts a new residency whose
+    // parent session is never seen active (a short final parent turn
+    // between ticks is missed; only its descendants ran). The
+    // descendants have since completed (idle in the session list),
+    // the stale async task part still reads `running`, and the
+    // worktree holds clean/ahead evidence — the backstop must finish
+    // the card instead of wedging it in_progress forever. (Contrast
+    // `manual_move_back_to_in_progress_stays_until_seen_active`: no
+    // known descendants and no real git evidence there.)
+    move_card_to_kind(&s, &project_id, &card_id, "in_progress").await;
+    set_task_child(&s.fake, Some("ses_child_done"));
+    set_session_list(&s.fake, &session_id, &["ses_child_done"]);
+    set_session_active(&s.fake, &session_id, false);
+
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick["completed"], json!(1), "tick: {tick}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "clean/ahead card with all sessions idle must finish even when the parent was never seen active this residency"
+    );
+}
+
+#[tokio::test]
+async fn descendant_activity_counts_toward_seen_active() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Descendant-seen residency work").await;
+
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
+    set_message_mode_normal(&s.fake);
+    let _tick = finish_tick(&s, &session_id).await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "precondition: card should be in Review after first completion"
+    );
+
+    // New residency: the parent session is never seen active (its short
+    // final turn falls between ticks), but a descendant session is
+    // observed busy — that activity alone must prime the finish
+    // transition, and the card finishes when the descendant goes idle.
+    move_card_to_kind(&s, &project_id, &card_id, "in_progress").await;
+    set_session_list(&s.fake, &session_id, &["ses_child_seen"]);
+    set_session_active(&s.fake, &session_id, false);
+    set_session_active(&s.fake, "ses_child_seen", true);
+
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick["completed"], json!(0), "tick: {tick}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "in_progress",
+        "card must stay in_progress while its descendant is busy"
+    );
+
+    set_session_active(&s.fake, "ses_child_seen", false);
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["completed"], json!(1), "tick2: {tick2}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "descendant activity must count toward seen-active so the card finishes when the descendant goes idle"
+    );
+}
+
+#[tokio::test]
+async fn running_task_part_corroborated_by_active_child_stays_in_progress() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress(&s, "Corroborated running task work").await;
+
+    checkout_ticket_branch(&worktree, &card_id);
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+
+    // The running task part is corroborated by live state: its child
+    // session is in the active set. That — not the stale part alone —
+    // is what keeps the card in_progress.
+    set_message_mode_normal(&s.fake);
+    set_task_child(&s.fake, Some("ses_child_live"));
+    set_session_list(&s.fake, &session_id, &["ses_child_live"]);
+    set_session_active(&s.fake, &session_id, false);
+    set_session_active(&s.fake, "ses_child_live", true);
+
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick["completed"], json!(0), "tick: {tick}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "in_progress",
+        "running task part corroborated by an active child must stay in_progress"
+    );
+
+    // Child idle + part gone: the earned Review now applies.
+    set_session_active(&s.fake, "ses_child_live", false);
+    set_task_child(&s.fake, None);
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["completed"], json!(1), "tick2: {tick2}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "card should move to Review once the corroborating child goes idle"
     );
 }
