@@ -2137,6 +2137,35 @@ function clearCoordinatorChatProvisional() {
     .forEach((el) => el.remove());
 }
 
+// A full-transcript render supersedes streamed provisional UI: the live
+// holder's items are the transcript's own messages (same upstream ids),
+// so keeping the holder renders every live message twice. Clearing it
+// here (in the transcript render, never on a 202-pending POST) keeps
+// pending-turn live visibility intact until the transcript catches up.
+function clearCoordinatorChatLiveHolders(listEl) {
+  const el = listEl || $("coordinator-chat-messages");
+  if (!el) return;
+  el.querySelectorAll(":scope > .coordinator-chat-live-transcript")
+    .forEach((holder) => holder.remove());
+}
+
+// Drop the optimistic user bubble only once a rendered user node already
+// carries its text — before the server echo arrives it stays (the
+// keep-optimistic pending-turn behaviour), after it goes so the same
+// user message is not shown twice.
+function dropCoordinatorChatOptimisticIfRepresented(listEl, userTexts) {
+  const el = listEl || $("coordinator-chat-messages");
+  if (!el) return;
+  const optimistic = el.querySelector(":scope > .coordinator-chat-optimistic");
+  if (!optimistic) return;
+  const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
+  const body = optimistic.querySelector(".coordinator-chat-body");
+  const optimisticText = normalize(body ? body.textContent : optimistic.textContent);
+  if (!optimisticText) return;
+  const represented = (userTexts || []).some((text) => normalize(text).includes(optimisticText));
+  if (represented) optimistic.remove();
+}
+
 function setCoordinatorChatInterruptVisible(visible) {
   const btn = $("coordinator-chat-interrupt-btn");
   if (btn) btn.hidden = !visible;
@@ -2732,6 +2761,17 @@ async function loadCoordinatorChat(projectId) {
         jumpButtonId: "coordinator-chat-jump-latest",
       });
     } else {
+      // A chat_partial during the transcript await above can recreate
+      // the live holder (and the optimistic bubble may already be
+      // represented by a stored user node): the fallback history
+      // render supersedes both, exactly like the transcript render.
+      clearCoordinatorChatLiveHolders(listEl);
+      dropCoordinatorChatOptimisticIfRepresented(
+        listEl,
+        storedMessages
+          .filter((message) => String((message && (message.role || message.type)) || "").toLowerCase() === "user")
+          .map((message) => message.body || message.text || "")
+      );
       patchChatMessageList(listEl, nodes, {
         jumpButtonId: "coordinator-chat-jump-latest",
         enterClass: "chat-enter",
@@ -6846,6 +6886,20 @@ function renderSessionTranscript(messages, container, card) {
       }
       nodes.push(node);
     }
+  }
+  // Full transcript into the main coordinator list supersedes the live
+  // holder and any optimistic bubble the transcript already represents
+  // (the holder itself renders through here too — never clear it into
+  // itself). Without this, preserve nodes render the same messages
+  // alongside the transcript's copies after every stream/reload render.
+  if (isCoordinator && !isLiveCoordinatorHolder && nodes.length > 0) {
+    clearCoordinatorChatLiveHolders(el);
+    dropCoordinatorChatOptimisticIfRepresented(
+      el,
+      nodes
+        .filter((node) => node.classList && node.classList.contains("sv-user"))
+        .map((node) => node.textContent || "")
+    );
   }
   const openDetails = captureOpenDetails(el);
   rememberChatState(isCoordinator ? coordinatorChatState : sessionTranscriptState, nodes);
