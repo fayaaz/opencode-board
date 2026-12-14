@@ -835,3 +835,210 @@ async fn priming_tells_coordinator_not_to_duplicate_via_cli_mid_turn() {
         "priming must require each mutation exactly once via board-actions, got:\n{priming}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 8. nested_action_shape_creates_card_exactly_once (2026-12-14 recurrence)
+// ---------------------------------------------------------------------------
+
+/// RED: the modV coordinator emitted the operation name as the object key
+/// instead of a flat `"op"` field:
+/// `{"actions":[{"create_card":{"title":...,"list_kind":"backlog",...}}]}`.
+/// The parser accepted the block but `action_op` defaulted to `unknown`, so
+/// the card was never created and the turn showed only an opaque
+/// `unknown op` chip. A single-key nested action must normalize to the flat
+/// form and apply exactly once.
+#[tokio::test]
+async fn nested_action_shape_creates_card_exactly_once() {
+    let s = setup().await;
+
+    let block = json!({
+        "actions": [
+            {
+                "create_card": {
+                    "title": "DJSET1 standalone-scene weighting bug",
+                    "list_kind": "backlog",
+                    "description": "DJSET1 weighting drops when no scene is attached"
+                }
+            }
+        ]
+    })
+    .to_string();
+    let reply = format!("I've filed a ticket.\n```board-actions\n{block}\n```");
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "file the DJSET1 ticket").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let applied = actions_applied(&body);
+    assert!(
+        !applied.iter().any(|a| a["status"] == json!("error")),
+        "the nested create_card shape must not surface an error chip, got: {applied:?} body: {body}"
+    );
+    assert_eq!(
+        applied
+            .iter()
+            .filter(|a| a["op"] == json!("create_card") && a["status"] == json!("ok"))
+            .count(),
+        1,
+        "the nested create_card must normalize and apply exactly once, got: {applied:?} body: {body}"
+    );
+
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let backlog = cards_in_kind(&board, "backlog");
+    let created: Vec<&Value> = backlog
+        .iter()
+        .filter(|c| c["title"].as_str() == Some("DJSET1 standalone-scene weighting bug"))
+        .collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "the ticket must be created exactly once in backlog, got: {backlog:?}"
+    );
+    assert_eq!(
+        created[0]["description"],
+        json!("DJSET1 weighting drops when no scene is attached"),
+        "the nested action's fields must survive normalization"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. unknown_op_error_is_actionable_and_surfaced_next_turn
+// ---------------------------------------------------------------------------
+
+/// RED: an unknown op was accepted by the parser and rejected as a bare
+/// `unknown op` chip; the next turn only surfaced parse_block errors, so the
+/// model repeated the same bad shape. Unknown ops must carry an actionable
+/// error and any non-ok action result must be surfaced on the next turn so
+/// the coordinator can re-emit a corrected block (exactly once).
+#[tokio::test]
+async fn unknown_op_error_is_actionable_and_surfaced_next_turn() {
+    let s = setup().await;
+
+    let bad_reply = "Trying an op.\n```board-actions\n{\
+        \"actions\":[{\"op\":\"frobnicate\",\"card_id\":\"x\"}]}\n```";
+    queue_replies(&s.fake, vec![bad_reply.to_owned()]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "do the thing").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    let err = applied
+        .iter()
+        .find(|a| a["op"] == json!("frobnicate") && a["status"] == json!("error"))
+        .unwrap_or_else(|| panic!("unknown op should produce an error chip, got: {applied:?}"));
+    let message = err["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("error chip should carry an error string, got: {err:?}"));
+    assert!(
+        message.contains("unknown op") && message.contains("frobnicate"),
+        "unknown-op error must name the op and say it is unknown, got: {message:?}"
+    );
+    assert!(
+        message.contains("re-emit") || message.contains("flat"),
+        "unknown-op error must be actionable (flat shape / re-emit), got: {message:?}"
+    );
+
+    // Chat transcript persists the error action for the UI chip.
+    let (status, _h, messages) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat/messages", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let coordinator_msg = messages["messages"]
+        .as_array()
+        .expect("messages should be an array")
+        .iter()
+        .rev()
+        .find(|m| m["role"] == json!("coordinator"))
+        .expect("a coordinator message should be stored");
+    assert!(
+        coordinator_msg["actions"]
+            .as_array()
+            .expect("actions should be an array")
+            .iter()
+            .any(|a| a["op"] == json!("frobnicate") && a["status"] == json!("error")),
+        "the error action must be persisted on the chat message, got: {coordinator_msg}"
+    );
+
+    // Next turn: the model corrects itself. The prompt must surface the
+    // previous failed action, and the corrected create applies exactly once.
+    queue_replies(
+        &s.fake,
+        vec![
+            "Corrected.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\
+             \"title\":\"Corrected card\",\"list_kind\":\"backlog\"}]}\n```"
+                .to_owned(),
+        ],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "please correct it").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let prompts = fake_user_prompts(&s.fake);
+    let last_prompt = prompts
+        .last()
+        .expect("a second prompt should have been sent upstream");
+    assert!(
+        last_prompt.contains("frobnicate") && last_prompt.contains("unknown op"),
+        "the next turn's prompt must surface the previous unknown-op failure, got:\n{last_prompt}"
+    );
+    assert!(
+        last_prompt.contains("re-emit"),
+        "the next turn's prompt must tell the coordinator to re-emit a corrected block, got:\n{last_prompt}"
+    );
+
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let backlog = cards_in_kind(&board, "backlog");
+    assert_eq!(
+        backlog
+            .iter()
+            .filter(|c| c["title"].as_str() == Some("Corrected card"))
+            .count(),
+        1,
+        "the corrected card must be created exactly once, got: {backlog:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. priming_includes_concrete_valid_actions_json_example
+// ---------------------------------------------------------------------------
+
+/// RED: the priming prompt documented ops only in prose, inviting shape drift
+/// (the 2026-12-14 nested-shape recurrence). It must include a concrete valid
+/// flat JSON example with `"actions"` and `"op":"create_card"`.
+#[tokio::test]
+async fn priming_includes_concrete_valid_actions_json_example() {
+    let s = setup().await;
+    queue_replies(&s.fake, vec!["Hello.".to_owned()]);
+
+    let (status, _body) = post_chat(&s, &s.project_id, "hello").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let prompts = fake_user_prompts(&s.fake);
+    let priming = prompts
+        .first()
+        .expect("the priming prompt should be sent upstream");
+    assert!(
+        priming.contains("```board-actions") && priming.contains("\"actions\""),
+        "priming must show a concrete fenced board-actions JSON example, got:\n{priming}"
+    );
+    assert!(
+        priming.contains("\"op\":\"create_card\"") || priming.contains("\"op\": \"create_card\""),
+        "priming example must use the flat \"op\":\"create_card\" shape, got:\n{priming}"
+    );
+    assert!(
+        priming.to_ascii_lowercase().contains("nested"),
+        "priming must warn against the nested operation-key shape, got:\n{priming}"
+    );
+}

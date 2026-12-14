@@ -13061,11 +13061,52 @@ struct ParsedReplyActions {
     error: Option<String>,
 }
 
+/// Normalize the common single-key nested action shape some models emit
+/// (`{"create_card": {"title": ...}}`) into the documented flat shape
+/// (`{"op": "create_card", "title": ...}`) at parse time. Flat actions
+/// (with a non-empty `"op"`) are left untouched, as are multi-key /
+/// non-object actions (which then surface as actionable errors).
+fn normalize_action(action: Value) -> Value {
+    if action
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return action;
+    }
+    let Value::Object(map) = &action else {
+        return action;
+    };
+    if map.len() != 1 {
+        return action;
+    }
+    let Some((key, inner)) = map.iter().next() else {
+        return action;
+    };
+    let Some(inner_obj) = inner.as_object() else {
+        return action;
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return action;
+    }
+    let mut flat = inner_obj.clone();
+    // The outer operation key is authoritative even if the inner object
+    // carried a conflicting `"op"`.
+    flat.insert("op".to_owned(), Value::String(key.to_owned()));
+    Value::Object(flat)
+}
+
+fn normalize_actions(actions: Vec<Value>) -> Vec<Value> {
+    actions.into_iter().map(normalize_action).collect()
+}
+
 fn actions_from_value(value: &Value) -> Option<Vec<Value>> {
     if let Some(actions) = value.get("actions").and_then(Value::as_array) {
-        return Some(actions.clone());
+        return Some(normalize_actions(actions.clone()));
     }
-    value.as_array().cloned()
+    value.as_array().map(|actions| normalize_actions(actions.clone()))
 }
 
 /// Close any containers left open at EOF (the live OPENCO-18 failure:
@@ -13140,10 +13181,20 @@ fn salvage_actions(text: &str) -> (Vec<Value>, Option<usize>) {
         let mut stream =
             serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
         match stream.next() {
-            Some(Ok(value)) if value.get("op").and_then(Value::as_str).is_some() => {
-                idx += stream.byte_offset();
-                consumed = Some(idx);
-                actions.push(value);
+            Some(Ok(value)) => {
+                let normalized = normalize_action(value);
+                if normalized
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    idx += stream.byte_offset();
+                    consumed = Some(idx);
+                    actions.push(normalized);
+                } else {
+                    break;
+                }
             }
             _ => break,
         }
@@ -13270,14 +13321,18 @@ fn parse_bare_reply_actions(reply_raw: &str) -> (String, ParsedReplyActions) {
                 let actions = if let Some(actions) =
                     value.get("actions").and_then(Value::as_array)
                 {
-                    Some(actions.clone())
+                    Some(normalize_actions(actions.clone()))
                 } else if value.as_array().is_some_and(|items| {
                     !items.is_empty()
-                        && items
-                            .iter()
-                            .all(|item| item.get("op").and_then(Value::as_str).is_some())
+                        && items.iter().all(|item| {
+                            normalize_action(item.clone())
+                                .get("op")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty())
+                        })
                 }) {
-                    value.as_array().cloned()
+                    value.as_array().map(|items| normalize_actions(items.clone()))
                 } else {
                     None
                 };
@@ -14198,7 +14253,22 @@ async fn apply_chat_action(
                 .await
                 .unwrap_or_else(|err| action_error("update_landing_status", err))
         }
-        _ => action_error(&op, "unknown op"),
+        _ => {
+            let message = if op == "unknown" {
+                "unknown op (missing flat \"op\" field) — each action must be a flat object like \
+                 {\"op\":\"create_card\",\"title\":\"...\",\"list_kind\":\"backlog\"}; never nest \
+                 the operation name as a key ({\"create_card\":{...}}); re-emit the corrected \
+                 board-actions block"
+                    .to_owned()
+            } else {
+                format!(
+                    "unknown op \"{op}\" — each action must be a flat object with an \"op\" field \
+                     (e.g. {{\"op\":\"create_card\",\"title\":\"...\",\"list_kind\":\"backlog\"}}); \
+                     re-emit the corrected board-actions block"
+                )
+            };
+            action_error(&op, message)
+        }
     }
 }
 
@@ -15852,13 +15922,14 @@ async fn fetch_stored_coordinator_messages(
     }
 }
 
-/// The `parse_block` error recorded on the LATEST stored coordinator
-/// message of a session, if any. Surfaced into the next turn's prompt
-/// so a malformed/truncated board-actions block is re-emitted instead
-/// of ending its turn as if the dropped actions had succeeded
-/// (2026-12-13 recurrence). Only the latest message counts: once a
-/// clean turn lands, the note stops repeating.
-async fn latest_coordinator_parse_error(
+/// Non-ok action errors recorded on the LATEST stored coordinator
+/// message of a session, if any (not just `parse_block`: unknown ops,
+/// failed applies and capture timeouts too). Surfaced into the next
+/// turn's prompt so a malformed block or rejected action is re-emitted
+/// instead of ending its turn as if the dropped actions had succeeded
+/// (2026-12-13 / 2026-12-14 recurrences). Only the latest message
+/// counts: once a clean turn lands, the note stops repeating.
+async fn latest_coordinator_action_errors(
     state: &AppState,
     project_id: &str,
     local_session_id: &str,
@@ -15880,9 +15951,19 @@ async fn latest_coordinator_parse_error(
         .clone();
     let errors: Vec<String> = actions
         .iter()
-        .filter(|a| a.get("op").and_then(Value::as_str) == Some("parse_block"))
-        .filter_map(|a| a.get("error").and_then(Value::as_str))
-        .map(str::to_owned)
+        .filter_map(|a| {
+            let status = a.get("status").and_then(Value::as_str).unwrap_or_default();
+            if status.is_empty() || status == "ok" {
+                return None;
+            }
+            let op = a
+                .get("op")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("action");
+            let detail = a.get("error").and_then(Value::as_str).unwrap_or(status);
+            Some(format!("{op}: {detail}"))
+        })
         .collect();
     if errors.is_empty() {
         None
@@ -16317,8 +16398,8 @@ async fn post_coordinator_chat(
     // or a silently-dead token, without re-sending the full prompt.
     let stored_messages =
         fetch_stored_coordinator_messages(&state, &project_id, &local_session_id).await;
-    let previous_parse_error =
-        latest_coordinator_parse_error(&state, &project_id, &local_session_id).await;
+    let previous_action_errors =
+        latest_coordinator_action_errors(&state, &project_id, &local_session_id).await;
     let (upstream_user_texts, upstream_assistant_texts) =
         upstream_user_assistant_texts(&baseline_value);
     let priming_present = upstream_user_texts
@@ -16371,7 +16452,12 @@ async fn post_coordinator_chat(
         prompt.push_str(
             "You are the board coordinator. Help the user manage this board and respond naturally. \
              To create/update/move/assign/comment/delete cards include exactly one fenced block \
-             ```board-actions\n{\"actions\":[...]}\n``` with ops: \
+             in this exact shape:\n\
+             ```board-actions\n\
+             {\"actions\":[{\"op\":\"create_card\",\"title\":\"Fix login bug\",\"list_kind\":\"backlog\",\"description\":\"...\",\"priority\":\"high\",\"labels\":[\"bug\"]}]}\n\
+             ```\n\
+             Each action is a flat JSON object with an \"op\" field; never use the nested \
+             {\"create_card\":{...}} shape (operation name as an object key). Ops: \
              create_card{title,list_kind?,description?,priority?,labels?,provider_id?,model_id?,variant?}, \
              update_card{card_id,...}, move_card{card_id,to}, \
              assign_agent{card_id,agent_slug}, \
@@ -16500,13 +16586,14 @@ async fn post_coordinator_chat(
         }
         prompt.push_str(&followup_context);
     }
-    if let Some(error) = &previous_parse_error {
+    if let Some(error) = &previous_action_errors {
         prompt.push_str(&format!(
-            "\nSystem note: the previous coordinator reply's board-actions block failed to parse \
-             (parse_block: {error}). Only actions reported as ok in that reply were applied; \
-             the rest were dropped. If the intended operation is still needed, re-emit the \
-             board-actions block as valid JSON in this reply; avoid literal triple backticks \
-             inside string values.\n"
+            "\nSystem note: the previous coordinator reply had board-actions that did not apply \
+             ({error}). Only actions reported as ok in that reply were applied; the failed \
+             action(s) were dropped and not retried automatically. If the intended operation is \
+             still needed, re-emit the board-actions block in this reply as valid JSON with flat \
+             {{\"op\":\"...\",...}} actions (never a nested {{\"create_card\":{{...}}}} shape); \
+             avoid literal triple backticks inside string values.\n"
         ));
     }
     prompt.push_str(&format!("\nUser message: {message}"));
