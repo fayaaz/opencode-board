@@ -221,9 +221,13 @@ parts render as a checklist with status/priority; `compaction`,
 compact rows; and genuinely unknown part types degrade to a labelled
 collapsed block showing only readable fields — never a raw JSON dump.
 Subtask delegations (`subtask` parts and the `task` tool, which carries
-the child session id in its metadata) render as **Open child session**
-links that swap the viewer into the child session's transcript
-(`GET /api/cards/{id}/sessions/{sessionID}/messages`, human auth only);
+the child session id in its metadata) render as **Jump into session**
+links showing the run's live status (running / completed / error); from
+a card session they swap the viewer into the child session's transcript
+(`GET /api/cards/{id}/sessions/{sessionID}/messages`, human auth only),
+and from coordinator chat they open the same shared session viewer by
+bare session id (`GET /api/session/{sessionID}/messages`, human auth
+only) without disturbing coordinator-chat state;
 a nav bar at the top of the transcript — **← Back to parent session** —
 returns, and the composer is disabled while viewing a child (it posts
 to the card's own session). Incremental patching, open-`<details>`

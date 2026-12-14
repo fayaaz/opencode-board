@@ -452,7 +452,7 @@ fn subtask_and_task_tool_link_to_child_session() {
             "sv-subtask",
             "ses_child_sub",
             "data-child-session-id=\"ses_child_sub\"",
-            "Open child session",
+            "Jump into session",
         ],
     );
     // The part's own sessionID is the owning parent session: it must
@@ -469,7 +469,10 @@ fn subtask_and_task_tool_link_to_child_session() {
     assert_segment_contains(
         &task,
         "task tool part",
-        &["data-child-session-id=\"ses_child_task\"", "Open child session"],
+        &[
+            "data-child-session-id=\"ses_child_task\"",
+            "Jump into session",
+        ],
     );
 }
 

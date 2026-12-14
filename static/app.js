@@ -6036,7 +6036,7 @@ function sessionChildSessionLinkHtml(childSessionId, label) {
   if (!id) return "";
   return '<button type="button" class="sv-child-session-link sv-subtask-link" data-child-session-id="' +
     escapeHtml(id) + '" data-session-id="' + escapeHtml(id) + '">' +
-    escapeHtml(label || "Open child session") + "</button>";
+    escapeHtml(label || "Jump into session") + "</button>";
 }
 
 function sessionSubtaskHtml(part, owningSessionId) {
@@ -6601,11 +6601,50 @@ function updateSessionViewNav() {
   }
 }
 
+// Generic session opener (no card required): a coordinator-spawned
+// subagent has no board card, so jumping into it opens the shared
+// session viewer (#session-viewer) by session id alone via
+// /api/session/{id}/messages. Coordinator-chat state is untouched, so
+// closing/backing out returns to the preserved coordinator transcript.
+async function openSessionById(sessionId) {
+  const target = String(sessionId || "").trim();
+  if (!target) return;
+  const viewer = $("session-viewer");
+  if (!viewer) return;
+  sessionModalReturnFocusEl = document.activeElement;
+  viewer.hidden = false;
+  showSessionChatBackdrop();
+  document.body.classList.add("chat-modal-open");
+  stopSessionViewerAutoRefresh();
+  resetChatStreamCaches("session");
+  const from = currentSessionViewId();
+  if (from && from !== target) sessionViewStack.push(from);
+  viewedSessionId = target;
+  viewedSessionCardId = null;
+  const sessionIdEl = $("session-viewer-session-id");
+  if (sessionIdEl) sessionIdEl.textContent = target;
+  const titleEl = $("session-viewer-title");
+  if (titleEl) titleEl.textContent = "Subagent session";
+  updateSessionViewNav();
+  const bodyEl = $("session-viewer-body") || viewer;
+  try {
+    const data = await fetchJson(`/api/session/${encodeURIComponent(target)}/messages`);
+    const messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
+    sessionTranscriptMessages = messages;
+    renderSessionTranscript(messages, bodyEl, null);
+  } catch (e) {
+    renderSessionMessagesError(bodyEl, e.message);
+    setMessage("Failed to load session messages: " + e.message);
+  }
+  updateSessionViewNav();
+  if (bodyEl) bodyEl.scrollTop = 0;
+}
+
 async function openChildSession(childSessionId) {
   const target = String(childSessionId || "").trim();
   if (!target) return;
   const cardId = (currentCard && currentCard.id) || lastSessionCardId;
-  if (!cardId) return;
+  if (!cardId) return openSessionById(target);
   const from = currentSessionViewId();
   if (from && from !== target) sessionViewStack.push(from);
   viewedSessionId = target;
@@ -6618,7 +6657,16 @@ async function openChildSession(childSessionId) {
 
 async function backToParentSession() {
   const cardId = (currentCard && currentCard.id) || lastSessionCardId;
-  if (!cardId) return;
+  if (!cardId || !viewedSessionCardId) {
+    // Standalone subagent view (opened by session id, no card): backing
+    // out closes the shared viewer, returning to the preserved
+    // coordinator transcript underneath.
+    if (viewedSessionId && !viewedSessionCardId) {
+      sessionViewStack.length = 0;
+      closeSessionViewer();
+    }
+    return;
+  }
   const previous = sessionViewStack.pop() || null;
   const cardSessionId =
     currentCard && currentCard.session_id ? String(currentCard.session_id) : "";
@@ -7114,6 +7162,18 @@ async function loadSessionGates(cardId, cardForHeader) {
   return { sessionPermissions, sessionQuestions };
 }
 
+// Shared failed-transcript state for the session viewer: renders (and
+// patches) a single error row so a later successful reload replaces it.
+function renderSessionMessagesError(container, message) {
+  if (!container) return;
+  const err = document.createElement("div");
+  err.className = "sv-error";
+  err.textContent = "Failed to load session messages: " + message;
+  err.dataset.chatKey = "__error__";
+  err.dataset.chatSig = chatSigOf(err.textContent);
+  patchChatMessageList(container, [err], { jumpButtonId: "session-viewer-jump-latest" });
+}
+
 async function loadSessionMessages(cardId, options) {
   const opts = options || {};
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
@@ -7182,14 +7242,7 @@ async function loadSessionMessages(cardId, options) {
       sessionStreamState.maxSeq
     );
   } catch (e) {
-    if (bodyEl) {
-      const err = document.createElement("div");
-      err.className = "sv-error";
-      err.textContent = "Failed to load session messages: " + e.message;
-      err.dataset.chatKey = "__error__";
-      err.dataset.chatSig = chatSigOf(err.textContent);
-      patchChatMessageList(bodyEl, [err], { jumpButtonId: "session-viewer-jump-latest" });
-    }
+    renderSessionMessagesError(bodyEl, e.message);
     setMessage("Failed to load session messages: " + e.message);
   }
   updateSessionViewNav();
@@ -8248,6 +8301,19 @@ function wireEvents() {
       if (nearBottom) setChatJumpLatestVisible("coordinator-chat-jump-latest", false);
     });
     bindTranscriptKeyboard(coordinatorChatMessagesEl, "coordinator-chat-jump-latest");
+    // Subtask/task child-session links from coordinator chat (delegated:
+    // transcript nodes are patched/replaced by polls). Opens the shared
+    // session viewer by session id — coordinator state is preserved.
+    coordinatorChatMessagesEl.addEventListener("click", (event) => {
+      const target = event.target;
+      const btn = target && typeof target.closest === "function"
+        ? target.closest("[data-child-session-id]")
+        : null;
+      if (btn) {
+        event.preventDefault();
+        openSessionById(btn.dataset.childSessionId || btn.getAttribute("data-child-session-id"));
+      }
+    });
   }
 
   // Copy buttons on fenced code blocks (delegated: transcripts re-render).
@@ -8814,6 +8880,12 @@ function wireEvents() {
   const sessionRefreshBtn = $("session-viewer-refresh-btn");
   if (sessionRefreshBtn) {
     sessionRefreshBtn.addEventListener("click", async () => {
+      // Standalone subagent view: reload by bare session id (reflects
+      // completion) without touching coordinator-chat state.
+      if (viewedSessionId && !viewedSessionCardId) {
+        await openSessionById(viewedSessionId);
+        return;
+      }
       const id = lastSessionCardId || (currentCard && currentCard.id);
       if (!id) return;
       await loadSessionMessages(id);
