@@ -1509,8 +1509,26 @@ const SESSION_CHAT_ID_MAP = {
 // this block) so tests/stream_logic.rs can extract and exercise it under
 // gjs/node without a browser. All functions are plain global declarations
 // for that harness.
-function chatStreamStateInit(epoch) {
-  return { epoch: String(epoch || ""), lastSeq: 0, maxSeq: 0, versions: {} };
+function chatStreamStateInit(epoch, sessionId) {
+  return {
+    epoch: String(epoch || ""),
+    sessionId: String(sessionId || ""),
+    lastSeq: 0,
+    maxSeq: 0,
+    versions: {},
+  };
+}
+
+function chatStreamStateForSession(state, sessionId) {
+  var target = String(sessionId || "");
+  if (
+    state &&
+    typeof state === "object" &&
+    String(state.sessionId || "") === target
+  ) {
+    return state;
+  }
+  return chatStreamStateInit("", target);
 }
 
 function chatStreamStateObserve(state, event) {
@@ -1522,14 +1540,19 @@ function chatStreamStateObserve(state, event) {
   if (!isFinite(seq) || seq <= 0) {
     return { kind: "ignore", state: current };
   }
+  if (current.sessionId && event.session_id !== undefined && event.session_id !== null && String(event.session_id) !== "") {
+    if (String(event.session_id) !== String(current.sessionId)) {
+      return { kind: "ignore", state: current };
+    }
+  }
   var eventEpoch = String(event.epoch || "");
   if (!current.epoch) {
-    var adopted = chatStreamStateInit(eventEpoch);
+    var adopted = chatStreamStateInit(eventEpoch, current.sessionId || "");
     adopted.lastSeq = seq - 1;
     adopted.maxSeq = Math.max(0, seq - 1);
     current = adopted;
   } else if (eventEpoch && eventEpoch !== String(current.epoch)) {
-    return { kind: "epoch", state: chatStreamStateInit(eventEpoch) };
+    return { kind: "epoch", state: chatStreamStateInit(eventEpoch, current.sessionId || "") };
   }
   if (seq <= current.lastSeq) {
     return { kind: "duplicate", state: current };
@@ -1784,6 +1807,10 @@ function handleSessionStreamEvent(data) {
     coordinatorUpstreamSessionId &&
     chatStreamMatchesSession(data, coordinatorUpstreamSessionId)
   ) {
+    coordinatorStreamState = chatStreamStateForSession(
+      coordinatorStreamState,
+      coordinatorUpstreamSessionId
+    );
     const observed = chatStreamStateObserve(coordinatorStreamState, data);
     coordinatorStreamState = observed.state;
     if (observed.kind === "apply") {
@@ -2654,6 +2681,8 @@ async function activateCoordinatorChatSession(localId) {
   }
   const pid = currentProjectId;
   stashCoordinatorDraftAndClearComposer();
+  resetChatStreamCaches("coordinator");
+  clearCoordinatorChatProvisional();
   try {
     await fetchJson(
       `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(localId)}/activate`,
@@ -2692,6 +2721,15 @@ async function loadCoordinatorChat(projectId) {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
     if (!isCurrent()) return;
     chatSessionId = (data && data.session_id) || "";
+    if (String(chatSessionId || "") !== String(coordinatorUpstreamSessionId || "")) {
+      coordinatorStreamState = chatStreamStateForSession(
+        coordinatorStreamState,
+        chatSessionId
+      );
+      coordinatorTranscriptMessages = [];
+      clearCoordinatorChatProvisional();
+    }
+    coordinatorUpstreamSessionId = chatSessionId;
     storedMessages = asArray(data, ["messages"]);
     coordinatorChatSessions =
       data && Array.isArray(data.sessions) ? data.sessions : [];
@@ -2703,6 +2741,9 @@ async function loadCoordinatorChat(projectId) {
     );
   } catch (e) {
     if (!isCurrent()) return;
+    coordinatorUpstreamSessionId = "";
+    coordinatorStreamState = chatStreamStateInit("", "");
+    coordinatorTranscriptMessages = [];
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
   if (!isCurrent()) return;
@@ -2725,6 +2766,10 @@ async function loadCoordinatorChat(projectId) {
       ? transcript
       : asArray(transcript, ["messages", "data"]);
     coordinatorTranscriptMessages = transcriptMessages;
+    coordinatorStreamState = chatStreamStateForSession(
+      coordinatorStreamState,
+      chatSessionId
+    );
     coordinatorUpstreamSessionId = chatSessionId;
     if (transcriptMessages.length > 0) {
       renderSessionTranscript(transcriptMessages, listEl, {
@@ -8516,6 +8561,8 @@ function wireEvents() {
       if (!confirm("Start a new coordinator session? The current conversation will be kept — switch back to it anytime from the Session selector above.")) return;
       const pid = currentProjectId;
       stashCoordinatorDraftAndClearComposer();
+      resetChatStreamCaches("coordinator");
+      clearCoordinatorChatProvisional();
       try {
         await fetchJson(
           `/api/projects/${pid}/coordinator-chat/sessions`,
