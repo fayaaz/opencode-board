@@ -129,6 +129,12 @@ struct AppState {
     cookie_secure: bool,
     project_roots: Vec<PathBuf>,
     oc_client: reqwest::Client,
+    /// Long-lived streaming client for the upstream `/api/event` SSE relay.
+    /// It must NOT set a total request timeout: reqwest's `.timeout` also
+    /// covers reading the response body, which would abort a healthy SSE
+    /// stream every 15s. Header waits and stream idle gaps are bounded
+    /// separately in `relay_opencode_events`.
+    oc_event_client: reqwest::Client,
     opencode_url: String,
     opencode_password: Option<String>,
     coordinator_enabled: bool,
@@ -281,7 +287,27 @@ fn status_of_event(
 ) -> Option<&'static str> {
     match event_type {
         "permission.asked" => return Some("waiting-permission"),
-        "session.idle" => return Some("idle"),
+        // OpenCode v2 execution lifecycle replaces legacy session.idle/status.
+        "session.idle" | "session.execution.succeeded" | "session.execution.failed"
+        | "session.execution.interrupted" => return Some("idle"),
+        "session.execution.started" | "session.step.started" | "session.step.ended"
+        | "session.step.failed" | "session.step.first-token" | "session.step.streamed" => {
+            return Some("running");
+        }
+        "session.tool.input.started" | "session.tool.input.delta" | "session.tool.input.ended" => {
+            return Some("tool-pending");
+        }
+        "session.tool.called" | "session.tool.progress" | "session.tool.durable" => {
+            return Some("tool-running");
+        }
+        "session.tool.success" => return Some("tool-completed"),
+        "session.tool.failed" => return Some("tool-error"),
+        "session.text.started" | "session.text.delta" | "session.text.ended" => {
+            return Some("responding");
+        }
+        "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended" => {
+            return Some("thinking");
+        }
         "session.status" => {
             let status = [Some(value), value.get("data"), value.get("properties")]
                 .into_iter()
@@ -319,6 +345,76 @@ fn status_of_event(
     }
 }
 
+/// First field named by `keys` in a v2 event payload: the `data` object of
+/// the `{id,type,created,data}` envelope first, then `properties`, then the
+/// flat top level (tolerant of unwrapped producers).
+fn v2_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    for obj in [value.get("data"), value.get("properties"), Some(value)]
+        .into_iter()
+        .flatten()
+    {
+        for key in keys {
+            if let Some(field) = obj.get(*key) {
+                return Some(field);
+            }
+        }
+    }
+    None
+}
+
+fn v2_string(value: &Value, keys: &[&str]) -> Option<String> {
+    v2_field(value, keys)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn v2_ordinal(value: &Value) -> Option<u64> {
+    let field = v2_field(value, &["ordinal"])?;
+    field
+        .as_u64()
+        .or_else(|| field.as_str().and_then(|text| text.parse().ok()))
+}
+
+/// The tool id of a v2 tool event. In the enveloped wire shape it lives in
+/// `data.id`; the envelope's own `id` (an event id) must never be used, so
+/// when a `data` object exists only that is consulted.
+fn v2_tool_id(value: &Value) -> Option<String> {
+    if let Some(data) = value.get("data").filter(|data| data.is_object()) {
+        return data
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+    }
+    v2_string(value, &["toolID", "toolId", "tool_id", "id"])
+}
+
+/// Joined text of a v2 tool content array (`[{type:"text",text:...}, ...]`).
+fn tool_content_text(content: &Value) -> String {
+    match content.as_array() {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("content").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => content.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Per-tool bookkeeping kept across v2 events of one SSE connection, so
+/// later tool events (which omit the name/input) synthesize complete parts.
+#[derive(Default)]
+struct V2ToolInfo {
+    name: Option<String>,
+    input: Option<Value>,
+    input_text: String,
+}
+
 /// Normalizes upstream OpenCode SSE events into per-part board WS messages,
 /// with a per-connection epoch, per-session sequence numbers and
 /// duplicate/stale part suppression.
@@ -326,6 +422,7 @@ struct StreamEventNormalizer {
     epoch: String,
     seq: HashMap<String, u64>,
     versions: HashMap<(String, String, String), Value>,
+    tools: HashMap<(String, String, String), V2ToolInfo>,
 }
 
 impl StreamEventNormalizer {
@@ -334,6 +431,7 @@ impl StreamEventNormalizer {
             epoch: uuid::Uuid::new_v4().to_string(),
             seq: HashMap::new(),
             versions: HashMap::new(),
+            tools: HashMap::new(),
         }
     }
 
@@ -345,20 +443,191 @@ impl StreamEventNormalizer {
             })
         })?;
         let event_type = event_type_of(value).to_owned();
-        let part_id = part
+        // OpenCode v2 events (`session.text.delta`, `session.tool.called`, ...)
+        // carry no legacy part object: the assistant message is
+        // `assistantMessageID`, text/reasoning parts are keyed by kind +
+        // `ordinal`, and tool parts by the tool `id` in the event data.
+        let v2_kind = match event_type.as_str() {
+            t if t.starts_with("session.text.") => Some("text"),
+            t if t.starts_with("session.reasoning.") => Some("reasoning"),
+            t if t.starts_with("session.tool.") => Some("tool"),
+            _ => None,
+        };
+        let ordinal = v2_ordinal(value);
+        let tool_id = (v2_kind == Some("tool")).then(|| v2_tool_id(value)).flatten();
+        let tool_name = v2_string(value, &["name", "toolName", "tool_name"]);
+        let mut part_id = part
             .and_then(|part| lookup_event_string(part, &["id", "partID", "partId", "part_id"]))
-            .or_else(|| lookup_event_string(value, &["partID", "partId", "part_id"]));
+            .or_else(|| lookup_event_string(value, &["partID", "partId", "part_id"]))
+            .or_else(|| tool_id.clone());
+        if part_id.is_none() {
+            if let Some(kind) = v2_kind {
+                if kind != "tool" {
+                    part_id = Some(format!("{}-{}", kind, ordinal.unwrap_or(0)));
+                }
+            }
+        }
         let message_id = part
             .and_then(|part| lookup_event_string(part, &["messageID", "messageId", "message_id"]))
-            .or_else(|| lookup_event_string(value, &["messageID", "messageId", "message_id"]));
+            .or_else(|| {
+                lookup_event_string(
+                    value,
+                    &["messageID", "messageId", "message_id", "assistantMessageID"],
+                )
+            })
+            .or_else(|| v2_string(value, &["assistantMessageID", "assistantMessageId"]));
         let part_type = part
             .and_then(|part| part.get("type"))
             .and_then(Value::as_str)
-            .map(str::to_owned);
-        let delta = lookup_event_string(value, &["delta"]);
+            .map(str::to_owned)
+            .or_else(|| v2_kind.map(str::to_owned));
+        let delta = v2_string(value, &["delta"]).or_else(|| lookup_event_string(value, &["delta"]));
+        let full_text = v2_string(value, &["text"]);
+
+        // Synthesize a legacy-shaped part for v2 events that carry no part
+        // object, so the board reducer/renderer see one stable shape.
+        // Delta events stay part-less (the delta is appended by the reducer);
+        // started/ended and tool lifecycle events carry a full snapshot.
+        let synthesized: Option<Value> = if part.is_none() {
+            match (&message_id, &part_id) {
+                (Some(mid), Some(pid)) => {
+            let tool_key = (
+                session_id.clone(),
+                mid.clone(),
+                pid.clone(),
+            );
+            match event_type.as_str() {
+                "session.text.started" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "text", "text": "",
+                })),
+                "session.text.ended" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "text",
+                    "text": full_text.clone().unwrap_or_default(),
+                })),
+                "session.reasoning.started" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning", "text": "",
+                })),
+                "session.reasoning.ended" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning",
+                    "text": full_text.clone().unwrap_or_default(),
+                })),
+                "session.tool.input.delta" => {
+                    if let Some(delta) = &delta {
+                        self.tools.entry(tool_key).or_default().input_text.push_str(delta);
+                    }
+                    None
+                }
+                "session.tool.input.started" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    if tool_name.is_some() {
+                        info.name = tool_name.clone();
+                    }
+                    let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "pending", "input": info.input_text.clone() },
+                    }))
+                }
+                "session.tool.input.ended" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    if let Some(text) = &full_text {
+                        info.input_text = text.clone();
+                    }
+                    let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "pending", "input": info.input_text.clone() },
+                    }))
+                }
+                "session.tool.called" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    if let Some(input) = v2_field(value, &["input"]).cloned() {
+                        info.input = Some(input);
+                    }
+                    if info.input.is_none() && !info.input_text.is_empty() {
+                        info.input = Some(Value::String(info.input_text.clone()));
+                    }
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info.input.clone().unwrap_or(Value::Null);
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "running", "input": input },
+                    }))
+                }
+                "session.tool.progress" | "session.tool.durable" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info
+                        .input
+                        .clone()
+                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                    let metadata = v2_field(value, &["metadata", "data"]).cloned().unwrap_or(Value::Null);
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "running", "input": input, "metadata": metadata },
+                    }))
+                }
+                "session.tool.success" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info
+                        .input
+                        .clone()
+                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                    let content = v2_field(value, &["content"]).cloned();
+                    let output = content.as_ref().map(tool_content_text).unwrap_or_default();
+                    let metadata = v2_field(value, &["metadata"]).cloned();
+                    let mut state = json!({ "status": "completed", "input": input, "output": output });
+                    if let Some(content) = content {
+                        state["content"] = content;
+                    }
+                    if let Some(metadata) = metadata {
+                        state["metadata"] = metadata;
+                    }
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name, "state": state,
+                    }))
+                }
+                "session.tool.failed" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info
+                        .input
+                        .clone()
+                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                    let content = v2_field(value, &["content"]).cloned();
+                    let output = content.as_ref().map(tool_content_text).unwrap_or_default();
+                    let metadata = v2_field(value, &["metadata"]).cloned();
+                    let error = v2_field(value, &["error"]).cloned().unwrap_or(Value::Null);
+                    let mut state = json!({ "status": "error", "input": input, "output": output, "error": error });
+                    if let Some(content) = content {
+                        state["content"] = content;
+                    }
+                    if let Some(metadata) = metadata {
+                        state["metadata"] = metadata;
+                    }
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name, "state": state,
+                    }))
+                }
+                _ => None,
+            }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let effective_part: Option<&Value> = part.or(synthesized.as_ref());
 
         // Only full part updates carry a version; delta events always emit.
-        let version = match (part, &part_id) {
+        let version = match (effective_part, &part_id) {
             (Some(part), Some(part_id)) => {
                 let version = part_version(part);
                 let key = (
@@ -384,7 +653,7 @@ impl StreamEventNormalizer {
             *next += 1;
             *next
         };
-        let status = status_of_event(value, part, &event_type, part_type.as_deref());
+        let status = status_of_event(value, effective_part, &event_type, part_type.as_deref());
 
         let mut event = json!({
             "type": "session_event",
@@ -405,11 +674,21 @@ impl StreamEventNormalizer {
         if let Some(version) = version {
             event["version"] = version;
         }
-        if let Some(part) = part {
+        if let Some(part) = effective_part {
             event["part"] = part.clone();
         }
         if let Some(delta) = delta {
             event["delta"] = Value::String(delta);
+        }
+        if let Some(ordinal) = ordinal {
+            event["ordinal"] = Value::Number(ordinal.into());
+        }
+        if let Some(tool_id) = &tool_id {
+            event["tool_id"] = Value::String(tool_id.clone());
+        }
+        if let Some(tool_name) = &tool_name {
+            event["tool_name"] = Value::String(tool_name.clone());
+            event["tool"] = Value::String(tool_name.clone());
         }
         if let Some(status) = status {
             event["status"] = Value::String(status.to_owned());
@@ -421,25 +700,37 @@ impl StreamEventNormalizer {
 async fn relay_opencode_events(state: AppState) {
     use futures_util::StreamExt as _;
     let url = format!("{}/api/event", state.opencode_url.trim_end_matches('/'));
-    let mut backoff = std::time::Duration::from_secs(1);
+    let initial_backoff = std::time::Duration::from_secs(1);
+    let max_backoff = std::time::Duration::from_secs(5);
+    let header_timeout = std::time::Duration::from_secs(15);
+    // OpenCode sends an SSE keepalive comment every 15s; only an idle gap
+    // longer than 45s means the upstream stream is stalled and should be
+    // reconnected (matching OpenCode's own client default).
+    let idle_timeout = std::time::Duration::from_secs(45);
+    let mut backoff = initial_backoff;
     loop {
-        let mut request = state.oc_client.get(&url);
+        let mut request = state.oc_event_client.get(&url);
         if let Some(password) = &state.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
-        match request.send().await {
-            Ok(response) if response.status().is_success() => {
+        let sent = tokio::time::timeout(header_timeout, request.send()).await;
+        match sent {
+            Ok(Ok(response)) if response.status().is_success() => {
+                // A successful connection resets the reconnect backoff so a
+                // later drop retries at the initial delay, not the cap.
+                backoff = initial_backoff;
                 let mut stream = response.bytes_stream();
                 let mut buffer = String::new();
                 // A fresh epoch (and seq/version state) per upstream
                 // connection, so clients can detect a relay reconnect.
                 let mut normalizer = StreamEventNormalizer::new();
-                while let Some(chunk) = stream.next().await {
-                    let bytes = match chunk {
-                        Ok(bytes) => bytes,
-                        Err(_) => break,
+                loop {
+                    let next = tokio::time::timeout(idle_timeout, stream.next()).await;
+                    let chunk = match next {
+                        Ok(Some(Ok(bytes))) => bytes,
+                        Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
                     };
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    buffer.push_str(&String::from_utf8_lossy(&chunk));
                     while let Some(pos) = buffer.find('\n') {
                         let line: String = buffer[..pos].trim_end_matches('\r').to_owned();
                         buffer.drain(..=pos);
@@ -459,10 +750,10 @@ async fn relay_opencode_events(state: AppState) {
                     }
                 }
             }
-            Ok(_) | Err(_) => {}
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
         }
         tokio::time::sleep(backoff).await;
-        backoff = std::cmp::min(backoff * 2, std::time::Duration::from_secs(5));
+        backoff = std::cmp::min(backoff * 2, max_backoff);
     }
 }
 
@@ -14310,6 +14601,26 @@ fn coordinator_turn_from_row(row: &sqlx::sqlite::SqliteRow) -> CoordinatorTurn {
     }
 }
 
+/// Durable admission id from an upstream prompt response. Real OpenCode
+/// v2 admits prompts optimistically and echoes the client-minted message
+/// id, but envelope/key naming varies across versions, so the same
+/// tolerant lookup used for events applies here (`data`/`properties`
+/// envelopes included).
+fn coordinator_admission_id(value: &Value) -> Option<String> {
+    lookup_event_string(
+        value,
+        &[
+            "messageID",
+            "messageId",
+            "message_id",
+            "inboxID",
+            "inboxId",
+            "inbox_id",
+            "id",
+        ],
+    )
+}
+
 async fn fetch_coordinator_turn(
     state: &AppState,
     turn_id: &str,
@@ -15207,7 +15518,9 @@ async fn get_coordinator_chat_messages(
     // user message with no reply state.
     let turn_rows = sqlx::query(
         "SELECT id, status, upstream_session_id, coordinator_session_id, user_message_id, \
-         reply_text, actions_json, error, created_at, updated_at \
+         upstream_message_id, reply_text, actions_json, error, created_at, updated_at, \
+         (SELECT body FROM chat_messages cm WHERE cm.id = coordinator_turns.user_message_id) \
+             AS user_message_body \
          FROM coordinator_turns \
          WHERE project_id = ? AND coordinator_session_id = ? AND status != 'completed' \
          ORDER BY created_at ASC, rowid ASC",
@@ -15231,6 +15544,8 @@ async fn get_coordinator_chat_messages(
                 "upstream_session_id": row.get::<String, _>("upstream_session_id"),
                 "coordinator_session_id": row.get::<String, _>("coordinator_session_id"),
                 "user_message_id": row.get::<Option<String>, _>("user_message_id"),
+                "user_message_body": row.get::<Option<String>, _>("user_message_body"),
+                "upstream_message_id": row.get::<Option<String>, _>("upstream_message_id"),
                 "reply_text": row.get::<String, _>("reply_text"),
                 "actions": actions,
                 "error": row.get::<Option<String>, _>("error"),
@@ -15279,6 +15594,187 @@ async fn get_coordinator_chat_transcript(
         .oc_get(&format!("/api/session/{session_id}/message"))
         .await?;
     Ok(Json(value))
+}
+
+/// Resolve the coordinator session a chat request targets: the named local
+/// session (activated nowhere here) or the project's active one.
+async fn coordinator_chat_target(
+    state: &AppState,
+    project_id: &str,
+    coordinator_session_id: Option<&str>,
+) -> Result<CoordinatorSessionInfo, (StatusCode, Json<Value>)> {
+    match coordinator_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(local_id) => fetch_coordinator_session(state, project_id, local_id)
+            .await?
+            .ok_or_else(not_found),
+        None => ensure_active_coordinator_session(state, project_id).await,
+    }
+}
+
+/// Raw inbox entries from an upstream inbox listing. OpenCode envelopes its
+/// payload as `{data: [...]}` (or `{data:{items:[...]}}`) and older builds
+/// have no inbox at all, so every plausible location is checked.
+fn upstream_inbox_items(value: &Value) -> Vec<Value> {
+    let data = value.get("data");
+    let candidates = [
+        Some(value),
+        data,
+        value.get("items"),
+        value.get("inbox"),
+        data.and_then(|data| data.get("items")),
+        data.and_then(|data| data.get("inbox")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(items) = candidate.as_array() {
+            return items.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// Normalize one upstream inbox entry into the additive board shape
+/// `{id, message, status, raw}`. Shapes vary across OpenCode versions, so
+/// the same tolerant lookup used for events applies.
+fn normalize_inbox_item(item: &Value) -> Value {
+    if !item.is_object() {
+        return json!({
+            "id": "",
+            "message": item.as_str().unwrap_or_default(),
+            "status": "",
+            "raw": item,
+        });
+    }
+    let id = lookup_event_string(
+        item,
+        &[
+            "id",
+            "itemID",
+            "itemId",
+            "item_id",
+            "messageID",
+            "messageId",
+            "message_id",
+            "inboxID",
+            "inboxId",
+            "inbox_id",
+        ],
+    )
+    .unwrap_or_default();
+    let status = lookup_event_string(item, &["status", "state", "kind"]).unwrap_or_default();
+    let message = lookup_event_string(item, &["message", "text", "prompt", "body", "content"])
+        .or_else(|| {
+            item.get("message")
+                .and_then(|message| lookup_event_string(message, &["text", "body", "content"]))
+        })
+        .or_else(|| {
+            item.get("parts").and_then(Value::as_array).map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect::<String>()
+            })
+        })
+        .unwrap_or_default();
+    json!({ "id": id, "message": message, "status": status, "raw": item })
+}
+
+/// An upstream that predates the inbox answers 404/405; that is a missing
+/// capability, not a board failure.
+fn upstream_endpoint_missing(err: &str) -> bool {
+    err.contains("opencode 404") || err.contains("opencode 405")
+}
+
+/// Percent-encode one path segment (RFC 3986 unreserved bytes pass through)
+/// so an opaque inbox item id can never inject extra path segments into the
+/// proxied upstream URL.
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+async fn get_coordinator_chat_inbox(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<CoordinatorChatSessionQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let target = coordinator_chat_target(
+        &state,
+        &project_id,
+        query.coordinator_session_id.as_deref(),
+    )
+    .await?;
+    let Some(session_id) = target.session_id else {
+        return Ok(Json(json!({ "session_id": Value::Null, "items": [] })));
+    };
+    match state
+        .oc_get_value(&format!("/api/session/{session_id}/inbox"))
+        .await
+    {
+        Ok(value) => Ok(Json(json!({
+            "session_id": session_id,
+            "items": upstream_inbox_items(&value).iter().map(normalize_inbox_item).collect::<Vec<_>>(),
+        }))),
+        Err(err) if upstream_endpoint_missing(&err) => Ok(Json(json!({
+            "session_id": session_id,
+            "items": [],
+        }))),
+        Err(err) => Err(bad_gateway(err)),
+    }
+}
+
+async fn post_coordinator_chat_inbox_cancel(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, item_id)): AxumPath<(String, String)>,
+    Query(query): Query<CoordinatorChatSessionQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let target = coordinator_chat_target(
+        &state,
+        &project_id,
+        query.coordinator_session_id.as_deref(),
+    )
+    .await?;
+    let Some(session_id) = target.session_id else {
+        return Err(bad_request(
+            "no session for this project's coordinator chat",
+        ));
+    };
+    match state
+        .oc_delete_value(&format!(
+            "/api/session/{session_id}/inbox/{}",
+            encode_path_segment(&item_id)
+        ))
+        .await
+    {
+        Ok(upstream) => Ok(Json(json!({
+            "cancelled": true,
+            "item_id": item_id,
+            "upstream": upstream,
+        }))),
+        Err(err) if upstream_endpoint_missing(&err) => Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "upstream does not support inbox cancellation" })),
+        )),
+        Err(err) => Err(bad_gateway(err)),
+    }
 }
 
 /// "Clear chat" now starts a NEW coordinator session instead of deleting
@@ -16633,32 +17129,40 @@ async fn post_coordinator_chat(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
-    let prompt_result = state
+    let prompt_response = match state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
             &Value::Object(prompt_body),
         )
-        .await;
-    if let Err(err) = prompt_result {
-        let (status, body) = bad_gateway(err);
-        let now = Utc::now().to_rfc3339();
-        let _ = sqlx::query(
-            "UPDATE coordinator_turns SET status = 'failed', error = ?, updated_at = ? \
-             WHERE id = ?",
-        )
-        .bind(
-            body.0
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("prompt failed")
-                .to_owned(),
-        )
-        .bind(&now)
-        .bind(&turn_id)
-        .execute(&state.pool)
-        .await;
-        return Err((status, body));
-    }
+        .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            let (status, body) = bad_gateway(err);
+            let now = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                "UPDATE coordinator_turns SET status = 'failed', error = ?, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(
+                body.0
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("prompt failed")
+                    .to_owned(),
+            )
+            .bind(&now)
+            .bind(&turn_id)
+            .execute(&state.pool)
+            .await;
+            return Err((status, body));
+        }
+    };
+    // The upstream admission id ties the optimistic user bubble to the
+    // durable echo (and is what an inbox-aware upstream queues the
+    // prompt under). Missing ids are tolerated: the board turn id is
+    // still a durable admission handle for the UI.
+    let upstream_message_id = coordinator_admission_id(&prompt_response);
 
     // Persist the user message now that the prompt succeeded.
     let user_message_id = uuid::Uuid::new_v4().to_string();
@@ -16678,13 +17182,17 @@ async fn post_coordinator_chat(
     .execute(&state.pool)
     .await
     .map_err(internal_error)?;
-    sqlx::query("UPDATE coordinator_turns SET user_message_id = ?, updated_at = ? WHERE id = ?")
-        .bind(&user_message_id)
-        .bind(&now)
-        .bind(&turn_id)
-        .execute(&state.pool)
-        .await
-        .map_err(internal_error)?;
+    sqlx::query(
+        "UPDATE coordinator_turns SET user_message_id = ?, upstream_message_id = ?, \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(&user_message_id)
+    .bind(&upstream_message_id)
+    .bind(&now)
+    .bind(&turn_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
     // Seed the session title from its first user message and bump activity.
     let title_seed = truncate_session_label(message.trim(), 60);
     sqlx::query(
@@ -16943,6 +17451,8 @@ async fn post_coordinator_chat(
                     Json(json!({
                         "status": "pending",
                         "turn_id": turn_id,
+                        "user_message_id": user_message_id,
+                        "upstream_message_id": upstream_message_id,
                         "reply": Value::Null,
                         "actions_applied": [],
                         "session_id": session_id,
@@ -17023,6 +17533,9 @@ async fn post_coordinator_chat(
             "reply": reply_text,
             "parts": captured_parts,
             "actions_applied": actions_applied,
+            "turn_id": turn_id,
+            "user_message_id": user_message_id,
+            "upstream_message_id": upstream_message_id,
             "session_id": session_id,
             "coordinator_session_id": local_session_id,
             "system_context": system_context,
@@ -17059,6 +17572,11 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     let oc_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
+    // Separate client for the long-lived SSE relay: no total request timeout
+    // (it would abort the streaming body every 15s), only a connect timeout.
+    let oc_event_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()?;
     let opencode_url = config.opencode_url.trim().trim_end_matches('/').to_owned();
     // URL advertised to dispatched agents for the `board` CLI. The board's
     // own listen port is only known to `main`, which sets BOARD_URL from
@@ -17089,6 +17607,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         cookie_secure: config.cookie_secure,
         project_roots: config.project_roots,
         oc_client,
+        oc_event_client,
         opencode_url,
         opencode_password: config.opencode_password,
         coordinator_enabled: config.coordinator_enabled,
@@ -17189,6 +17708,14 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/coordinator-chat/interrupt",
             post(interrupt_coordinator_chat),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/inbox",
+            get(get_coordinator_chat_inbox),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/inbox/{itemId}/cancel",
+            post(post_coordinator_chat_inbox_cancel),
         )
         .route(
             "/api/projects/{id}/coordinator-chat/sessions",
@@ -17635,5 +18162,32 @@ mod landing_instructions_tests {
             "conflict policy should mention union resolution: {:?}",
             parsed.conflict_policy
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_event_tests {
+    use super::*;
+
+    #[test]
+    fn inbox_events_are_relayed_as_session_events() {
+        // The UI depends on `session.inbox.*` reaching the board WS: it
+        // carries no transcript part, so the normalizer must still emit a
+        // session event (the frontend refreshes the proxied inbox from it).
+        let mut normalizer = StreamEventNormalizer::new();
+        let relayed = normalizer
+            .observe(&json!({
+                "type": "session.inbox.enqueued",
+                "properties": {
+                    "sessionID": "ses_inbox",
+                    "itemID": "inbox_1",
+                    "message": { "text": "queued hello" },
+                },
+            }))
+            .expect("inbox event should be relayed");
+        assert_eq!(relayed["type"], "session_event");
+        assert_eq!(relayed["event_type"], "session.inbox.enqueued");
+        assert_eq!(relayed["session_id"], "ses_inbox");
+        assert_eq!(relayed["seq"], 1);
     }
 }

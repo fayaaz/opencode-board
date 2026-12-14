@@ -273,6 +273,19 @@ input[type="checkbox"] { width: auto; }
 .chat-shell-status { font-family: var(--font-mono); font-size: 10.5px; color: var(--faint); }
 .chat-shell-header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .chat-shell-action { padding: 3px 8px; font-size: 11px; line-height: 1.25; }
+/* "Open in OpenCode" header menu: native <details> so it stays keyboard
+   reachable; the panel overlays the transcript instead of reflowing it. */
+.chat-shell-open-menu { position: relative; }
+.chat-shell-open-menu > summary { list-style: none; cursor: pointer; }
+.chat-shell-open-menu > summary::-webkit-details-marker { display: none; }
+.chat-shell-open-menu[open] { z-index: 30; }
+.chat-shell-open-menu-panel { position: absolute; top: calc(100% + 4px); right: 0; z-index: 40; min-width: 220px; max-width: min(320px, 90vw); display: flex; flex-direction: column; gap: 2px; padding: 6px; background: var(--panel-3); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, .55); }
+.chat-shell-open-menu-item { text-align: left; background: transparent; border: none; border-radius: 6px; padding: 6px 8px; font-size: 12px; color: var(--text-body); cursor: pointer; }
+.chat-shell-open-menu-item:hover, .chat-shell-open-menu-item:focus-visible { background: var(--panel); color: var(--text); }
+.chat-shell-open-menu-hint { margin: 2px 4px 0; padding-top: 5px; border-top: 1px solid var(--border); color: var(--faint); font-size: 11px; line-height: 1.4; }
+/* The shared shell clips its rounded corners; let the header menu escape
+   while it is open (the transcript is untouched). */
+.chat-shell:has(.chat-shell-open-menu[open]) { overflow: visible; }
 .chat-shell-transcript { display: flex; flex-direction: column; gap: 14px; padding: 14px; overflow-y: auto; flex: 1; min-height: 120px; max-height: 52vh; }
 .chat-modal .chat-shell-transcript { max-height: none; }
 .chat-shell-transcript-details { border-top: 1px solid var(--border); background: var(--panel); }
@@ -409,6 +422,13 @@ input[type="checkbox"] { width: auto; }
 .sv-tool pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 300px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
 .sv-tool-error-text { color: var(--danger); }
 .sv-system { text-align: center; font-family: var(--font-mono); color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 4px 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.sv-notice { text-align: center; font-family: var(--font-mono); color: var(--faint); font-size: 11px; padding: 4px 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.sv-notice-label { text-transform: uppercase; letter-spacing: .06em; }
+.sv-notice-meta, .sv-notice-name, .sv-notice-desc, .sv-notice-text, .sv-notice-command { margin-left: 6px; }
+.sv-notice-body, .sv-shell-output { margin-top: 4px; white-space: pre-wrap; text-align: left; font-size: 12px; color: var(--text-body); }
+.sv-shell { font-family: var(--font-mono); font-size: 11px; color: var(--faint); padding: 4px 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.sv-shell-command { margin-top: 4px; color: var(--text-body); }
+.sv-shell-output { margin: 4px 0 0; overflow-x: auto; }
 .sv-error { color: var(--danger); }
 .sv-empty { color: var(--faint); font-size: 13px; margin: 0; }
 .session-viewer-create-task-btn.generating, #session-viewer-create-task-btn.generating { opacity: .65; border-color: var(--warn); color: var(--warn); }
