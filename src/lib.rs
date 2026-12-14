@@ -5174,6 +5174,71 @@ fn permission_resources_text(item: &Value) -> String {
     parts.join(", ")
 }
 
+/// A dispatched session's location directory: its ticket worktree when
+/// present, otherwise the project directory. `GET
+/// /api/permission/request` is scoped upstream by this directory (via
+/// the `x-opencode-directory` header), so an unscoped fetch only ever
+/// sees host-global requests and misses every worktree-dispatched
+/// agent's pending permission.
+fn permission_location_directory(
+    worktree_dir: Option<&str>,
+    project_directory: Option<&str>,
+) -> Option<String> {
+    for candidate in [worktree_dir, project_directory] {
+        if let Some(value) = candidate.map(str::trim).filter(|v| !v.is_empty()) {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Merge permission listings, deduping by request id (falling back to
+/// the item's serialized form for id-less items).
+fn merge_permission_requests(target: &mut Vec<Value>, incoming: Vec<Value>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in target.iter() {
+        seen.insert(permission_request_key(item));
+    }
+    for item in incoming {
+        if seen.insert(permission_request_key(&item)) {
+            target.push(item);
+        }
+    }
+}
+
+fn permission_request_key(item: &Value) -> String {
+    match permission_request_id(item) {
+        Some(id) => format!("id:{id}"),
+        None => format!("value:{}", serde_json::to_string(item).unwrap_or_default()),
+    }
+}
+
+/// Fetch pending permission requests, optionally scoped to a location
+/// directory via `x-opencode-directory` (the only scoping the host
+/// honours for `/api/permission/request`; `?directory=` is ignored).
+async fn fetch_permission_requests(
+    state: &AppState,
+    directory: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let upstream = state
+        .oc_get_value_in_directory("/api/permission/request", directory)
+        .await?;
+    Ok(parse_permission_requests(&upstream))
+}
+
+/// Fallback: a session's own pending permissions via
+/// `GET /api/session/{id}/permission`, which the host answers for a
+/// session regardless of the caller's directory scope.
+async fn fetch_session_permission_requests(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Vec<Value>, String> {
+    let upstream = state
+        .oc_get_value(&format!("/api/session/{session_id}/permission"))
+        .await?;
+    Ok(parse_permission_requests(&upstream))
+}
+
 fn parse_active_sessions(value: &Value) -> Option<HashSet<String>> {
     // Real v2 shape: {"data": {"ses_x": {...}, ...}} — ids are the object keys.
     if let Some(map) = value.get("data").and_then(Value::as_object) {
@@ -6997,22 +7062,28 @@ async fn coordinator_tick_inner(
             // when they (and the parent) go idle.
         }
 
-        // Permission reconcile: fetch pending requests once; any failure
-        // skips this phase entirely (no set/clear, no comments).
-        if let Ok(permission_value) =
-            state.oc_get_value("/api/permission/request").await
+        // Permission reconcile: group eligible cards by their session
+        // location directory (worktree, else project) and fetch pending
+        // requests once per distinct directory — upstream scopes
+        // `/api/permission/request` by `x-opencode-directory`, so an
+        // unscoped fetch misses every worktree-dispatched session. A
+        // directory whose fetch fails never sets/clears that
+        // directory's cards (no set/clear, no comments for them);
+        // other directories still reconcile. As a fallback, a session
+        // missed by its directory listing is also checked via
+        // `/api/session/{id}/permission`; failures there are ignored
+        // unless the directory fetch failed too, in which case the
+        // card is left untouched.
         {
-            let requests = parse_permission_requests(&permission_value);
-            let fetched_ids: HashSet<String> = requests
-                .iter()
-                .filter_map(|item| permission_request_id(item).map(str::to_owned))
-                .collect();
             let permission_rows = sqlx::query(
                 "SELECT c.id AS id, c.session_id AS session_id, \
                  c.project_id AS project_id, \
                  c.permission_pending AS permission_pending, \
-                 c.permission_request_id AS permission_request_id \
+                 c.permission_request_id AS permission_request_id, \
+                 c.worktree_dir AS worktree_dir, \
+                 COALESCE(p.directory, '') AS project_directory \
                  FROM cards c JOIN lists l ON l.id = c.list_id \
+                 LEFT JOIN projects p ON p.id = c.project_id \
                  WHERE c.session_id IS NOT NULL AND c.session_id != '' \
                  AND (l.kind = 'in_progress' OR l.kind = 'ready') \
                  ORDER BY c.created_at ASC, c.rowid ASC",
@@ -7020,7 +7091,72 @@ async fn coordinator_tick_inner(
             .fetch_all(&state.pool)
             .await
             .map_err(internal_error)?;
+            let mut locations: Vec<Option<String>> = Vec::new();
+            let mut row_locations: Vec<Option<String>> =
+                Vec::with_capacity(permission_rows.len());
             for row in &permission_rows {
+                let project_directory: String = row.get("project_directory");
+                let location = permission_location_directory(
+                    row.get::<Option<String>, _>("worktree_dir").as_deref(),
+                    Some(project_directory.as_str()),
+                );
+                if !locations.contains(&location) {
+                    locations.push(location.clone());
+                }
+                row_locations.push(location);
+            }
+            let mut requests: Vec<Value> = Vec::new();
+            let mut successful_locations: HashSet<Option<String>> = HashSet::new();
+            for location in &locations {
+                if let Ok(items) =
+                    fetch_permission_requests(state, location.as_deref()).await
+                {
+                    merge_permission_requests(&mut requests, items);
+                    successful_locations.insert(location.clone());
+                }
+            }
+            // Per-session fallback for sessions missed by the directory
+            // listings above (e.g. a session whose location moved).
+            let mut session_fallback_authoritative: HashSet<String> = HashSet::new();
+            let mut fallback_attempted: HashSet<String> = HashSet::new();
+            for row in &permission_rows {
+                let session_id: String = row.get("session_id");
+                if !fallback_attempted.insert(session_id.clone()) {
+                    continue;
+                }
+                let found = requests.iter().any(|item| {
+                    permission_session_id(item) == Some(session_id.as_str())
+                        && permission_request_id(item).is_some()
+                });
+                if found {
+                    continue;
+                }
+                if let Ok(items) =
+                    fetch_session_permission_requests(state, &session_id).await
+                {
+                    session_fallback_authoritative.insert(session_id.clone());
+                    for mut item in items {
+                        match permission_session_id(&item) {
+                            Some(id) if id == session_id.as_str() => {}
+                            Some(_) => continue,
+                            None => {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert(
+                                        "sessionID".to_owned(),
+                                        json!(session_id.clone()),
+                                    );
+                                }
+                            }
+                        }
+                        merge_permission_requests(&mut requests, vec![item]);
+                    }
+                }
+            }
+            let fetched_ids: HashSet<String> = requests
+                .iter()
+                .filter_map(|item| permission_request_id(item).map(str::to_owned))
+                .collect();
+            for (row, location) in permission_rows.iter().zip(row_locations.iter()) {
                 let card_id: String = row.get("id");
                 let session_id: String = row.get("session_id");
                 let project_id: String = row.get("project_id");
@@ -7073,7 +7209,12 @@ async fn coordinator_tick_inner(
                         .as_deref()
                         .map(|id| fetched_ids.contains(id))
                         .unwrap_or(false);
-                    if !still_present {
+                    // Only clear when this card's directory listing (or
+                    // its per-session fallback) actually succeeded:
+                    // a failed fetch must never clear a pending request.
+                    let authoritative = successful_locations.contains(location)
+                        || session_fallback_authoritative.contains(&session_id);
+                    if !still_present && authoritative {
                         sqlx::query(
                             "UPDATE cards SET permission_pending = 0, \
                              permission_request_id = NULL, updated_at = ? WHERE id = ?",
@@ -8588,7 +8729,91 @@ async fn list_opencode_permissions(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(state.oc_get("/api/permission/request").await?))
+    // `/api/permission/request` is location-directory-scoped upstream:
+    // an unscoped fetch only sees host-global requests. Merge the
+    // unscoped listing (kept for host-global requests) with one scoped
+    // listing per distinct session location (card worktree, else
+    // project directory) across all cards that have a session, deduped
+    // by request id. Sessions still missed are retried per-session.
+    // A 502 is returned only when every fetch fails.
+    let rows = sqlx::query(
+        "SELECT c.session_id AS session_id, \
+         c.worktree_dir AS worktree_dir, \
+         COALESCE(p.directory, '') AS project_directory \
+         FROM cards c LEFT JOIN projects p ON p.id = c.project_id \
+         WHERE c.session_id IS NOT NULL AND c.session_id != '' \
+         ORDER BY c.created_at ASC, c.rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut locations: Vec<String> = Vec::new();
+    let mut session_ids: Vec<String> = Vec::new();
+    for row in &rows {
+        let session_id: String = row.get("session_id");
+        if !session_ids.contains(&session_id) {
+            session_ids.push(session_id);
+        }
+        let project_directory: String = row.get("project_directory");
+        if let Some(location) = permission_location_directory(
+            row.get::<Option<String>, _>("worktree_dir").as_deref(),
+            Some(project_directory.as_str()),
+        ) {
+            if !locations.contains(&location) {
+                locations.push(location);
+            }
+        }
+    }
+
+    let mut merged: Vec<Value> = Vec::new();
+    let mut any_success = false;
+    let mut first_error: Option<String> = None;
+    match fetch_permission_requests(&state, None).await {
+        Ok(items) => {
+            any_success = true;
+            merge_permission_requests(&mut merged, items);
+        }
+        Err(err) => first_error = Some(err),
+    }
+    for location in &locations {
+        match fetch_permission_requests(&state, Some(location)).await {
+            Ok(items) => {
+                any_success = true;
+                merge_permission_requests(&mut merged, items);
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    for session_id in &session_ids {
+        let found = merged.iter().any(|item| {
+            permission_session_id(item) == Some(session_id.as_str())
+                && permission_request_id(item).is_some()
+        });
+        if found {
+            continue;
+        }
+        if let Ok(items) = fetch_session_permission_requests(&state, session_id).await {
+            any_success = true;
+            let matching: Vec<Value> = items
+                .into_iter()
+                .filter(|item| match permission_session_id(item) {
+                    Some(id) => id == session_id.as_str(),
+                    None => true,
+                })
+                .collect();
+            merge_permission_requests(&mut merged, matching);
+        }
+    }
+    if !any_success {
+        return Err(bad_gateway(
+            first_error.unwrap_or_else(|| "opencode request failed".to_owned()),
+        ));
+    }
+    Ok(Json(json!({ "data": merged })))
 }
 
 async fn get_card_session_permissions(
@@ -8606,11 +8831,52 @@ async fn get_card_session_permissions(
     let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
         return Err(bad_request("no session for card"));
     };
-    let upstream = state.oc_get("/api/permission/request").await?;
-    let filtered: Vec<Value> = parse_permission_requests(&upstream)
-        .into_iter()
-        .filter(|item| permission_session_id(item) == Some(session_id.as_str()))
-        .collect();
+    // Fetch scoped to this card's session location (worktree, else
+    // project directory): the upstream listing is directory-scoped,
+    // so the old unscoped fetch missed dispatched sessions entirely.
+    let project_id: String = row.get("project_id");
+    let worktree_dir: Option<String> = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten();
+    let project_directory = state.project_directory(&project_id).await?;
+    let location = permission_location_directory(
+        worktree_dir.as_deref(),
+        project_directory.as_deref(),
+    );
+    let mut filtered: Vec<Value> = Vec::new();
+    let mut scoped_error: Option<String> = None;
+    match fetch_permission_requests(&state, location.as_deref()).await {
+        Ok(items) => {
+            filtered = items
+                .into_iter()
+                .filter(|item| permission_session_id(item) == Some(session_id.as_str()))
+                .collect();
+        }
+        Err(err) => scoped_error = Some(err),
+    }
+    if filtered.is_empty() {
+        // Per-session fallback: the host answers
+        // `/api/session/{id}/permission` unscoped. Only surface its
+        // failure as 502 when the scoped fetch failed too.
+        match fetch_session_permission_requests(&state, &session_id).await {
+            Ok(items) => {
+                let matching: Vec<Value> = items
+                    .into_iter()
+                    .filter(|item| match permission_session_id(item) {
+                        Some(id) => id == session_id.as_str(),
+                        None => true,
+                    })
+                    .collect();
+                merge_permission_requests(&mut filtered, matching);
+            }
+            Err(_) => {
+                if let Some(err) = scoped_error.take() {
+                    return Err(bad_gateway(err));
+                }
+            }
+        }
+    }
     Ok(Json(json!({ "data": filtered })))
 }
 

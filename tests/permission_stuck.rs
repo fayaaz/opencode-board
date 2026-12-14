@@ -5,9 +5,11 @@
 //! `cards.permission_request_id TEXT NULL`; card JSON gains
 //! `"permission_pending": bool` and `"permission_request_id": string|null`):
 //! - Each coordinator tick (reconcile phase) fetches
-//!   `GET /api/permission/request` ONCE (tolerating `{"data":[...]}` or a
-//!   bare array). Fetch failure skips permission reconcile entirely
-//!   (no set/clear).
+//!   `GET /api/permission/request` once per distinct session-location
+//!   directory (card worktree, else project; tolerating
+//!   `{"data":[...]}` or a bare array), because upstream scopes that
+//!   endpoint by the `x-opencode-directory` header. A directory whose
+//!   fetch fails skips set/clear for that directory's cards.
 //! - For cards in in_progress or Ready-with-session whose `session_id` has
 //!   a pending request (match `permission.sessionID == card.session_id`;
 //!   also accept `sessionId`/`session_id` keys): if
@@ -24,8 +26,10 @@
 //!   "permission_pending"; style.css contains ".permission-badge".
 //!
 //! Fake is tests/outcome_comments.rs extended with
-//! `GET /api/permission/request`: returns `{"data": state.permissions}`
-//! (Vec of `{"id","sessionID","action","resource"}`), or 500 when
+//! `GET /api/permission/request`: mirrors the real host's
+//! `x-opencode-directory` scoping — returns `{"data": state.permissions}`
+//! (Vec of `{"id","sessionID","action","resource"}`) only when the
+//! header equals the card's worktree dir, `[]` otherwise, or 500 when
 //! `fail_permissions` is set. `activate_on_create` (default true) controls
 //! active-map insertion on session create. Drive helper: dispatch tick1
 //! (Ready-pending) -> accept tick2 (in_progress).
@@ -75,6 +79,10 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).expect("project dir should be creatable");
     std::fs::canonicalize(&dir).expect("project dir should canonicalize")
+}
+
+fn make_git_dir(dir: &Path) {
+    std::fs::create_dir_all(dir.join(".git")).expect(".git dir should be creatable");
 }
 
 // ---------------------------------------------------------------------------
@@ -375,10 +383,23 @@ async fn fake_permission_request(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let (fail, permissions) = {
+    // Mirror the real host: `/api/permission/request` is
+    // location-directory-scoped via the `x-opencode-directory` header.
+    // A request is visible ONLY when the header equals the card's
+    // worktree dir; unscoped (or project-dir) fetches see `[]`.
+    let directory = headers
+        .get("x-opencode-directory")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let (fail, permissions, worktree_dir) = {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push("GET /api/permission/request ".to_owned());
-        (st.fail_permissions, st.permissions.clone())
+        (
+            st.fail_permissions,
+            st.permissions.clone(),
+            st.worktree_dir.clone(),
+        )
     };
     if fail {
         return Err((
@@ -386,7 +407,12 @@ async fn fake_permission_request(
             Json(json!({ "error": "boom" })),
         ));
     }
-    Ok(Json(json!({ "data": permissions })))
+    let visible = if directory == worktree_dir {
+        permissions
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({ "data": visible })))
 }
 
 async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState>>) {
@@ -539,6 +565,7 @@ struct Setup {
 async fn setup_with_timeout(acceptance_timeout_secs: u64) -> Setup {
     let root = temp_project_root();
     let dir = project_dir(&root, "alpha");
+    make_git_dir(&dir);
     let worktree_dir = root.join("worktree-task-x").display().to_string();
     let (fake_url, fake) = spawn_fake_opencode(&worktree_dir).await;
 
@@ -579,6 +606,28 @@ async fn setup_with_timeout(acceptance_timeout_secs: u64) -> Setup {
         .as_str()
         .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
         .to_owned();
+
+    // Sync so the project gains an opencode_project_id: dispatch then
+    // creates a real (fake) worktree, so the card's session location is
+    // its worktree_dir — exactly the MODV-4 topology.
+    {
+        let mut st = fake.lock().expect("fake state lock");
+        st.project_list = json!([
+            { "id": "oc-alpha-1", "canonical": dir.display().to_string() }
+        ]);
+    }
+    let (status, _h, body) = post_json(
+        app.clone(),
+        "/api/projects/sync",
+        &json!({}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "project sync should succeed, got: {body}"
+    );
 
     Setup {
         app,
@@ -1168,4 +1217,107 @@ async fn frontend_hooks() {
     assert_contains_all(&body, "GET /style.css", &[".permission-badge"]);
 
     let _ = (&s.root, &s.dir, &s.worktree_dir);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Worktree-scoped permission surfaces (MODV-4 regression)
+//
+// The fake above mirrors the real host: a permission request is visible
+// only when `x-opencode-directory` equals the card's worktree dir.
+// The board must therefore poll scoped by each session's location —
+// unscoped it sees `[]` and the agent stalls invisibly forever.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn worktree_scoped_permission_surfaces_in_session_permissions() {
+    let s = setup().await;
+    let (card_id, session_id) = prepare_in_progress_card(&s).await;
+
+    // Precondition: dispatch really landed the session in a worktree.
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["worktree_dir"],
+        json!(s.worktree_dir),
+        "dispatched card should carry the fake worktree dir, got: {card}"
+    );
+
+    set_fake_permissions(
+        &s,
+        vec![json!({
+            "id": "perm_worktree_scoped",
+            "sessionID": session_id,
+            "action": "shell",
+            "resources": ["git push origin main-ff-textcube:main"],
+        })],
+    );
+
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-permissions"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "session-permissions should succeed, got body: {body}"
+    );
+    let data = body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("session-permissions should have a data array, got: {body}"));
+    assert_eq!(
+        data.len(),
+        1,
+        "session-permissions should return the worktree-scoped request, got: {body}"
+    );
+    assert_eq!(
+        data[0]["id"],
+        json!("perm_worktree_scoped"),
+        "session-permissions should contain the worktree-scoped request id, got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn worktree_scoped_permission_surfaces_in_inbox_listing() {
+    let s = setup().await;
+    let (card_id, session_id) = prepare_in_progress_card(&s).await;
+
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["worktree_dir"],
+        json!(s.worktree_dir),
+        "dispatched card should carry the fake worktree dir, got: {card}"
+    );
+
+    set_fake_permissions(
+        &s,
+        vec![json!({
+            "id": "perm_worktree_inbox",
+            "sessionID": session_id,
+            "action": "shell",
+            "resources": ["git push origin main-ff-textcube:main"],
+        })],
+    );
+
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        "/api/opencode/permissions",
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "permissions inbox listing should succeed, got body: {body}"
+    );
+    let text = body.to_string();
+    assert!(
+        text.contains("perm_worktree_inbox"),
+        "inbox listing should include the worktree-scoped request, got: {body}"
+    );
+    assert!(
+        text.contains(&session_id),
+        "inbox listing should include the requesting session id, got: {body}"
+    );
+    let _ = card_id;
 }
