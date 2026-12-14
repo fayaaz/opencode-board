@@ -157,6 +157,7 @@ let boardViewMode = "project"; // "project" | "all-projects"
 let allProjects = [];
 let allProjectsBoard = null;
 let projectNameById = {};
+let projectDirectoryById = {};
 let agentsByProjectId = {};
 let boardFilterText = "";
 let boardFilterLabels = new Set();
@@ -467,6 +468,119 @@ function copyChatTextFallback(text) {
     return !!ok;
   } catch (e) {
     return false;
+  }
+}
+
+// BEGIN open-in-opencode-pure
+// DOM-free builders for the shared "Open in OpenCode" chat-header control.
+// Kept self-contained so tests/open_in_opencode_ui.rs can extract and run
+// them under node/gjs.
+function shellQuoteArg(value) {
+  const text = String(value == null ? "" : value);
+  if (!text) return "";
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) return text;
+  return "'" + text.replace(/'/g, "'\\''") + "'";
+}
+
+function openInOpenCodeDeepLink(sessionId) {
+  const id = String(sessionId == null ? "" : sessionId).trim();
+  return id ? "opencode://session/" + encodeURIComponent(id) : "";
+}
+
+function openInOpenCodeCliCommand(sessionId, directory) {
+  const id = String(sessionId == null ? "" : sessionId).trim();
+  if (!id) return "";
+  let command = "opencode --session " + shellQuoteArg(id);
+  const dir = String(directory == null ? "" : directory).trim();
+  if (dir) command += " " + shellQuoteArg(dir);
+  return command;
+}
+// END open-in-opencode-pure
+
+// Resolve the OpenCode session id behind a chat surface. The coordinator
+// tracks its upstream OpenCode session id while loading the transcript; the
+// session viewer shows the card session or a child/subagent session in its
+// header, so that visible id is authoritative.
+function openInOpenCodeSessionId(surface) {
+  if (surface === "coordinator") {
+    return String(coordinatorUpstreamSessionId || "").trim();
+  }
+  const headerEl = $("session-viewer-session-id");
+  const headerId = headerEl ? String(headerEl.textContent || "").trim() : "";
+  return headerId || String(currentSessionViewId() || "").trim();
+}
+
+// Prefer the card's ticket worktree (where the agent actually ran), then the
+// owning project's checkout. The coordinator chat belongs to the selected
+// project, so it uses that project's directory.
+function openInOpenCodeDirectory(surface) {
+  if (surface === "coordinator") {
+    return projectDirectoryById[String(currentProjectId || "")] || "";
+  }
+  const card = currentCard;
+  if (card && card.worktree_dir) return String(card.worktree_dir);
+  const projectId = (card && card.project_id) || currentProjectId;
+  return projectDirectoryById[String(projectId || "")] || "";
+}
+
+function closeOpenInOpenCodeMenus(except) {
+  document.querySelectorAll("details.chat-shell-open-menu[open]").forEach((menu) => {
+    if (menu !== except) menu.open = false;
+  });
+}
+
+async function handleOpenInOpenCodeAction(menu, action) {
+  const surface = (menu && menu.dataset.surface) || "session";
+  const sessionId = openInOpenCodeSessionId(surface);
+  if (!sessionId) {
+    setMessage("No OpenCode session id yet for this chat.");
+    return;
+  }
+  if (action === "desktop") {
+    // The desktop app handles x-scheme-handler/opencode; it can only resolve
+    // the session when it is connected to the server that owns it.
+    window.location.href = openInOpenCodeDeepLink(sessionId);
+    return;
+  }
+  const text = action === "cli"
+    ? openInOpenCodeCliCommand(sessionId, openInOpenCodeDirectory(surface))
+    : sessionId;
+  const copied = await copyChatText(text);
+  setMessage(
+    copied
+      ? (action === "cli" ? "Copied OpenCode CLI command." : "Copied session ID.")
+      : "Copy failed."
+  );
+}
+
+function setupOpenInOpenCodeMenus() {
+  document.querySelectorAll("[data-open-in-opencode]").forEach((menu) => {
+    if (menu.openInOpenCodeBound) return;
+    menu.openInOpenCodeBound = true;
+    menu.addEventListener("toggle", () => {
+      if (!menu.open) return;
+      closeOpenInOpenCodeMenus(menu);
+    });
+    menu.querySelectorAll("[data-open-in-opencode-action]").forEach((btn) => {
+      btn.addEventListener("click", async (event) => {
+        event.preventDefault();
+        menu.open = false;
+        await handleOpenInOpenCodeAction(menu, btn.dataset.openInOpenCodeAction || "");
+      });
+    });
+  });
+  if (!setupOpenInOpenCodeMenus.documentBound) {
+    setupOpenInOpenCodeMenus.documentBound = true;
+    document.addEventListener("click", (event) => {
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest("[data-open-in-opencode]")) {
+        return;
+      }
+      closeOpenInOpenCodeMenus(null);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeOpenInOpenCodeMenus(null);
+    });
   }
 }
 
@@ -1346,6 +1460,15 @@ async function boot() {
 
 // ---------------------------------------------------------------- projects / coordinator / health
 
+// Keep the per-project lookups used by badges and the "Open in OpenCode"
+// CLI command in sync with whatever project payload we just received.
+function rememberProjectLookup(project) {
+  if (!project || !project.id) return;
+  const id = String(project.id);
+  projectNameById[id] = project.name || project.directory || id;
+  if (project.directory) projectDirectoryById[id] = project.directory;
+}
+
 async function loadProjects() {
   let data;
   try {
@@ -1357,11 +1480,8 @@ async function loadProjects() {
   const projects = asArray(data, ["projects"]);
   allProjects = projects;
   projectNameById = {};
-  for (const project of projects) {
-    if (project && project.id) {
-      projectNameById[String(project.id)] = project.name || project.directory || String(project.id);
-    }
-  }
+  projectDirectoryById = {};
+  for (const project of projects) rememberProjectLookup(project);
   const list = $("projects-list");
   list.innerHTML = "";
   for (const project of projects) {
@@ -3444,12 +3564,8 @@ async function loadAllProjectsBoard() {
     if (projects.length) {
       allProjects = projects;
       projectNameById = {};
-      for (const project of projects) {
-        if (project && project.id) {
-          projectNameById[String(project.id)] =
-            project.name || project.directory || String(project.id);
-        }
-      }
+      projectDirectoryById = {};
+      for (const project of projects) rememberProjectLookup(project);
     }
   } catch (e) { /* fall through: badges degrade to project_id */ }
 
@@ -3461,12 +3577,7 @@ async function loadAllProjectsBoard() {
     if (data && Array.isArray(data.lists)) {
       aggregated = data;
       if (Array.isArray(data.projects)) {
-        for (const project of data.projects) {
-          if (project && project.id) {
-            projectNameById[String(project.id)] =
-              project.name || project.directory || String(project.id);
-          }
-        }
+        for (const project of data.projects) rememberProjectLookup(project);
       }
     }
   } catch (e) {
@@ -9186,5 +9297,6 @@ function wireEvents() {
 }
 
 mountChatShells();
+setupOpenInOpenCodeMenus();
 wireEvents();
 boot();

@@ -272,6 +272,16 @@ options plus a free-text answer. While one is pending, the session header and
 composer say so (e.g. “Waiting for permission”). The sidebar inboxes remain
 available for board-wide monitoring.
 
+The shared chat header (card session modal, Coordinator Chat and the subagent
+session viewer) has an **Open in OpenCode** menu: **Open in Desktop** navigates
+to `opencode://session/<session-id>` (OpenCode Desktop 2.4.4+ registers the
+`opencode` scheme; the desktop app must be connected to the same OpenCode
+server as this session, otherwise it reports "session not found"), **Copy CLI
+command** copies `opencode --session <session-id> [directory]` for a terminal
+(the card's ticket worktree, else its project checkout, is used as the
+directory when known), and **Copy session ID** copies the bare id for the
+Desktop command palette or TUI session lookup.
+
 ### Coordinator chat sessions
 
 Each board (project) can have several coordinator chat sessions. The
