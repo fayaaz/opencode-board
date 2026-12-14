@@ -354,13 +354,56 @@ async fn session_prompt_forwards_inline_attachments() {
         .as_array()
         .unwrap_or_else(|| panic!("upstream prompt should carry files, got: {prompt}"));
     assert_eq!(files.len(), 1, "one file part expected, got: {files:?}");
-    assert_eq!(files[0]["data"], json!("aGVsbG8="), "file data: {files:?}");
-    assert_eq!(files[0]["mime"], json!("image/png"), "file mime: {files:?}");
+    assert_eq!(
+        files[0]["uri"],
+        json!("data:image/png;base64,aGVsbG8="),
+        "file uri should be a data URL: {files:?}"
+    );
+    assert!(files[0].get("data").is_none(), "file must not carry data key: {files:?}");
+    assert!(files[0].get("mime").is_none(), "file must not carry mime key: {files:?}");
     assert_eq!(files[0]["name"], json!("shot.png"), "file name: {files:?}");
     assert_eq!(
         files[0]["source"]["type"],
         json!("inline"),
         "file source should be inline: {files:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_prompt_defaults_empty_mime_in_data_uri() {
+    let s = setup().await;
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{}/session-prompt", s.card_id),
+        &json!({
+            "text": "look at this blob",
+            "files": [{
+                "name": "blob.bin",
+                "data_base64": "aGVsbG8=",
+            }],
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "session-prompt with a mime-less attachment should succeed, got status {status} body: {body}"
+    );
+
+    let bodies = prompt_bodies(&s.fake);
+    assert_eq!(bodies.len(), 1, "exactly one upstream prompt expected: {bodies:?}");
+    let prompt: Value =
+        serde_json::from_str(&bodies[0]).expect("upstream prompt body should be JSON");
+    let files = prompt["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("upstream prompt should carry files, got: {prompt}"));
+    assert_eq!(files.len(), 1, "one file part expected, got: {files:?}");
+    assert_eq!(
+        files[0]["uri"],
+        json!("data:application/octet-stream;base64,aGVsbG8="),
+        "empty mime should default to application/octet-stream in the data URL: {files:?}"
     );
 }
 

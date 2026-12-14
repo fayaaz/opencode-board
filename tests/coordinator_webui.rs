@@ -730,15 +730,19 @@ async fn attachments_forwarded_as_file_parts() {
         "exactly one file part expected, got: {files:?}"
     );
     assert_eq!(
-        files[0]["data"],
-        json!("aGVsbG8="),
-        "file part data should be the raw data_base64, got: {}",
+        files[0]["uri"],
+        json!("data:text/plain;base64,aGVsbG8="),
+        "file part uri should be a data URL carrying mime + data_base64, got: {}",
         files[0]
     );
-    assert_eq!(
-        files[0]["mime"],
-        json!("text/plain"),
-        "file part mime mismatch, got: {}",
+    assert!(
+        files[0].get("data").is_none(),
+        "file part must not carry a data key (upstream V2 requires uri, additionalProperties=false), got: {}",
+        files[0]
+    );
+    assert!(
+        files[0].get("mime").is_none(),
+        "file part must not carry a mime key (upstream V2 requires uri, additionalProperties=false), got: {}",
         files[0]
     );
     assert_eq!(
