@@ -61,6 +61,18 @@ let sessionStreamState = chatStreamStateInit("");
 let coordinatorTranscriptMessages = [];
 let coordinatorStreamState = chatStreamStateInit("");
 let coordinatorUpstreamSessionId = "";
+// Paginated transcripts: OpenCode returns the newest page (50) first with a
+// `cursor.next` for older history. Each surface remembers the next cursor of
+// the oldest page it has loaded plus an in-flight guard, so scrolling near
+// the top loads older pages exactly once and merges them into the live
+// transcript instead of replacing it.
+let coordinatorChatNextCursor = null;
+let sessionChatNextCursor = null;
+// The transcript URL the session cursor belongs to (card, child session or
+// standalone session) so a cursor is never applied to a different view.
+let sessionChatCursorUrl = null;
+let coordinatorChatLoadingOlder = false;
+let sessionChatLoadingOlder = false;
 let liveHasConnected = false;
 let sessionGatesRefreshTimer = null;
 // Chat parity (OPENCO-18): shared chat-shell state. Drafts are keyed per
@@ -2051,6 +2063,84 @@ function chatStreamResyncKind(kind) {
 }
 // END chat-stream-pure
 
+// BEGIN chat-pagination-pure
+// Pure, DOM-free helpers for paginated chat transcripts. Kept
+// self-contained (no references to globals outside this block) so
+// tests/chat_pagination_ui.rs can extract and exercise them under
+// node/gjs without a browser.
+function chatPageNextCursor(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  var cursor = payload.cursor;
+  if (!cursor || typeof cursor !== "object") return null;
+  var next = cursor.next;
+  return typeof next === "string" && next ? next : null;
+}
+
+// Merge an older page into the live transcript: dedupe by message id and
+// return chronological order (ascending time.created), regardless of the
+// order the pages arrived in.
+function mergeOlderTranscriptMessages(existing, older) {
+  var merged = [];
+  var seen = Object.create(null);
+  function append(list) {
+    if (!Array.isArray(list)) return;
+    for (var i = 0; i < list.length; i++) {
+      var msg = list[i];
+      if (!msg || typeof msg !== "object") continue;
+      var id = msg.id !== undefined && msg.id !== null ? String(msg.id) : "";
+      if (id) {
+        if (seen[id]) continue;
+        seen[id] = true;
+      }
+      merged.push(msg);
+    }
+  }
+  append(older);
+  append(existing);
+  merged.sort(function (a, b) {
+    var aCreated = a && a.time ? Number(a.time.created) : NaN;
+    var bCreated = b && b.time ? Number(b.time.created) : NaN;
+    if (!isFinite(aCreated)) aCreated = 0;
+    if (!isFinite(bCreated)) bCreated = 0;
+    return aCreated - bCreated;
+  });
+  return merged;
+}
+
+// Scroll anchor after prepending: keep the previously visible content in
+// place by shifting scrollTop by however much the content grew.
+function prependScrollTop(prevTop, prevHeight, nextHeight) {
+  var top = Number(prevTop) || 0;
+  var grew = (Number(nextHeight) || 0) - (Number(prevHeight) || 0);
+  return Math.max(0, top + grew);
+}
+// END chat-pagination-pure
+
+// ------------------------------------------------- transcript pagination
+// Wiring around the pure helpers above: both chat surfaces remember their
+// next cursor, load the older page when scrolled near the top, merge it into
+// the live transcript and restore the scroll anchor.
+
+const CHAT_OLDER_PAGE_LIMIT = 50;
+const CHAT_LOAD_OLDER_THRESHOLD_PX = 48;
+
+// Bind a scroll-near-top loader to one transcript element (idempotent: the
+// element is bound once even though load paths call this on every reload).
+function bindLoadOlderOnScroll(el, onLoadOlder) {
+  if (!el || !el.addEventListener) return;
+  if (el.dataset && el.dataset.chatOlderBound === "1") return;
+  if (el.dataset) el.dataset.chatOlderBound = "1";
+  el.addEventListener("scroll", function () {
+    if (el.scrollTop > CHAT_LOAD_OLDER_THRESHOLD_PX) return;
+    onLoadOlder();
+  });
+}
+
+// A transcript payload's message array (legacy bare arrays included).
+function transcriptPageMessages(payload) {
+  return Array.isArray(payload) ? payload : asArray(payload, ["messages", "data"]);
+}
+
 // ----------------------------------------------------- live chat streaming
 // Wiring around the pure reducer above: WS `session_event` messages drive
 // incremental per-part merges into the card-session and coordinator-chat
@@ -2065,11 +2155,16 @@ function resetChatStreamCaches(surface) {
   if (scope === "session" || scope === "all") {
     sessionTranscriptMessages = [];
     sessionStreamState = chatStreamStateInit("");
+    sessionChatNextCursor = null;
+    sessionChatCursorUrl = null;
+    sessionChatLoadingOlder = false;
   }
   if (scope === "coordinator" || scope === "all") {
     coordinatorTranscriptMessages = [];
     coordinatorStreamState = chatStreamStateInit("");
     coordinatorUpstreamSessionId = "";
+    coordinatorChatNextCursor = null;
+    coordinatorChatLoadingOlder = false;
   }
 }
 
@@ -3479,6 +3574,43 @@ async function activateCoordinatorChatSession(localId) {
   }
 }
 
+// Load one older page of the coordinator transcript (called when the
+// messages list is scrolled near the top). Merges into the live transcript,
+// dedupes by id and keeps the scroll anchor in place.
+async function loadOlderCoordinatorTranscript() {
+  if (coordinatorChatLoadingOlder || !coordinatorChatNextCursor) return;
+  const pid = currentProjectId;
+  if (!pid || isAllProjectsView) return;
+  const listEl = $("coordinator-chat-messages");
+  if (!listEl) return;
+  const cursor = coordinatorChatNextCursor;
+  const generation = coordinatorChatGeneration;
+  coordinatorChatLoadingOlder = true;
+  try {
+    const prevTop = listEl.scrollTop;
+    const prevHeight = listEl.scrollHeight;
+    const page = await fetchJson(
+      `/api/projects/${pid}/coordinator-chat/transcript?limit=${CHAT_OLDER_PAGE_LIMIT}&cursor=${encodeURIComponent(cursor)}`
+    );
+    if (!coordinatorChatIsCurrent(pid, generation)) return;
+    coordinatorChatNextCursor = chatPageNextCursor(page);
+    coordinatorTranscriptMessages = mergeOlderTranscriptMessages(
+      coordinatorTranscriptMessages,
+      transcriptPageMessages(page)
+    );
+    renderSessionTranscript(coordinatorTranscriptMessages, listEl, {
+      session_id: coordinatorUpstreamSessionId,
+    });
+    listEl.scrollTop = prependScrollTop(prevTop, prevHeight, listEl.scrollHeight);
+  } catch (e) {
+    if (coordinatorChatIsCurrent(pid)) {
+      setMessage("Failed to load older Coordinator Chat messages: " + e.message);
+    }
+  } finally {
+    coordinatorChatLoadingOlder = false;
+  }
+}
+
 async function loadCoordinatorChat(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid) return;
@@ -3500,6 +3632,7 @@ async function loadCoordinatorChat(projectId) {
     coordinatorTranscriptMessages,
     coordinatorStreamState
   );
+  bindLoadOlderOnScroll(listEl, loadOlderCoordinatorTranscript);
   let chatSessionId = "";
   let storedMessages = [];
   let storedTurns = [];
@@ -3561,6 +3694,7 @@ async function loadCoordinatorChat(projectId) {
       coordinatorStreamState
     );
     coordinatorTranscriptMessages = transcriptMessages;
+    coordinatorChatNextCursor = chatPageNextCursor(transcript);
     coordinatorStreamState = chatStreamStateForSession(
       coordinatorStreamState,
       chatSessionId
@@ -7728,10 +7862,14 @@ async function openSessionById(sessionId) {
   if (titleEl) titleEl.textContent = "Subagent session";
   updateSessionViewNav();
   const bodyEl = $("session-viewer-body") || viewer;
+  bindLoadOlderOnScroll(bodyEl, loadOlderSessionTranscript);
+  const sessionMessagesUrl = `/api/session/${encodeURIComponent(target)}/messages`;
   try {
-    const data = await fetchJson(`/api/session/${encodeURIComponent(target)}/messages`);
+    const data = await fetchJson(sessionMessagesUrl);
     const messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
     sessionTranscriptMessages = messages;
+    sessionChatNextCursor = chatPageNextCursor(data);
+    sessionChatCursorUrl = sessionMessagesUrl;
     renderSessionTranscript(messages, bodyEl, null);
   } catch (e) {
     renderSessionMessagesError(bodyEl, e.message);
@@ -8298,6 +8436,41 @@ function renderSessionMessagesError(container, message) {
   patchChatMessageList(container, [err], { jumpButtonId: "session-viewer-jump-latest" });
 }
 
+// Load one older page of the viewed session transcript (called when the
+// session viewer body is scrolled near the top). Merges into the live
+// transcript, dedupes by id and keeps the scroll anchor in place.
+async function loadOlderSessionTranscript() {
+  if (sessionChatLoadingOlder || !sessionChatNextCursor) return;
+  const baseUrl = sessionChatCursorUrl;
+  if (!baseUrl) return;
+  const bodyEl = $("session-viewer-body");
+  if (!bodyEl) return;
+  const cursor = sessionChatNextCursor;
+  sessionChatLoadingOlder = true;
+  try {
+    const prevTop = bodyEl.scrollTop;
+    const prevHeight = bodyEl.scrollHeight;
+    const page = await fetchJson(
+      `${baseUrl}?limit=${CHAT_OLDER_PAGE_LIMIT}&cursor=${encodeURIComponent(cursor)}`
+    );
+    // Drop a page that belongs to a transcript the viewer has left.
+    if (sessionChatCursorUrl !== baseUrl) return;
+    sessionChatNextCursor = chatPageNextCursor(page);
+    sessionTranscriptMessages = mergeOlderTranscriptMessages(
+      sessionTranscriptMessages,
+      transcriptPageMessages(page)
+    );
+    renderSessionTranscript(sessionTranscriptMessages, bodyEl, currentCard);
+    bodyEl.scrollTop = prependScrollTop(prevTop, prevHeight, bodyEl.scrollHeight);
+  } catch (e) {
+    if (sessionChatCursorUrl === baseUrl) {
+      setMessage("Failed to load older session messages: " + e.message);
+    }
+  } finally {
+    sessionChatLoadingOlder = false;
+  }
+}
+
 async function loadSessionMessages(cardId, options) {
   const opts = options || {};
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
@@ -8357,6 +8530,7 @@ async function loadSessionMessages(cardId, options) {
     sessionTranscriptMessages,
     sessionStreamState
   );
+  bindLoadOlderOnScroll(bodyEl, loadOlderSessionTranscript);
   let messages = [];
   try {
     const messagesUrl = viewingChildId
@@ -8372,6 +8546,8 @@ async function loadSessionMessages(cardId, options) {
     );
     // Shared live-stream cache: part events merge into this same array.
     sessionTranscriptMessages = messages;
+    sessionChatNextCursor = chatPageNextCursor(data);
+    sessionChatCursorUrl = messagesUrl;
     renderSessionTranscript(sessionTranscriptMessages, bodyEl, cardForHeader || currentCard);
     // A full fetch reconciles the reducer only up to what the snapshot
     // reflects; see resyncChatStreamAfterLoad.

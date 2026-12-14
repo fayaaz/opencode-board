@@ -5584,7 +5584,6 @@ fn parse_active_sessions(value: &Value) -> Option<HashSet<String>> {
 /// degraded discovery fetch cannot wedge a card forever.
 #[derive(Clone, Debug, Default)]
 struct SessionLiveness {
-    running: bool,
     /// Descendant sessions known to still be running, sorted.
     live_children: Vec<String>,
 }
@@ -5855,7 +5854,7 @@ async fn card_session_liveness(
             transcript_owned.as_ref()
         }
     };
-    let (transcript_running, outstanding) = match transcript_ref {
+    let (_, outstanding) = match transcript_ref {
         Some(value) => transcript_running_work(value, root),
         None => (false, Vec::new()),
     };
@@ -5876,9 +5875,7 @@ async fn card_session_liveness(
         }
     }
     live.sort();
-    let root_active = active.map(|set| set.contains(root)).unwrap_or(false);
     SessionLiveness {
-        running: root_active || transcript_running || !live.is_empty(),
         live_children: live,
     }
 }
@@ -7918,6 +7915,7 @@ async fn card_session_passthrough(
     state: &AppState,
     card_id: &str,
     suffix: &str,
+    query: &str,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let row = fetch_card_row(&state.pool, card_id)
         .await
@@ -7929,11 +7927,8 @@ async fn card_session_passthrough(
     let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
         return Err(bad_request("no session for card"));
     };
-    Ok(Json(
-        state
-            .oc_get(&format!("/api/session/{session_id}/{suffix}"))
-            .await?,
-    ))
+    let path = with_query(format!("/api/session/{session_id}/{suffix}"), query);
+    Ok(Json(state.oc_get(&path).await?))
 }
 
 /// Built-in slash commands the board executes itself, mirroring the
@@ -8193,6 +8188,117 @@ fn url_query_escape(value: &str) -> String {
     out
 }
 
+/// Append an already-encoded query string to an upstream path,
+/// leaving the path untouched when there is nothing to forward.
+fn with_query(path: String, query: &str) -> String {
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+/// Optional pagination query shared by the transcript proxy routes.
+/// OpenCode's `GET /api/session/:id/message` pages newest-first by
+/// default (`limit=50`) and accepts `limit` (1..=200), `order`
+/// (`asc`|`desc`) and an opaque `cursor`; without forwarding them the
+/// board only ever sees the newest page and silently drops older
+/// history on reload.
+#[derive(Debug, Default, Deserialize)]
+struct TranscriptPaginationQuery {
+    limit: Option<String>,
+    order: Option<String>,
+    cursor: Option<String>,
+}
+
+impl TranscriptPaginationQuery {
+    /// Validate this request's optional params; see
+    /// [`validated_transcript_page`].
+    fn validated(&self) -> Result<TranscriptPage, (StatusCode, Json<Value>)> {
+        validated_transcript_page(
+            self.limit.as_deref(),
+            self.order.as_deref(),
+            self.cursor.as_deref(),
+        )
+    }
+}
+
+/// One validated transcript page request: only the parameters the
+/// caller actually supplied (and that survived validation) are
+/// forwarded upstream.
+#[derive(Debug, Default)]
+struct TranscriptPage {
+    limit: Option<String>,
+    order: Option<String>,
+    cursor: Option<String>,
+}
+
+impl TranscriptPage {
+    /// URL-encoded query string (`""` when nothing was supplied).
+    fn query_string(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(limit) = &self.limit {
+            parts.push(format!("limit={limit}"));
+        }
+        if let Some(order) = &self.order {
+            parts.push(format!("order={order}"));
+        }
+        if let Some(cursor) = &self.cursor {
+            parts.push(format!("cursor={}", url_query_escape(cursor)));
+        }
+        parts.join("&")
+    }
+}
+
+/// Validate the transcript pagination params before any upstream call:
+/// `limit` must parse as an integer in 1..=200, `order` must be
+/// `asc`/`desc`, and `cursor` must be a non-empty opaque token of at
+/// most 1024 chars without whitespace or control chars. Blank optional
+/// values are treated as absent. Errors name the offending parameter.
+fn validated_transcript_page(
+    limit: Option<&str>,
+    order: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<TranscriptPage, (StatusCode, Json<Value>)> {
+    let limit = match limit.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => {
+            let parsed: u32 = raw
+                .parse()
+                .map_err(|_| bad_request("limit must be an integer between 1 and 200"))?;
+            if !(1..=200).contains(&parsed) {
+                return Err(bad_request("limit must be between 1 and 200"));
+            }
+            Some(parsed.to_string())
+        }
+        None => None,
+    };
+    let order = match order.map(str::trim).filter(|value| !value.is_empty()) {
+        Some("asc") => Some("asc".to_owned()),
+        Some("desc") => Some("desc".to_owned()),
+        Some(_) => return Err(bad_request("order must be \"asc\" or \"desc\"")),
+        None => None,
+    };
+    let cursor = match cursor.filter(|value| !value.trim().is_empty()) {
+        Some(raw) => {
+            if raw.chars().count() > 1024 {
+                return Err(bad_request("cursor must be at most 1024 characters"));
+            }
+            if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(bad_request(
+                    "cursor must not contain whitespace or control characters",
+                ));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+    Ok(TranscriptPage {
+        limit,
+        order,
+        cursor,
+    })
+}
+
 /// `GET /api/projects/{id}/opencode/files?q=`: @-mention file suggestions,
 /// proxied to upstream `GET /api/fs/find`.
 async fn project_opencode_files(
@@ -8216,8 +8322,10 @@ async fn get_card_messages(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
+    Query(query): Query<TranscriptPaginationQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    card_session_passthrough(&state, &card_id, "message").await
+    let page = query.validated()?;
+    card_session_passthrough(&state, &card_id, "message", &page.query_string()).await
 }
 
 /// A session id that may be interpolated into an upstream OpenCode
@@ -8241,12 +8349,10 @@ fn is_valid_child_session_id(session_id: &str) -> bool {
 async fn child_session_transcript(
     state: &AppState,
     session_id: &str,
+    query: &str,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(
-        state
-            .oc_get(&format!("/api/session/{session_id}/message"))
-            .await?,
-    ))
+    let path = with_query(format!("/api/session/{session_id}/message"), query);
+    Ok(Json(state.oc_get(&path).await?))
 }
 
 /// Child-session transcript for subtask navigation from a card's
@@ -8259,17 +8365,19 @@ async fn get_card_child_session_messages(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath((card_id, session_id)): AxumPath<(String, String)>,
+    Query(query): Query<TranscriptPaginationQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if !is_valid_child_session_id(&session_id) {
         return Err(bad_request("invalid session id"));
     }
+    let page = query.validated()?;
     let row = fetch_card_row(&state.pool, &card_id)
         .await
         .map_err(internal_error)?;
     if row.is_none() {
         return Err(not_found());
     }
-    child_session_transcript(&state, &session_id).await
+    child_session_transcript(&state, &session_id, &page.query_string()).await
 }
 
 /// Standalone session transcript by bare session id (coordinator
@@ -8281,11 +8389,13 @@ async fn get_session_messages_by_id(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath(session_id): AxumPath<String>,
+    Query(query): Query<TranscriptPaginationQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if !is_valid_child_session_id(&session_id) {
         return Err(bad_request("invalid session id"));
     }
-    child_session_transcript(&state, &session_id).await
+    let page = query.validated()?;
+    child_session_transcript(&state, &session_id, &page.query_string()).await
 }
 
 async fn get_card_session_diff(
@@ -8293,7 +8403,7 @@ async fn get_card_session_diff(
     _user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    card_session_passthrough(&state, &card_id, "diff").await
+    card_session_passthrough(&state, &card_id, "diff", "").await
 }
 
 async fn post_card_session_prompt(
@@ -15570,7 +15680,9 @@ async fn get_coordinator_chat_transcript(
     _user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
     Query(query): Query<CoordinatorChatSessionQuery>,
+    Query(pagination): Query<TranscriptPaginationQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let page = pagination.validated()?;
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
@@ -15590,9 +15702,11 @@ async fn get_coordinator_chat_transcript(
             "no session for this project's coordinator chat",
         ));
     };
-    let value = state
-        .oc_get(&format!("/api/session/{session_id}/message"))
-        .await?;
+    let path = with_query(
+        format!("/api/session/{session_id}/message"),
+        &page.query_string(),
+    );
+    let value = state.oc_get(&path).await?;
     Ok(Json(value))
 }
 
