@@ -529,10 +529,15 @@ Cards can carry image attachments, in both directions:
   prompt lists each unsent attachment (filename, content type, size, id)
   with a `board download <card-id> <attachment-id> <output-path>`
   instruction so the agent can save it into its worktree and read/view
-  it. Attachments added later ride along with the next follow-up prompt
-  (Request changes, "Send to agent" on a comment, or a session-chat
-  message) and are marked sent only once that prompt is delivered — a
-  failed dispatch leaves them unsent for the retry. Cards with
+  it. Attachments added later ride along with the next non-manual
+  follow-up prompt (Request changes or "Send to agent" on a comment)
+  and are marked sent only once that prompt is delivered — a failed
+  dispatch leaves them unsent for the retry. Manual session-chat
+  messages are sent verbatim (only what the user typed, no board
+  context), so they do not mention pending card attachments; attach
+  files in the session composer instead if you want them with that
+  message, or they will ride the next request-changes / send-to-agent
+  prompt. Cards with
   attachments show a 🖼 count badge on the board face.
 - **Agent → board.** Agents upload screenshots/results with
   `board upload <card-id> <path>` (see the
@@ -656,9 +661,12 @@ Properties of these tokens:
   token (`card_id NULL`) and is `403` for card-scoped dispatch tokens.
 - **Ephemeral**: expires after 24 hours, is **revoked as soon as its card
   reaches Done or Blocked** (and when its session is interrupted), and is
-  **rotated on follow-ups** — request-changes, a sent card comment, and
-  manual session prompts re-issue a fresh token in the new prompt and
-  revoke the previous one. Expired/revoked/unknown tokens get `401`.
+  **rotated on (non-manual) follow-ups** — request-changes and a sent
+  card comment re-issue a fresh token in the new prompt and revoke the
+  previous one. Manual session-chat prompts are sent verbatim with no
+  board context appended and do not rotate the token (the agent keeps
+  using the token from dispatch until it expires or a non-manual
+  follow-up rotates it). Expired/revoked/unknown tokens get `401`.
 
 Because the token is project-scoped, the CLI needs only `BOARD_TOKEN` and
 `BOARD_URL` — it discovers its project from the server. (`--project <id>` /
