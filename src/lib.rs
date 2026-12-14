@@ -7445,6 +7445,20 @@ fn is_valid_child_session_id(session_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+/// Proxy a validated child session's upstream transcript. Shared by
+/// the card-scoped and standalone routes; callers validate the id
+/// with `is_valid_child_session_id` first.
+async fn child_session_transcript(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    Ok(Json(
+        state
+            .oc_get(&format!("/api/session/{session_id}/message"))
+            .await?,
+    ))
+}
+
 /// Child-session transcript for subtask navigation from a card's
 /// session viewer: `GET /api/cards/{id}/sessions/{sessionID}/messages`
 /// proxies the upstream `GET /api/session/{sessionID}/message`
@@ -7465,11 +7479,23 @@ async fn get_card_child_session_messages(
     if row.is_none() {
         return Err(not_found());
     }
-    Ok(Json(
-        state
-            .oc_get(&format!("/api/session/{session_id}/message"))
-            .await?,
-    ))
+    child_session_transcript(&state, &session_id).await
+}
+
+/// Standalone session transcript by bare session id (coordinator
+/// subagents have no board card): `GET /api/session/{sessionID}/messages`
+/// proxies the upstream `GET /api/session/{sessionID}/message`
+/// unchanged. Human (cookie) auth only — not in
+/// `api_token_route_allowed`, so Bearer `board` CLI tokens get 403.
+async fn get_session_messages_by_id(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(session_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !is_valid_child_session_id(&session_id) {
+        return Err(bad_request("invalid session id"));
+    }
+    child_session_transcript(&state, &session_id).await
 }
 
 async fn get_card_session_diff(
@@ -16401,6 +16427,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/cards/{id}/sessions/{sessionID}/messages",
             get(get_card_child_session_messages),
+        )
+        .route(
+            "/api/session/{sessionID}/messages",
+            get(get_session_messages_by_id),
         )
         .route(
             "/api/cards/{id}/session-permissions",
