@@ -401,9 +401,15 @@ falls back to the board's `LANDING_TEST_COMMAND` (logged as a step).
 When neither the local file nor a structured section yields an
 unambiguous plan (missing, prose-only, conflicting or unknown values),
 the board tries to **infer** one from the project guidance: exactly one
-positive strategy signal (negated mentions such as "never a merge
-commit" do not count) plus, for executing strategies, a discernible
-test gate. A confident inference lands and is logged on the card with
+positive strategy signal plus, for executing strategies, a discernible
+test gate. Strategy signals require explicit phrasing — a bare or
+generic `merge` verb (such as "merge to main a commit…") never counts
+as a Merge signal; only explicit phrasing such as "merge commit"
+does. Negated mentions do not count on either side ("never a merge
+commit", and trailing negation such as "Merge commits are ignored"
+in semver/releasing context). `merge --ff-only` and other
+fast-forward merges map to the rebase-ff family, not Merge. A
+confident inference lands and is logged on the card with
 its evidence lines — what was inferred, from which source text — never
 silently, and after a successful landing the serialized landing job
 (server-side, not the ticket agent) writes the agreed plan to the main
@@ -413,7 +419,13 @@ strategies, no discernible test command or strategy, nothing to infer
 from), approval does not guess: it posts a "needs your decision"
 comment, sets `landing_status="needs-input"`, and offers the options
 (merge / squash / rebase-ff / mark-done-only / cancel) in the card
-drawer and via `POST /api/cards/{id}/landing-choice`. The user's choice
+drawer and via `POST /api/cards/{id}/landing-choice`. Identical
+needs-input evidence for the same card/generation posts that comment
+once, and landing-job outcome comments are not marked sent to the
+agent — Approve starts the board landing job itself, it never
+prompts the card agent or coordinator to hand-land; manual
+`mark_landed` remains the single human-directed escape hatch. The
+user's choice
 is persisted to the same local file (main checkout only) and landing
 starts with it; `cancel` clears the pill and writes nothing. A human
 can also write or edit `.opencode/landing.md` by hand (or ask the
