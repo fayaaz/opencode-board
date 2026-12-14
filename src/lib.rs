@@ -1418,7 +1418,15 @@ fn landing_prompt_section(card_id: &str) -> String {
          in the main checkout (strategy, test-command(s), conflict \
          policy), or a plan inferred from that guidance and recorded \
          locally; do not edit those files in your worktree to change \
-         how your own ticket lands.\n"
+         how your own ticket lands. Approving the card in Review \
+         does not prompt you or the coordinator: it starts the \
+         board's serialized landing job, which follows the \
+         discovered plan itself. Do not promise to hand-land \
+         (rebase/merge/push `main`) on approval, and do not hand-land \
+         if a later comment asks you to — explain that Approve starts \
+         the board landing job, and that manual `mark_landed` is the \
+         single human-directed escape hatch for correcting the pill \
+         after work has actually landed in another commit.\n"
     )
 }
 
@@ -2322,22 +2330,80 @@ async fn pending_attachments_prompt(
 /// that triggered it. `sent_to_agent` is 1 so unsent-comment prompt inclusion
 /// (dispatch / request-changes) excludes these.
 async fn post_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
+    post_outcome_comment_with_sent(pool, card_id, body, true).await;
+}
+
+/// Post a landing-job outcome comment (landed / failed / needs-input /
+/// landing-choice). Unlike coordinator outcome comments these are NOT
+/// marked `sent_to_agent`: they are human-facing landing prompts and
+/// results, not agent prompts. Marking them sent wakes/labels them as
+/// delivered to the card session, which then promises a manual
+/// hand-landing that Approve (which starts this board landing job,
+/// never the agent) cannot trigger. A human may still use
+/// "Send to agent" deliberately; that remains a human-directed action.
+async fn post_landing_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
+    post_outcome_comment_with_sent(pool, card_id, body, false).await;
+}
+
+async fn post_outcome_comment_with_sent(
+    pool: &SqlitePool,
+    card_id: &str,
+    body: &str,
+    sent_to_agent: bool,
+) {
     let now = Utc::now().to_rfc3339();
     let id = uuid::Uuid::new_v4().to_string();
+    let sent_at: Option<String> = if sent_to_agent { Some(now.clone()) } else { None };
     if let Err(err) = sqlx::query(
         "INSERT INTO card_comments \
          (id, card_id, author_id, author_name, body, sent_to_agent, sent_at, created_at) \
-         VALUES (?, ?, NULL, 'Coordinator', ?, 1, ?, ?)",
+         VALUES (?, ?, NULL, 'Coordinator', ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(card_id)
     .bind(body)
-    .bind(&now)
+    .bind(i64::from(sent_to_agent))
+    .bind(&sent_at)
     .bind(&now)
     .execute(pool)
     .await
     {
         tracing::error!("failed to post outcome comment for card {card_id}: {err}");
+    }
+}
+
+/// Has this exact needs-input body already been posted for the card
+/// in the current landing generation? A landing-choice cancel starts
+/// a new generation, so an identical body posted before the latest
+/// cancel does not suppress a fresh needs-input comment.
+async fn needs_input_already_posted(pool: &SqlitePool, card_id: &str, body: &str) -> bool {
+    let rows = match sqlx::query_scalar::<_, String>(
+        "SELECT body FROM card_comments WHERE card_id = ? ORDER BY rowid ASC",
+    )
+    .bind(card_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::error!("landing: failed to check needs-input dedup for {card_id}: {err}");
+            return false;
+        }
+    };
+    let mut last_identical: Option<usize> = None;
+    let mut last_cancel: Option<usize> = None;
+    for (idx, existing) in rows.iter().enumerate() {
+        if existing == body {
+            last_identical = Some(idx);
+        }
+        if existing.starts_with("Landing cancelled by user choice") {
+            last_cancel = Some(idx);
+        }
+    }
+    match (last_identical, last_cancel) {
+        (Some(identical), Some(cancel)) => identical > cancel,
+        (Some(_), None) => true,
+        _ => false,
     }
 }
 
@@ -9582,9 +9648,68 @@ fn negated_before(haystack: &str, pos: usize) -> bool {
         .map(|i| i + 1)
         .unwrap_or(0);
     let window = &haystack[start..pos];
-    ["never", "not ", "n't", "no ", "without", "instead of"]
-        .iter()
-        .any(|n| window.contains(n))
+    [
+        "never",
+        "not ",
+        "n't",
+        "no ",
+        "without",
+        "instead of",
+        "ignored",
+        "ignores",
+        "disregard",
+    ]
+    .iter()
+    .any(|n| window.contains(n))
+}
+
+/// Is the clause after `pos` (up to the next `.`/`;`) negating what
+/// precedes it? Handles trailing-negation phrasing such as
+/// "Merge commits are ignored" (the semver/releasing context: the
+/// negation follows the phrase, so `negated_before` alone misses it).
+fn merge_negated_after(haystack: &str, pos: usize) -> bool {
+    let end = haystack[pos..]
+        .find(['.', ';'])
+        .map(|i| pos + i)
+        .unwrap_or(haystack.len());
+    let clause = &haystack[pos..end.min(haystack.len())];
+    clause.contains("ignored")
+        || clause.contains("disregard")
+        || clause.contains("not counted")
+        || clause.contains("not used")
+}
+
+/// If the `merge` at `at` is part of an explicit Merge-strategy
+/// phrase, return the index just past that phrase. Only explicit
+/// phrasing counts — "merge commit(s)", "merge-commit(s)",
+/// "merge strategy", or `strategy: merge` — so generic verbs such
+/// as "Preferred: merge to main a commit whose subject is..."
+/// never register a Merge signal.
+fn explicit_merge_phrase_end(lower: &str, at: usize) -> Option<usize> {
+    let after = &lower[at + "merge".len()..];
+    for sep in ["-commits", " commits", "-commit", " commit", " strategy"] {
+        if let Some(rest) = after.strip_prefix(sep) {
+            if rest
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            {
+                return Some(at + "merge".len() + sep.len());
+            }
+        }
+    }
+    let before_trim = lower[..at].trim_end();
+    let is_strategy_merge = (before_trim.ends_with("strategy:")
+        || before_trim.ends_with("strategy is")
+        || before_trim.ends_with("strategy="))
+        && after
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-');
+    if is_strategy_merge {
+        return Some(at + "merge".len());
+    }
+    None
 }
 
 /// Does this snippet look like a runnable test command?
@@ -9628,7 +9753,11 @@ fn looks_like_test_command(command: &str) -> bool {
 /// Deterministic and auditable (no LLM): strategy signals are
 /// recognised from explicit phrasing ("merge commit", "squash",
 /// "rebase and fast-forward", "mark-done-only"), ignoring negated
-/// mentions ("never a merge commit") and fenced examples; test
+/// mentions ("never a merge commit", "Merge commits are ignored")
+/// and fenced examples. A bare `merge` verb is never a Merge signal
+/// ("merge to main a commit..."); explicit phrasing is required,
+/// and `merge --ff-only`/fast-forward merges map to the rebase-ff
+/// family, not Merge. Test
 /// commands come from explicit `test-command:` lines, backticked
 /// commands and bare command lines that look like test gates.
 /// Exactly one positive strategy plus (for executing strategies) at
@@ -9800,8 +9929,15 @@ fn infer_landing_plan(
                 }
                 search_from = at + "squash".len();
             }
-            // merge (skipping "squash merge", "merge-base" and
-            // negated mentions such as "never a merge commit")
+            // merge: only explicit Merge-strategy phrasing counts
+            // ("merge commit(s)", "merge-commit(s)", "merge
+            // strategy", "strategy: merge"), never a bare/generic
+            // `merge` verb ("merge to main a commit..."). Skips
+            // "squash merge", "merge-base", negated mentions either
+            // side ("never a merge commit", "Merge commits are
+            // ignored" — the semver/releasing context), and maps
+            // `merge --ff-only` / fast-forward merges to the
+            // rebase-ff family instead of Merge.
             let mut search_from = 0usize;
             while let Some(rel) = lower[search_from..].find("merge") {
                 let at = search_from + rel;
@@ -9810,17 +9946,67 @@ fn infer_landing_plan(
                 let is_squash_merge = before.ends_with("squash ")
                     || before.ends_with("squash-")
                     || before.ends_with("squash\n");
-                if !is_squash_merge
-                    && !after.starts_with("-base")
-                    && !negated_before(&lower, at)
-                {
-                    add_strategy(
-                        &mut strategies,
-                        &mut evidence,
-                        LandingStrategy::Merge,
-                        evidence_line.clone(),
-                    );
-                    break;
+                if is_squash_merge || after.starts_with("-base") {
+                    search_from = at + "merge".len();
+                    continue;
+                }
+                let after_trim = after.trim_start_matches([' ', '\t', '`']);
+                let is_ff_merge = after_trim.starts_with("--ff-only")
+                    || after_trim.starts_with("-ff-only")
+                    || after_trim.starts_with("--fast-forward")
+                    || after_trim.starts_with("fast-forward")
+                    || after_trim.starts_with("fast forward")
+                    || before.ends_with("fast-forward ")
+                    || before.ends_with("fast forward ")
+                    || before.ends_with("fast-forward-")
+                    || before.ends_with("fast-forward\n");
+                if is_ff_merge {
+                    if !negated_before(&lower, at)
+                        && !merge_negated_after(&lower, at + "merge".len())
+                    {
+                        add_strategy(
+                            &mut strategies,
+                            &mut evidence,
+                            LandingStrategy::RebaseFastForward,
+                            evidence_line.clone(),
+                        );
+                        break;
+                    }
+                    search_from = at + "merge".len();
+                    continue;
+                }
+                if let Some(phrase_end) = explicit_merge_phrase_end(&lower, at) {
+                    if !negated_before(&lower, at)
+                        && !merge_negated_after(&lower, phrase_end)
+                    {
+                        // Semver/release context ("Merge commits are
+                        // ignored by the semver tool") additionally
+                        // suppresses the phrase when the same
+                        // sentence names semver and the trailing
+                        // clause says ignored/not-counted.
+                        let sentence_start = lower[..at]
+                            .rfind(['.', ';'])
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        let sentence_end = lower[phrase_end..]
+                            .find(['.', ';'])
+                            .map(|i| phrase_end + i)
+                            .unwrap_or(lower.len());
+                        let sentence = &lower[sentence_start..sentence_end];
+                        let semver_ignored = sentence.contains("semver")
+                            && (sentence.contains("ignore")
+                                || sentence.contains("not counted")
+                                || sentence.contains("disregard"));
+                        if !semver_ignored {
+                            add_strategy(
+                                &mut strategies,
+                                &mut evidence,
+                                LandingStrategy::Merge,
+                                evidence_line.clone(),
+                            );
+                            break;
+                        }
+                    }
                 }
                 search_from = at + "merge".len();
             }
@@ -10069,8 +10255,15 @@ async fn needs_input_landing(
          the card stays in Review.",
         local = local.display()
     );
-    // Comment before flipping the status, like fail_landing.
-    post_outcome_comment(&state.pool, card_id, &body).await;
+    // Comment before flipping the status, like fail_landing. Identical
+    // needs-input evidence for the same card/generation is posted
+    // once: a repeated Approve with unchanged guidance deterministically
+    // re-derives the same body, and must not spam duplicate outcome
+    // comments (MODV-4 loop). Landing comments are not sent to the
+    // agent — this is a human decision prompt.
+    if !needs_input_already_posted(&state.pool, card_id, &body).await {
+        post_landing_outcome_comment(&state.pool, card_id, &body).await;
+    }
     let now = Utc::now().to_rfc3339();
     if let Err(err) = sqlx::query(
         "UPDATE cards SET landing_status = 'needs-input', updated_at = ? WHERE id = ?",
@@ -10088,7 +10281,9 @@ async fn needs_input_landing(
 async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &str) {
     // Post the comment before flipping the status so observers polling
     // `landing_status` never see "failed" before the explanation exists.
-    post_outcome_comment(&state.pool, card_id, body).await;
+    // Landing outcome comments are not sent to the agent (see
+    // `post_landing_outcome_comment`).
+    post_landing_outcome_comment(&state.pool, card_id, body).await;
     let now = Utc::now().to_rfc3339();
     if let Err(err) =
         sqlx::query("UPDATE cards SET landing_status = 'failed', updated_at = ? WHERE id = ?")
@@ -10528,7 +10723,7 @@ async fn run_landing(state: AppState, card_id: String) {
                 short_commit_hash(&main_head0)
             ),
         };
-        post_outcome_comment(
+        post_landing_outcome_comment(
             &state.pool,
             &card_id,
             &landing_success_body(&first_line, &steps, &instructions),
@@ -11039,7 +11234,7 @@ async fn run_landing(state: AppState, card_id: String) {
          for ticket {}.",
         card_id8(&card_id)
     );
-    post_outcome_comment(
+    post_landing_outcome_comment(
         &state.pool,
         &card_id,
         &landing_success_body(&first_line, &steps, &instructions),
@@ -11208,7 +11403,7 @@ async fn landing_choice_card(
             .and_then(Value::as_str)
             .is_some_and(|c| c.trim().eq_ignore_ascii_case("cancel"));
     if cancel {
-        post_outcome_comment(
+        post_landing_outcome_comment(
             &state.pool,
             &card_id,
             "Landing cancelled by user choice: the card stays in Review and \
@@ -11297,7 +11492,7 @@ async fn landing_choice_card(
     );
     let written = persist_local_landing(&main_dir, &instr, &provenance)
         .map_err(|err| internal_error(&err))?;
-    post_outcome_comment(
+    post_landing_outcome_comment(
         &state.pool,
         &card_id,
         &format!(
@@ -15926,7 +16121,7 @@ async fn post_coordinator_chat(
              assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
              add_comment{card_id,body}, \
              delete_card{card_id}, \
-             mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done), \
+             mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
@@ -16974,6 +17169,84 @@ mod landing_instructions_tests {
         )];
         let (why, _evidence) = infer_landing_plan(&no_test).expect_err("no test gate must ask");
         assert!(why.contains("no discernible test command"), "{why}");
+    }
+
+    #[test]
+    fn inference_ignores_modv_false_positive_merge_lines_and_infers_rebase_ff() {
+        // The MODV-4 fixture: modV's real guidance lines that used to
+        // false-fire a Merge signal — docs/releasing.md's semver note
+        // ("Merge commits are ignored."), the generic verb in
+        // "Preferred: merge to main a commit whose subject is..." and
+        // .opencode/memory.md's "git merge --ff-only <feature>" step.
+        // The only explicit strategy phrasing is rebase+fast-forward
+        // ("never merge-commit"), so inference must be confident
+        // rebase-ff, not Err(conflicting merge/rebase-ff).
+        let sources = vec![
+            (
+                PathBuf::from("AGENTS.md"),
+                "# modV\n\n## Commands\n- `cargo test` — full suite.\n\n\
+                 ## Releasing\n\
+                 Releases are cut by conventional commits on `main` via `tools/semver-next.sh`: \
+                 Merge commits are ignored.\n\
+                 Preferred: merge to main a commit whose subject is `feat: ...`.\n"
+                    .to_owned(),
+            ),
+            (
+                PathBuf::from("docs/releasing.md"),
+                "# Releasing\n\nMerge commits are ignored by the semver tool.\n".to_owned(),
+            ),
+            (
+                PathBuf::from(".opencode/memory.md"),
+                "- **Rebase and fast-forward, never merge-commit into `main`.**\n\n\
+                 Commit on a feature branch, rebase, then `git merge --ff-only <feature>` \
+                 and `git push origin <feature>:main` (must be a fast-forward).\n"
+                    .to_owned(),
+            ),
+        ];
+        let inferred = infer_landing_plan(&sources)
+            .expect("modV guidance must infer rebase-ff confidently (_merge false positives ignored_)");
+        assert_eq!(inferred.strategy, LandingStrategy::RebaseFastForward);
+        assert!(
+            inferred.test_commands.iter().any(|c| c.contains("cargo test")),
+            "test gate should be picked up: {:?}",
+            inferred.test_commands
+        );
+    }
+
+    #[test]
+    fn inference_ignored_and_ff_only_merges_do_not_register_merge_but_merge_commit_does() {
+        // "Merge commits are ignored." (semver context) must not
+        // register Merge; "git merge --ff-only" maps to the
+        // rebase-ff (fast-forward) family, not Merge.
+        let ignored = vec![(
+            PathBuf::from("AGENTS.md"),
+            "Run `make test` before landing.\n\
+             Merge commits are ignored.\n\
+             Land by rebase and fast-forward.\n"
+                .to_owned(),
+        )];
+        let inferred = infer_landing_plan(&ignored)
+            .expect("ignored merge commits must not conflict with rebase+ff");
+        assert_eq!(inferred.strategy, LandingStrategy::RebaseFastForward);
+
+        let ff_only = vec![(
+            PathBuf::from(".opencode/memory.md"),
+            "- Run `make test` before landing.\n\
+             - Land with `git merge --ff-only <feature>` (a fast-forward).\n"
+                .to_owned(),
+        )];
+        let inferred = infer_landing_plan(&ff_only)
+            .expect("git merge --ff-only must not register a Merge strategy");
+        assert_eq!(inferred.strategy, LandingStrategy::RebaseFastForward);
+
+        // An explicit "merge commit" strategy statement still does.
+        let merge_commit = vec![(
+            PathBuf::from("AGENTS.md"),
+            "Run `make test` before landing.\nLand with a merge commit after approval.\n"
+                .to_owned(),
+        )];
+        let inferred = infer_landing_plan(&merge_commit).expect("merge commit strategy infers");
+        assert_eq!(inferred.strategy, LandingStrategy::Merge);
     }
 
     #[test]

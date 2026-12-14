@@ -2774,6 +2774,81 @@ async fn conflicting_inferred_strategies_ask_user_and_choice_persists_locally() 
 }
 
 #[tokio::test]
+async fn repeated_approve_with_unchanged_needs_input_posts_once_and_is_not_sent_to_agent() {
+    // MODV-4 regression: with unchanged (unconfident) guidance, every
+    // Approve used to re-post the identical needs-input outcome
+    // comment, marked sent_to_agent. The identical comment must be
+    // posted once, and a landing outcome comment must not be marked
+    // sent to the agent (it is a human decision prompt, not an agent
+    // prompt — waking the session makes it promise a hand-landing
+    // that Approve, which starts the board landing job, cannot trigger).
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Repeated needs-input work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let main_head_before = git_head(&env.main_dir);
+
+    fn needs_input_comments<'a>(comments: &'a [Value]) -> Vec<&'a Value> {
+        coordinator_comments(comments)
+            .into_iter()
+            .filter(|c| {
+                c["body"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Landing needs your decision")
+            })
+            .collect()
+    }
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _needs = poll_landing_status(s, &card_id, "needs-input").await;
+    let comments1 = list_comments_ok(s, &card_id).await;
+    let first = needs_input_comments(&comments1);
+    assert_eq!(first.len(), 1, "first needs-input comment: {first:?}");
+    assert_eq!(
+        first[0]["sent_to_agent"],
+        json!(false),
+        "landing needs-input comment must not be sent_to_agent, got: {}",
+        first[0]
+    );
+    assert!(
+        first[0]["sent_at"].is_null(),
+        "landing needs-input comment should have sent_at null, got: {}",
+        first[0]
+    );
+
+    // Second Approve with unchanged evidence: still needs-input, but
+    // no duplicate outcome comment.
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _needs = poll_landing_status(s, &card_id, "needs-input").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "repeated needs-input should leave the card in Review"
+    );
+    assert_eq!(git_head(&env.main_dir), main_head_before, "main untouched");
+    let comments2 = list_comments_ok(s, &card_id).await;
+    let second = needs_input_comments(&comments2);
+    assert_eq!(
+        second.len(),
+        1,
+        "identical needs-input evidence must post the outcome comment once, got: {second:?}"
+    );
+    assert_eq!(second[0]["sent_to_agent"], json!(false), "comment: {}", second[0]);
+}
+
+#[tokio::test]
 async fn landing_choice_cancel_clears_needs_input_and_choice_requires_needs_input() {
     let env = setup_git_with_agents(None, None).await;
     let s = &env.s;
