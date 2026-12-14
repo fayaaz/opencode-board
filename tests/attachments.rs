@@ -17,9 +17,12 @@
 //! - `DELETE /api/cards/{id}/attachments/{attachmentId}`: cookie users only
 //!   (Bearer tokens get 403); card JSON carries `attachments` metadata plus
 //!   `attachment_count`.
-//! - Dispatch / request-changes / session-prompt prompts mention unsent
-//!   user attachments (filename, id, `board download` instructions) and mark
-//!   them `sent_to_agent` on success; agent uploads are born sent.
+//! - Dispatch / request-changes prompts mention unsent user attachments
+//!   (filename, id, `board download` instructions) and mark them
+//!   `sent_to_agent` on success; agent uploads are born sent. Manual
+//!   session-chat prompts are sent verbatim instead: they do not mention
+//!   pending card attachments (which stay unsent for the next non-manual
+//!   follow-up) — composer `files` still forward as attachments.
 //! - `tools/board upload|attachments|download` round-trips a file.
 //! - The drawer UI wires the attachments endpoint (app.js/index.html).
 
@@ -934,11 +937,12 @@ async fn dispatch_and_request_changes_include_user_images() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Manual session prompt includes new user images
+// 4. Manual session prompt is verbatim; pending images ride the next
+//    non-manual follow-up (request-changes)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn session_prompt_includes_new_user_image() {
+async fn session_prompt_sends_verbatim_and_defers_pending_user_image() {
     let s = setup().await;
     let (card_id, _token) = dispatch_one(&s, "Chatty card").await;
 
@@ -954,13 +958,37 @@ async fn session_prompt_includes_new_user_image() {
     .await;
     assert_eq!(status, StatusCode::OK, "session prompt: {body}");
 
+    // Manual chat contains only what the user typed: no attachment
+    // mention, no board download instructions, no board context.
     let prompt = last_prompt_text(&s.fake);
-    assert!(prompt.contains("look at this screenshot"), "prompt text:\n{prompt}");
-    assert!(prompt.contains("chat-shot.gif"), "prompt should name the image:\n{prompt}");
-    assert!(prompt.contains(&att_id), "prompt should carry the attachment id:\n{prompt}");
+    assert_eq!(prompt, "look at this screenshot", "manual prompt must be verbatim:\n{prompt}");
+
+    // The pending card attachment is deferred, not lost: still unsent.
+    let listed = list_attachments_ok(&s, &card_id).await;
+    assert_eq!(listed[0]["sent_to_agent"], json!(false), "still unsent after manual prompt: {listed:?}");
+
+    // The next non-manual follow-up (request-changes) carries it and
+    // marks it sent, exactly as before.
+    drive_to_review(&s, &card_id).await;
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/request-changes"),
+        &json!({ "feedback": "please use the screenshot" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "request-changes: {body}");
+
+    let prompt = last_prompt_text(&s.fake);
+    assert!(prompt.contains("chat-shot.gif"), "request-changes should name the image:\n{prompt}");
+    assert!(prompt.contains(&att_id), "request-changes should carry the attachment id:\n{prompt}");
+    assert!(
+        prompt.contains("board download"),
+        "request-changes should carry download instructions:\n{prompt}"
+    );
 
     let listed = list_attachments_ok(&s, &card_id).await;
-    assert_eq!(listed[0]["sent_to_agent"], json!(true), "marked sent: {listed:?}");
+    assert_eq!(listed[0]["sent_to_agent"], json!(true), "marked sent after request-changes: {listed:?}");
 }
 
 // ---------------------------------------------------------------------------

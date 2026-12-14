@@ -5,8 +5,10 @@
 //!   - unknown card -> 404; unauth -> 401; empty/whitespace text -> 400.
 //!   - `session_id` null -> 400 `{"error": contains "no session"}`.
 //!   - list kind `done` or `blocked` -> 400 `{"error": contains "closed"}`.
-//!   - prompt upstream `{"text": <user text verbatim>}` to the card's session;
-//!     upstream fail -> 502 `{"error": ...}`, card unchanged.
+//!   - prompt upstream `{"text": <user text verbatim>}` to the card's session
+//!     (manual session-chat messages carry no board-context/board-CLI wrapper
+//!     and do not rotate the dispatch token); upstream fail -> 502
+//!     `{"error": ...}`, card unchanged.
 //!   - success -> 200 `{"status":"ok", ...}`; if the card was in `review` it
 //!     moves to `in_progress` with `session_seen_active=0`;
 //!     `ready`/`in_progress` unchanged.
@@ -914,6 +916,80 @@ async fn prompt_in_progress() {
         card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
         "in_progress",
         "card should still be in_progress after prompting"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Manual session prompt is sent verbatim (no board context wrapper)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn manual_session_prompt_sent_verbatim_without_board_context() {
+    let s = setup().await;
+    let (card_id, _session_id) =
+        drive_to_in_progress(&s, "Verbatim prompt", "manual chat has no wrapper").await;
+
+    // The token the agent received at dispatch (non-manual prompt keeps it).
+    let dispatch_bodies = prompt_bodies(&s.fake);
+    let dispatch_text: String = dispatch_bodies
+        .iter()
+        .map(|raw| {
+            serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|v| v["text"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
+        .find(|text| text.contains("BOARD_TOKEN="))
+        .unwrap_or_else(|| panic!("dispatch prompt should carry BOARD_TOKEN=, got: {dispatch_bodies:?}"));
+    let dispatch_token = dispatch_text
+        .split("BOARD_TOKEN=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("dispatch token should parse, got:\n{dispatch_text}"))
+        .to_owned();
+    assert!(
+        dispatch_text.contains("board-context"),
+        "dispatch (non-manual) prompt should still carry board context, got:\n{dispatch_text}"
+    );
+
+    let typed = "please also handle edge case X exactly as typed";
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-prompt"),
+        &json!({ "text": typed }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "manual session-prompt should succeed, got status {status} body: {body}"
+    );
+
+    let bodies = prompt_bodies(&s.fake);
+    let last: Value =
+        serde_json::from_str(bodies.last().expect("manual prompt should reach upstream"))
+            .expect("upstream prompt body should be JSON");
+    assert_eq!(
+        last["text"].as_str(),
+        Some(typed),
+        "manual session prompt must be sent verbatim with no board context appended, got: {last}"
+    );
+
+    // No silent token rotation: the dispatch token the agent already
+    // knows must still work (a rotation that is never delivered would
+    // leave the agent holding a revoked token).
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/api/cards/{card_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {dispatch_token}"))
+        .body(Body::empty())
+        .expect("request should build");
+    let (status, _headers, _bytes) = send(s.app.clone(), request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "dispatch token should still be valid after a manual session prompt (no silent rotation)"
     );
 }
 

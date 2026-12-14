@@ -7834,26 +7834,14 @@ async fn post_card_session_prompt(
     if matches!(kind.as_deref(), Some("done") | Some("blocked")) {
         return Err(bad_request("session closed for card"));
     }
-    // Follow-up prompt: rotate the card's `board` CLI token and deliver
-    // the fresh one in-band, like at dispatch.
-    let agent_slug: Option<String> = row.get("agent_slug");
-    let fresh_token = mint_api_token(
-        &state.pool,
-        &project_id,
-        Some(&card_id),
-        Some(&session_id),
-        agent_slug.as_deref(),
-    )
-    .await
-    .map_err(internal_error)?;
-    // Images the user attached since the last prompt go along with this
-    // one; they are marked sent only after the prompt is delivered.
-    let (attachments_section, unsent_attachment_ids) =
-        pending_attachments_prompt(&state, &fresh_token, &card_id).await?;
-    let text = format!(
-        "{text}{attachments_section}{}",
-        board_cli_section(&state, &fresh_token, &card_id, &project_id)
-    );
+    // Manual session-chat prompt: send the user's text verbatim, as if
+    // they were messaging the session directly in OpenCode. No board
+    // context / board-CLI section is appended, pending card attachments
+    // are not mentioned (they ride the next non-manual follow-up), and
+    // the dispatch `board` CLI token is not rotated — rotating it here
+    // would revoke the token the agent already knows without delivering
+    // a replacement. Non-manual follow-ups (dispatch, request-changes,
+    // send-comment-to-agent) keep the board wrapper and token rotation.
     let mut prompt_body = serde_json::Map::new();
     prompt_body.insert("text".to_owned(), json!(text));
     if !prompt_files.is_empty() {
@@ -7869,7 +7857,6 @@ async fn post_card_session_prompt(
         )
         .await
         .map_err(bad_gateway)?;
-    mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
     if kind.as_deref() == Some("review") {
         let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
             .await?
