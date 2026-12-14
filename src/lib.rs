@@ -281,7 +281,27 @@ fn status_of_event(
 ) -> Option<&'static str> {
     match event_type {
         "permission.asked" => return Some("waiting-permission"),
-        "session.idle" => return Some("idle"),
+        // OpenCode v2 execution lifecycle replaces legacy session.idle/status.
+        "session.idle" | "session.execution.succeeded" | "session.execution.failed"
+        | "session.execution.interrupted" => return Some("idle"),
+        "session.execution.started" | "session.step.started" | "session.step.ended"
+        | "session.step.failed" | "session.step.first-token" | "session.step.streamed" => {
+            return Some("running");
+        }
+        "session.tool.input.started" | "session.tool.input.delta" | "session.tool.input.ended" => {
+            return Some("tool-pending");
+        }
+        "session.tool.called" | "session.tool.progress" | "session.tool.durable" => {
+            return Some("tool-running");
+        }
+        "session.tool.success" => return Some("tool-completed"),
+        "session.tool.failed" => return Some("tool-error"),
+        "session.text.started" | "session.text.delta" | "session.text.ended" => {
+            return Some("responding");
+        }
+        "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended" => {
+            return Some("thinking");
+        }
         "session.status" => {
             let status = [Some(value), value.get("data"), value.get("properties")]
                 .into_iter()
@@ -319,6 +339,76 @@ fn status_of_event(
     }
 }
 
+/// First field named by `keys` in a v2 event payload: the `data` object of
+/// the `{id,type,created,data}` envelope first, then `properties`, then the
+/// flat top level (tolerant of unwrapped producers).
+fn v2_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    for obj in [value.get("data"), value.get("properties"), Some(value)]
+        .into_iter()
+        .flatten()
+    {
+        for key in keys {
+            if let Some(field) = obj.get(*key) {
+                return Some(field);
+            }
+        }
+    }
+    None
+}
+
+fn v2_string(value: &Value, keys: &[&str]) -> Option<String> {
+    v2_field(value, keys)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn v2_ordinal(value: &Value) -> Option<u64> {
+    let field = v2_field(value, &["ordinal"])?;
+    field
+        .as_u64()
+        .or_else(|| field.as_str().and_then(|text| text.parse().ok()))
+}
+
+/// The tool id of a v2 tool event. In the enveloped wire shape it lives in
+/// `data.id`; the envelope's own `id` (an event id) must never be used, so
+/// when a `data` object exists only that is consulted.
+fn v2_tool_id(value: &Value) -> Option<String> {
+    if let Some(data) = value.get("data").filter(|data| data.is_object()) {
+        return data
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+    }
+    v2_string(value, &["toolID", "toolId", "tool_id", "id"])
+}
+
+/// Joined text of a v2 tool content array (`[{type:"text",text:...}, ...]`).
+fn tool_content_text(content: &Value) -> String {
+    match content.as_array() {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("content").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => content.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Per-tool bookkeeping kept across v2 events of one SSE connection, so
+/// later tool events (which omit the name/input) synthesize complete parts.
+#[derive(Default)]
+struct V2ToolInfo {
+    name: Option<String>,
+    input: Option<Value>,
+    input_text: String,
+}
+
 /// Normalizes upstream OpenCode SSE events into per-part board WS messages,
 /// with a per-connection epoch, per-session sequence numbers and
 /// duplicate/stale part suppression.
@@ -326,6 +416,7 @@ struct StreamEventNormalizer {
     epoch: String,
     seq: HashMap<String, u64>,
     versions: HashMap<(String, String, String), Value>,
+    tools: HashMap<(String, String, String), V2ToolInfo>,
 }
 
 impl StreamEventNormalizer {
@@ -334,6 +425,7 @@ impl StreamEventNormalizer {
             epoch: uuid::Uuid::new_v4().to_string(),
             seq: HashMap::new(),
             versions: HashMap::new(),
+            tools: HashMap::new(),
         }
     }
 
@@ -345,20 +437,191 @@ impl StreamEventNormalizer {
             })
         })?;
         let event_type = event_type_of(value).to_owned();
-        let part_id = part
+        // OpenCode v2 events (`session.text.delta`, `session.tool.called`, ...)
+        // carry no legacy part object: the assistant message is
+        // `assistantMessageID`, text/reasoning parts are keyed by kind +
+        // `ordinal`, and tool parts by the tool `id` in the event data.
+        let v2_kind = match event_type.as_str() {
+            t if t.starts_with("session.text.") => Some("text"),
+            t if t.starts_with("session.reasoning.") => Some("reasoning"),
+            t if t.starts_with("session.tool.") => Some("tool"),
+            _ => None,
+        };
+        let ordinal = v2_ordinal(value);
+        let tool_id = (v2_kind == Some("tool")).then(|| v2_tool_id(value)).flatten();
+        let tool_name = v2_string(value, &["name", "toolName", "tool_name"]);
+        let mut part_id = part
             .and_then(|part| lookup_event_string(part, &["id", "partID", "partId", "part_id"]))
-            .or_else(|| lookup_event_string(value, &["partID", "partId", "part_id"]));
+            .or_else(|| lookup_event_string(value, &["partID", "partId", "part_id"]))
+            .or_else(|| tool_id.clone());
+        if part_id.is_none() {
+            if let Some(kind) = v2_kind {
+                if kind != "tool" {
+                    part_id = Some(format!("{}-{}", kind, ordinal.unwrap_or(0)));
+                }
+            }
+        }
         let message_id = part
             .and_then(|part| lookup_event_string(part, &["messageID", "messageId", "message_id"]))
-            .or_else(|| lookup_event_string(value, &["messageID", "messageId", "message_id"]));
+            .or_else(|| {
+                lookup_event_string(
+                    value,
+                    &["messageID", "messageId", "message_id", "assistantMessageID"],
+                )
+            })
+            .or_else(|| v2_string(value, &["assistantMessageID", "assistantMessageId"]));
         let part_type = part
             .and_then(|part| part.get("type"))
             .and_then(Value::as_str)
-            .map(str::to_owned);
-        let delta = lookup_event_string(value, &["delta"]);
+            .map(str::to_owned)
+            .or_else(|| v2_kind.map(str::to_owned));
+        let delta = v2_string(value, &["delta"]).or_else(|| lookup_event_string(value, &["delta"]));
+        let full_text = v2_string(value, &["text"]);
+
+        // Synthesize a legacy-shaped part for v2 events that carry no part
+        // object, so the board reducer/renderer see one stable shape.
+        // Delta events stay part-less (the delta is appended by the reducer);
+        // started/ended and tool lifecycle events carry a full snapshot.
+        let synthesized: Option<Value> = if part.is_none() {
+            match (&message_id, &part_id) {
+                (Some(mid), Some(pid)) => {
+            let tool_key = (
+                session_id.clone(),
+                mid.clone(),
+                pid.clone(),
+            );
+            match event_type.as_str() {
+                "session.text.started" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "text", "text": "",
+                })),
+                "session.text.ended" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "text",
+                    "text": full_text.clone().unwrap_or_default(),
+                })),
+                "session.reasoning.started" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning", "text": "",
+                })),
+                "session.reasoning.ended" => Some(json!({
+                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning",
+                    "text": full_text.clone().unwrap_or_default(),
+                })),
+                "session.tool.input.delta" => {
+                    if let Some(delta) = &delta {
+                        self.tools.entry(tool_key).or_default().input_text.push_str(delta);
+                    }
+                    None
+                }
+                "session.tool.input.started" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    if tool_name.is_some() {
+                        info.name = tool_name.clone();
+                    }
+                    let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "pending", "input": info.input_text.clone() },
+                    }))
+                }
+                "session.tool.input.ended" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    if let Some(text) = &full_text {
+                        info.input_text = text.clone();
+                    }
+                    let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "pending", "input": info.input_text.clone() },
+                    }))
+                }
+                "session.tool.called" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    if let Some(input) = v2_field(value, &["input"]).cloned() {
+                        info.input = Some(input);
+                    }
+                    if info.input.is_none() && !info.input_text.is_empty() {
+                        info.input = Some(Value::String(info.input_text.clone()));
+                    }
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info.input.clone().unwrap_or(Value::Null);
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "running", "input": input },
+                    }))
+                }
+                "session.tool.progress" | "session.tool.durable" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info
+                        .input
+                        .clone()
+                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                    let metadata = v2_field(value, &["metadata", "data"]).cloned().unwrap_or(Value::Null);
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name,
+                        "state": { "status": "running", "input": input, "metadata": metadata },
+                    }))
+                }
+                "session.tool.success" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info
+                        .input
+                        .clone()
+                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                    let content = v2_field(value, &["content"]).cloned();
+                    let output = content.as_ref().map(tool_content_text).unwrap_or_default();
+                    let metadata = v2_field(value, &["metadata"]).cloned();
+                    let mut state = json!({ "status": "completed", "input": input, "output": output });
+                    if let Some(content) = content {
+                        state["content"] = content;
+                    }
+                    if let Some(metadata) = metadata {
+                        state["metadata"] = metadata;
+                    }
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name, "state": state,
+                    }))
+                }
+                "session.tool.failed" => {
+                    let info = self.tools.entry(tool_key).or_default();
+                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
+                    let input = info
+                        .input
+                        .clone()
+                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                    let content = v2_field(value, &["content"]).cloned();
+                    let output = content.as_ref().map(tool_content_text).unwrap_or_default();
+                    let metadata = v2_field(value, &["metadata"]).cloned();
+                    let error = v2_field(value, &["error"]).cloned().unwrap_or(Value::Null);
+                    let mut state = json!({ "status": "error", "input": input, "output": output, "error": error });
+                    if let Some(content) = content {
+                        state["content"] = content;
+                    }
+                    if let Some(metadata) = metadata {
+                        state["metadata"] = metadata;
+                    }
+                    Some(json!({
+                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                        "tool": name, "name": name, "state": state,
+                    }))
+                }
+                _ => None,
+            }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let effective_part: Option<&Value> = part.or(synthesized.as_ref());
 
         // Only full part updates carry a version; delta events always emit.
-        let version = match (part, &part_id) {
+        let version = match (effective_part, &part_id) {
             (Some(part), Some(part_id)) => {
                 let version = part_version(part);
                 let key = (
@@ -384,7 +647,7 @@ impl StreamEventNormalizer {
             *next += 1;
             *next
         };
-        let status = status_of_event(value, part, &event_type, part_type.as_deref());
+        let status = status_of_event(value, effective_part, &event_type, part_type.as_deref());
 
         let mut event = json!({
             "type": "session_event",
@@ -405,11 +668,21 @@ impl StreamEventNormalizer {
         if let Some(version) = version {
             event["version"] = version;
         }
-        if let Some(part) = part {
+        if let Some(part) = effective_part {
             event["part"] = part.clone();
         }
         if let Some(delta) = delta {
             event["delta"] = Value::String(delta);
+        }
+        if let Some(ordinal) = ordinal {
+            event["ordinal"] = Value::Number(ordinal.into());
+        }
+        if let Some(tool_id) = &tool_id {
+            event["tool_id"] = Value::String(tool_id.clone());
+        }
+        if let Some(tool_name) = &tool_name {
+            event["tool_name"] = Value::String(tool_name.clone());
+            event["tool"] = Value::String(tool_name.clone());
         }
         if let Some(status) = status {
             event["status"] = Value::String(status.to_owned());
