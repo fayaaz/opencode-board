@@ -246,6 +246,11 @@ transcript rather than raw JSON: tool calls show their name, running/done/error
 status, structured inputs/outputs and file diffs (`+`/`-` lines); reasoning is
 collapsible; fenced code keeps its language; Markdown links open safely in a
 new tab; and user attachments render inline as thumbnails or filenames.
+Coordinator prompts that prepend board-added context (a board delta, compact
+snapshot or system note) before the trailing `User message:` marker render the
+human's own text in the user bubble and show the injected context separately
+as a muted **System added board context** note attached to that turn; Edit and
+Retry operate on the clean user text.
 The full OpenCode part taxonomy renders legibly too: `step-start` /
 `step-finish` boundaries show compactly with agent/model, duration and
 token/cost figures when upstream provides them (including the v2 forms

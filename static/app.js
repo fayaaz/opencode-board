@@ -2010,6 +2010,17 @@ function renderCoordinatorChatMessage(message) {
   }
   el.appendChild(body);
   if (message.role === "user") {
+    const contextHtml = systemContextNoteHtml(
+      message.system_context || message.systemContext || ""
+    );
+    if (contextHtml) {
+      const contextHost = document.createElement("div");
+      contextHost.innerHTML = contextHtml;
+      const contextEl = contextHost.firstElementChild;
+      if (contextEl) el.appendChild(contextEl);
+    }
+  }
+  if (message.role === "user") {
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "coordinator-chat-edit-btn chat-message-edit-btn";
@@ -2149,6 +2160,29 @@ function clearCoordinatorChatLiveHolders(listEl) {
     .forEach((holder) => holder.remove());
 }
 
+// Attach the board-added system context returned by the coordinator-chat
+// POST to the optimistic user bubble, so a still-running (202 pending) turn
+// shows the same clean bubble + system note the transcript renders after
+// reload instead of lacking the note until the upstream echo arrives.
+function attachCoordinatorChatOptimisticSystemContext(context) {
+  const listEl = $("coordinator-chat-messages");
+  if (!listEl) return;
+  const optimistic = listEl.querySelector(":scope > .coordinator-chat-optimistic");
+  if (!optimistic) return;
+  const html = systemContextNoteHtml(context);
+  if (!html) return;
+  optimistic
+    .querySelectorAll(":scope > .sv-system-context")
+    .forEach((el) => el.remove());
+  const host = document.createElement("div");
+  host.innerHTML = html;
+  const noteEl = host.firstElementChild;
+  if (!noteEl) return;
+  const body = optimistic.querySelector(".coordinator-chat-body");
+  if (body && body.parentNode === optimistic) body.after(noteEl);
+  else optimistic.appendChild(noteEl);
+}
+
 // Drop the optimistic user bubble only once a rendered user node already
 // carries its text — before the server echo arrives it stays (the
 // keep-optimistic pending-turn behaviour), after it goes so the same
@@ -2217,6 +2251,11 @@ async function sendCoordinatorChatMessage(message, files, target) {
     );
     ok = true;
     chatPending = !!(result && result.status === "pending");
+    if (isCurrentTarget()) {
+      attachCoordinatorChatOptimisticSystemContext(
+        (result && (result.system_context || result.systemContext)) || ""
+      );
+    }
     if (chatPending && isCurrentTarget()) {
       coordinatorChatPendingTurn = true;
     }
@@ -2513,6 +2552,15 @@ function handleCoordinatorChatPartial(data) {
 
 function handleCoordinatorChatMessageEvent(data) {
   if (!coordinatorChatMatchesCurrentProject(data)) return;
+  // The POST publishes the board-added context as soon as the upstream
+  // prompt is accepted; attach it to the optimistic bubble immediately so a
+  // still-running turn already shows the system note before the transcript
+  // reload/final response arrives.
+  if (data && (data.system_context || data.systemContext)) {
+    attachCoordinatorChatOptimisticSystemContext(
+      data.system_context || data.systemContext
+    );
+  }
   if (coordinatorChatReloadTimer) clearTimeout(coordinatorChatReloadTimer);
   const pid = currentProjectId;
   coordinatorChatReloadTimer = setTimeout(async () => {
@@ -4978,6 +5026,39 @@ function sessionTextOf(msg) {
   return "";
 }
 
+// Board coordinator prompts sent upstream prepend board-added context
+// (delta/snapshot/system note/full priming prompt) before a trailing
+// `\nUser message: ` marker. Split that back apart for display so the user
+// bubble shows only what the human wrote while the injected context renders
+// as a separate system note. Ordinary messages are returned unchanged.
+const COORDINATOR_USER_MESSAGE_MARKER = "\nUser message: ";
+const COORDINATOR_CONTEXT_PREFIX_RE =
+  /^(?:You are the board coordinator|Board changes since your last turn|Board snapshot\b|Transcript divergence detected|Context note: this coordinator session|Board CLI token update:|System note:)/;
+
+function parseCoordinatorUserPrompt(raw) {
+  const text = String(raw == null ? "" : raw);
+  const markerAt = text.indexOf(COORDINATOR_USER_MESSAGE_MARKER);
+  if (markerAt < 0) return { userText: text, systemContext: "" };
+  const prefix = text.slice(0, markerAt).trim();
+  const hasBoardPrefix =
+    !prefix || COORDINATOR_CONTEXT_PREFIX_RE.test(prefix);
+  if (!hasBoardPrefix) return { userText: text, systemContext: "" };
+  return {
+    userText: text.slice(markerAt + COORDINATOR_USER_MESSAGE_MARKER.length),
+    systemContext: prefix,
+  };
+}
+
+function systemContextNoteHtml(context) {
+  const text = String(context == null ? "" : context).trim();
+  if (!text) return "";
+  return (
+    '<div class="sv-system-context" role="note">' +
+    '<div class="sv-system-context-label">System added board context</div>' +
+    '<div class="sv-system-context-body">' + escapeHtml(text) + "</div></div>"
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Markdown checklists in card descriptions: "- [ ]" / "- [x]" task lists.
 //
@@ -6438,8 +6519,13 @@ function sessionMessageElement(msg, effectiveCard) {
   if (kind === "idle") return null;
   const key = sessionMessageKey(msg);
   let html = "";
+  let copyText = sessionTextOf(msg);
+  let userSystemContext = "";
   if (kind === "user") {
-    const text = sessionTextOf(msg);
+    const parsedPrompt = parseCoordinatorUserPrompt(sessionTextOf(msg));
+    const text = parsedPrompt.userText;
+    userSystemContext = parsedPrompt.systemContext;
+    copyText = text;
     html = '<div class="sv-user' + msgEnter(key) + '"><div class="sv-user-bubble"><div class="sv-text">' +
       markdownLite(text) + "</div>";
     const files = sessionFileParts(msg);
@@ -6476,7 +6562,11 @@ function sessionMessageElement(msg, effectiveCard) {
       sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
       sessionMetaSpan("sv-meta-usage", sessionUsageLabel(msg));
     if (meta) html += '<div class="sv-meta sv-meta-user">' + meta + "</div>";
-    html += "</div></div>";
+    html += "</div>";
+    if (userSystemContext) {
+      html += systemContextNoteHtml(userSystemContext);
+    }
+    html += "</div>";
   } else if (kind === "assistant") {
     html = '<div class="sv-assistant' + msgEnter(key) + '">';
     const meta = sessionMetaSpan("sv-meta-agent", sessionAgentLabel(msg)) +
@@ -6621,7 +6711,7 @@ function sessionMessageElement(msg, effectiveCard) {
   if (kind === "user") {
     // Edit/retry of own user messages (both surfaces render user
     // messages through here; the open surface decides the target).
-    const text = sessionTextOf(msg);
+    const text = parseCoordinatorUserPrompt(sessionTextOf(msg)).userText;
     const inSession = !($("session-viewer") && $("session-viewer").hidden);
     const surface = inSession ? "session" : "coordinator";
     const actions = document.createElement("div");
@@ -6643,7 +6733,6 @@ function sessionMessageElement(msg, effectiveCard) {
     actions.appendChild(retryBtn);
     el.appendChild(actions);
   }
-  const copyText = sessionTextOf(msg);
   if (copyText) el.appendChild(chatCopyButton(copyText));
   decorateCodeBlocks(el);
   return el;
