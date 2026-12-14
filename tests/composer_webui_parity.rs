@@ -611,7 +611,13 @@ async fn session_prompt_forwards_non_image_attachments() {
     let files = snap.prompts[0]["files"].as_array().expect("upstream prompt should carry files");
     assert_eq!(files.len(), 1, "one file part expected: {files:?}");
     assert_eq!(files[0]["name"], json!("build.log"), "file name: {files:?}");
-    assert_eq!(files[0]["mime"], json!("text/plain"), "file mime: {files:?}");
+    assert_eq!(
+        files[0]["uri"],
+        json!("data:text/plain;base64,aGVsbG8="),
+        "file uri should be a data URL: {files:?}"
+    );
+    assert!(files[0].get("data").is_none(), "file must not carry data key: {files:?}");
+    assert!(files[0].get("mime").is_none(), "file must not carry mime key: {files:?}");
 }
 
 #[tokio::test]

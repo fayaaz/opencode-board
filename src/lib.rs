@@ -15478,9 +15478,13 @@ fn validated_prompt_files(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                let mime = if mime.is_empty() {
+                    "application/octet-stream".to_owned()
+                } else {
+                    mime
+                };
                 chat_files.push(json!({
-                    "data": data_base64,
-                    "mime": mime,
+                    "uri": format!("data:{mime};base64,{data_base64}"),
                     "name": name,
                     "source": { "type": "inline" },
                 }));
