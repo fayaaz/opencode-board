@@ -6421,6 +6421,85 @@ function sessionUnknownPartHtml(part, partType) {
     escapeHtml(label) + '</span></summary><div class="sv-unknown-body">' + body + "</div></details>";
 }
 
+function parseBackgroundResultAttrs(attrText) {
+  const attrs = {};
+  const re = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
+  let m;
+  while ((m = re.exec(String(attrText || "")))) {
+    attrs[String(m[1] || "").toLowerCase()] = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4];
+  }
+  return attrs;
+}
+
+function sessionSyntheticNoticeHtml(msg, key) {
+  const text = sessionTextOf(msg).trim();
+  if (!text) return "";
+  const match = /<background-result\b([^>]*)>([\s\S]*?)(?:<\/background-result>|$)/i.exec(text);
+  let kind = "synthetic";
+  let attrs = {};
+  let body = text;
+  if (match) {
+    attrs = parseBackgroundResultAttrs(match[1]);
+    body = String(match[2] || "").trim();
+    if (attrs.kind) kind = attrs.kind;
+  }
+  const kindLabel = sessionPartType({ type: kind });
+  const label = kindLabel === "shell"
+    ? "Background shell"
+    : kindLabel === "subagent"
+      ? "Subagent"
+      : "Background result";
+  let html = '<div class="sv-notice sv-notice-synthetic' + msgEnter(key) + '" data-notice-kind="synthetic" data-synthetic-kind="' +
+    escapeHtml(kindLabel) + '"><span class="sv-notice-label">' + escapeHtml(label) + "</span>";
+  const agent = attrs.agent || msg.agent || "";
+  if (agent) {
+    html += ' <span class="sv-notice-name">' + escapeHtml(agent) + "</span>";
+  }
+  const description = attrs.description || msg.description || "";
+  if (description) {
+    html += ' <span class="sv-notice-desc">' + escapeHtml(description) + "</span>";
+  }
+  if (attrs.state) {
+    html += ' <span class="sv-notice-meta">' + escapeHtml(attrs.state) + "</span>";
+  }
+  if (attrs.command) {
+    html += ' <code class="sv-notice-command">' + escapeHtml(attrs.command) + "</code>";
+  }
+  if (body) {
+    html += '<div class="sv-notice-body">' + escapeHtml(body) + "</div>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionNoticeHtml(kind, label, text, key, extra) {
+  let html = '<div class="sv-notice' + msgEnter(key) + '" data-notice-kind="' + escapeHtml(kind) +
+    '"><span class="sv-notice-label">' + escapeHtml(label) + "</span>";
+  if (extra) {
+    html += ' <span class="sv-notice-name">' + escapeHtml(extra) + "</span>";
+  }
+  if (text) {
+    html += ' <span class="sv-notice-text">' + escapeHtml(text) + "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionShellMessageHtml(msg, key) {
+  const command = msg.command || msg.cmd || "";
+  const output = msg.output || msg.result || sessionTextOf(msg) || "";
+  let html = '<div class="sv-shell' + msgEnter(key) + '" data-notice-kind="shell">' +
+    '<span class="sv-notice-label">Shell</span>';
+  if (command) {
+    html += '<div class="sv-shell-command"><code>' + escapeHtml(command) + "</code></div>";
+  }
+  if (output) {
+    html += '<pre class="sv-shell-output">' + escapeHtml(output) + "</pre>";
+  }
+  html += "</div>";
+  return html;
+}
+
 function sessionMessageKey(msg) {
   if (msg && msg.id) return "s:" + msg.id;
   const kind = String((msg && (msg.type || msg.role)) || "").toLowerCase();
@@ -6606,6 +6685,22 @@ function sessionMessageElement(msg, effectiveCard) {
   } else if (kind === "model-switched") {
     html = '<div class="sv-model-switch-wrap' + msgEnter(key) + '">' +
       sessionModelSwitchHtml(msg) + "</div>";
+  } else if (kind === "synthetic") {
+    html = sessionSyntheticNoticeHtml(msg, key);
+    if (!html) return null;
+  } else if (kind === "system") {
+    const text = sessionTextOf(msg) || (typeof msg.description === "string" ? msg.description : "");
+    if (!text.trim()) return null;
+    html = sessionNoticeHtml("system", "System", text, key);
+  } else if (kind === "shell") {
+    html = sessionShellMessageHtml(msg, key);
+  } else if (kind === "skill") {
+    const name = msg.name || msg.skill || msg.skillName || "";
+    const text = sessionTextOf(msg);
+    html = sessionNoticeHtml("skill", "Skill", text, key, name);
+  } else if (kind === "location-switched") {
+    const directory = msg.directory || msg.path || msg.location || sessionTextOf(msg) || "";
+    html = sessionNoticeHtml("location-switched", "Location switched", directory, key);
   } else {
     const label = kind || "message";
     const otherText = sessionTextOf(msg);
