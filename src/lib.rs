@@ -1775,6 +1775,17 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         // `card_json_with_agent` sets it true while the card's session is
         // running (session assigned + In Progress list).
         obj.insert("session_running".to_owned(), json!(false));
+        // Live descendant (subagent child) sessions, as last observed by
+        // the coordinator tick's transitive-liveness gate. Additive and
+        // always present; `try_get` keeps rows from partial SELECTs safe.
+        let live_children: Value = row
+            .try_get::<Option<String>, _>("live_child_sessions")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]));
+        obj.insert("live_child_session_ids".to_owned(), live_children);
         let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
         obj.insert("provider_id".to_owned(), opt(&ticket_model_provider_id));
         obj.insert(
@@ -4003,6 +4014,12 @@ async fn patch_card(
     let abandon_session = abandon_reason.is_some();
     if let (Some(reason), Some(old_session_id)) = (abandon_reason, old_session_id.as_deref()) {
         cancel_pending_forms_best_effort(&state, old_session_id).await;
+        // Abandoning a session must also stop its descendant subagent
+        // sessions, or they keep writing into the old worktree while
+        // the card is redispatched into a fresh one.
+        if let Err(err) = interrupt_session_tree(&state, old_session_id).await {
+            tracing::warn!("upstream interrupt failed for abandoned session {old_session_id}: {err}");
+        }
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
         post_outcome_comment(
             &state.pool,
@@ -4056,6 +4073,33 @@ async fn patch_card(
              session_seen_active = 0, last_error = NULL, dispatch_warning = NULL, \
              permission_pending = 0, permission_request_id = NULL, \
              updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    }
+
+    // Ending the card's work via a manual move to Done/Blocked also
+    // stops the session tree (descendants included): leaving writers
+    // running in a worktree the board has moved on from is exactly
+    // how orphaned subagents clobber later attempts. Best-effort —
+    // the move itself must not fail on an upstream hiccup. (The
+    // coordinator's own question-driven Blocked moves are direct DB
+    // updates, not this handler, so paused sessions stay resumable.)
+    if !abandon_session
+        && old_list_id != list_id
+        && matches!(new_list_kind.as_deref(), Some("done" | "blocked"))
+        && !matches!(old_list_kind.as_deref(), Some("done" | "blocked"))
+    {
+        if let Some(old_session_id) = old_session_id.as_deref() {
+            if let Err(err) = interrupt_session_tree(&state, old_session_id).await {
+                tracing::warn!("upstream interrupt failed for session {old_session_id}: {err}");
+            }
+        }
+        sqlx::query(
+            "UPDATE cards SET live_child_sessions = '[]', updated_at = ? WHERE id = ?",
         )
         .bind(&now)
         .bind(&card_id)
@@ -4157,6 +4201,17 @@ async fn delete_card(
         .as_ref()
         .map(|row| row.get::<String, _>("id"))
         .unwrap_or(card_id);
+    // Deleting a card ends its work: stop the session tree so no
+    // orphaned subagent keeps writing into the abandoned worktree.
+    let existing_session_id: Option<String> = existing
+        .as_ref()
+        .and_then(|row| row.try_get::<Option<String>, _>("session_id").ok().flatten())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(session_id) = existing_session_id.as_deref() {
+        if let Err(err) = interrupt_session_tree(&state, session_id).await {
+            tracing::warn!("upstream interrupt failed for session {session_id}: {err}");
+        }
+    }
     let result = sqlx::query("DELETE FROM cards WHERE id = ?")
         .bind(&card_id)
         .execute(&state.pool)
@@ -5085,6 +5140,345 @@ fn parse_active_sessions(value: &Value) -> Option<HashSet<String>> {
         }
     }
     Some(set)
+}
+
+/// --- Transitive session liveness -------------------------------------
+///
+/// A dispatched orchestrator can spawn background subagent sessions and
+/// then go idle upstream while its children keep working (the
+/// subagent/task tool runs them asynchronously). The board therefore
+/// cannot treat "card session left the active set" as finished while
+/// any descendant work is still running. Liveness signals, any of
+/// which keeps the card In Progress:
+/// (a) the card session itself is in the upstream active set;
+/// (b) any descendant session (session-list `parentID` chain or
+///     task/subtask tool metadata links) is in the active set;
+/// (c) the card session's transcript shows a pending/running tool
+///     part, a latest-step `finish: "tool-calls"`, or a `step-start`
+///     without a matching `step-finish` in the latest assistant item;
+/// (d) an outstanding `task`/`subagent` tool call.
+/// Absent/unknown status fields are never a running signal on their
+/// own (fail open): only positive evidence blocks finishing, so a
+/// degraded discovery fetch cannot wedge a card forever.
+#[derive(Clone, Debug, Default)]
+struct SessionLiveness {
+    running: bool,
+    /// Descendant sessions known to still be running, sorted.
+    live_children: Vec<String>,
+}
+
+fn liveness_string(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Child -> parent map from a session-list payload (`GET /api/session`,
+/// real shape `{"data": [{id, parentID?, ...}]}`; tolerant of a bare
+/// array and of `parentId`/`parent_id`/`parent` spellings).
+fn session_list_parent_map(value: &Value) -> HashMap<String, String> {
+    let items: Vec<&Value> = match value.as_array() {
+        Some(items) => items.iter().collect(),
+        None => match value.get("data") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(Value::Object(map)) => map.values().collect(),
+            _ => Vec::new(),
+        },
+    };
+    let mut parents = HashMap::new();
+    for item in items {
+        let Some(id) = liveness_string(item, &["id", "sessionID", "sessionId", "session_id"])
+        else {
+            continue;
+        };
+        if let Some(parent) =
+            liveness_string(item, &["parentID", "parentId", "parent_id", "parent"])
+        {
+            if parent != id {
+                parents.insert(id, parent);
+            }
+        }
+    }
+    parents
+}
+
+fn descendants_bfs(root: &str, children_of: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut visited: HashSet<String> = HashSet::from([root.to_owned()]);
+    let mut out: Vec<String> = Vec::new();
+    let mut frontier: Vec<String> = vec![root.to_owned()];
+    while let Some(current) = frontier.first().cloned() {
+        frontier.remove(0);
+        if let Some(children) = children_of.get(&current) {
+            for child in children {
+                if visited.insert(child.clone()) {
+                    out.push(child.clone());
+                    frontier.push(child.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The child session a tool/subtask part links to. Mirrors the
+/// frontend's `sessionSubtaskChildId`: `task.ts` stores the child as
+/// `state.metadata.sessionId`; direct child-id keys and the same keys
+/// on part/state metadata are accepted, and the owning session itself
+/// (bare `sessionID` on a part) is never reported as its own child.
+fn part_child_session_id(part: &Value, owning: &str) -> Option<String> {
+    let candidate = |value: Option<String>| {
+        value.filter(|s| s != owning && !s.trim().is_empty())
+    };
+    if let Some(found) = candidate(liveness_string(
+        part,
+        &[
+            "childSessionID",
+            "childSessionId",
+            "child_session_id",
+            "subtaskSessionID",
+            "subtaskSessionId",
+            "subtask_session_id",
+            "delegateSessionID",
+            "delegateSessionId",
+        ],
+    )) {
+        return Some(found);
+    }
+    let mut containers: Vec<&Value> = Vec::new();
+    if let Some(metadata) = part.get("metadata") {
+        containers.push(metadata);
+    }
+    if let Some(state) = part.get("state") {
+        if let Some(metadata) = state.get("metadata") {
+            containers.push(metadata);
+        }
+        containers.push(state);
+    }
+    for container in containers {
+        if let Some(found) = candidate(liveness_string(
+            container,
+            &[
+                "childSessionID",
+                "childSessionId",
+                "child_session_id",
+                "sessionId",
+                "sessionID",
+                "session_id",
+            ],
+        )) {
+            return Some(found);
+        }
+    }
+    candidate(liveness_string(part, &["sessionId"]))
+}
+
+fn collect_transcript_child_sessions(value: &Value, owning: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(_) => {
+            let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "tool" | "subtask") {
+                if let Some(child) = part_child_session_id(value, owning) {
+                    if !out.contains(&child) {
+                        out.push(child);
+                    }
+                }
+            }
+            for child in value.as_object().map(|m| m.values()).into_iter().flatten() {
+                collect_transcript_child_sessions(child, owning, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_transcript_child_sessions(item, owning, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every descendant session id linked from a transcript's
+/// task/subtask tool parts, sorted and de-duplicated.
+fn transcript_child_sessions(value: &Value, owning: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_transcript_child_sessions(value, owning, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Positive running-work signals inside a session transcript: returns
+/// (running, outstanding child session ids from task/subagent tool
+/// calls that are still pending/running). See the matrix above.
+fn transcript_running_work(value: &Value, owning: &str) -> (bool, Vec<String>) {
+    let mut running = false;
+    let mut outstanding: Vec<String> = Vec::new();
+    let items = sorted_assistant_items(value);
+    for item in &items {
+        for part in assistant_item_parts(item) {
+            if part.get("type").and_then(Value::as_str) != Some("tool") {
+                continue;
+            }
+            let status = part
+                .get("state")
+                .and_then(|state| state.get("status"))
+                .and_then(Value::as_str);
+            if !matches!(status, Some("pending") | Some("running")) {
+                continue;
+            }
+            running = true;
+            let tool_name = liveness_string(part, &["tool", "name"])
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(tool_name.as_str(), "task" | "subagent" | "task_tool") {
+                if let Some(child) = part_child_session_id(part, owning) {
+                    if !outstanding.contains(&child) {
+                        outstanding.push(child);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(latest) = items.last() {
+        if latest.get("finish").and_then(Value::as_str) == Some("tool-calls") {
+            running = true;
+        }
+        let mut starts = 0usize;
+        let mut finishes = 0usize;
+        for part in assistant_item_parts(latest) {
+            match part.get("type").and_then(Value::as_str) {
+                Some("step-start") => starts += 1,
+                Some("step-finish") => finishes += 1,
+                _ => {}
+            }
+        }
+        if starts > finishes {
+            running = true;
+        }
+    }
+    (running, outstanding)
+}
+
+async fn fetch_session_parent_map(state: &AppState) -> HashMap<String, String> {
+    match state.oc_get_value("/api/session").await {
+        Ok(value) => session_list_parent_map(&value),
+        Err(err) => {
+            // Discovery is best-effort: a failed list fetch must never
+            // break a coordinator tick (transcript links still apply).
+            tracing::warn!("session list fetch for descendant discovery failed: {err}");
+            HashMap::new()
+        }
+    }
+}
+
+/// All descendant sessions of `root`: the session-list parent chain
+/// plus children linked from the root transcript's task/subtask tool
+/// parts (and their descendants in the list), breadth-first.
+async fn discover_descendant_sessions(
+    state: &AppState,
+    root: &str,
+    transcript: Option<&Value>,
+) -> Vec<String> {
+    let parents = fetch_session_parent_map(state).await;
+    let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
+    for (child, parent) in &parents {
+        children_of.entry(parent.clone()).or_default().push(child.clone());
+    }
+    let transcript_owned;
+    let transcript_ref = match transcript {
+        Some(value) => Some(value),
+        None => {
+            transcript_owned = state
+                .oc_get_value(&format!("/api/session/{root}/message"))
+                .await
+                .ok();
+            transcript_owned.as_ref()
+        }
+    };
+    if let Some(value) = transcript_ref {
+        for child in transcript_child_sessions(value, root) {
+            let entry = children_of.entry(root.to_owned()).or_default();
+            if !entry.contains(&child) {
+                entry.push(child);
+            }
+        }
+    }
+    for children in children_of.values_mut() {
+        children.sort();
+        children.dedup();
+    }
+    descendants_bfs(root, &children_of)
+}
+
+/// Full transitive liveness for a card session. `active` is the
+/// upstream active-session set when known; `transcript` is reused
+/// when the caller already fetched it (fetched here otherwise, also
+/// best-effort). All discovery failures degrade to the signals that
+/// did succeed.
+async fn card_session_liveness(
+    state: &AppState,
+    root: &str,
+    active: Option<&HashSet<String>>,
+    transcript: Option<&Value>,
+) -> SessionLiveness {
+    let transcript_owned;
+    let transcript_ref = match transcript {
+        Some(value) => Some(value),
+        None => {
+            transcript_owned = state
+                .oc_get_value(&format!("/api/session/{root}/message"))
+                .await
+                .ok();
+            transcript_owned.as_ref()
+        }
+    };
+    let (transcript_running, outstanding) = match transcript_ref {
+        Some(value) => transcript_running_work(value, root),
+        None => (false, Vec::new()),
+    };
+    let descendants = discover_descendant_sessions(state, root, transcript_ref).await;
+    let mut live: Vec<String> = Vec::new();
+    if let Some(active) = active {
+        for descendant in &descendants {
+            if active.contains(descendant) && !live.contains(descendant) {
+                live.push(descendant.clone());
+            }
+        }
+    }
+    // An outstanding task/subagent tool call names a child that is, by
+    // construction, still running even when the active set misses it.
+    for child in &outstanding {
+        if child != root && !live.contains(child) {
+            live.push(child.clone());
+        }
+    }
+    live.sort();
+    let root_active = active.map(|set| set.contains(root)).unwrap_or(false);
+    SessionLiveness {
+        running: root_active || transcript_running || !live.is_empty(),
+        live_children: live,
+    }
+}
+
+/// Interrupt a session and every descendant, deepest first, so no
+/// child writer is left running in a worktree the board has given up
+/// on. Descendant failures are logged and swallowed; the root
+/// session's own interrupt result is returned.
+async fn interrupt_session_tree(state: &AppState, session_id: &str) -> Result<(), String> {
+    let descendants = discover_descendant_sessions(state, session_id, None).await;
+    for child in descendants.iter().rev() {
+        if let Err(err) = state
+            .oc_post(&format!("/api/session/{child}/interrupt"), &json!({}))
+            .await
+        {
+            tracing::warn!("upstream interrupt failed for descendant session {child}: {err}");
+        }
+    }
+    state
+        .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
+        .await
+        .map(|_| ())
 }
 
 /// One pending agent question. In the v2 API the `question` tool creates
@@ -6096,20 +6490,46 @@ async fn coordinator_tick_inner(
                 // fetch keeps the existing Review path (best-effort summary).
                 let transcript_value = state
                     .oc_get_value(&format!("/api/session/{session_id}/message"))
-                    .await;
-                // Stage 0 (liveness): the card's own session is idle
-                // (checked above via the active set), but a still-running
-                // tool/subagent part in the transcript means the agent is
-                // working — skip the finish transition entirely this tick.
-                // Descendant-session liveness (OPENCO-69) joins this stage
-                // before the git-evidence gate below.
-                if matches!(&transcript_value, Ok(value) if transcript_has_running_tool(value))
-                {
+                    .await
+                    .ok();
+                let transcript_texts = transcript_value
+                    .as_ref()
+                    .map(extract_assistant_texts);
+                // Stage 0 (transitive liveness): the card session leaving
+                // the active set is not enough — background subagent
+                // descendants, a running/pending tool part, an unfinished
+                // step, or an outstanding task/subagent call all mean real
+                // work is still running. While any signal holds, stay
+                // In Progress (and surface the live children on the card)
+                // instead of finishing to Review/Blocked-no-output. Only
+                // a fully idle session tree proceeds to the later gates.
+                let liveness = card_session_liveness(
+                    state,
+                    &session_id,
+                    Some(&active),
+                    transcript_value.as_ref(),
+                )
+                .await;
+                // Keep the OPENCO-68 stage-0 signal as well: its recursive
+                // scan catches running/pending tool parts in transcript
+                // shapes the assistant-item walk above does not visit.
+                let transcript_running =
+                    matches!(&transcript_value, Some(value) if transcript_has_running_tool(value));
+                if liveness.running || transcript_running {
+                    let live_json = serde_json::to_string(&liveness.live_children)
+                        .unwrap_or_else(|_| "[]".to_owned());
+                    sqlx::query(
+                        "UPDATE cards SET live_child_sessions = ?, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&live_json)
+                    .bind(&now)
+                    .bind(&card_id)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
                     continue;
                 }
-                let transcript_texts =
-                    transcript_value.map(|value| extract_assistant_texts(&value));
-                let no_output = matches!(&transcript_texts, Ok(texts) if texts.is_empty());
+                let no_output = matches!(&transcript_texts, Some(texts) if texts.is_empty());
                 // Git-evidence gate (stage 1, OPENCO-68): runs for both
                 // the output and fetch-failure outcomes — a failed
                 // transcript fetch must not bypass a failing gate.
@@ -6133,6 +6553,7 @@ async fn coordinator_tick_inner(
                             "UPDATE cards SET list_id = ?, last_error = ?, \
                              session_seen_active = 0, \
                              permission_pending = 0, permission_request_id = NULL, \
+                             live_child_sessions = '[]', \
                              updated_at = ? WHERE id = ?",
                         )
                         .bind(&blocked_id)
@@ -6185,7 +6606,8 @@ async fn coordinator_tick_inner(
                     sqlx::query(
                         "UPDATE cards SET list_id = ?, session_seen_active = 0, \
                          permission_pending = 0, \
-                         permission_request_id = NULL, updated_at = ? WHERE id = ?",
+                         permission_request_id = NULL, live_child_sessions = '[]', \
+                         updated_at = ? WHERE id = ?",
                     )
                         .bind(&review_id)
                         .bind(&now)
@@ -6194,11 +6616,11 @@ async fn coordinator_tick_inner(
                         .await
                         .map_err(internal_error)?;
                     let summary = match &transcript_texts {
-                        Ok(texts) => texts
+                        Some(texts) => texts
                             .last()
                             .map(|text| text.chars().take(1000).collect::<String>())
                             .unwrap_or_default(),
-                        Err(_) => String::new(),
+                        None => String::new(),
                     };
                     let mut body = format!("Agent {label} finished the card (attempt {attempts}).");
                     if !summary.is_empty() {
@@ -6354,6 +6776,19 @@ async fn coordinator_tick_inner(
             continue;
         }
         let attempts_before_increment: i64 = card_row.get("attempts");
+        // Prior attempt's worktree, for the re-dispatch safety warning
+        // below: a fresh attempt worktree must not silently orphan
+        // dirty/uncommitted work left behind by the previous attempt.
+        let prior_worktree_dir: Option<String> = card_row
+            .try_get::<Option<String>, _>("worktree_dir")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let prior_branch: Option<String> = card_row
+            .try_get::<Option<String>, _>("branch")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
         let project_id: String = card_row.get("project_id");
         let title: String = card_row.get("title");
         let description: String = card_row.get("description");
@@ -6567,6 +7002,54 @@ async fn coordinator_tick_inner(
                 }
                 mark_comments_sent(&state.pool, &unsent_ids).await?;
                 mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
+                // Re-dispatch safety: if the previous attempt left a
+                // dirty worktree behind, surface it on the card before
+                // it is silently orphaned by this fresh attempt (the
+                // OPENCO-66 rescue pattern). The prior worktree and its
+                // branch are left untouched on disk.
+                if attempts_before_increment > 0 {
+                    if let (Some(prior_dir), Some(new_dir)) =
+                        (prior_worktree_dir.as_deref(), worktree_dir.as_deref())
+                    {
+                        if prior_dir != new_dir {
+                            let (ok, porcelain) =
+                                run_git(prior_dir, &["status", "--porcelain"]).await;
+                            if ok {
+                                let files: Vec<String> = porcelain
+                                    .lines()
+                                    .filter_map(|line| {
+                                        let path = line.get(3..).unwrap_or(line).trim();
+                                        let path = path
+                                            .rsplit(" -> ")
+                                            .next()
+                                            .unwrap_or(path)
+                                            .trim_matches('"');
+                                        (!path.is_empty()).then(|| path.to_owned())
+                                    })
+                                    .collect();
+                                if !files.is_empty() {
+                                    let branch_note = prior_branch.as_deref().map_or_else(
+                                        String::new,
+                                        |branch| format!(" on branch {branch}"),
+                                    );
+                                    post_outcome_comment(
+                                        &state.pool,
+                                        card_id,
+                                        &format!(
+                                            "Warning: previous attempt {attempts_before_increment} \
+                                             left uncommitted work in its ticket worktree {prior_dir}{branch_note} \
+                                             ({}). The new attempt uses a fresh worktree ({new_dir}); \
+                                             rescue the prior work from {prior_dir} (commit it there or \
+                                             copy the files) — it will not be committed or landed automatically.",
+                                            files.join(", ")
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
                 affected_project_ids.insert(project_id.clone());
                 dispatched += 1;
             }
@@ -7316,11 +7799,10 @@ async fn interrupt_card_session(
     let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
         return Err(bad_request("no session for card"));
     };
-    state
-        .oc_post(
-            &format!("/api/session/{session_id}/interrupt"),
-            &json!({}),
-        )
+    // Stop halts the whole session tree: descendant subagent sessions
+    // are interrupted first (best-effort), then the card session
+    // itself, whose failure still surfaces as a bad gateway.
+    interrupt_session_tree(&state, &session_id)
         .await
         .map_err(bad_gateway)?;
     publish_board_changed(&state, &project_id, Some(&card_id));
@@ -11173,6 +11655,9 @@ async fn retry_card(
         old_session_id.filter(|s| !s.trim().is_empty())
     {
         cancel_pending_forms_best_effort(&state, &old_session_id).await;
+        if let Err(err) = interrupt_session_tree(&state, &old_session_id).await {
+            tracing::warn!("upstream interrupt failed for session {old_session_id}: {err}");
+        }
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
     }
     let ready_id = list_id_for_kind(&state.pool, &project_id, "ready")
@@ -11226,10 +11711,9 @@ async fn interrupt_card(
     };
     // Best effort: an upstream failure must not 502 the interrupt or leave
     // the card attached to the dead session. Log it and clear local state.
-    if let Err(err) = state
-        .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
-        .await
-    {
+    // The whole session tree is interrupted (descendants first) so no
+    // background subagent keeps writing into the abandoned worktree.
+    if let Err(err) = interrupt_session_tree(&state, &session_id).await {
         tracing::warn!("upstream interrupt failed for session {session_id}: {err}");
     }
     let ready_id = list_id_for_kind(&state.pool, &project_id, "ready")
@@ -11240,7 +11724,8 @@ async fn interrupt_card(
         "UPDATE cards SET list_id = ?, session_id = NULL, agent_id = NULL, \
          agent_slug = NULL, session_seen_active = 0, dispatched_at = NULL, \
          dispatch_warning = NULL, permission_pending = 0, \
-         permission_request_id = NULL, updated_at = ? WHERE id = ?",
+         permission_request_id = NULL, live_child_sessions = '[]', \
+         updated_at = ? WHERE id = ?",
     )
     .bind(&ready_id)
     .bind(&now)
