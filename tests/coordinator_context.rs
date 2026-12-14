@@ -700,3 +700,35 @@ async fn moving_card_to_done_drops_from_snapshot_as_completed_delta() {
         "re-prime should still list actionable cards, got:\n{turn4}"
     );
 }
+
+#[tokio::test]
+async fn followup_response_exposes_board_context_separately_from_user_message() {
+    let s = setup().await;
+    let card = create_card_ok(&s, "Context-visible card").await;
+    let card_id = id_of(&card);
+
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    // External board change -> second turn carries a delta.
+    patch_card_ok(&s, &card_id, &json!({ "list_kind": "ready" })).await;
+    let (status, body) = post_chat(&s, "redeploy the app").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    let context = body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("response should include string system_context: {body}"));
+    assert!(
+        context.contains("Board changes since your last turn (delta):")
+            && context.contains(&card_id),
+        "system_context should carry the board delta for the optimistic note, got:\n{context}"
+    );
+    assert!(
+        !context.contains("User message:") && !context.contains("redeploy the app"),
+        "system_context must not include the user message/marker, got:\n{context}"
+    );
+}

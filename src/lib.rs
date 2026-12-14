@@ -17092,6 +17092,10 @@ async fn post_coordinator_chat(
              avoid literal triple backticks inside string values.\n"
         ));
     }
+    // Board-added context is returned separately so the UI can attach it to
+    // the optimistic user turn as a system note (it is never part of the
+    // user's own message bubble).
+    let system_context = prompt.trim().to_owned();
     prompt.push_str(&format!("\nUser message: {message}"));
 
     let delivery = validated_delivery(&payload)?;
@@ -17211,6 +17215,7 @@ async fn post_coordinator_chat(
             "project_id": project_id,
             "session_id": session_id,
             "coordinator_session_id": local_session_id,
+            "system_context": &system_context,
         }),
     );
 
@@ -17452,6 +17457,7 @@ async fn post_coordinator_chat(
                         "actions_applied": [],
                         "session_id": session_id,
                         "coordinator_session_id": local_session_id,
+                        "system_context": system_context.clone(),
                     })),
                 )
                     .into_response());
@@ -17532,6 +17538,7 @@ async fn post_coordinator_chat(
             "upstream_message_id": upstream_message_id,
             "session_id": session_id,
             "coordinator_session_id": local_session_id,
+            "system_context": system_context,
         })),
     )
         .into_response())
