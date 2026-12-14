@@ -158,24 +158,42 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
 
 1. **Reconcile In Progress.** It fetches OpenCode's active sessions
    (`GET /api/session/active`). A card whose session has been seen active in
-   this In Progress residency and is now gone is considered finished — subject
-   to corroborated liveness (no descendant session still active, and no
-   still-running tool part that live session state corroborates: an async
-   subagent part stays `running` in the transcript forever after its child
-   completes, so it only blocks while its linked child session is still
-   active; a synchronous tool part with no child link always blocks.
-   Descendant activity also counts toward seen-active, and a card whose
-   parent was never seen active this residency still finishes when every
-   known descendant is idle, the transcript has output, and the git
-   evidence below passes) and,
-   for git projects with a ticket worktree, git evidence: HEAD on the ticket
-   branch (not detached), a clean worktree, and at least one commit ahead of
-   the merge-base with the project base branch. Failing any gate (or producing
-   no assistant output) moves the card to **Blocked** with the failing gate
-   and remedy in `last_error` instead of **Review**; a failed transcript
-   fetch does not bypass the git gate. Non-git projects keep the
-   output-based Review. (If the active list cannot be fetched,
-   reconciliation is skipped for that tick.)
+   this In Progress residency and is now gone is considered finished —
+   subject to the finish gates below, in order. (If the active list cannot
+   be fetched, reconciliation is skipped for that tick.)
+   - **Stage 0, transitive liveness (corroborated):** a card whose session
+     went idle upstream while background subagent (child) sessions it
+     spawned are still running stays In Progress — the finish transition is
+     skipped entirely while any descendant session is active, the card
+     session's latest transcript shows a corroborated running tool part or
+     an unfinished step, or a `task`/`subagent` tool call is outstanding
+     whose child session is active or unknown to the session list. Async
+     subagent parts stay `running` in the transcript forever after their
+     child completes, so a child-linked part whose child is known from the
+     session list and idle is stale and does not block; a synchronous tool
+     part with no child link always blocks. Descendant activity also counts
+     toward seen-active, and a parent never seen active this residency
+     still finishes when every known descendant is idle, the transcript has
+     output, and stage-1 git evidence passes. Live child session ids are
+     surfaced on the card as `live_child_session_ids` (and a badge in the
+     UI). Only positive, corroborated running signals block finishing —
+     absent/unknown status fields and failed discovery fetches never wedge
+     a card on their own.
+   - **Stage 1, git evidence (git projects with a ticket worktree):**
+     HEAD on the ticket branch (not detached), a clean worktree, and at
+     least one commit ahead of the merge-base with the project base
+     branch. Failing this gate (or producing no assistant output) moves
+     the card to **Blocked** with the failing gate and remedy in
+     `last_error` instead of **Review**; a failed transcript fetch does
+     not bypass the git gate. Non-git projects keep the output-based
+     Review once liveness clears.
+   Ending a card's work (Interrupt, session Stop, manual move to
+   Blocked/Done, session abandonment on retry/redispatch, delete)
+   interrupts the whole session tree, descendants first, so no orphaned
+   subagent keeps writing into an abandoned worktree; and before a
+   re-dispatch creates the next attempt's worktree, a dirty prior
+   attempt worktree is named in a card comment (files + path) so its
+   uncommitted work can be rescued instead of silently orphaned.
 2. **Dispatch Ready cards**, in creation order. For each card it picks an
    agent: the card's pinned agent first, otherwise the enabled custom agent
    with the fewest In Progress cards that is under its `max_concurrent` cap.
@@ -237,9 +255,13 @@ parts render as a checklist with status/priority; `compaction`,
 compact rows; and genuinely unknown part types degrade to a labelled
 collapsed block showing only readable fields — never a raw JSON dump.
 Subtask delegations (`subtask` parts and the `task` tool, which carries
-the child session id in its metadata) render as **Open child session**
-links that swap the viewer into the child session's transcript
-(`GET /api/cards/{id}/sessions/{sessionID}/messages`, human auth only);
+the child session id in its metadata) render as **Jump into session**
+links showing the run's live status (running / completed / error); from
+a card session they swap the viewer into the child session's transcript
+(`GET /api/cards/{id}/sessions/{sessionID}/messages`, human auth only),
+and from coordinator chat they open the same shared session viewer by
+bare session id (`GET /api/session/{sessionID}/messages`, human auth
+only) without disturbing coordinator-chat state;
 a nav bar at the top of the transcript — **← Back to parent session** —
 returns, and the composer is disabled while viewing a child (it posts
 to the card's own session). Incremental patching, open-`<details>`
