@@ -32,6 +32,13 @@ let coordinatorChatSendInFlight = false;
 let coordinatorChatPendingTurn = false;
 let coordinatorChatReloadTimer = null;
 let coordinatorChatQueue = [];
+// Durable id of the pending turn (from the POST response or restored from
+// the server's `turns`), so the optimistic bubble and Stop state survive a
+// reload instead of living only in memory.
+let coordinatorChatPendingTurnId = null;
+// Server-backed queue: upstream inbox items for the visible session,
+// proxied through the board and rendered alongside the local queue.
+let coordinatorChatInboxItems = [];
 // Bumped on every coordinator-chat project switch and at the start of
 // every loadCoordinatorChat: a load whose captured generation is no
 // longer current must drop its late results instead of rendering one
@@ -148,6 +155,56 @@ function coordinatorDraftKey(projectId, coordinatorSessionId) {
   return sid ? "coordinator:" + id + ":" + sid : "coordinator:" + id;
 }
 
+// The coordinator queue is a durable outbox: each entry captures its own
+// project/session target at submit time, so persisting the whole queue and
+// restoring it after a reload keeps messages that were typed while a turn
+// was running (they flush, in order, to their captured target).
+const COORDINATOR_QUEUE_STORAGE_KEY = "opencode-board-coordinator-queues";
+
+function newCoordinatorQueueEntryId() {
+  try {
+    if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  } catch (e) { /* fall through to the time-based id */ }
+  return "q" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+}
+
+function loadCoordinatorQueuesFromStorage() {
+  try {
+    const raw = localStorage.getItem(COORDINATOR_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveCoordinatorChatQueue() {
+  try {
+    localStorage.setItem(
+      COORDINATOR_QUEUE_STORAGE_KEY,
+      JSON.stringify(coordinatorChatQueue)
+    );
+  } catch (e) { /* storage unavailable: in-memory queue only */ }
+}
+
+function restoreCoordinatorChatQueue() {
+  const stored = loadCoordinatorQueuesFromStorage();
+  if (!stored.length) return;
+  const known = new Set(
+    coordinatorChatQueue.map((entry) => entry && entry.id).filter(Boolean)
+  );
+  let added = false;
+  stored.forEach((entry) => {
+    if (!entry || !entry.message || !entry.projectId) return;
+    if (entry.id && known.has(entry.id)) return;
+    if (entry.id) known.add(entry.id);
+    coordinatorChatQueue.push(entry);
+    added = true;
+  });
+  if (added) renderCoordinatorChatQueue();
+}
+
 loadChatDraftsFromStorage();
 
 // Board search / label / assigned-agent filters (client-side) and the
@@ -169,6 +226,7 @@ let boardViewMode = "project"; // "project" | "all-projects"
 let allProjects = [];
 let allProjectsBoard = null;
 let projectNameById = {};
+let projectDirectoryById = {};
 let agentsByProjectId = {};
 let boardFilterText = "";
 let boardFilterLabels = new Set();
@@ -479,6 +537,119 @@ function copyChatTextFallback(text) {
     return !!ok;
   } catch (e) {
     return false;
+  }
+}
+
+// BEGIN open-in-opencode-pure
+// DOM-free builders for the shared "Open in OpenCode" chat-header control.
+// Kept self-contained so tests/open_in_opencode_ui.rs can extract and run
+// them under node/gjs.
+function shellQuoteArg(value) {
+  const text = String(value == null ? "" : value);
+  if (!text) return "";
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) return text;
+  return "'" + text.replace(/'/g, "'\\''") + "'";
+}
+
+function openInOpenCodeDeepLink(sessionId) {
+  const id = String(sessionId == null ? "" : sessionId).trim();
+  return id ? "opencode://session/" + encodeURIComponent(id) : "";
+}
+
+function openInOpenCodeCliCommand(sessionId, directory) {
+  const id = String(sessionId == null ? "" : sessionId).trim();
+  if (!id) return "";
+  let command = "opencode --session " + shellQuoteArg(id);
+  const dir = String(directory == null ? "" : directory).trim();
+  if (dir) command += " " + shellQuoteArg(dir);
+  return command;
+}
+// END open-in-opencode-pure
+
+// Resolve the OpenCode session id behind a chat surface. The coordinator
+// tracks its upstream OpenCode session id while loading the transcript; the
+// session viewer shows the card session or a child/subagent session in its
+// header, so that visible id is authoritative.
+function openInOpenCodeSessionId(surface) {
+  if (surface === "coordinator") {
+    return String(coordinatorUpstreamSessionId || "").trim();
+  }
+  const headerEl = $("session-viewer-session-id");
+  const headerId = headerEl ? String(headerEl.textContent || "").trim() : "";
+  return headerId || String(currentSessionViewId() || "").trim();
+}
+
+// Prefer the card's ticket worktree (where the agent actually ran), then the
+// owning project's checkout. The coordinator chat belongs to the selected
+// project, so it uses that project's directory.
+function openInOpenCodeDirectory(surface) {
+  if (surface === "coordinator") {
+    return projectDirectoryById[String(currentProjectId || "")] || "";
+  }
+  const card = currentCard;
+  if (card && card.worktree_dir) return String(card.worktree_dir);
+  const projectId = (card && card.project_id) || currentProjectId;
+  return projectDirectoryById[String(projectId || "")] || "";
+}
+
+function closeOpenInOpenCodeMenus(except) {
+  document.querySelectorAll("details.chat-shell-open-menu[open]").forEach((menu) => {
+    if (menu !== except) menu.open = false;
+  });
+}
+
+async function handleOpenInOpenCodeAction(menu, action) {
+  const surface = (menu && menu.dataset.surface) || "session";
+  const sessionId = openInOpenCodeSessionId(surface);
+  if (!sessionId) {
+    setMessage("No OpenCode session id yet for this chat.");
+    return;
+  }
+  if (action === "desktop") {
+    // The desktop app handles x-scheme-handler/opencode; it can only resolve
+    // the session when it is connected to the server that owns it.
+    window.location.href = openInOpenCodeDeepLink(sessionId);
+    return;
+  }
+  const text = action === "cli"
+    ? openInOpenCodeCliCommand(sessionId, openInOpenCodeDirectory(surface))
+    : sessionId;
+  const copied = await copyChatText(text);
+  setMessage(
+    copied
+      ? (action === "cli" ? "Copied OpenCode CLI command." : "Copied session ID.")
+      : "Copy failed."
+  );
+}
+
+function setupOpenInOpenCodeMenus() {
+  document.querySelectorAll("[data-open-in-opencode]").forEach((menu) => {
+    if (menu.openInOpenCodeBound) return;
+    menu.openInOpenCodeBound = true;
+    menu.addEventListener("toggle", () => {
+      if (!menu.open) return;
+      closeOpenInOpenCodeMenus(menu);
+    });
+    menu.querySelectorAll("[data-open-in-opencode-action]").forEach((btn) => {
+      btn.addEventListener("click", async (event) => {
+        event.preventDefault();
+        menu.open = false;
+        await handleOpenInOpenCodeAction(menu, btn.dataset.openInOpenCodeAction || "");
+      });
+    });
+  });
+  if (!setupOpenInOpenCodeMenus.documentBound) {
+    setupOpenInOpenCodeMenus.documentBound = true;
+    document.addEventListener("click", (event) => {
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest("[data-open-in-opencode]")) {
+        return;
+      }
+      closeOpenInOpenCodeMenus(null);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeOpenInOpenCodeMenus(null);
+    });
   }
 }
 
@@ -992,11 +1163,30 @@ function queuedEntryLabel(text, files) {
 }
 
 function renderCoordinatorChatQueue() {
-  renderChatQueuedList(
-    "coordinator-chat-queue",
-    coordinatorChatQueue.map((q) => ({ label: queuedEntryLabel(q.message, q.files) })),
-    (i) => { coordinatorChatQueue.splice(i, 1); renderCoordinatorChatQueue(); }
-  );
+  // Local outbox entries first, then the upstream inbox items (the
+  // server-backed queue). Removing an inbox chip cancels it upstream.
+  const entries = coordinatorChatQueue.map((q) => ({
+    label: queuedEntryLabel(q.message, q.files),
+    kind: "local",
+  }));
+  coordinatorChatInboxItems.forEach((item) => {
+    entries.push({
+      label: queuedEntryLabel(item.message, []),
+      kind: "inbox",
+      itemId: item.id,
+    });
+  });
+  renderChatQueuedList("coordinator-chat-queue", entries, (i) => {
+    const entry = entries[i];
+    if (!entry) return;
+    if (entry.kind === "inbox") {
+      cancelCoordinatorInboxItem(entry.itemId);
+      return;
+    }
+    coordinatorChatQueue.splice(i, 1);
+    saveCoordinatorChatQueue();
+    renderCoordinatorChatQueue();
+  });
 }
 
 function renderSessionChatQueue() {
@@ -1358,6 +1548,15 @@ async function boot() {
 
 // ---------------------------------------------------------------- projects / coordinator / health
 
+// Keep the per-project lookups used by badges and the "Open in OpenCode"
+// CLI command in sync with whatever project payload we just received.
+function rememberProjectLookup(project) {
+  if (!project || !project.id) return;
+  const id = String(project.id);
+  projectNameById[id] = project.name || project.directory || id;
+  if (project.directory) projectDirectoryById[id] = project.directory;
+}
+
 async function loadProjects() {
   let data;
   try {
@@ -1369,11 +1568,8 @@ async function loadProjects() {
   const projects = asArray(data, ["projects"]);
   allProjects = projects;
   projectNameById = {};
-  for (const project of projects) {
-    if (project && project.id) {
-      projectNameById[String(project.id)] = project.name || project.directory || String(project.id);
-    }
-  }
+  projectDirectoryById = {};
+  for (const project of projects) rememberProjectLookup(project);
   const list = $("projects-list");
   list.innerHTML = "";
   for (const project of projects) {
@@ -1521,8 +1717,26 @@ const SESSION_CHAT_ID_MAP = {
 // this block) so tests/stream_logic.rs can extract and exercise it under
 // gjs/node without a browser. All functions are plain global declarations
 // for that harness.
-function chatStreamStateInit(epoch) {
-  return { epoch: String(epoch || ""), lastSeq: 0, maxSeq: 0, versions: {} };
+function chatStreamStateInit(epoch, sessionId) {
+  return {
+    epoch: String(epoch || ""),
+    sessionId: String(sessionId || ""),
+    lastSeq: 0,
+    maxSeq: 0,
+    versions: {},
+  };
+}
+
+function chatStreamStateForSession(state, sessionId) {
+  var target = String(sessionId || "");
+  if (
+    state &&
+    typeof state === "object" &&
+    String(state.sessionId || "") === target
+  ) {
+    return state;
+  }
+  return chatStreamStateInit("", target);
 }
 
 function chatStreamStateObserve(state, event) {
@@ -1534,14 +1748,19 @@ function chatStreamStateObserve(state, event) {
   if (!isFinite(seq) || seq <= 0) {
     return { kind: "ignore", state: current };
   }
+  if (current.sessionId && event.session_id !== undefined && event.session_id !== null && String(event.session_id) !== "") {
+    if (String(event.session_id) !== String(current.sessionId)) {
+      return { kind: "ignore", state: current };
+    }
+  }
   var eventEpoch = String(event.epoch || "");
   if (!current.epoch) {
-    var adopted = chatStreamStateInit(eventEpoch);
+    var adopted = chatStreamStateInit(eventEpoch, current.sessionId || "");
     adopted.lastSeq = seq - 1;
     adopted.maxSeq = Math.max(0, seq - 1);
     current = adopted;
   } else if (eventEpoch && eventEpoch !== String(current.epoch)) {
-    return { kind: "epoch", state: chatStreamStateInit(eventEpoch) };
+    return { kind: "epoch", state: chatStreamStateInit(eventEpoch, current.sessionId || "") };
   }
   if (seq <= current.lastSeq) {
     return { kind: "duplicate", state: current };
@@ -1579,10 +1798,39 @@ function chatStreamCompareVersion(a, b) {
   return null;
 }
 
+function chatStreamEventKind(event) {
+  if (!event || typeof event !== "object") return "";
+  if (event.part_type) return String(event.part_type);
+  var et = String(event.event_type || "");
+  var seg = et.split(".");
+  if (seg[0] === "session" && seg[1]) return seg[1];
+  if (event.part && event.part.type) return String(event.part.type);
+  return "";
+}
+
+function chatStreamPartIds(event) {
+  var part = event && event.part && typeof event.part === "object" ? event.part : null;
+  var messageId = (event && (event.message_id || event.assistantMessageID || event.assistant_message_id)) ||
+    (part && (part.messageID || part.messageId || part.message_id)) || "";
+  var partId = (event && (event.part_id || event.tool_id || event.toolID || event.toolId)) ||
+    (part && part.id) || "";
+  if (!partId && event) {
+    var kind = chatStreamEventKind(event);
+    if (kind === "tool") {
+      partId = event.id || "";
+    } else if (kind === "text" || kind === "reasoning") {
+      var ordinal = event.ordinal !== undefined && event.ordinal !== null ? event.ordinal : 0;
+      partId = kind + "-" + ordinal;
+    }
+  }
+  return { messageId: String(messageId || ""), partId: String(partId || "") };
+}
+
 function chatStreamAcceptPart(state, event) {
   if (!state || !event) return true;
   if (!state.versions || typeof state.versions !== "object") state.versions = {};
-  var key = String(event.message_id) + "|" + String(event.part_id);
+  var ids = chatStreamPartIds(event);
+  var key = ids.messageId + "|" + ids.partId;
   var incoming = event.version;
   var hasVersion = incoming !== undefined && incoming !== null;
   if (Object.prototype.hasOwnProperty.call(state.versions, key)) {
@@ -1593,10 +1841,28 @@ function chatStreamAcceptPart(state, event) {
   return true;
 }
 
+function chatStreamToolStatusOf(event) {
+  var byStatus = {
+    "tool-pending": "pending",
+    "tool-running": "running",
+    "tool-completed": "completed",
+    "tool-error": "error",
+  };
+  if (byStatus[String((event && event.status) || "")]) return byStatus[String(event.status)];
+  var et = String((event && event.event_type) || "");
+  if (et.indexOf("session.tool.success") === 0) return "completed";
+  if (et.indexOf("session.tool.failed") === 0) return "error";
+  if (et.indexOf("session.tool.called") === 0 || et.indexOf("session.tool.progress") === 0 ||
+      et.indexOf("session.tool.durable") === 0) return "running";
+  if (et.indexOf("session.tool.input") === 0) return "pending";
+  return "";
+}
+
 function chatStreamMergePart(messages, event, state) {
   if (!Array.isArray(messages) || !event || typeof event !== "object") return false;
-  var messageId = event.message_id;
-  var partId = event.part_id;
+  var ids = chatStreamPartIds(event);
+  var messageId = ids.messageId;
+  var partId = ids.partId;
   if (messageId === undefined || messageId === null || String(messageId) === "") return false;
   if (partId === undefined || partId === null || String(partId) === "") return false;
   // Validate the payload before mutating anything: status-only events (no
@@ -1604,7 +1870,15 @@ function chatStreamMergePart(messages, event, state) {
   // that could suppress a later real part update.
   var hasPart = !!(event.part && typeof event.part === "object" && !Array.isArray(event.part));
   var hasDelta = typeof event.delta === "string" && !!event.delta;
-  if (!hasPart && !hasDelta) return false;
+  var kind = chatStreamEventKind(event);
+  var isTool = kind === "tool" || (hasPart && event.part.type === "tool") ||
+    String(event.status || "").indexOf("tool-") === 0;
+  var hasTextSnapshot = !isTool && typeof event.text === "string";
+  var hasToolUpdate = isTool && !hasPart && !hasDelta &&
+    (event.input !== undefined || event.content !== undefined || event.output !== undefined ||
+     event.error !== undefined || event.metadata !== undefined ||
+     event.tool_name !== undefined || event.name !== undefined || event.tool !== undefined);
+  if (!hasPart && !hasDelta && !hasTextSnapshot && !hasToolUpdate) return false;
   if (state && !chatStreamAcceptPart(state, event)) return false;
   var messageKey = String(messageId);
   var partKey = String(partId);
@@ -1631,6 +1905,77 @@ function chatStreamMergePart(messages, event, state) {
   if (hasPart) {
     part = event.part;
     if (part.id === undefined || part.id === null) part.id = partKey;
+    if (isTool && index >= 0 && message.content[index] && typeof message.content[index] === "object") {
+      // Tool lifecycle snapshots are partial (progress/success omit the name
+      // and input): merge over the existing part instead of replacing it.
+      var existingTool = message.content[index];
+      var mergedTool = {};
+      for (var ek in existingTool) mergedTool[ek] = existingTool[ek];
+      for (var pk in part) mergedTool[pk] = part[pk];
+      mergedTool.state = {};
+      var existingState = existingTool.state && typeof existingTool.state === "object" ? existingTool.state : {};
+      var nextState = part.state && typeof part.state === "object" ? part.state : {};
+      for (var sk in existingState) mergedTool.state[sk] = existingState[sk];
+      for (var nk in nextState) mergedTool.state[nk] = nextState[nk];
+      part = mergedTool;
+    }
+  } else if (isTool && hasDelta) {
+    var toolName = event.tool_name || event.name || event.tool || "tool";
+    if (index >= 0) {
+      part = message.content[index];
+      if (!part.state || typeof part.state !== "object") part.state = { status: "pending", input: "" };
+      if (typeof part.state.input === "string") part.state.input += event.delta;
+      else if (part.state.input === undefined || part.state.input === null) part.state.input = event.delta;
+      else part.state.raw = (typeof part.state.raw === "string" ? part.state.raw : "") + event.delta;
+      if (!part.state.status) part.state.status = chatStreamToolStatusOf(event) || "pending";
+    } else {
+      part = {
+        id: partKey,
+        messageID: messageKey,
+        type: "tool",
+        tool: toolName,
+        name: toolName,
+        state: { status: chatStreamToolStatusOf(event) || "pending", input: event.delta },
+      };
+    }
+  } else if (isTool && hasToolUpdate) {
+    var patch = {
+      id: partKey,
+      messageID: messageKey,
+      type: "tool",
+      tool: event.tool_name || event.name || event.tool || "tool",
+      name: event.tool_name || event.name || event.tool || "tool",
+      state: { status: chatStreamToolStatusOf(event) || "running" },
+    };
+    if (event.input !== undefined) patch.state.input = event.input;
+    if (event.content !== undefined) patch.state.content = event.content;
+    if (event.output !== undefined) patch.state.output = event.output;
+    else if (Array.isArray(event.content)) {
+      patch.state.output = event.content.map(function (c) {
+        return c && typeof c.text === "string" ? c.text : "";
+      }).join("\n");
+    }
+    if (event.error !== undefined) patch.state.error = event.error;
+    if (event.metadata !== undefined) patch.state.metadata = event.metadata;
+    if (index >= 0) {
+      var existingPatch = message.content[index];
+      part = {};
+      for (var epk in existingPatch) part[epk] = existingPatch[epk];
+      for (var ppk in patch) part[ppk] = patch[ppk];
+      part.state = {};
+      var existingPatchState = existingPatch.state && typeof existingPatch.state === "object" ? existingPatch.state : {};
+      for (var ps in existingPatchState) part.state[ps] = existingPatchState[ps];
+      for (var ns in patch.state) part.state[ns] = patch.state[ns];
+    } else {
+      part = patch;
+    }
+  } else if (hasTextSnapshot) {
+    part = {
+      id: partKey,
+      messageID: messageKey,
+      type: kind === "reasoning" ? "reasoning" : "text",
+      text: event.text,
+    };
   } else {
     if (index >= 0) {
       part = message.content[index];
@@ -1639,7 +1984,7 @@ function chatStreamMergePart(messages, event, state) {
       part = {
         id: partKey,
         messageID: messageKey,
-        type: event.part_type || "text",
+        type: kind || event.part_type || "text",
         text: event.delta,
       };
     }
@@ -1649,11 +1994,39 @@ function chatStreamMergePart(messages, event, state) {
   return true;
 }
 
+function chatStreamEventRunning(event) {
+  if (!event || typeof event !== "object") return false;
+  var et = String(event.event_type || "");
+  if (et === "session.execution.succeeded" || et === "session.execution.failed" ||
+      et === "session.execution.interrupted" || et === "session.idle") return false;
+  var status = String(event.status || "");
+  if (status === "idle") return false;
+  if (status) return true;
+  return et.indexOf("session.execution.started") === 0 ||
+    et.indexOf("session.step.") === 0 ||
+    et.indexOf("session.text.") === 0 ||
+    et.indexOf("session.reasoning.") === 0 ||
+    et.indexOf("session.tool.") === 0;
+}
+
 function chatStreamStepLabel(event) {
   if (!event || typeof event !== "object") return "";
   var part = event.part && typeof event.part === "object" ? event.part : null;
-  var tool = (part && (part.tool || part.name)) || "tool";
-  switch (String(event.status || "")) {
+  var tool = event.tool_name || event.name || event.tool ||
+    (part && (part.tool || part.name)) || "tool";
+  var effectiveStatus = String(event.status || "");
+  if (!effectiveStatus || effectiveStatus === "unknown") {
+    var et = String(event.event_type || "");
+    if (et.indexOf("session.reasoning.") === 0) effectiveStatus = "thinking";
+    else if (et.indexOf("session.text.") === 0) effectiveStatus = "responding";
+    else if (et.indexOf("session.tool.") === 0) {
+      var toolStatus = chatStreamToolStatusOf(event);
+      effectiveStatus = toolStatus ? "tool-" + toolStatus : "";
+    } else if (et.indexOf("session.step.") === 0 || et.indexOf("session.execution.started") === 0) {
+      effectiveStatus = "running";
+    }
+  }
+  switch (effectiveStatus) {
     case "thinking": return "Thinking…";
     case "responding": return "Responding…";
     case "tool-pending": return "Preparing " + tool + "…";
@@ -1813,6 +2186,203 @@ function handleStreamReset() {
   resyncOpenChatSurfaces();
 }
 
+// Transcript reload race guard: a full fetch is requested at load start
+// but a live session_event can arrive (and merge into the previous
+// transcript array) while that fetch is in flight. Replacing the array
+// with the stale snapshot would erase the live part/message, and
+// resyncing the reducer to the current maxSeq would mark the event as
+// already reflected by the snapshot. Capture the stream watermark (and
+// a baseline snapshot of the parts present at load start) so that, on
+// resolve, only the messages/parts that actually changed during the
+// await are upserted onto the fetched snapshot, and lastSeq is only
+// advanced to the watermark the snapshot was requested at.
+function captureChatStreamWatermark(messages, state) {
+  const st = state || {};
+  let baseline = [];
+  if (Array.isArray(messages)) {
+    try {
+      baseline = JSON.parse(JSON.stringify(messages));
+    } catch (e) {
+      baseline = messages.slice();
+    }
+  }
+  return {
+    epoch: String(st.epoch || ""),
+    lastSeq: Number(st.lastSeq) || 0,
+    maxSeq: Number(st.maxSeq) || 0,
+    baseline,
+  };
+}
+
+function cloneTranscriptRow(row) {
+  try {
+    return JSON.parse(JSON.stringify(row));
+  } catch (e) {
+    return row;
+  }
+}
+
+function transcriptMessageParts(message) {
+  if (!message) return [];
+  if (Array.isArray(message.content)) return message.content;
+  if (Array.isArray(message.parts)) return message.parts;
+  return [];
+}
+
+function transcriptPartKey(messageId, partId) {
+  return String(messageId) + "|" + String(partId);
+}
+
+// JSON fingerprint of a part, or null when it cannot be serialised
+// (callers treat that as unchanged rather than clobbering the snapshot).
+function transcriptPartFingerprint(part) {
+  try {
+    return JSON.stringify(part);
+  } catch (e) {
+    return null;
+  }
+}
+
+function transcriptPartFingerprints(messages) {
+  const fingerprints = new Map();
+  (Array.isArray(messages) ? messages : []).forEach((message) => {
+    if (!message) return;
+    transcriptMessageParts(message).forEach((part) => {
+      if (!part || part.id === undefined || part.id === null) return;
+      let fingerprint = transcriptPartFingerprint(part);
+      // Keep the id-only fingerprint for an unserialisable part.
+      if (fingerprint === null) fingerprint = String(part.id);
+      fingerprints.set(transcriptPartKey(message.id, part.id), fingerprint);
+    });
+  });
+  return fingerprints;
+}
+
+// Upsert the parts of `liveMessage` that changed (or are new) relative
+// to the baseline fingerprints onto `fetchedMessage` (creating its
+// content array when needed), matching by message/part id so a part
+// already present in the snapshot is replaced, never duplicated.
+function upsertChangedTranscriptParts(fetchedMessage, liveMessage, baselineFingerprints) {
+  const parts = transcriptMessageParts(liveMessage);
+  if (!Array.isArray(fetchedMessage.content)) {
+    fetchedMessage.content = transcriptMessageParts(fetchedMessage);
+  }
+  const target = fetchedMessage.content;
+  for (const part of parts) {
+    if (!part || part.id === undefined || part.id === null) continue;
+    const key = transcriptPartKey(liveMessage.id, part.id);
+    const fingerprint = transcriptPartFingerprint(part);
+    if (fingerprint === null) continue;
+    if (baselineFingerprints.has(key) && baselineFingerprints.get(key) === fingerprint) {
+      continue;
+    }
+    const index = target.findIndex(
+      (existing) => existing && String(existing.id) === String(part.id)
+    );
+    if (index >= 0) target[index] = cloneTranscriptRow(part);
+    else target.push(cloneTranscriptRow(part));
+  }
+}
+
+// Merge live arrivals that landed during a transcript fetch onto the
+// fetched snapshot (in place). Returns whether the stream advanced past
+// the watermark and whether the epoch changed (in which case the
+// previous epoch's rows must not be resurrected onto the snapshot).
+function mergeChatLiveArrivals(fetched, liveMessages, watermark, state) {
+  const result = { liveAdvanced: false, epochChanged: false };
+  if (!watermark || !Array.isArray(fetched)) return result;
+  const currentEpoch = String((state && state.epoch) || "");
+  result.epochChanged = !!(
+    watermark.epoch && currentEpoch && watermark.epoch !== currentEpoch
+  );
+  const currentLastSeq = Number(state && state.lastSeq) || 0;
+  const currentMaxSeq = Number(state && state.maxSeq) || 0;
+  result.liveAdvanced =
+    result.epochChanged ||
+    currentLastSeq > watermark.lastSeq ||
+    currentMaxSeq > watermark.maxSeq;
+  if (result.epochChanged || !result.liveAdvanced) return result;
+  if (!Array.isArray(liveMessages)) return result;
+  const baselineFingerprints = transcriptPartFingerprints(watermark.baseline);
+  const baselineIds = new Set(
+    (watermark.baseline || [])
+      .filter((message) => message && message.id !== undefined && message.id !== null)
+      .map((message) => String(message.id))
+  );
+  const fetchedById = new Map();
+  fetched.forEach((message) => {
+    if (message && message.id !== undefined && message.id !== null) {
+      fetchedById.set(String(message.id), message);
+    }
+  });
+  for (const liveMessage of liveMessages) {
+    if (!liveMessage || liveMessage.id === undefined || liveMessage.id === null) continue;
+    const messageId = String(liveMessage.id);
+    const isLocalPending =
+      messageId.startsWith("optimistic-") ||
+      !!liveMessage.optimistic ||
+      !!liveMessage.pending ||
+      !!liveMessage.local;
+    let fetchedMessage = fetchedById.get(messageId) || null;
+    if (!baselineIds.has(messageId)) {
+      // Arrived wholesale during the fetch: keep it unless the snapshot
+      // already carries the message, in which case upsert its parts.
+      if (!fetchedMessage) {
+        const copy = cloneTranscriptRow(liveMessage);
+        fetched.push(copy);
+        fetchedById.set(messageId, copy);
+      } else {
+        upsertChangedTranscriptParts(
+          fetchedMessage,
+          liveMessage,
+          new Map()
+        );
+      }
+      continue;
+    }
+    if (isLocalPending && !fetchedMessage) {
+      const copy = cloneTranscriptRow(liveMessage);
+      fetched.push(copy);
+      fetchedById.set(messageId, copy);
+      continue;
+    }
+    if (!fetchedMessage) {
+      // Existed at load start but the snapshot dropped it: only parts
+      // changed during the fetch may come back, under a fresh shell.
+      fetchedMessage = {
+        id: liveMessage.id,
+        role: liveMessage.role || "assistant",
+        content: [],
+      };
+      const before = fetchedMessage.content.length;
+      upsertChangedTranscriptParts(fetchedMessage, liveMessage, baselineFingerprints);
+      if (fetchedMessage.content.length > before) {
+        fetched.push(fetchedMessage);
+        fetchedById.set(messageId, fetchedMessage);
+      }
+      continue;
+    }
+    upsertChangedTranscriptParts(fetchedMessage, liveMessage, baselineFingerprints);
+  }
+  return result;
+}
+
+// Resync after a load: when live events arrived during the fetch, the
+// snapshot only reflects the stream up to the captured watermark, so
+// rewind lastSeq to that watermark (keeping maxSeq) instead of marking
+// the during-fetch events covered — the next event past them then gaps
+// and triggers an authoritative refetch. With no arrivals the full
+// fetch reconciles up to the highest seq seen, as before.
+function resyncChatStreamAfterLoad(state, watermark, arrivals) {
+  if (!arrivals || arrivals.epochChanged || !watermark) return state;
+  if (arrivals.liveAdvanced) {
+    const resynced = chatStreamStateResync(state, watermark.lastSeq);
+    resynced.lastSeq = watermark.lastSeq;
+    return resynced;
+  }
+  return chatStreamStateResync(state, state ? state.maxSeq : 0);
+}
+
 function scheduleSessionGatesRefresh(cardId) {
   if (!cardId) return;
   if (sessionGatesRefreshTimer) clearTimeout(sessionGatesRefreshTimer);
@@ -1828,6 +2398,13 @@ function scheduleSessionGatesRefresh(cardId) {
 
 function handleSessionStreamEvent(data) {
   if (!data || data.type !== "session_event") return;
+  // Inbox events have no transcript part: they only change the
+  // server-backed queue, so refresh the coordinator inbox and never feed
+  // them to the part reducer.
+  if (String(data.event_type || "").indexOf("session.inbox.") === 0) {
+    handleCoordinatorInboxEvent(data);
+    return;
+  }
   // Card session surface: only the modal, and only for the exact
   // session id it is showing.
   const viewer = $("session-viewer");
@@ -1850,7 +2427,7 @@ function handleSessionStreamEvent(data) {
       );
       const stepLabel = chatStreamStepLabel(data);
       updateSessionChatStatus({
-        running: data.status !== "idle",
+        running: chatStreamEventRunning(data),
         waitingPermission: data.status === "waiting-permission",
         waitingQuestion: data.status === "waiting-answer",
         step: stepLabel,
@@ -1879,6 +2456,10 @@ function handleSessionStreamEvent(data) {
     coordinatorUpstreamSessionId &&
     chatStreamMatchesSession(data, coordinatorUpstreamSessionId)
   ) {
+    coordinatorStreamState = chatStreamStateForSession(
+      coordinatorStreamState,
+      coordinatorUpstreamSessionId
+    );
     const observed = chatStreamStateObserve(coordinatorStreamState, data);
     coordinatorStreamState = observed.state;
     if (observed.kind === "apply") {
@@ -1892,7 +2473,7 @@ function handleSessionStreamEvent(data) {
         $("coordinator-chat-messages"),
         { session_id: coordinatorUpstreamSessionId }
       );
-      setCoordinatorChatStatus(data.status !== "idle", chatStreamStepLabel(data));
+      setCoordinatorChatStatus(chatStreamEventRunning(data), chatStreamStepLabel(data));
       if (
         data.status === "waiting-permission" ||
         data.status === "waiting-answer"
@@ -2105,6 +2686,17 @@ function renderCoordinatorChatMessage(message) {
   }
   el.appendChild(body);
   if (message.role === "user") {
+    const contextHtml = systemContextNoteHtml(
+      message.system_context || message.systemContext || ""
+    );
+    if (contextHtml) {
+      const contextHost = document.createElement("div");
+      contextHost.innerHTML = contextHtml;
+      const contextEl = contextHost.firstElementChild;
+      if (contextEl) el.appendChild(contextEl);
+    }
+  }
+  if (message.role === "user") {
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "coordinator-chat-edit-btn chat-message-edit-btn";
@@ -2203,11 +2795,25 @@ function showCoordinatorChatTyping(text) {
   return el;
 }
 
-function appendOptimisticChatMessage(messageText) {
+function appendOptimisticChatMessage(messageText, key) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return null;
   const stickToBottom = updateChatNearBottom(listEl);
-  if (!listEl.querySelector(".coordinator-chat-message")) listEl.innerHTML = "";
+  // Never clear the list here: the rendered transcript uses .sv-user /
+  // .sv-assistant nodes (renderSessionTranscript), not the legacy
+  // .coordinator-chat-message class, so a selector-based wipe removed
+  // the whole history on every send. Appending the optimistic bubble
+  // must preserve every existing node; only a sole legacy empty
+  // placeholder ("No messages yet.", __empty__) is dropped.
+  if (listEl.children && listEl.children.length === 1) {
+    const onlyChild = listEl.children[0];
+    const isEmptyPlaceholder = !!onlyChild && (
+      (onlyChild.dataset && onlyChild.dataset.chatKey === "__empty__") ||
+      (onlyChild.classList && onlyChild.classList.contains("sv-empty")) ||
+      String(onlyChild.textContent || "").trim() === "No messages yet."
+    );
+    if (isEmptyPlaceholder) onlyChild.remove();
+  }
   const el = renderCoordinatorChatMessage({
     role: "user",
     author_name: currentUser ? currentUser.name : "",
@@ -2216,12 +2822,35 @@ function appendOptimisticChatMessage(messageText) {
   el.classList.add("coordinator-chat-optimistic");
   el.setAttribute("data-chat-preserve", "true");
   el.setAttribute("data-chat-optimistic", "true");
-  el.dataset.chatKey = "__optimistic__";
+  // Durable key: a client-minted id first, re-keyed to the server turn id
+  // once the POST responds, so the durable echo reconciles instead of
+  // duplicating the optimistic bubble.
+  el.dataset.chatKey = key || "__optimistic__";
   listEl.appendChild(el);
   fadeInNewChatMessages(listEl, ".coordinator-chat-message");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return typing;
+}
+
+function coordinatorOptimisticNodes() {
+  const listEl = $("coordinator-chat-messages");
+  return listEl
+    ? Array.from(listEl.querySelectorAll(":scope > .coordinator-chat-optimistic"))
+    : [];
+}
+
+function rekeyCoordinatorChatOptimistic(oldKey, newKey) {
+  if (!newKey) return;
+  coordinatorOptimisticNodes().forEach((el) => {
+    if (!oldKey || el.dataset.chatKey === oldKey) el.dataset.chatKey = newKey;
+  });
+}
+
+function removeCoordinatorChatOptimistic(key) {
+  coordinatorOptimisticNodes().forEach((el) => {
+    if (!key || el.dataset.chatKey === key) el.remove();
+  });
 }
 
 function clearCoordinatorChatProvisional() {
@@ -2242,6 +2871,29 @@ function clearCoordinatorChatLiveHolders(listEl) {
   if (!el) return;
   el.querySelectorAll(":scope > .coordinator-chat-live-transcript")
     .forEach((holder) => holder.remove());
+}
+
+// Attach the board-added system context returned by the coordinator-chat
+// POST to the optimistic user bubble, so a still-running (202 pending) turn
+// shows the same clean bubble + system note the transcript renders after
+// reload instead of lacking the note until the upstream echo arrives.
+function attachCoordinatorChatOptimisticSystemContext(context) {
+  const listEl = $("coordinator-chat-messages");
+  if (!listEl) return;
+  const optimistic = listEl.querySelector(":scope > .coordinator-chat-optimistic");
+  if (!optimistic) return;
+  const html = systemContextNoteHtml(context);
+  if (!html) return;
+  optimistic
+    .querySelectorAll(":scope > .sv-system-context")
+    .forEach((el) => el.remove());
+  const host = document.createElement("div");
+  host.innerHTML = html;
+  const noteEl = host.firstElementChild;
+  if (!noteEl) return;
+  const body = optimistic.querySelector(".coordinator-chat-body");
+  if (body && body.parentNode === optimistic) body.after(noteEl);
+  else optimistic.appendChild(noteEl);
 }
 
 // Drop the optimistic user bubble only once a rendered user node already
@@ -2271,11 +2923,13 @@ function queueChatMessage(message, files, target) {
   // flush must never be retargeted to a project selected later.
   const captured = target && target.projectId ? target : captureCoordinatorChatTarget();
   coordinatorChatQueue.push({
+    id: newCoordinatorQueueEntryId(),
     message,
     files: files || [],
     projectId: captured.projectId,
     coordinatorSessionId: captured.coordinatorSessionId || null,
   });
+  saveCoordinatorChatQueue();
   renderCoordinatorChatQueue();
 }
 
@@ -2290,10 +2944,15 @@ async function sendCoordinatorChatMessage(message, files, target) {
   const isCurrentTarget = () =>
     !!pid && !isAllProjectsView && String(pid) === String(currentProjectId || "");
   coordinatorChatSendInFlight = true;
+  // Client-minted admission key for the optimistic bubble. It is re-keyed
+  // to the durable server turn id as soon as the POST responds, so the
+  // bubble can be reconciled (and survives a reload via the turn row).
+  const optimisticKey = "local:" + newCoordinatorQueueEntryId();
+  coordinatorChatPendingTurnId = optimisticKey;
   if (isCurrentTarget()) {
     setCoordinatorChatInterruptVisible(true);
     setCoordinatorChatStatus(true);
-    appendOptimisticChatMessage(message);
+    appendOptimisticChatMessage(message, optimisticKey);
   }
   let ok = false;
   // 202 pending: the turn is still running upstream (typically a
@@ -2312,6 +2971,19 @@ async function sendCoordinatorChatMessage(message, files, target) {
     );
     ok = true;
     chatPending = !!(result && result.status === "pending");
+    if (isCurrentTarget()) {
+      attachCoordinatorChatOptimisticSystemContext(
+        (result && (result.system_context || result.systemContext)) || ""
+      );
+    }
+    // Durable admission id: the board turn id (always present) or the
+    // upstream message id it recorded. Keying the optimistic node by it
+    // lets the durable echo replace the bubble instead of duplicating it.
+    const turnId = result && result.turn_id ? String(result.turn_id) : "";
+    if (turnId) {
+      coordinatorChatPendingTurnId = "turn:" + turnId;
+      rekeyCoordinatorChatOptimistic(optimisticKey, coordinatorChatPendingTurnId);
+    }
     if (chatPending && isCurrentTarget()) {
       coordinatorChatPendingTurn = true;
     }
@@ -2335,6 +3007,10 @@ async function sendCoordinatorChatMessage(message, files, target) {
     }
   } catch (e) {
     chatPending = false;
+    // Rejection rolls the optimistic bubble back (never leave a phantom
+    // user message behind) before restoring history.
+    coordinatorChatPendingTurnId = null;
+    removeCoordinatorChatOptimistic(optimisticKey);
     if (isCurrentTarget()) {
       coordinatorChatPendingTurn = false;
       clearCoordinatorChatProvisional();
@@ -2352,6 +3028,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
       updateCoordinatorComposerState();
     } else {
       coordinatorChatSendInFlight = false;
+      coordinatorChatPendingTurnId = null;
       if (isCurrentTarget()) {
         setCoordinatorChatInterruptVisible(false);
         if (!coordinatorChatQueue.length && !coordinatorChatPendingTurn) {
@@ -2367,6 +3044,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
   // turn actually completes.
   if (coordinatorChatQueue.length > 0 && !coordinatorChatPendingTurn) {
     const next = coordinatorChatQueue.shift();
+    saveCoordinatorChatQueue();
     renderCoordinatorChatQueue();
     await sendCoordinatorChatMessage(next.message, next.files, next);
   }
@@ -2379,8 +3057,10 @@ function updateCoordinatorComposerState() {
   if (sendBtn) {
     const hasText = input && input.value.trim();
     sendBtn.disabled = !hasText && pendingChatAttachments.length === 0;
-    // While busy the button queues instead of refusing to send.
-    sendBtn.textContent = coordinatorChatSendInFlight ? "Queue" : "Send";
+    // While busy (an in-flight POST or a restored pending turn) the
+    // button queues instead of refusing to send.
+    const busy = coordinatorChatSendInFlight || coordinatorChatPendingTurn;
+    sendBtn.textContent = busy ? "Queue" : "Send";
   }
 }
 
@@ -2435,9 +3115,10 @@ async function submitCoordinatorChatForm() {
   const attachInput = $("chat-attach-input");
   if (attachInput) attachInput.value = "";
   updateCoordinatorComposerState();
-  // While a send is in flight, queue instead of disabling the form;
-  // queued messages flush sequentially on completion.
-  if (coordinatorChatSendInFlight) {
+  // While a send is in flight (or a durable turn is still pending),
+  // queue instead of disabling the form; queued messages flush
+  // sequentially on completion.
+  if (coordinatorChatSendInFlight || coordinatorChatPendingTurn) {
     queueChatMessage(message, files, target);
     return;
   }
@@ -2459,7 +3140,7 @@ async function resendChatMessage(text) {
   const message = String(text || "").trim();
   if (!message || !currentProjectId || isAllProjectsView) return;
   const target = captureCoordinatorChatTarget();
-  if (coordinatorChatSendInFlight) {
+  if (coordinatorChatSendInFlight || coordinatorChatPendingTurn) {
     queueChatMessage(message, [], target);
     return;
   }
@@ -2608,6 +3289,15 @@ function handleCoordinatorChatPartial(data) {
 
 function handleCoordinatorChatMessageEvent(data) {
   if (!coordinatorChatMatchesCurrentProject(data)) return;
+  // The POST publishes the board-added context as soon as the upstream
+  // prompt is accepted; attach it to the optimistic bubble immediately so a
+  // still-running turn already shows the system note before the transcript
+  // reload/final response arrives.
+  if (data && (data.system_context || data.systemContext)) {
+    attachCoordinatorChatOptimisticSystemContext(
+      data.system_context || data.systemContext
+    );
+  }
   if (coordinatorChatReloadTimer) clearTimeout(coordinatorChatReloadTimer);
   const pid = currentProjectId;
   coordinatorChatReloadTimer = setTimeout(async () => {
@@ -2623,6 +3313,7 @@ function handleCoordinatorChatMessageEvent(data) {
     if (wasPending) {
       coordinatorChatPendingTurn = false;
       coordinatorChatSendInFlight = false;
+      coordinatorChatPendingTurnId = null;
       clearCoordinatorChatProvisional();
     }
     await loadCoordinatorChat(pid).catch(() => {});
@@ -2634,11 +3325,123 @@ function handleCoordinatorChatMessageEvent(data) {
       updateCoordinatorComposerState();
       if (coordinatorChatQueue.length > 0) {
         const next = coordinatorChatQueue.shift();
+        saveCoordinatorChatQueue();
         renderCoordinatorChatQueue();
         await sendCoordinatorChatMessage(next.message, next.files, next);
       }
     }
   }, 250);
+}
+
+// Restore the server-backed pending turn after a reload/reconnect: the
+// durable `turns` array from the messages endpoint is the source of truth
+// for the busy state, Stop button and pending user bubble. Keyed by the
+// turn id so it reconciles with the durable echo instead of duplicating it.
+function restoreCoordinatorChatTurnState(turns, userTexts) {
+  const list = Array.isArray(turns) ? turns : [];
+  const pending = list.filter(
+    (turn) =>
+      turn &&
+      ["pending", "partial", "finalizing"].indexOf(String(turn.status || "")) !== -1
+  );
+  if (!pending.length) {
+    // No durable pending turn: only clear state this function owns (never
+    // a live in-flight POST, whose finally handler settles it).
+    if (!coordinatorChatSendInFlight) {
+      coordinatorChatPendingTurn = false;
+      coordinatorChatPendingTurnId = null;
+      setCoordinatorChatInterruptVisible(false);
+      setCoordinatorChatStatus(false);
+      updateCoordinatorComposerState();
+    }
+    return;
+  }
+  const turn = pending[pending.length - 1];
+  coordinatorChatPendingTurn = true;
+  coordinatorChatSendInFlight = true;
+  coordinatorChatPendingTurnId = "turn:" + String(turn.id || turn.user_message_id || "");
+  setCoordinatorChatInterruptVisible(true);
+  setCoordinatorChatStatus(true);
+  updateCoordinatorComposerState();
+  const body = turn.user_message_body;
+  if (!body) return;
+  const key = coordinatorChatPendingTurnId;
+  const already = coordinatorOptimisticNodes().some(
+    (el) => el.dataset.chatKey === key
+  );
+  if (already) return;
+  appendOptimisticChatMessage(body, key);
+  // The stored/transcript echo may already represent this text: drop the
+  // restored bubble in that case (same rule as a live optimistic node).
+  dropCoordinatorChatOptimisticIfRepresented($("coordinator-chat-messages"), userTexts || []);
+}
+
+function coordinatorInboxActiveItems() {
+  return coordinatorChatInboxItems.filter((item) => {
+    const status = String((item && item.status) || "").toLowerCase();
+    return ["cancelled", "canceled", "completed", "failed", "done"].indexOf(status) === -1;
+  });
+}
+
+async function refreshCoordinatorChatInbox(projectId) {
+  const pid = projectId || currentProjectId;
+  if (!pid || isAllProjectsView) return;
+  if (String(pid) !== String(currentProjectId || "")) return;
+  try {
+    const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/inbox`);
+    if (String(pid) !== String(currentProjectId || "") || isAllProjectsView) return;
+    coordinatorChatInboxItems = Array.isArray(data && data.items) ? data.items : [];
+  } catch (e) {
+    // An older upstream (or a transient proxy failure) must not break the
+    // chat: keep the local queue authoritative when the inbox is unknown.
+    coordinatorChatInboxItems = [];
+  }
+  renderCoordinatorChatQueue();
+  const hasInbox = coordinatorInboxActiveItems().length > 0;
+  if (hasInbox) {
+    // Inbox items mean upstream still has queued work: show the busy
+    // state and Stop, and let the composer queue (it checks the pending
+    // flag too). The POST/turn handlers own the in-flight flag.
+    coordinatorChatPendingTurn = true;
+    setCoordinatorChatInterruptVisible(true);
+    setCoordinatorChatStatus(true);
+  } else if (!coordinatorChatSendInFlight && !coordinatorChatPendingTurnId) {
+    coordinatorChatPendingTurn = false;
+    setCoordinatorChatInterruptVisible(false);
+    setCoordinatorChatStatus(false);
+  }
+  updateCoordinatorComposerState();
+}
+
+async function cancelCoordinatorInboxItem(itemId) {
+  const pid = currentProjectId;
+  if (!pid || !itemId) return;
+  try {
+    await fetchJson(
+      `/api/projects/${pid}/coordinator-chat/inbox/${encodeURIComponent(itemId)}/cancel`,
+      jsonOptions("POST", {})
+    );
+    setMessage("Cancelled queued coordinator message.");
+  } catch (e) {
+    setMessage("Failed to cancel queued message: " + e.message);
+  }
+  await refreshCoordinatorChatInbox(pid).catch(() => {});
+}
+
+// Upstream `session.inbox.*` events carry no transcript part; they only
+// change the server-backed queue. Refresh the inbox (and with it the
+// pending/Stop state) instead of feeding them to the part reducer.
+function handleCoordinatorInboxEvent(data) {
+  const eventType = String((data && data.event_type) || "");
+  if (eventType.indexOf("session.inbox.") !== 0) return false;
+  if (
+    coordinatorUpstreamSessionId &&
+    chatStreamMatchesSession(data, coordinatorUpstreamSessionId)
+  ) {
+    const pid = currentProjectId;
+    if (pid && !isAllProjectsView) refreshCoordinatorChatInbox(pid).catch(() => {});
+  }
+  return true;
 }
 
 function populateCoordinatorChatSessionSelect(sessions, activeId) {
@@ -2710,6 +3513,8 @@ function beginCoordinatorChatProjectSwitch() {
   // its finally settles/flushes it for its captured target.
   const abandoningPendingTurn = coordinatorChatPendingTurn;
   coordinatorChatPendingTurn = false;
+  coordinatorChatPendingTurnId = null;
+  coordinatorChatInboxItems = [];
   if (abandoningPendingTurn) {
     coordinatorChatSendInFlight = false;
   }
@@ -2749,6 +3554,8 @@ async function activateCoordinatorChatSession(localId) {
   }
   const pid = currentProjectId;
   stashCoordinatorDraftAndClearComposer();
+  resetChatStreamCaches("coordinator");
+  clearCoordinatorChatProvisional();
   try {
     await fetchJson(
       `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(localId)}/activate`,
@@ -2818,14 +3625,32 @@ async function loadCoordinatorChat(projectId) {
   const isCurrent = () => coordinatorChatIsCurrent(pid, generation);
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
+  // Watermark at load start: live events arriving during the awaits
+  // below merge into coordinatorTranscriptMessages and must survive
+  // the fetched snapshot (see mergeChatLiveArrivals).
+  const streamWatermark = captureChatStreamWatermark(
+    coordinatorTranscriptMessages,
+    coordinatorStreamState
+  );
   bindLoadOlderOnScroll(listEl, loadOlderCoordinatorTranscript);
   let chatSessionId = "";
   let storedMessages = [];
+  let storedTurns = [];
   try {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/messages`);
     if (!isCurrent()) return;
     chatSessionId = (data && data.session_id) || "";
+    if (String(chatSessionId || "") !== String(coordinatorUpstreamSessionId || "")) {
+      coordinatorStreamState = chatStreamStateForSession(
+        coordinatorStreamState,
+        chatSessionId
+      );
+      coordinatorTranscriptMessages = [];
+      clearCoordinatorChatProvisional();
+    }
+    coordinatorUpstreamSessionId = chatSessionId;
     storedMessages = asArray(data, ["messages"]);
+    storedTurns = data && Array.isArray(data.turns) ? data.turns : [];
     coordinatorChatSessions =
       data && Array.isArray(data.sessions) ? data.sessions : [];
     activeCoordinatorSessionId =
@@ -2836,6 +3661,9 @@ async function loadCoordinatorChat(projectId) {
     );
   } catch (e) {
     if (!isCurrent()) return;
+    coordinatorUpstreamSessionId = "";
+    coordinatorStreamState = chatStreamStateInit("", "");
+    coordinatorTranscriptMessages = [];
     setMessage("Failed to load Coordinator Chat: " + e.message);
   }
   if (!isCurrent()) return;
@@ -2857,8 +3685,20 @@ async function loadCoordinatorChat(projectId) {
     const transcriptMessages = Array.isArray(transcript)
       ? transcript
       : asArray(transcript, ["messages", "data"]);
+    // Re-apply events that arrived while this fetch was in flight on
+    // top of the (possibly stale) snapshot instead of erasing them.
+    const arrivals = mergeChatLiveArrivals(
+      transcriptMessages,
+      coordinatorTranscriptMessages,
+      streamWatermark,
+      coordinatorStreamState
+    );
     coordinatorTranscriptMessages = transcriptMessages;
     coordinatorChatNextCursor = chatPageNextCursor(transcript);
+    coordinatorStreamState = chatStreamStateForSession(
+      coordinatorStreamState,
+      chatSessionId
+    );
     coordinatorUpstreamSessionId = chatSessionId;
     if (transcriptMessages.length > 0) {
       renderSessionTranscript(transcriptMessages, listEl, {
@@ -2867,11 +3707,13 @@ async function loadCoordinatorChat(projectId) {
       appendCoordinatorActionChips(listEl, storedMessages);
       renderedTranscript = true;
     }
-    // A full fetch reconciles the reducer: events up to its max seq are
-    // already reflected in what we just stored.
-    coordinatorStreamState = chatStreamStateResync(
+    // A full fetch reconciles the reducer only up to what the snapshot
+    // actually reflects (the load-start watermark when live events
+    // arrived during the fetch); see resyncChatStreamAfterLoad.
+    coordinatorStreamState = resyncChatStreamAfterLoad(
       coordinatorStreamState,
-      coordinatorStreamState.maxSeq
+      streamWatermark,
+      arrivals
     );
   } catch (e) {
     if (!isCurrent()) return;
@@ -2913,6 +3755,19 @@ async function loadCoordinatorChat(projectId) {
     }
   }
   if (!isCurrent()) return;
+  // Server-backed pending/inbox state: a reload mid-turn restores the
+  // pending bubble, running status, Stop button and queue mode from the
+  // durable turn rows (plus the persisted local outbox and upstream inbox)
+  // instead of looking idle.
+  const userTexts = storedMessages
+    .filter(
+      (message) =>
+        String((message && (message.role || message.type)) || "").toLowerCase() === "user"
+    )
+    .map((message) => message.body || message.text || "");
+  restoreCoordinatorChatTurnState(storedTurns, userTexts);
+  restoreCoordinatorChatQueue();
+  refreshCoordinatorChatInbox(pid).catch(() => {});
   await loadCoordinatorChatSettings(pid, generation);
   if (!isCurrent()) return;
   restoreCoordinatorDraft();
@@ -3578,12 +4433,8 @@ async function loadAllProjectsBoard() {
     if (projects.length) {
       allProjects = projects;
       projectNameById = {};
-      for (const project of projects) {
-        if (project && project.id) {
-          projectNameById[String(project.id)] =
-            project.name || project.directory || String(project.id);
-        }
-      }
+      projectDirectoryById = {};
+      for (const project of projects) rememberProjectLookup(project);
     }
   } catch (e) { /* fall through: badges degrade to project_id */ }
 
@@ -3595,12 +4446,7 @@ async function loadAllProjectsBoard() {
     if (data && Array.isArray(data.lists)) {
       aggregated = data;
       if (Array.isArray(data.projects)) {
-        for (const project of data.projects) {
-          if (project && project.id) {
-            projectNameById[String(project.id)] =
-              project.name || project.directory || String(project.id);
-          }
-        }
+        for (const project of data.projects) rememberProjectLookup(project);
       }
     }
   } catch (e) {
@@ -5112,6 +5958,39 @@ function sessionTextOf(msg) {
   return "";
 }
 
+// Board coordinator prompts sent upstream prepend board-added context
+// (delta/snapshot/system note/full priming prompt) before a trailing
+// `\nUser message: ` marker. Split that back apart for display so the user
+// bubble shows only what the human wrote while the injected context renders
+// as a separate system note. Ordinary messages are returned unchanged.
+const COORDINATOR_USER_MESSAGE_MARKER = "\nUser message: ";
+const COORDINATOR_CONTEXT_PREFIX_RE =
+  /^(?:You are the board coordinator|Board changes since your last turn|Board snapshot\b|Transcript divergence detected|Context note: this coordinator session|Board CLI token update:|System note:)/;
+
+function parseCoordinatorUserPrompt(raw) {
+  const text = String(raw == null ? "" : raw);
+  const markerAt = text.indexOf(COORDINATOR_USER_MESSAGE_MARKER);
+  if (markerAt < 0) return { userText: text, systemContext: "" };
+  const prefix = text.slice(0, markerAt).trim();
+  const hasBoardPrefix =
+    !prefix || COORDINATOR_CONTEXT_PREFIX_RE.test(prefix);
+  if (!hasBoardPrefix) return { userText: text, systemContext: "" };
+  return {
+    userText: text.slice(markerAt + COORDINATOR_USER_MESSAGE_MARKER.length),
+    systemContext: prefix,
+  };
+}
+
+function systemContextNoteHtml(context) {
+  const text = String(context == null ? "" : context).trim();
+  if (!text) return "";
+  return (
+    '<div class="sv-system-context" role="note">' +
+    '<div class="sv-system-context-label">System added board context</div>' +
+    '<div class="sv-system-context-body">' + escapeHtml(text) + "</div></div>"
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Markdown checklists in card descriptions: "- [ ]" / "- [x]" task lists.
 //
@@ -6555,6 +7434,85 @@ function sessionUnknownPartHtml(part, partType) {
     escapeHtml(label) + '</span></summary><div class="sv-unknown-body">' + body + "</div></details>";
 }
 
+function parseBackgroundResultAttrs(attrText) {
+  const attrs = {};
+  const re = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
+  let m;
+  while ((m = re.exec(String(attrText || "")))) {
+    attrs[String(m[1] || "").toLowerCase()] = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4];
+  }
+  return attrs;
+}
+
+function sessionSyntheticNoticeHtml(msg, key) {
+  const text = sessionTextOf(msg).trim();
+  if (!text) return "";
+  const match = /<background-result\b([^>]*)>([\s\S]*?)(?:<\/background-result>|$)/i.exec(text);
+  let kind = "synthetic";
+  let attrs = {};
+  let body = text;
+  if (match) {
+    attrs = parseBackgroundResultAttrs(match[1]);
+    body = String(match[2] || "").trim();
+    if (attrs.kind) kind = attrs.kind;
+  }
+  const kindLabel = sessionPartType({ type: kind });
+  const label = kindLabel === "shell"
+    ? "Background shell"
+    : kindLabel === "subagent"
+      ? "Subagent"
+      : "Background result";
+  let html = '<div class="sv-notice sv-notice-synthetic' + msgEnter(key) + '" data-notice-kind="synthetic" data-synthetic-kind="' +
+    escapeHtml(kindLabel) + '"><span class="sv-notice-label">' + escapeHtml(label) + "</span>";
+  const agent = attrs.agent || msg.agent || "";
+  if (agent) {
+    html += ' <span class="sv-notice-name">' + escapeHtml(agent) + "</span>";
+  }
+  const description = attrs.description || msg.description || "";
+  if (description) {
+    html += ' <span class="sv-notice-desc">' + escapeHtml(description) + "</span>";
+  }
+  if (attrs.state) {
+    html += ' <span class="sv-notice-meta">' + escapeHtml(attrs.state) + "</span>";
+  }
+  if (attrs.command) {
+    html += ' <code class="sv-notice-command">' + escapeHtml(attrs.command) + "</code>";
+  }
+  if (body) {
+    html += '<div class="sv-notice-body">' + escapeHtml(body) + "</div>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionNoticeHtml(kind, label, text, key, extra) {
+  let html = '<div class="sv-notice' + msgEnter(key) + '" data-notice-kind="' + escapeHtml(kind) +
+    '"><span class="sv-notice-label">' + escapeHtml(label) + "</span>";
+  if (extra) {
+    html += ' <span class="sv-notice-name">' + escapeHtml(extra) + "</span>";
+  }
+  if (text) {
+    html += ' <span class="sv-notice-text">' + escapeHtml(text) + "</span>";
+  }
+  html += "</div>";
+  return html;
+}
+
+function sessionShellMessageHtml(msg, key) {
+  const command = msg.command || msg.cmd || "";
+  const output = msg.output || msg.result || sessionTextOf(msg) || "";
+  let html = '<div class="sv-shell' + msgEnter(key) + '" data-notice-kind="shell">' +
+    '<span class="sv-notice-label">Shell</span>';
+  if (command) {
+    html += '<div class="sv-shell-command"><code>' + escapeHtml(command) + "</code></div>";
+  }
+  if (output) {
+    html += '<pre class="sv-shell-output">' + escapeHtml(output) + "</pre>";
+  }
+  html += "</div>";
+  return html;
+}
+
 function sessionMessageKey(msg) {
   if (msg && msg.id) return "s:" + msg.id;
   const kind = String((msg && (msg.type || msg.role)) || "").toLowerCase();
@@ -6572,8 +7530,13 @@ function sessionMessageElement(msg, effectiveCard) {
   if (kind === "idle") return null;
   const key = sessionMessageKey(msg);
   let html = "";
+  let copyText = sessionTextOf(msg);
+  let userSystemContext = "";
   if (kind === "user") {
-    const text = sessionTextOf(msg);
+    const parsedPrompt = parseCoordinatorUserPrompt(sessionTextOf(msg));
+    const text = parsedPrompt.userText;
+    userSystemContext = parsedPrompt.systemContext;
+    copyText = text;
     html = '<div class="sv-user' + msgEnter(key) + '"><div class="sv-user-bubble"><div class="sv-text">' +
       markdownLite(text) + "</div>";
     const files = sessionFileParts(msg);
@@ -6610,7 +7573,11 @@ function sessionMessageElement(msg, effectiveCard) {
       sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
       sessionMetaSpan("sv-meta-usage", sessionUsageLabel(msg));
     if (meta) html += '<div class="sv-meta sv-meta-user">' + meta + "</div>";
-    html += "</div></div>";
+    html += "</div>";
+    if (userSystemContext) {
+      html += systemContextNoteHtml(userSystemContext);
+    }
+    html += "</div>";
   } else if (kind === "assistant") {
     html = '<div class="sv-assistant' + msgEnter(key) + '">';
     const meta = sessionMetaSpan("sv-meta-agent", sessionAgentLabel(msg)) +
@@ -6740,6 +7707,22 @@ function sessionMessageElement(msg, effectiveCard) {
   } else if (kind === "model-switched") {
     html = '<div class="sv-model-switch-wrap' + msgEnter(key) + '">' +
       sessionModelSwitchHtml(msg) + "</div>";
+  } else if (kind === "synthetic") {
+    html = sessionSyntheticNoticeHtml(msg, key);
+    if (!html) return null;
+  } else if (kind === "system") {
+    const text = sessionTextOf(msg) || (typeof msg.description === "string" ? msg.description : "");
+    if (!text.trim()) return null;
+    html = sessionNoticeHtml("system", "System", text, key);
+  } else if (kind === "shell") {
+    html = sessionShellMessageHtml(msg, key);
+  } else if (kind === "skill") {
+    const name = msg.name || msg.skill || msg.skillName || "";
+    const text = sessionTextOf(msg);
+    html = sessionNoticeHtml("skill", "Skill", text, key, name);
+  } else if (kind === "location-switched") {
+    const directory = msg.directory || msg.path || msg.location || sessionTextOf(msg) || "";
+    html = sessionNoticeHtml("location-switched", "Location switched", directory, key);
   } else {
     const label = kind || "message";
     const otherText = sessionTextOf(msg);
@@ -6755,7 +7738,7 @@ function sessionMessageElement(msg, effectiveCard) {
   if (kind === "user") {
     // Edit/retry of own user messages (both surfaces render user
     // messages through here; the open surface decides the target).
-    const text = sessionTextOf(msg);
+    const text = parseCoordinatorUserPrompt(sessionTextOf(msg)).userText;
     const inSession = !($("session-viewer") && $("session-viewer").hidden);
     const surface = inSession ? "session" : "coordinator";
     const actions = document.createElement("div");
@@ -6777,7 +7760,6 @@ function sessionMessageElement(msg, effectiveCard) {
     actions.appendChild(retryBtn);
     el.appendChild(actions);
   }
-  const copyText = sessionTextOf(msg);
   if (copyText) el.appendChild(chatCopyButton(copyText));
   decorateCodeBlocks(el);
   return el;
@@ -7541,6 +8523,13 @@ async function loadSessionMessages(cardId, options) {
       (cardForHeader.title || "Session");
   }
   const bodyEl = $("session-viewer-body") || viewer;
+  // Watermark at load start (same reload race as the coordinator
+  // surface): live events arriving during the fetch merge into
+  // sessionTranscriptMessages and must survive the snapshot.
+  const streamWatermark = captureChatStreamWatermark(
+    sessionTranscriptMessages,
+    sessionStreamState
+  );
   bindLoadOlderOnScroll(bodyEl, loadOlderSessionTranscript);
   let messages = [];
   try {
@@ -7549,15 +8538,23 @@ async function loadSessionMessages(cardId, options) {
       : `/api/cards/${id}/messages`;
     const data = await fetchJson(messagesUrl);
     messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
+    const arrivals = mergeChatLiveArrivals(
+      messages,
+      sessionTranscriptMessages,
+      streamWatermark,
+      sessionStreamState
+    );
     // Shared live-stream cache: part events merge into this same array.
     sessionTranscriptMessages = messages;
     sessionChatNextCursor = chatPageNextCursor(data);
     sessionChatCursorUrl = messagesUrl;
     renderSessionTranscript(sessionTranscriptMessages, bodyEl, cardForHeader || currentCard);
-    // A full fetch reconciles the reducer up to the highest seq seen.
-    sessionStreamState = chatStreamStateResync(
+    // A full fetch reconciles the reducer only up to what the snapshot
+    // reflects; see resyncChatStreamAfterLoad.
+    sessionStreamState = resyncChatStreamAfterLoad(
       sessionStreamState,
-      sessionStreamState.maxSeq
+      streamWatermark,
+      arrivals
     );
   } catch (e) {
     renderSessionMessagesError(bodyEl, e.message);
@@ -8598,13 +9595,17 @@ function wireEvents() {
         if (coordinatorChatPendingTurn && coordinatorChatIsCurrent(pid)) {
           coordinatorChatPendingTurn = false;
           coordinatorChatSendInFlight = false;
+          coordinatorChatPendingTurnId = null;
+          coordinatorChatInboxItems = [];
           clearCoordinatorChatProvisional();
           setCoordinatorChatStatus(false);
           setCoordinatorChatInterruptVisible(false);
+          renderCoordinatorChatQueue();
           updateCoordinatorComposerState();
           await loadCoordinatorChat(pid).catch(() => {});
           if (coordinatorChatQueue.length > 0) {
             const next = coordinatorChatQueue.shift();
+            saveCoordinatorChatQueue();
             renderCoordinatorChatQueue();
             await sendCoordinatorChatMessage(next.message, next.files, next);
           }
@@ -8692,6 +9693,8 @@ function wireEvents() {
       if (!confirm("Start a new coordinator session? The current conversation will be kept — switch back to it anytime from the Session selector above.")) return;
       const pid = currentProjectId;
       stashCoordinatorDraftAndClearComposer();
+      resetChatStreamCaches("coordinator");
+      clearCoordinatorChatProvisional();
       try {
         await fetchJson(
           `/api/projects/${pid}/coordinator-chat/sessions`,
@@ -9362,5 +10365,6 @@ function wireEvents() {
 }
 
 mountChatShells();
+setupOpenInOpenCodeMenus();
 wireEvents();
 boot();
