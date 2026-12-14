@@ -1718,6 +1718,203 @@ function handleStreamReset() {
   resyncOpenChatSurfaces();
 }
 
+// Transcript reload race guard: a full fetch is requested at load start
+// but a live session_event can arrive (and merge into the previous
+// transcript array) while that fetch is in flight. Replacing the array
+// with the stale snapshot would erase the live part/message, and
+// resyncing the reducer to the current maxSeq would mark the event as
+// already reflected by the snapshot. Capture the stream watermark (and
+// a baseline snapshot of the parts present at load start) so that, on
+// resolve, only the messages/parts that actually changed during the
+// await are upserted onto the fetched snapshot, and lastSeq is only
+// advanced to the watermark the snapshot was requested at.
+function captureChatStreamWatermark(messages, state) {
+  const st = state || {};
+  let baseline = [];
+  if (Array.isArray(messages)) {
+    try {
+      baseline = JSON.parse(JSON.stringify(messages));
+    } catch (e) {
+      baseline = messages.slice();
+    }
+  }
+  return {
+    epoch: String(st.epoch || ""),
+    lastSeq: Number(st.lastSeq) || 0,
+    maxSeq: Number(st.maxSeq) || 0,
+    baseline,
+  };
+}
+
+function cloneTranscriptRow(row) {
+  try {
+    return JSON.parse(JSON.stringify(row));
+  } catch (e) {
+    return row;
+  }
+}
+
+function transcriptMessageParts(message) {
+  if (!message) return [];
+  if (Array.isArray(message.content)) return message.content;
+  if (Array.isArray(message.parts)) return message.parts;
+  return [];
+}
+
+function transcriptPartKey(messageId, partId) {
+  return String(messageId) + "|" + String(partId);
+}
+
+// JSON fingerprint of a part, or null when it cannot be serialised
+// (callers treat that as unchanged rather than clobbering the snapshot).
+function transcriptPartFingerprint(part) {
+  try {
+    return JSON.stringify(part);
+  } catch (e) {
+    return null;
+  }
+}
+
+function transcriptPartFingerprints(messages) {
+  const fingerprints = new Map();
+  (Array.isArray(messages) ? messages : []).forEach((message) => {
+    if (!message) return;
+    transcriptMessageParts(message).forEach((part) => {
+      if (!part || part.id === undefined || part.id === null) return;
+      let fingerprint = transcriptPartFingerprint(part);
+      // Keep the id-only fingerprint for an unserialisable part.
+      if (fingerprint === null) fingerprint = String(part.id);
+      fingerprints.set(transcriptPartKey(message.id, part.id), fingerprint);
+    });
+  });
+  return fingerprints;
+}
+
+// Upsert the parts of `liveMessage` that changed (or are new) relative
+// to the baseline fingerprints onto `fetchedMessage` (creating its
+// content array when needed), matching by message/part id so a part
+// already present in the snapshot is replaced, never duplicated.
+function upsertChangedTranscriptParts(fetchedMessage, liveMessage, baselineFingerprints) {
+  const parts = transcriptMessageParts(liveMessage);
+  if (!Array.isArray(fetchedMessage.content)) {
+    fetchedMessage.content = transcriptMessageParts(fetchedMessage);
+  }
+  const target = fetchedMessage.content;
+  for (const part of parts) {
+    if (!part || part.id === undefined || part.id === null) continue;
+    const key = transcriptPartKey(liveMessage.id, part.id);
+    const fingerprint = transcriptPartFingerprint(part);
+    if (fingerprint === null) continue;
+    if (baselineFingerprints.has(key) && baselineFingerprints.get(key) === fingerprint) {
+      continue;
+    }
+    const index = target.findIndex(
+      (existing) => existing && String(existing.id) === String(part.id)
+    );
+    if (index >= 0) target[index] = cloneTranscriptRow(part);
+    else target.push(cloneTranscriptRow(part));
+  }
+}
+
+// Merge live arrivals that landed during a transcript fetch onto the
+// fetched snapshot (in place). Returns whether the stream advanced past
+// the watermark and whether the epoch changed (in which case the
+// previous epoch's rows must not be resurrected onto the snapshot).
+function mergeChatLiveArrivals(fetched, liveMessages, watermark, state) {
+  const result = { liveAdvanced: false, epochChanged: false };
+  if (!watermark || !Array.isArray(fetched)) return result;
+  const currentEpoch = String((state && state.epoch) || "");
+  result.epochChanged = !!(
+    watermark.epoch && currentEpoch && watermark.epoch !== currentEpoch
+  );
+  const currentLastSeq = Number(state && state.lastSeq) || 0;
+  const currentMaxSeq = Number(state && state.maxSeq) || 0;
+  result.liveAdvanced =
+    result.epochChanged ||
+    currentLastSeq > watermark.lastSeq ||
+    currentMaxSeq > watermark.maxSeq;
+  if (result.epochChanged || !result.liveAdvanced) return result;
+  if (!Array.isArray(liveMessages)) return result;
+  const baselineFingerprints = transcriptPartFingerprints(watermark.baseline);
+  const baselineIds = new Set(
+    (watermark.baseline || [])
+      .filter((message) => message && message.id !== undefined && message.id !== null)
+      .map((message) => String(message.id))
+  );
+  const fetchedById = new Map();
+  fetched.forEach((message) => {
+    if (message && message.id !== undefined && message.id !== null) {
+      fetchedById.set(String(message.id), message);
+    }
+  });
+  for (const liveMessage of liveMessages) {
+    if (!liveMessage || liveMessage.id === undefined || liveMessage.id === null) continue;
+    const messageId = String(liveMessage.id);
+    const isLocalPending =
+      messageId.startsWith("optimistic-") ||
+      !!liveMessage.optimistic ||
+      !!liveMessage.pending ||
+      !!liveMessage.local;
+    let fetchedMessage = fetchedById.get(messageId) || null;
+    if (!baselineIds.has(messageId)) {
+      // Arrived wholesale during the fetch: keep it unless the snapshot
+      // already carries the message, in which case upsert its parts.
+      if (!fetchedMessage) {
+        const copy = cloneTranscriptRow(liveMessage);
+        fetched.push(copy);
+        fetchedById.set(messageId, copy);
+      } else {
+        upsertChangedTranscriptParts(
+          fetchedMessage,
+          liveMessage,
+          new Map()
+        );
+      }
+      continue;
+    }
+    if (isLocalPending && !fetchedMessage) {
+      const copy = cloneTranscriptRow(liveMessage);
+      fetched.push(copy);
+      fetchedById.set(messageId, copy);
+      continue;
+    }
+    if (!fetchedMessage) {
+      // Existed at load start but the snapshot dropped it: only parts
+      // changed during the fetch may come back, under a fresh shell.
+      fetchedMessage = {
+        id: liveMessage.id,
+        role: liveMessage.role || "assistant",
+        content: [],
+      };
+      const before = fetchedMessage.content.length;
+      upsertChangedTranscriptParts(fetchedMessage, liveMessage, baselineFingerprints);
+      if (fetchedMessage.content.length > before) {
+        fetched.push(fetchedMessage);
+        fetchedById.set(messageId, fetchedMessage);
+      }
+      continue;
+    }
+    upsertChangedTranscriptParts(fetchedMessage, liveMessage, baselineFingerprints);
+  }
+  return result;
+}
+
+// Resync after a load: when live events arrived during the fetch, the
+// snapshot only reflects the stream up to the captured watermark, so
+// rewind lastSeq to that watermark (keeping maxSeq) instead of marking
+// the during-fetch events covered — the next event past them then gaps
+// and triggers an authoritative refetch. With no arrivals the full
+// fetch reconciles up to the highest seq seen, as before.
+function resyncChatStreamAfterLoad(state, watermark, arrivals) {
+  if (!arrivals || arrivals.epochChanged || !watermark) return state;
+  if (arrivals.liveAdvanced) {
+    const resynced = chatStreamStateResync(state, watermark.lastSeq);
+    resynced.lastSeq = watermark.lastSeq;
+    return resynced;
+  }
+  return chatStreamStateResync(state, state ? state.maxSeq : 0);
+}
+
 function scheduleSessionGatesRefresh(cardId) {
   if (!cardId) return;
   if (sessionGatesRefreshTimer) clearTimeout(sessionGatesRefreshTimer);
@@ -2686,6 +2883,13 @@ async function loadCoordinatorChat(projectId) {
   const isCurrent = () => coordinatorChatIsCurrent(pid, generation);
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
+  // Watermark at load start: live events arriving during the awaits
+  // below merge into coordinatorTranscriptMessages and must survive
+  // the fetched snapshot (see mergeChatLiveArrivals).
+  const streamWatermark = captureChatStreamWatermark(
+    coordinatorTranscriptMessages,
+    coordinatorStreamState
+  );
   let chatSessionId = "";
   let storedMessages = [];
   try {
@@ -2724,6 +2928,14 @@ async function loadCoordinatorChat(projectId) {
     const transcriptMessages = Array.isArray(transcript)
       ? transcript
       : asArray(transcript, ["messages", "data"]);
+    // Re-apply events that arrived while this fetch was in flight on
+    // top of the (possibly stale) snapshot instead of erasing them.
+    const arrivals = mergeChatLiveArrivals(
+      transcriptMessages,
+      coordinatorTranscriptMessages,
+      streamWatermark,
+      coordinatorStreamState
+    );
     coordinatorTranscriptMessages = transcriptMessages;
     coordinatorUpstreamSessionId = chatSessionId;
     if (transcriptMessages.length > 0) {
@@ -2733,11 +2945,13 @@ async function loadCoordinatorChat(projectId) {
       appendCoordinatorActionChips(listEl, storedMessages);
       renderedTranscript = true;
     }
-    // A full fetch reconciles the reducer: events up to its max seq are
-    // already reflected in what we just stored.
-    coordinatorStreamState = chatStreamStateResync(
+    // A full fetch reconciles the reducer only up to what the snapshot
+    // actually reflects (the load-start watermark when live events
+    // arrived during the fetch); see resyncChatStreamAfterLoad.
+    coordinatorStreamState = resyncChatStreamAfterLoad(
       coordinatorStreamState,
-      coordinatorStreamState.maxSeq
+      streamWatermark,
+      arrivals
     );
   } catch (e) {
     if (!isCurrent()) return;
@@ -7368,6 +7582,13 @@ async function loadSessionMessages(cardId, options) {
       (cardForHeader.title || "Session");
   }
   const bodyEl = $("session-viewer-body") || viewer;
+  // Watermark at load start (same reload race as the coordinator
+  // surface): live events arriving during the fetch merge into
+  // sessionTranscriptMessages and must survive the snapshot.
+  const streamWatermark = captureChatStreamWatermark(
+    sessionTranscriptMessages,
+    sessionStreamState
+  );
   let messages = [];
   try {
     const messagesUrl = viewingChildId
@@ -7375,13 +7596,21 @@ async function loadSessionMessages(cardId, options) {
       : `/api/cards/${id}/messages`;
     const data = await fetchJson(messagesUrl);
     messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
+    const arrivals = mergeChatLiveArrivals(
+      messages,
+      sessionTranscriptMessages,
+      streamWatermark,
+      sessionStreamState
+    );
     // Shared live-stream cache: part events merge into this same array.
     sessionTranscriptMessages = messages;
     renderSessionTranscript(sessionTranscriptMessages, bodyEl, cardForHeader || currentCard);
-    // A full fetch reconciles the reducer up to the highest seq seen.
-    sessionStreamState = chatStreamStateResync(
+    // A full fetch reconciles the reducer only up to what the snapshot
+    // reflects; see resyncChatStreamAfterLoad.
+    sessionStreamState = resyncChatStreamAfterLoad(
       sessionStreamState,
-      sessionStreamState.maxSeq
+      streamWatermark,
+      arrivals
     );
   } catch (e) {
     renderSessionMessagesError(bodyEl, e.message);
