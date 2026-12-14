@@ -309,9 +309,14 @@ tick later reconciles the same message: late text, tool parts and the
 remaining board-actions are applied exactly once instead of being
 dropped. The chip clears when the turn completes. A board-actions
 block whose string values contain triple backticks is parsed past the
-nested fence; a genuinely malformed/truncated block surfaces a
-`parse_block` chip and is re-surfaced in the next coordinator turn's
-prompt so the coordinator re-emits it.
+nested fence, and a single-key nested action shape such as
+`{"create_card":{...}}` is normalized to the documented flat
+`{"op":"create_card",...}` form before applying (the priming prompt also
+shows a concrete flat example). A genuinely malformed/truncated block
+surfaces a `parse_block` chip, and any non-ok action result (including
+an unknown op) surfaces an actionable error chip; both are re-surfaced
+in the next coordinator turn's prompt so the coordinator can re-emit a
+corrected block without applying anything twice.
 
 The coordinator does not act on a stale board snapshot from its first
 turn: each follow-up prompt carries a compact delta of what changed
@@ -872,7 +877,10 @@ make clean            # cargo clean
   the turn completes (nothing needs to be re-sent). A `parse_block`
   chip means the board-actions block was malformed/truncated: any
   complete actions were salvaged, and the failure is surfaced in the
-  next coordinator turn so it can be re-emitted. If NO action chips were persisted, the
+  next coordinator turn so it can be re-emitted. Any other error chip
+  (for example `unknown op` — use the flat `{"op":"create_card",...}`
+  shape) is likewise surfaced in the next turn so the coordinator can
+  re-emit a corrected block. If NO action chips were persisted, the
   running board may predate the fix: rebuild/restart it from current main
   (`docker compose up --build -d`) and check the logs. Also make sure the
   `board` CLI on PATH is current (`board mark-landed --help` must list the
