@@ -2112,7 +2112,21 @@ function appendOptimisticChatMessage(messageText) {
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return null;
   const stickToBottom = updateChatNearBottom(listEl);
-  if (!listEl.querySelector(".coordinator-chat-message")) listEl.innerHTML = "";
+  // Never clear the list here: the rendered transcript uses .sv-user /
+  // .sv-assistant nodes (renderSessionTranscript), not the legacy
+  // .coordinator-chat-message class, so a selector-based wipe removed
+  // the whole history on every send. Appending the optimistic bubble
+  // must preserve every existing node; only a sole legacy empty
+  // placeholder ("No messages yet.", __empty__) is dropped.
+  if (listEl.children && listEl.children.length === 1) {
+    const onlyChild = listEl.children[0];
+    const isEmptyPlaceholder = !!onlyChild && (
+      (onlyChild.dataset && onlyChild.dataset.chatKey === "__empty__") ||
+      (onlyChild.classList && onlyChild.classList.contains("sv-empty")) ||
+      String(onlyChild.textContent || "").trim() === "No messages yet."
+    );
+    if (isEmptyPlaceholder) onlyChild.remove();
+  }
   const el = renderCoordinatorChatMessage({
     role: "user",
     author_name: currentUser ? currentUser.name : "",
