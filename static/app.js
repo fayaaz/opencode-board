@@ -1567,10 +1567,39 @@ function chatStreamCompareVersion(a, b) {
   return null;
 }
 
+function chatStreamEventKind(event) {
+  if (!event || typeof event !== "object") return "";
+  if (event.part_type) return String(event.part_type);
+  var et = String(event.event_type || "");
+  var seg = et.split(".");
+  if (seg[0] === "session" && seg[1]) return seg[1];
+  if (event.part && event.part.type) return String(event.part.type);
+  return "";
+}
+
+function chatStreamPartIds(event) {
+  var part = event && event.part && typeof event.part === "object" ? event.part : null;
+  var messageId = (event && (event.message_id || event.assistantMessageID || event.assistant_message_id)) ||
+    (part && (part.messageID || part.messageId || part.message_id)) || "";
+  var partId = (event && (event.part_id || event.tool_id || event.toolID || event.toolId)) ||
+    (part && part.id) || "";
+  if (!partId && event) {
+    var kind = chatStreamEventKind(event);
+    if (kind === "tool") {
+      partId = event.id || "";
+    } else if (kind === "text" || kind === "reasoning") {
+      var ordinal = event.ordinal !== undefined && event.ordinal !== null ? event.ordinal : 0;
+      partId = kind + "-" + ordinal;
+    }
+  }
+  return { messageId: String(messageId || ""), partId: String(partId || "") };
+}
+
 function chatStreamAcceptPart(state, event) {
   if (!state || !event) return true;
   if (!state.versions || typeof state.versions !== "object") state.versions = {};
-  var key = String(event.message_id) + "|" + String(event.part_id);
+  var ids = chatStreamPartIds(event);
+  var key = ids.messageId + "|" + ids.partId;
   var incoming = event.version;
   var hasVersion = incoming !== undefined && incoming !== null;
   if (Object.prototype.hasOwnProperty.call(state.versions, key)) {
@@ -1581,10 +1610,28 @@ function chatStreamAcceptPart(state, event) {
   return true;
 }
 
+function chatStreamToolStatusOf(event) {
+  var byStatus = {
+    "tool-pending": "pending",
+    "tool-running": "running",
+    "tool-completed": "completed",
+    "tool-error": "error",
+  };
+  if (byStatus[String((event && event.status) || "")]) return byStatus[String(event.status)];
+  var et = String((event && event.event_type) || "");
+  if (et.indexOf("session.tool.success") === 0) return "completed";
+  if (et.indexOf("session.tool.failed") === 0) return "error";
+  if (et.indexOf("session.tool.called") === 0 || et.indexOf("session.tool.progress") === 0 ||
+      et.indexOf("session.tool.durable") === 0) return "running";
+  if (et.indexOf("session.tool.input") === 0) return "pending";
+  return "";
+}
+
 function chatStreamMergePart(messages, event, state) {
   if (!Array.isArray(messages) || !event || typeof event !== "object") return false;
-  var messageId = event.message_id;
-  var partId = event.part_id;
+  var ids = chatStreamPartIds(event);
+  var messageId = ids.messageId;
+  var partId = ids.partId;
   if (messageId === undefined || messageId === null || String(messageId) === "") return false;
   if (partId === undefined || partId === null || String(partId) === "") return false;
   // Validate the payload before mutating anything: status-only events (no
@@ -1592,7 +1639,15 @@ function chatStreamMergePart(messages, event, state) {
   // that could suppress a later real part update.
   var hasPart = !!(event.part && typeof event.part === "object" && !Array.isArray(event.part));
   var hasDelta = typeof event.delta === "string" && !!event.delta;
-  if (!hasPart && !hasDelta) return false;
+  var kind = chatStreamEventKind(event);
+  var isTool = kind === "tool" || (hasPart && event.part.type === "tool") ||
+    String(event.status || "").indexOf("tool-") === 0;
+  var hasTextSnapshot = !isTool && typeof event.text === "string";
+  var hasToolUpdate = isTool && !hasPart && !hasDelta &&
+    (event.input !== undefined || event.content !== undefined || event.output !== undefined ||
+     event.error !== undefined || event.metadata !== undefined ||
+     event.tool_name !== undefined || event.name !== undefined || event.tool !== undefined);
+  if (!hasPart && !hasDelta && !hasTextSnapshot && !hasToolUpdate) return false;
   if (state && !chatStreamAcceptPart(state, event)) return false;
   var messageKey = String(messageId);
   var partKey = String(partId);
@@ -1619,6 +1674,77 @@ function chatStreamMergePart(messages, event, state) {
   if (hasPart) {
     part = event.part;
     if (part.id === undefined || part.id === null) part.id = partKey;
+    if (isTool && index >= 0 && message.content[index] && typeof message.content[index] === "object") {
+      // Tool lifecycle snapshots are partial (progress/success omit the name
+      // and input): merge over the existing part instead of replacing it.
+      var existingTool = message.content[index];
+      var mergedTool = {};
+      for (var ek in existingTool) mergedTool[ek] = existingTool[ek];
+      for (var pk in part) mergedTool[pk] = part[pk];
+      mergedTool.state = {};
+      var existingState = existingTool.state && typeof existingTool.state === "object" ? existingTool.state : {};
+      var nextState = part.state && typeof part.state === "object" ? part.state : {};
+      for (var sk in existingState) mergedTool.state[sk] = existingState[sk];
+      for (var nk in nextState) mergedTool.state[nk] = nextState[nk];
+      part = mergedTool;
+    }
+  } else if (isTool && hasDelta) {
+    var toolName = event.tool_name || event.name || event.tool || "tool";
+    if (index >= 0) {
+      part = message.content[index];
+      if (!part.state || typeof part.state !== "object") part.state = { status: "pending", input: "" };
+      if (typeof part.state.input === "string") part.state.input += event.delta;
+      else if (part.state.input === undefined || part.state.input === null) part.state.input = event.delta;
+      else part.state.raw = (typeof part.state.raw === "string" ? part.state.raw : "") + event.delta;
+      if (!part.state.status) part.state.status = chatStreamToolStatusOf(event) || "pending";
+    } else {
+      part = {
+        id: partKey,
+        messageID: messageKey,
+        type: "tool",
+        tool: toolName,
+        name: toolName,
+        state: { status: chatStreamToolStatusOf(event) || "pending", input: event.delta },
+      };
+    }
+  } else if (isTool && hasToolUpdate) {
+    var patch = {
+      id: partKey,
+      messageID: messageKey,
+      type: "tool",
+      tool: event.tool_name || event.name || event.tool || "tool",
+      name: event.tool_name || event.name || event.tool || "tool",
+      state: { status: chatStreamToolStatusOf(event) || "running" },
+    };
+    if (event.input !== undefined) patch.state.input = event.input;
+    if (event.content !== undefined) patch.state.content = event.content;
+    if (event.output !== undefined) patch.state.output = event.output;
+    else if (Array.isArray(event.content)) {
+      patch.state.output = event.content.map(function (c) {
+        return c && typeof c.text === "string" ? c.text : "";
+      }).join("\n");
+    }
+    if (event.error !== undefined) patch.state.error = event.error;
+    if (event.metadata !== undefined) patch.state.metadata = event.metadata;
+    if (index >= 0) {
+      var existingPatch = message.content[index];
+      part = {};
+      for (var epk in existingPatch) part[epk] = existingPatch[epk];
+      for (var ppk in patch) part[ppk] = patch[ppk];
+      part.state = {};
+      var existingPatchState = existingPatch.state && typeof existingPatch.state === "object" ? existingPatch.state : {};
+      for (var ps in existingPatchState) part.state[ps] = existingPatchState[ps];
+      for (var ns in patch.state) part.state[ns] = patch.state[ns];
+    } else {
+      part = patch;
+    }
+  } else if (hasTextSnapshot) {
+    part = {
+      id: partKey,
+      messageID: messageKey,
+      type: kind === "reasoning" ? "reasoning" : "text",
+      text: event.text,
+    };
   } else {
     if (index >= 0) {
       part = message.content[index];
@@ -1627,7 +1753,7 @@ function chatStreamMergePart(messages, event, state) {
       part = {
         id: partKey,
         messageID: messageKey,
-        type: event.part_type || "text",
+        type: kind || event.part_type || "text",
         text: event.delta,
       };
     }
@@ -1637,11 +1763,39 @@ function chatStreamMergePart(messages, event, state) {
   return true;
 }
 
+function chatStreamEventRunning(event) {
+  if (!event || typeof event !== "object") return false;
+  var et = String(event.event_type || "");
+  if (et === "session.execution.succeeded" || et === "session.execution.failed" ||
+      et === "session.execution.interrupted" || et === "session.idle") return false;
+  var status = String(event.status || "");
+  if (status === "idle") return false;
+  if (status) return true;
+  return et.indexOf("session.execution.started") === 0 ||
+    et.indexOf("session.step.") === 0 ||
+    et.indexOf("session.text.") === 0 ||
+    et.indexOf("session.reasoning.") === 0 ||
+    et.indexOf("session.tool.") === 0;
+}
+
 function chatStreamStepLabel(event) {
   if (!event || typeof event !== "object") return "";
   var part = event.part && typeof event.part === "object" ? event.part : null;
-  var tool = (part && (part.tool || part.name)) || "tool";
-  switch (String(event.status || "")) {
+  var tool = event.tool_name || event.name || event.tool ||
+    (part && (part.tool || part.name)) || "tool";
+  var effectiveStatus = String(event.status || "");
+  if (!effectiveStatus || effectiveStatus === "unknown") {
+    var et = String(event.event_type || "");
+    if (et.indexOf("session.reasoning.") === 0) effectiveStatus = "thinking";
+    else if (et.indexOf("session.text.") === 0) effectiveStatus = "responding";
+    else if (et.indexOf("session.tool.") === 0) {
+      var toolStatus = chatStreamToolStatusOf(event);
+      effectiveStatus = toolStatus ? "tool-" + toolStatus : "";
+    } else if (et.indexOf("session.step.") === 0 || et.indexOf("session.execution.started") === 0) {
+      effectiveStatus = "running";
+    }
+  }
+  switch (effectiveStatus) {
     case "thinking": return "Thinking…";
     case "responding": return "Responding…";
     case "tool-pending": return "Preparing " + tool + "…";
@@ -1755,7 +1909,7 @@ function handleSessionStreamEvent(data) {
       );
       const stepLabel = chatStreamStepLabel(data);
       updateSessionChatStatus({
-        running: data.status !== "idle",
+        running: chatStreamEventRunning(data),
         waitingPermission: data.status === "waiting-permission",
         waitingQuestion: data.status === "waiting-answer",
         step: stepLabel,
@@ -1797,7 +1951,7 @@ function handleSessionStreamEvent(data) {
         $("coordinator-chat-messages"),
         { session_id: coordinatorUpstreamSessionId }
       );
-      setCoordinatorChatStatus(data.status !== "idle", chatStreamStepLabel(data));
+      setCoordinatorChatStatus(chatStreamEventRunning(data), chatStreamStepLabel(data));
       if (
         data.status === "waiting-permission" ||
         data.status === "waiting-answer"
