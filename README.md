@@ -424,7 +424,8 @@ field preserves the others; explicit `null` resets a section/field.
     "test_commands": [],
     "conflict_policy": null,
     "require_clean_worktree": true,
-    "require_commits_ahead": true
+    "require_commits_ahead": true,
+    "pre_landing_command": ""
   }
 }
 ```
@@ -451,7 +452,20 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
 `test_commands` (array, empty falls back to `LANDING_TEST_COMMAND`),
 `conflict_policy`, and optional `require_clean_worktree` /
 `require_commits_ahead` booleans (default `true`, matching landing
-preflight). The same coordinator action accepts partial updates and common
+preflight). `pre_landing_command` (default `""`) is a freeform shell
+command (multiline allowed) run via `sh -c` in the **main checkout**
+when a card is approved and the landing job runs — after landing-plan
+discovery and **before** landing preflight/merge, so prep such as
+`git pull --ff-only` updates the base main HEAD the landing then uses.
+It runs for every executing strategy, including `mark-done-only`;
+cards with no worktree never start a landing job (approval moves them
+straight to Done) and skip the hook. The command, its outcome and a
+truncated output tail are recorded in the card's landing outcome
+comment; a non-zero exit or the 120s timeout aborts landing before
+anything is merged (`landing_status="failed"`, card stays in Review,
+safely retryable). Like the other landing settings it is trusted local
+content stored outside ticket worktrees and cannot be set by card-scoped
+API tokens. The same coordinator action accepts partial updates and common
 field aliases, for example:
 
 ```json

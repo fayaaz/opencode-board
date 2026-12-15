@@ -2838,6 +2838,337 @@ async fn project_landing_settings_can_allow_dirty_worktree() {
 }
 
 #[tokio::test]
+async fn pre_landing_command_settings_defaults_patch_reset_and_validation() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let uri = format!("/api/projects/{}/settings", env.project_id);
+
+    let (status, _h, defaults) = get_json(s.app.clone(), &uri, Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {defaults}");
+    assert_eq!(
+        defaults["landing"]["pre_landing_command"],
+        json!(""),
+        "pre_landing_command should default to empty (no commands run), got: {defaults}"
+    );
+
+    let hook = "git pull --ff-only\necho prep-done";
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"pre_landing_command": hook}}),
+    )
+    .await;
+    assert_eq!(saved["landing"]["pre_landing_command"], json!(hook));
+
+    // Partial PATCH of an unrelated landing field preserves the hook.
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"test_commands": ["true"]}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH settings: {patched}");
+    assert_eq!(patched["landing"]["pre_landing_command"], json!(hook));
+    assert_eq!(patched["landing"]["test_commands"], json!(["true"]));
+
+    // Non-string values are rejected.
+    let (status, _h, bad) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"pre_landing_command": 123}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "numeric pre_landing_command should be rejected, got: {bad}"
+    );
+
+    // Empty string clears the hook.
+    let (status, _h, cleared) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"pre_landing_command": ""}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH clear hook: {cleared}");
+    assert_eq!(cleared["landing"]["pre_landing_command"], json!(""));
+
+    // Resetting the landing section clears the hook too.
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"pre_landing_command": hook}}),
+    )
+    .await;
+    let (status, _h, reset) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"reset": ["landing"]}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH reset landing: {reset}");
+    assert_eq!(reset["landing"]["pre_landing_command"], json!(""));
+}
+
+#[tokio::test]
+async fn pre_landing_command_pulls_main_before_landing_uses_updated_head() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let root = env
+        .main_dir
+        .parent()
+        .expect("main dir should have a parent")
+        .to_path_buf();
+    let bare = root.join("remote.git");
+    git_ok(&env.main_dir, &["init", "--bare", &bare.display().to_string()]);
+    git_ok(&env.main_dir, &["remote", "add", "origin", &bare.display().to_string()]);
+    git_ok(&env.main_dir, &["push", "origin", "master"]);
+    git_ok(
+        &env.main_dir,
+        &["branch", "--set-upstream-to=origin/master", "master"],
+    );
+
+    // A second clone advances upstream master beyond the main checkout.
+    let publisher = root.join("publisher");
+    git_ok(&env.main_dir, &["clone", &bare.display().to_string(), &publisher.display().to_string()]);
+    git_ok(&publisher, &["config", "user.email", "test@example.com"]);
+    git_ok(&publisher, &["config", "user.name", "Test User"]);
+    write_and_commit(&publisher, "upstream.txt", "from upstream\n", "upstream work");
+    git_ok(&publisher, &["push", "origin", "master"]);
+    let upstream_head = git_head(&publisher);
+    assert_ne!(
+        upstream_head,
+        git_head(&env.main_dir),
+        "precondition: main checkout should be behind upstream"
+    );
+
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"pre_landing_command": "git pull --ff-only"}}),
+    )
+    .await;
+    assert_eq!(saved["landing"]["pre_landing_command"], json!("git pull --ff-only"));
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Hook pulls main first",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "landing with a pulling pre-landing hook should succeed"
+    );
+    assert!(
+        env.main_dir.join("upstream.txt").exists(),
+        "hook should have pulled the upstream commit into the main checkout"
+    );
+    assert!(
+        env.main_dir.join("feature.txt").exists(),
+        "ticket work should land on top of the pulled main HEAD"
+    );
+    git_ok(
+        &env.main_dir,
+        &["merge-base", "--is-ancestor", &upstream_head, "HEAD"],
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("pre-landing-command") && bodies.contains("git pull --ff-only"),
+        "outcome comment should record the pre-landing hook step and command, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn pre_landing_command_failure_aborts_landing_and_leaves_main_unchanged() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let head_before = git_head(&env.main_dir);
+    let failing = "echo hook-stdout-marker; echo hook-stderr-marker >&2; exit 3";
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"pre_landing_command": failing}}),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Hook failure blocks landing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(
+        failed["landing_status"],
+        json!("failed"),
+        "hook failure should leave the failed pill, got: {failed}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "hook failure should leave the card in Review"
+    );
+    assert_eq!(
+        git_head(&env.main_dir),
+        head_before,
+        "hook failure must abort before landing touches main HEAD"
+    );
+    assert!(
+        !env.main_dir.join("feature.txt").exists(),
+        "ticket work must not be merged when the hook fails"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("pre-landing-command"),
+        "failure comment should name the failing step, got: {bodies}"
+    );
+    assert!(
+        bodies.contains(failing),
+        "failure comment should name the hook command, got: {bodies}"
+    );
+    assert!(
+        bodies.contains("exit") && bodies.contains('3'),
+        "failure comment should name the exit status, got: {bodies}"
+    );
+    assert!(
+        bodies.contains("hook-stderr-marker"),
+        "failure comment should include the truncated output tail, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn pre_landing_command_runs_for_mark_done_only() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let head_before = git_head(&env.main_dir);
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "mark-done-only",
+                "test_commands": ["true"],
+                "pre_landing_command": "printf pre-landing-ran > pre-landing-marker.txt"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Hook runs before mark-done-only",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "mark-done-only approval should complete"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("pre-landing-marker.txt"))
+            .expect("hook marker should exist in the main checkout"),
+        "pre-landing-ran",
+        "the hook runs in the main checkout even for mark-done-only"
+    );
+    assert_eq!(
+        git_head(&env.main_dir),
+        head_before,
+        "mark-done-only must not move main HEAD (the hook made no commit)"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("pre-landing-command") && bodies.contains("mark-done-only"),
+        "outcome comment should record both the hook and mark-done-only, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn pre_landing_command_is_skipped_without_worktree() {
+    // Defined behavior: no worktree -> no landing job -> the hook does
+    // not run; approval keeps its immediate Done behavior.
+    let root = temp_project_root();
+    let dir = root.join("manual");
+    std::fs::create_dir_all(&dir).expect("manual project dir should be creatable");
+    let dir = std::fs::canonicalize(&dir).expect("manual project dir should canonicalize");
+    let worktree_dir = root.join("wt").join("task-work").display().to_string();
+    let s = bootstrap(root, worktree_dir, None).await;
+    let (status, _h, project) = post_json(
+        s.app.clone(),
+        "/api/projects",
+        &json!({ "name": "Manual", "directory": dir.display().to_string() }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create manual project: {project}");
+    let project_id = project_id_of(&project);
+    let _ = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"landing": {"pre_landing_command": "printf ran > hook-marker.txt"}}),
+    )
+    .await;
+
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "No worktree hook work",
+        "Approved without any worktree",
+    )
+    .await;
+    let card_id = id_of(&card, "card");
+    move_card_to_kind(&s, &project_id, &card_id, "review").await;
+
+    let (status, _body) = approve_card(&s, &card_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "approve without a worktree should immediately succeed with 200"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "done",
+        "no-worktree approval should move straight to Done"
+    );
+    assert!(
+        !dir.join("hook-marker.txt").exists(),
+        "the pre-landing hook must not run when no landing job runs (no worktree)"
+    );
+}
+
+#[tokio::test]
 async fn structured_agents_landing_unchanged_and_writes_no_local_file() {
     // Precedence step 2 unchanged: with no local file, the structured
     // AGENTS.md section drives landing and nothing is persisted.
