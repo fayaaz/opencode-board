@@ -472,6 +472,30 @@ board UI shows the same prompt before the first Approve and offers
 Acknowledgement persists once per project; later approvals do not
 re-prompt, and settings stay editable from project settings.
 
+**First-run workflow setup (first Ready ticket):** the first time a ticket
+in a project goes **Ready** (before dispatch/agent start), if the project
+has no stored ticket-start policy or landing plan (and no explicit "use
+defaults" acknowledgement), the board surfaces a clear workflow setup
+prompt once per project: a human-facing comment on that Ready card ("This
+project's ticket workflow isn't configured yet — choose how tickets should
+start (worktree/branch/commit behavior) and how they should land
+(strategy, test command(s), conflict policy)") plus a visible banner in the
+board UI. The banner links to the project settings UI (ticket start +
+landing), and both the banner and prompt offer an explicit **Use
+defaults** choice. Dispatch still proceeds with the permissive defaults so
+the first ticket is never blocked indefinitely. The prompt state is
+persisted (`workflow_setup.prompted`) so later tickets do not re-prompt;
+choosing settings or defaults persists `workflow_setup.acknowledged =
+true` once per project. Projects already configured (saved ticket-start or
+landing settings, local `.opencode/landing.md`, or structured AGENTS.md
+`## Landing`) or explicitly default-acknowledged are not prompted. The
+same state is exposed on `GET /api/projects/{id}/workflow-setup` (aliased
+to the project settings response), and
+`POST /api/projects/{id}/workflow-setup` accepts `{"use_defaults":true}`
+or ticket-start/landing settings fields; `POST /api/projects/{id}/landing-setup`
+with `{"use_defaults":true}` also acknowledges the workflow prompt.
+Settings remain editable later from project settings.
+
 ### Landing follows the project's settings and AGENTS.md
 
 Approving a card with a worktree does not run a hardcoded board recipe.

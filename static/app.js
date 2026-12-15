@@ -1841,7 +1841,28 @@ async function loadProjectSettings(projectId) {
   if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
   const aheadEl = $("project-landing-require-ahead");
   if (aheadEl) aheadEl.checked = landing.require_commits_ahead !== false;
+  const workflowSetup = (settings && settings.workflow_setup) || {};
+  const workflowBanner = $("workflow-setup-banner");
+  if (workflowBanner) {
+    const showWorkflowPrompt = workflowSetup.needs_setup === true;
+    workflowBanner.hidden = !showWorkflowPrompt;
+    workflowBanner.dataset.projectId = pid;
+  }
   setProjectSettingsStatus("");
+}
+
+async function useWorkflowDefaults() {
+  const pid = currentProjectId;
+  if (!pid || isAllProjectsView) return;
+  try {
+    await fetchJson(`/api/projects/${pid}/workflow-setup`, jsonOptions("POST", { use_defaults: true }));
+    setProjectSettingsStatus("Using default workflow settings — acknowledgement saved.");
+    setMessage("Using default ticket workflow for this project.");
+    await loadProjectSettings(pid);
+  } catch (e) {
+    setProjectSettingsStatus("Failed to acknowledge workflow defaults: " + e.message);
+    setMessage("Failed to acknowledge workflow defaults: " + e.message);
+  }
 }
 
 async function saveProjectSettings(event) {
@@ -1871,6 +1892,7 @@ async function saveProjectSettings(event) {
   };
   try {
     await fetchJson(`/api/projects/${pid}/settings`, jsonOptions("PUT", payload));
+    await loadProjectSettings(pid);
     setProjectSettingsStatus("Project settings saved.");
   } catch (e) {
     setProjectSettingsStatus("Failed to save project settings: " + e.message);
@@ -9895,6 +9917,25 @@ function wireEvents() {
   const projectSettingsForm = $("project-settings-form");
   if (projectSettingsForm) {
     projectSettingsForm.addEventListener("submit", saveProjectSettings);
+  }
+  const workflowSetupConfigureBtn = $("workflow-setup-configure-btn");
+  if (workflowSetupConfigureBtn) {
+    workflowSetupConfigureBtn.addEventListener("click", () => {
+      const section = $("project-settings-section");
+      if (section) {
+        section.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      const firstField = $("project-ticket-worktree");
+      if (firstField) firstField.focus();
+    });
+  }
+  const workflowSetupDefaultsBtn = $("workflow-setup-defaults-btn");
+  if (workflowSetupDefaultsBtn) {
+    workflowSetupDefaultsBtn.addEventListener("click", useWorkflowDefaults);
+  }
+  const projectSettingsDefaultsBtn = $("project-settings-defaults-btn");
+  if (projectSettingsDefaultsBtn) {
+    projectSettingsDefaultsBtn.addEventListener("click", useWorkflowDefaults);
   }
 
   $("tick-now-btn").addEventListener("click", async () => {
