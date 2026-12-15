@@ -455,7 +455,8 @@ or `reset: ["all"]` resets sections).
     "branch_template": "board/{card_id8}",
     "prompt": "none",
     "auto_finalize": "none",
-    "commit_message": null
+    "commit_message": null,
+    "pre_worktree_command": null
   },
   "landing": {
     "strategy": null,
@@ -500,16 +501,22 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
 - `commit_message`: optional template for that auto-finalize commit
   (supports the same `{card_id8}`/`{id8}`/`{card_id}`/`{id}` placeholders
   as the branch template; `null`/empty uses an auto-generated message).
+- `pre_worktree_command`: optional freeform multiline string (`null` by
+  default, meaning no commands run) naming a command to run in the main
+  checkout before dispatch/worktree creation, e.g. `git pull --ff-only`.
+  Stored trimmed; whitespace-only or `null` clears it; non-string values
+  are rejected. It runs via `sh -c` in both worktree modes, with a
+  300-second timeout; success is recorded as a card comment, while a
+  non-zero exit or timeout blocks the card with the command, exit status
+  and output tail in `last_error` (fix it and move the card back to
+  Ready to retry).
 
-**Pre-dispatch preparation (no freeform shell hook).** At dispatch the
-board performs the structured `ticket_start` preparation above — creating
-the OpenCode worktree (unless `worktree` is `none`), optionally checking
-out the ticket branch, and copying the project's agent files into the
-worktree — before it creates the session and sends the prompt. There is
-no freeform pre-dispatch shell-command setting. The only freeform shell
-hooks are `landing.pre_landing_command` (below, run on approval in the
-main checkout) and the landing/test commands themselves, which run as
-trusted local content via `sh -c`.
+**Pre-dispatch preparation.** At pre-dispatch the board performs the
+structured `ticket_start` preparation above — creating the OpenCode
+worktree (unless `worktree` is `none`), optionally checking out the ticket
+branch, and copying the project's agent files into the worktree — plus
+`ticket_start.pre_worktree_command` when configured, before it creates the
+session and sends the prompt.
 
 `review` settings hold the review-workflow policy: `mode` is `human`
 (default — a human reviews every finished ticket in Review), `ai`, or

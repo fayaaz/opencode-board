@@ -780,6 +780,17 @@ async fn token_has_no_delete_or_privileged_surfaces() {
     let (status, body) = post_token(s.app.clone(), "/api/projects", &token, &json!({ "name": "Nope", "directory": s.dir.display().to_string() })).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "token create project should be 403: {body}");
 
+    let (status, _h, body) = request_json(
+        s.app.clone(),
+        "PUT",
+        &format!("/api/projects/{}/settings", s.project_id),
+        None,
+        Some(&token),
+        Some(&json!({"ticket_start": {"pre_worktree_command": "echo hi"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "token PUT project settings should be 403: {body}");
+
     let (status, body) = post_token(s.app.clone(), "/api/coordinator/tick", &token, &json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "token coordinator tick should be 403: {body}");
 

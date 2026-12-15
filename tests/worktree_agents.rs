@@ -208,6 +208,10 @@ struct FakeState {
     activate_on_create: bool,
     worktree_calls: usize,
     worktree_dir: String,
+    /// When set, `POST /api/worktree` records the HEAD of this git dir at call time.
+    worktree_head_probe_dir: Option<PathBuf>,
+    /// HEAD observed in `worktree_head_probe_dir` at the time of the (last) /api/worktree call.
+    worktree_head_at_call: Option<String>,
     project_list: Value,
     /// Root reported as `location.directory` by `GET /api/agent`.
     agent_location_dir: String,
@@ -327,6 +331,23 @@ async fn fake_worktree(
         st.calls
             .push(format!("POST /api/worktree {}", body_text(&body)));
         st.worktree_calls += 1;
+        let head = st.worktree_head_probe_dir.as_ref().map(|dir| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("probe git rev-parse should run");
+            assert!(
+                out.status.success(),
+                "probe git rev-parse should succeed, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        });
+        if head.is_some() {
+            st.worktree_head_at_call = head;
+        }
         st.worktree_dir.clone()
     };
     // The fake "creates" the worktree dir, like real OpenCode would.
@@ -631,6 +652,8 @@ async fn spawn_fake_opencode(
         activate_on_create: true,
         worktree_calls: 0,
         worktree_dir: worktree_dir.to_owned(),
+        worktree_head_probe_dir: None,
+        worktree_head_at_call: None,
         project_list: json!([]),
         agent_location_dir: root.display().to_string(),
         assistant_texts: vec![SUMMARY.to_owned()],
@@ -1190,6 +1213,14 @@ fn find_coordinator_comment<'a>(comments: &'a [Value], needles: &[&str]) -> Opti
 
 fn worktree_calls(fake: &Arc<Mutex<FakeState>>) -> usize {
     fake.lock().expect("fake state lock").worktree_calls
+}
+
+fn set_worktree_head_probe(fake: &Arc<Mutex<FakeState>>, dir: &Path) {
+    fake.lock().expect("fake state lock").worktree_head_probe_dir = Some(dir.to_path_buf());
+}
+
+fn worktree_head_at_call(fake: &Arc<Mutex<FakeState>>) -> Option<String> {
+    fake.lock().expect("fake state lock").worktree_head_at_call.clone()
 }
 
 fn session_directories(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
@@ -1823,6 +1854,127 @@ async fn project_settings_api_defaults_persist_and_patch() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "invalid strategy: {bad}");
 }
+
+#[tokio::test]
+async fn project_settings_pre_worktree_command_round_trips_and_validates() {
+    let s = setup().await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
+
+    let (status, _h, defaults) =
+        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
+            .await;
+    assert_eq!(status, StatusCode::OK, "GET settings should succeed: {defaults}");
+    assert_eq!(
+        defaults["ticket_start"]["pre_worktree_command"],
+        json!(null),
+        "default ticket_start.pre_worktree_command must be null: {defaults}"
+    );
+    assert_eq!(
+        defaults["settings"]["ticket_start"]["pre_worktree_command"],
+        json!(null),
+        "nested settings.ticket_start.pre_worktree_command must be null: {defaults}"
+    );
+
+    let updated = put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "pre_worktree_command": "  echo prep\nnpm ci  "
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        updated["ticket_start"]["pre_worktree_command"],
+        json!("echo prep\nnpm ci"),
+        "PUT should store trimmed multiline pre_worktree_command: {updated}"
+    );
+    assert_eq!(updated["ticket_start"]["branch"], json!("none"), "other ticket_start fields preserved: {updated}");
+
+    let (status, _h, persisted) =
+        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
+            .await;
+    assert_eq!(status, StatusCode::OK, "GET persisted settings: {persisted}");
+    assert_eq!(
+        persisted["ticket_start"]["pre_worktree_command"],
+        json!("echo prep\nnpm ci"),
+        "GET should persist pre_worktree_command: {persisted}"
+    );
+    assert_eq!(
+        persisted["settings"]["ticket_start"]["pre_worktree_command"],
+        json!("echo prep\nnpm ci"),
+        "nested settings shape should persist pre_worktree_command: {persisted}"
+    );
+
+    let projects = list_projects_ok(&s).await;
+    let project = find_project_by_directory(&projects, &_main_dir);
+    assert_eq!(
+        project["settings"]["ticket_start"]["pre_worktree_command"],
+        json!("echo prep\nnpm ci"),
+        "GET /api/projects should carry ticket_start.pre_worktree_command: {project}"
+    );
+
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"ticket_start": {"branch": "ticket"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH should succeed: {patched}");
+    assert_eq!(patched["ticket_start"]["pre_worktree_command"], json!("echo prep\nnpm ci"), "partial patch must preserve pre_worktree_command: {patched}");
+    assert_eq!(patched["ticket_start"]["branch"], json!("ticket"));
+
+    let (status, _h, cleared) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"ticket_start": {"pre_worktree_command": "   "}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "whitespace clear should succeed: {cleared}");
+    assert_eq!(cleared["ticket_start"]["pre_worktree_command"], json!(null), "whitespace-only should clear: {cleared}");
+
+    let (status, _h, reset_only) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"reset": ["ticket_start"]}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reset-only should succeed: {reset_only}");
+    assert_eq!(reset_only["ticket_start"]["pre_worktree_command"], json!(null), "reset [ticket_start] must clear pre_worktree_command: {reset_only}");
+
+    // Also cover ticket_start: null reset shape.
+    let _ = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"pre_worktree_command": "echo to-null"}}),
+    )
+    .await;
+    let (status, _h, nulled) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"ticket_start": null}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket_start null reset should succeed: {nulled}");
+    assert_eq!(nulled["ticket_start"]["pre_worktree_command"], json!(null), "ticket_start null must clear pre_worktree_command: {nulled}");
+
+    let (status, _h, bad) = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"ticket_start": {"pre_worktree_command": 42}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "non-string pre_worktree_command must be rejected: {bad}");
+    let msg = bad.to_string().to_lowercase();
+    assert!(msg.contains("pre_worktree_command"), "400 body should mention pre_worktree_command: {bad}");
+}
+
 
 #[tokio::test]
 async fn configured_ticket_start_checks_out_branch_and_prompt_instructs_commit() {
@@ -2472,5 +2624,257 @@ async fn running_task_part_corroborated_by_active_child_stays_in_progress() {
         card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
         "review",
         "card should move to Review once the corroborating child goes idle"
+    );
+}
+
+#[tokio::test]
+async fn pre_worktree_command_runs_before_worktree_and_records_success_comment() {
+    let s = setup().await;
+    let (main_dir, project_id) = setup_real_git_project(&s).await;
+
+    // Build an upstream that is one commit ahead of main, without pulling.
+    let upstream = s.root.join("upstream.git");
+    git_ok(
+        &s.root,
+        &[
+            "clone",
+            "--bare",
+            &main_dir.display().to_string(),
+            &upstream.display().to_string(),
+        ],
+    );
+    git_ok(
+        &main_dir,
+        &["remote", "add", "origin", &upstream.display().to_string()],
+    );
+    git_ok(&main_dir, &["fetch", "origin"]);
+    git_ok(
+        &main_dir,
+        &["branch", "--set-upstream-to=origin/master", "master"],
+    );
+
+    let producer = s.root.join("producer");
+    git_ok(
+        &s.root,
+        &[
+            "clone",
+            &upstream.display().to_string(),
+            &producer.display().to_string(),
+        ],
+    );
+    git_ok(&producer, &["config", "user.email", "test@example.com"]);
+    git_ok(&producer, &["config", "user.name", "Test User"]);
+    std::fs::write(producer.join("upstream.txt"), "from upstream\n")
+        .expect("producer file should be writable");
+    git_ok(&producer, &["add", "upstream.txt"]);
+    git_ok(&producer, &["commit", "-m", "upstream commit"]);
+    git_ok(&producer, &["push", "origin", "master"]);
+    let upstream_head = git_ok(&producer, &["rev-parse", "HEAD"]);
+    let main_before = git_ok(&main_dir, &["rev-parse", "HEAD"]);
+    assert_ne!(
+        main_before, upstream_head,
+        "main should be behind upstream before dispatch"
+    );
+
+    // The fake records the main checkout HEAD at /api/worktree time.
+    set_worktree_head_probe(&s.fake, &main_dir);
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": { "pre_worktree_command": "git pull --ff-only" }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Hook order",
+        "pull before worktree",
+    )
+    .await;
+    let _session = dispatch_pending(&s, &project_id, &card_id).await;
+
+    assert_eq!(
+        worktree_calls(&s.fake),
+        1,
+        "dispatch should create exactly one worktree"
+    );
+    let observed = worktree_head_at_call(&s.fake);
+    assert_eq!(
+        observed.as_deref(),
+        Some(upstream_head.as_str()),
+        "pre_worktree_command should have fast-forwarded main BEFORE /api/worktree was called (hook must run before worktree creation)"
+    );
+    let main_after = git_ok(&main_dir, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        main_after, upstream_head,
+        "main checkout should be at upstream HEAD after hook"
+    );
+
+    let comments = list_comments_ok(&s, &card_id).await;
+    let success_comment = coordinator_comments(&comments).into_iter().find(|c| {
+        let body = c["body"].as_str().unwrap_or("");
+        body.contains("git pull --ff-only")
+            && (body.to_lowercase().contains("succeed") || body.to_lowercase().contains("success"))
+    });
+    assert!(
+        success_comment.is_some(),
+        "Coordinator should record a success comment containing the command and a success marker, got: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn pre_worktree_command_failure_blocks_dispatch_with_actionable_error_and_is_retryable() {
+    let s = setup().await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
+
+    // Large output to exercise truncation; tail marker must survive.
+    let cmd = "python3 -c \"print('P'*30000)\"; printf 'tail-marker\\n'; exit 7";
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "pre_worktree_command": cmd
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Hook fails",
+        "should block before worktree",
+    )
+    .await;
+
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick["failed"], json!(1),
+        "tick should report a dispatch failure: {tick}"
+    );
+    assert_eq!(
+        worktree_calls(&s.fake),
+        0,
+        "pre-worktree hook failure must prevent POST /api/worktree"
+    );
+    assert!(
+        session_directories(&s.fake).is_empty(),
+        "no session should be created when the pre-worktree hook fails, got: {:?}",
+        session_directories(&s.fake)
+    );
+
+    let kind = card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await;
+    assert_eq!(kind, "blocked", "card should be Blocked after hook failure");
+
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["worktree_dir"],
+        Value::Null,
+        "worktree_dir must remain null when hook fails before worktree creation: {card}"
+    );
+    let last_error = card["last_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("blocked hook-failure card should have last_error: {card}"));
+    let lower = last_error.to_lowercase();
+    assert!(
+        last_error.contains("python3 -c") || last_error.contains("tail-marker"),
+        "last_error should contain the command text (or a distinctive substring): {last_error}"
+    );
+    assert!(
+        last_error.contains('7'),
+        "last_error should contain the exit status/code: {last_error}"
+    );
+    assert!(
+        last_error.contains("tail-marker"),
+        "last_error should contain the output tail marker: {last_error}"
+    );
+    assert!(
+        lower.contains("pre-worktree") || lower.contains("pre worktree"),
+        "last_error should mention the pre-worktree hook: {last_error}"
+    );
+    assert!(
+        last_error.len() < 10_000,
+        "last_error should be bounded/truncated (len={}): {last_error}",
+        last_error.len()
+    );
+
+    // Retryable: clear the command, move back to Ready, dispatch should succeed.
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({ "ticket_start": { "pre_worktree_command": null } }),
+    )
+    .await;
+    move_card_to_kind(&s, &project_id, &card_id, "ready").await;
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick2["dispatched"], json!(1),
+        "after clearing the hook and moving back to Ready, dispatch should succeed: {tick2}"
+    );
+    assert_eq!(
+        worktree_calls(&s.fake),
+        1,
+        "worktree should be created on the successful retry"
+    );
+    let retried = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        retried["session_id"].as_str().is_some(),
+        "retried dispatch should create a session: {retried}"
+    );
+}
+
+#[tokio::test]
+async fn pre_worktree_command_runs_in_worktree_none_mode_in_project_directory() {
+    let s = setup().await;
+    let (main_dir, project_id) = setup_real_git_project(&s).await;
+    let marker = main_dir.join("pre-hook-marker.txt");
+    let _ = std::fs::remove_file(&marker);
+
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "worktree": "none",
+                "pre_worktree_command": "echo ran > pre-hook-marker.txt"
+            }
+        }),
+    )
+    .await;
+
+    let _card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Hook in none mode",
+        "no worktree but hook must run",
+    )
+    .await;
+
+    let tick = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick["dispatched"], json!(1),
+        "dispatch should succeed in worktree=none mode: {tick}"
+    );
+    assert_eq!(
+        worktree_calls(&s.fake),
+        0,
+        "worktree=none must not create a worktree"
+    );
+    assert_eq!(
+        last_session_directory(&s.fake),
+        main_dir.display().to_string(),
+        "session should run in the project directory when worktree=none"
+    );
+    assert!(
+        marker.exists(),
+        "pre_worktree_command should run in the project main checkout even when worktree=none (expected marker at {})",
+        marker.display()
     );
 }
