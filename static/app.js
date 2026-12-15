@@ -564,6 +564,64 @@ function openInOpenCodeCliCommand(sessionId, directory) {
   if (dir) command += " " + shellQuoteArg(dir);
   return command;
 }
+
+function openInOpenCodeDesktopStatus(sessionId, state) {
+  const id = String(sessionId == null ? "" : sessionId).trim();
+  if (state === "missing" || !id) return "No OpenCode session id yet for this chat.";
+  if (state === "opening") return "Opening OpenCode Desktop…";
+  if (state === "opened") return "Opened in OpenCode Desktop.";
+  return "No response from OpenCode Desktop — make sure it is installed, the opencode:// handler is registered, and Desktop is connected to this server. Use Copy CLI command instead.";
+}
+
+// Trigger the custom-scheme deep link through a real anchor activation (which
+// browsers and embedded webviews treat as a user-initiated navigation), and
+// fall back to window.open/location only if the anchor path throws. Returns
+// `{ ok, href, via }` so the caller can surface visible feedback on failure.
+function openInOpenCodeDesktopLaunch(sessionId, env) {
+  const href = openInOpenCodeDeepLink(sessionId);
+  if (!href) return { ok: false, href: "", via: "none" };
+  const hasEnv = env && typeof env === "object";
+  const doc = hasEnv
+    ? (env.document || null)
+    : (typeof document !== "undefined" ? document : null);
+  const win = hasEnv
+    ? (env.window || null)
+    : (typeof window !== "undefined" ? window : null);
+  let anchor = null;
+  if (doc && typeof doc.createElement === "function" && doc.body) {
+    try {
+      anchor = doc.createElement("a");
+      if (typeof anchor.setAttribute === "function") anchor.setAttribute("href", href);
+      anchor.href = href;
+      if (anchor.style) anchor.style.display = "none";
+      doc.body.appendChild(anchor);
+      anchor.click();
+      if (anchor.parentNode) anchor.parentNode.removeChild(anchor);
+      else if (typeof anchor.remove === "function") anchor.remove();
+      return { ok: true, href, via: "anchor" };
+    } catch (e) {
+      if (anchor) {
+        try {
+          if (anchor.parentNode) anchor.parentNode.removeChild(anchor);
+          else if (typeof anchor.remove === "function") anchor.remove();
+        } catch (_) { /* ignore cleanup failure */ }
+      }
+    }
+  }
+  if (win) {
+    try {
+      if (typeof win.open === "function") {
+        win.open(href, "_self");
+        return { ok: true, href, via: "window.open" };
+      }
+      if (win.location) {
+        win.location.href = href;
+        return { ok: true, href, via: "location" };
+      }
+    } catch (_) { /* fall through to failure */ }
+  }
+  return { ok: false, href, via: "none" };
+}
 // END open-in-opencode-pure
 
 // Resolve the OpenCode session id behind a chat surface. The coordinator
@@ -572,7 +630,10 @@ function openInOpenCodeCliCommand(sessionId, directory) {
 // header, so that visible id is authoritative.
 function openInOpenCodeSessionId(surface) {
   if (surface === "coordinator") {
-    return String(coordinatorUpstreamSessionId || "").trim();
+    if (coordinatorUpstreamSessionId) return String(coordinatorUpstreamSessionId).trim();
+    const active = (Array.isArray(coordinatorChatSessions) ? coordinatorChatSessions : [])
+      .find((s) => s && String(s.id || "") === String(activeCoordinatorSessionId || ""));
+    return String((active && active.session_id) || "").trim();
   }
   const headerEl = $("session-viewer-session-id");
   const headerId = headerEl ? String(headerEl.textContent || "").trim() : "";
@@ -598,17 +659,88 @@ function closeOpenInOpenCodeMenus(except) {
   });
 }
 
+function openInOpenCodeStatusElement(menu) {
+  if (!menu || typeof menu.querySelector !== "function") return null;
+  return menu.querySelector("[data-open-in-opencode-status]");
+}
+
+function setOpenInOpenCodeMenuStatus(menu, text) {
+  const el = openInOpenCodeStatusElement(menu);
+  if (!el) return;
+  el.textContent = text || "";
+  el.hidden = !text;
+}
+
+function clearOpenInOpenCodeFeedback(menu) {
+  if (!menu) return;
+  if (menu.openInOpenCodeFeedbackTimer) {
+    clearTimeout(menu.openInOpenCodeFeedbackTimer);
+    menu.openInOpenCodeFeedbackTimer = null;
+  }
+  if (menu.openInOpenCodeFeedbackCleanup) {
+    try { menu.openInOpenCodeFeedbackCleanup(); } catch (e) { /* ignore */ }
+    menu.openInOpenCodeFeedbackCleanup = null;
+  }
+}
+
+// A registered handler usually blurs the page (or hides it) as Desktop takes
+// focus. If neither happens shortly after the anchor activation, assume the
+// scheme is unregistered/Desktop is not connected and surface what to do.
+function watchOpenInOpenCodeDesktopLaunch(menu, sessionId) {
+  clearOpenInOpenCodeFeedback(menu);
+  let settled = false;
+  const settle = (state) => {
+    if (settled) return;
+    settled = true;
+    clearOpenInOpenCodeFeedback(menu);
+    const status = openInOpenCodeDesktopStatus(sessionId, state);
+    setOpenInOpenCodeMenuStatus(menu, status);
+    setMessage(status);
+  };
+  const onAway = () => settle("opened");
+  const onVisibility = () => {
+    if (document.hidden || document.visibilityState === "hidden") onAway();
+  };
+  window.addEventListener("blur", onAway);
+  document.addEventListener("visibilitychange", onVisibility);
+  menu.openInOpenCodeFeedbackCleanup = () => {
+    window.removeEventListener("blur", onAway);
+    document.removeEventListener("visibilitychange", onVisibility);
+  };
+  menu.openInOpenCodeFeedbackTimer = setTimeout(() => settle("failed"), 1500);
+}
+
 async function handleOpenInOpenCodeAction(menu, action) {
   const surface = (menu && menu.dataset.surface) || "session";
   const sessionId = openInOpenCodeSessionId(surface);
   if (!sessionId) {
-    setMessage("No OpenCode session id yet for this chat.");
+    const status = openInOpenCodeDesktopStatus("", "missing");
+    if (menu) {
+      menu.open = true;
+      setOpenInOpenCodeMenuStatus(menu, status);
+    }
+    setMessage(status);
     return;
   }
   if (action === "desktop") {
     // The desktop app handles x-scheme-handler/opencode; it can only resolve
     // the session when it is connected to the server that owns it.
-    window.location.href = openInOpenCodeDeepLink(sessionId);
+    const launch = openInOpenCodeDesktopLaunch(sessionId);
+    if (!launch.ok) {
+      const status = openInOpenCodeDesktopStatus(sessionId, "failed");
+      if (menu) {
+        menu.open = true;
+        setOpenInOpenCodeMenuStatus(menu, status);
+      }
+      setMessage(status);
+      return;
+    }
+    // Keep the panel open so the launch feedback is visible in place.
+    if (menu) menu.open = true;
+    const opening = openInOpenCodeDesktopStatus(sessionId, "opening");
+    if (menu) setOpenInOpenCodeMenuStatus(menu, opening);
+    setMessage(opening);
+    watchOpenInOpenCodeDesktopLaunch(menu, sessionId);
     return;
   }
   const text = action === "cli"
@@ -627,19 +759,27 @@ function setupOpenInOpenCodeMenus() {
     if (menu.openInOpenCodeBound) return;
     menu.openInOpenCodeBound = true;
     menu.addEventListener("toggle", () => {
-      if (!menu.open) return;
+      if (!menu.open) {
+        clearOpenInOpenCodeFeedback(menu);
+        return;
+      }
+      clearOpenInOpenCodeFeedback(menu);
+      setOpenInOpenCodeMenuStatus(menu, "");
       closeOpenInOpenCodeMenus(menu);
     });
     menu.querySelectorAll("[data-open-in-opencode-action]").forEach((btn) => {
       btn.addEventListener("click", async (event) => {
         event.preventDefault();
-        menu.open = false;
         // Read the action by attribute name, not via dataset: the key derived
         // from `data-open-in-opencode-action` is `openInOpencodeAction`
         // (lowercase "c" in "opencode"), so a camel-cased OpenCode dataset
         // read was always undefined and every action fell through to copying
         // the bare session id.
-        await handleOpenInOpenCodeAction(menu, btn.getAttribute("data-open-in-opencode-action") || "");
+        const action = btn.getAttribute("data-open-in-opencode-action") || "";
+        // Desktop feedback lives in the panel, so leave it open for that
+        // action; copy actions still close it immediately.
+        if (action !== "desktop") menu.open = false;
+        await handleOpenInOpenCodeAction(menu, action);
       });
     });
   });
