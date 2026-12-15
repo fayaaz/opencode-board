@@ -409,7 +409,18 @@ UI, or the coordinator `update_project_settings` action) take precedence
 over the files above and are never editable from a ticket worktree. They
 hold the structured `strategy`, `test_commands`, `conflict_policy` and
 optional `require_clean_worktree` / `require_commits_ahead` booleans
-(default true, matching landing preflight). A project with no configured
+(default true, matching landing preflight), plus an optional freeform
+`pre_landing_command` (default empty = nothing runs): when a card is
+approved and the landing job runs, it executes via `sh -c` in the main
+checkout after plan discovery and before landing preflight/merge (so
+`git pull --ff-only` updates the base main HEAD), for every executing
+strategy including `mark-done-only`; no-worktree approvals never start
+the landing job and skip it. Its command/outcome and a truncated output
+tail are logged as a `pre-landing-command` landing step; a non-zero
+exit or the 120s timeout aborts landing before any merge
+(`landing_status="failed"`, card stays in Review, safely retryable).
+It is trusted local content like the landing test commands, stored in
+board settings only, and card-scoped tokens cannot edit it. A project with no configured
 plan keeps the local-file -> AGENTS.md -> inference -> ask-the-user fallback
 above, and ambiguous/missing configuration still asks (`needs-input`)
 rather than guessing. Separate per-project ticket-start settings
@@ -485,22 +496,26 @@ How landing runs, step by step (each step named in the outcome comment):
    supplements and the local file are main-only, and a ticket branch
    cannot rewrite the landing gate for its own card. Unconfident
    discovery asks (`needs-input`) instead of failing blindly.
-2. **Preflight the ticket worktree**: it must be clean (no staged or
+2. **Run the pre-landing hook** (`landing.pre_landing_command`, when
+   configured) via `sh -c` in the main checkout; a non-zero exit or
+   timeout here fails the landing before preflight (step named
+   `pre-landing-command`, main not merged, safely retryable).
+3. **Preflight the ticket worktree**: it must be clean (no staged or
    uncommitted changes — commit before review, per above), and the
    ticket branch must have commits ahead of its merge-base with main.
-3. **Preflight main**: the main checkout must be on a branch. Unrelated
+4. **Preflight main**: the main checkout must be on a branch. Unrelated
    dirty files in main never block landing; dirty *overlapping* files
    refuse the final fast-forward, with the step named.
-4. **Merge, squash or rebase** in an isolated landing worktree
+5. **Merge, squash or rebase** in an isolated landing worktree
    (merge/squash `--no-commit` as-is — no automatic rebase for those
    strategies; predictability comes from this isolated attempt, which
    never touches main. `rebase-ff` rebases the ticket commits detached
    onto main HEAD in the same isolated worktree.) On conflict the
    comment names the conflicted files and quotes the conflict-policy
    above.
-5. **Run the test-command(s)** in the landing worktree; any failure
+6. **Run the test-command(s)** in the landing worktree; any failure
    aborts before main moves.
-6. **Commit** the merge/squash in the landing worktree (rebase-ff
+7. **Commit** the merge/squash in the landing worktree (rebase-ff
    needs no new commit) and **fast-forward** main, but only if main
    HEAD has not moved since landing started; then move the card to
    Done. Only after a successful inferred-plan landing does the job

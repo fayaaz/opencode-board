@@ -1607,6 +1607,12 @@ struct LandingSettingsConfig {
     conflict_policy: Option<String>,
     require_clean_worktree: bool,
     require_commits_ahead: bool,
+    /// Freeform shell run via `sh -c` in the main checkout when a card
+    /// is approved and the landing job runs, before landing preflight
+    /// (e.g. `git pull --ff-only`). Empty (default) runs nothing. This
+    /// is approval prep, not part of the landing plan itself, so it
+    /// does not make `is_plan_configured` true.
+    pre_landing_command: String,
 }
 
 impl Default for LandingSettingsConfig {
@@ -1617,6 +1623,7 @@ impl Default for LandingSettingsConfig {
             conflict_policy: None,
             require_clean_worktree: true,
             require_commits_ahead: true,
+            pre_landing_command: String::new(),
         }
     }
 }
@@ -1638,6 +1645,7 @@ impl LandingSettingsConfig {
             "conflict_policy": self.conflict_policy,
             "require_clean_worktree": self.require_clean_worktree,
             "require_commits_ahead": self.require_commits_ahead,
+            "pre_landing_command": self.pre_landing_command,
         })
     }
 
@@ -1653,6 +1661,7 @@ impl LandingSettingsConfig {
             "require_commits_ahead": self.require_commits_ahead,
             "allow_dirty_worktree": !self.require_clean_worktree,
             "allow_no_commits": !self.require_commits_ahead,
+            "pre_landing_command": self.pre_landing_command,
             "configured": self.is_plan_configured(),
         })
     }
@@ -2078,6 +2087,40 @@ fn parse_test_commands_setting(value: &Value) -> Result<Vec<String>, String> {
     Ok(commands)
 }
 
+/// Maximum accepted length for the freeform pre-landing command.
+const PRE_LANDING_COMMAND_MAX_CHARS: usize = 100_000;
+
+fn parse_pre_landing_command_setting(value: &Value) -> Result<String, String> {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => {
+            let mut parts: Vec<String> = Vec::new();
+            for item in items {
+                let Some(part) = item.as_str() else {
+                    return Err("pre_landing_command entries must be strings".to_owned());
+                };
+                if !part.trim().is_empty() {
+                    parts.push(part.trim().to_owned());
+                }
+            }
+            parts.join("\n")
+        }
+        _ => {
+            return Err(
+                "pre_landing_command must be a string or null".to_owned(),
+            )
+        }
+    };
+    let trimmed = text.trim().to_owned();
+    if trimmed.chars().count() > PRE_LANDING_COMMAND_MAX_CHARS {
+        return Err(format!(
+            "pre_landing_command must be at most {PRE_LANDING_COMMAND_MAX_CHARS} characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
 fn normalize_landing_settings(
     base: &LandingSettingsConfig,
     value: &Value,
@@ -2164,6 +2207,15 @@ fn normalize_landing_settings(
                 .ok_or_else(|| "allow_no_commits must be a boolean".to_owned())?;
             next.require_commits_ahead = !flag;
         }
+    }
+    if let Some(raw) = get(&[
+        "pre_landing_command",
+        "pre-landing-command",
+        "pre_landing_commands",
+        "pre-landing-commands",
+        "before_landing_command",
+    ]) {
+        next.pre_landing_command = parse_pre_landing_command_setting(raw)?;
     }
     Ok(next)
 }
@@ -2351,7 +2403,7 @@ const TICKET_START_FIELD_KEYS: [&str; 29] = [
     "require_commit",
     "tell_agent_to_commit",
 ];
-const LANDING_FIELD_KEYS: [&str; 20] = [
+const LANDING_FIELD_KEYS: [&str; 25] = [
     "strategy",
     "landing_strategy",
     "mode",
@@ -2372,6 +2424,11 @@ const LANDING_FIELD_KEYS: [&str; 20] = [
     "require_commits_ahead",
     "require-commits-ahead",
     "require_commit_ahead",
+    "pre_landing_command",
+    "pre-landing-command",
+    "pre_landing_commands",
+    "pre-landing-commands",
+    "before_landing_command",
 ];
 
 fn apply_project_settings_patch(
@@ -11699,6 +11756,7 @@ fn landing_setup_discovered_json(
             "conflict_policy": instr.conflict_policy,
             "require_clean_worktree": settings.landing.require_clean_worktree,
             "require_commits_ahead": settings.landing.require_commits_ahead,
+            "pre_landing_command": settings.landing.pre_landing_command,
         }),
         LandingDiscovery::NeedsInput {
             reason,
@@ -11711,6 +11769,7 @@ fn landing_setup_discovered_json(
             "source_path": source_path,
             "require_clean_worktree": settings.landing.require_clean_worktree,
             "require_commits_ahead": settings.landing.require_commits_ahead,
+            "pre_landing_command": settings.landing.pre_landing_command,
         }),
     }
 }
@@ -12831,6 +12890,65 @@ async fn cleanup_landing_worktree(main_dir: &str, landing_dir: &str) {
     let _ = run_git(main_dir, &["worktree", "prune"]).await;
 }
 
+/// Timeout for the per-project freeform pre-landing command hook.
+const PRE_LANDING_COMMAND_TIMEOUT_SECS: u64 = 120;
+/// How much of a hook command's combined output tail is kept for the
+/// card outcome comment.
+const PRE_LANDING_OUTPUT_TAIL_CHARS: usize = 2000;
+
+fn output_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().skip(total - max_chars).collect()
+}
+
+struct PreLandingCommandOutcome {
+    /// Human-readable exit status, e.g. `exit status: 3`, or
+    /// `timed out after 120 second(s)`.
+    status: String,
+    success: bool,
+    timed_out: bool,
+    output_tail: String,
+}
+
+/// Run the configured pre-landing hook via `sh -c` in the main
+/// checkout, capturing combined stdout+stderr. The child is killed on
+/// timeout (`kill_on_drop`), so a hanging hook cannot wedge the
+/// serialized landing lock forever.
+async fn run_pre_landing_command(
+    main_dir: &str,
+    command: &str,
+    timeout: std::time::Duration,
+) -> Result<PreLandingCommandOutcome, std::io::Error> {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(main_dir)
+        .kill_on_drop(true);
+    let child = cmd.spawn()?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => {
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            Ok(PreLandingCommandOutcome {
+                status: output.status.to_string(),
+                success: output.status.success(),
+                timed_out: false,
+                output_tail: output_tail(combined.trim(), PRE_LANDING_OUTPUT_TAIL_CHARS),
+            })
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Ok(PreLandingCommandOutcome {
+            status: format!("timed out after {} second(s)", timeout.as_secs()),
+            success: false,
+            timed_out: true,
+            output_tail: String::new(),
+        }),
+    }
+}
+
 async fn run_landing(state: AppState, card_id: String) {
     let _guard = state.landing_lock.lock().await;
 
@@ -12999,6 +13117,95 @@ async fn run_landing(state: AppState, card_id: String) {
             return;
         }
     };
+
+    // Per-project freeform pre-landing hook (`landing.pre_landing_command`
+    // in `projects.settings_json`, human/coordinator-editable board
+    // storage — never a ticket worktree or card-scoped token): run via
+    // `sh -c` in the MAIN checkout after discovery and BEFORE any
+    // landing preflight, so prep such as `git pull --ff-only` updates
+    // the base main HEAD this landing then uses. It runs for every
+    // executing strategy incl. `mark-done-only` (approval prep; the
+    // "main HEAD unchanged" success line is relative to the post-hook
+    // HEAD). Cards with no worktree never start this job (immediate
+    // Done in `approve_card`), so the hook is skipped for them. Empty
+    // (the default) preserves the previous behaviour exactly. A
+    // non-zero exit, spawn failure or timeout aborts landing before
+    // anything is merged: the card stays in Review `failed` and the
+    // landing is safely retryable.
+    let pre_landing_command = project_settings.landing.pre_landing_command.trim().to_owned();
+    if !pre_landing_command.is_empty() {
+        let hook_timeout =
+            std::time::Duration::from_secs(PRE_LANDING_COMMAND_TIMEOUT_SECS);
+        match run_pre_landing_command(&main_dir, &pre_landing_command, hook_timeout).await {
+            Ok(outcome) if outcome.success => {
+                let tail = if outcome.output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; output tail: {}", outcome.output_tail)
+                };
+                steps.push(format!(
+                    "pre-landing-command: `landing.pre_landing_command` `{pre_landing_command}` \
+                     passed in main checkout ({}){tail}",
+                    outcome.status
+                ));
+            }
+            Ok(outcome) => {
+                let tail = if outcome.output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; output tail: {}", outcome.output_tail)
+                };
+                let detail = if outcome.timed_out {
+                    format!(
+                        "pre-landing command `landing.pre_landing_command` `{pre_landing_command}` \
+                         did not finish in the main checkout ({}){tail}",
+                        outcome.status
+                    )
+                } else {
+                    format!(
+                        "pre-landing command `landing.pre_landing_command` `{pre_landing_command}` \
+                         failed in the main checkout ({}){tail}",
+                        outcome.status
+                    )
+                };
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "pre-landing-command",
+                    &detail,
+                    "fix the command configured as `landing.pre_landing_command` in the \
+                     project settings (or clear it), make sure it succeeds in the main \
+                     checkout within the timeout, then approve again; landing is safely \
+                     retryable and nothing was merged",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "pre-landing-command",
+                    &format!(
+                        "pre-landing command `landing.pre_landing_command` \
+                         `{pre_landing_command}` could not run in the main checkout: {err}"
+                    ),
+                    "check the command configured as `landing.pre_landing_command` in the \
+                     project settings is runnable with `sh -c` in the main checkout (or \
+                     clear it), then approve again; landing is safely retryable and \
+                     nothing was merged",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+        }
+    }
 
     // Preflight: the ticket worktree must be clean. Staged but
     // uncommitted work (OPENCO-31) has no commit for the ticket
@@ -19293,7 +19500,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent_slug?:string,reviewer_model?:string,request_changes?:\"human\"|\"agent\"|\"comment\",auto_approve?:bool,human_final_gate?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; review defaults to human review (a human gates every finished ticket in Review) and only an explicit ai/hybrid review section opts into AI review; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent_slug?:string,reviewer_model?:string,request_changes?:\"human\"|\"agent\"|\"comment\",auto_approve?:bool,human_final_gate?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge; review defaults to human review (a human gates every finished ticket in Review) and only an explicit ai/hybrid review section opts into AI review; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -20514,6 +20721,7 @@ mod landing_instructions_tests {
         assert!(defaults.landing.strategy.is_none());
         assert!(defaults.landing.require_clean_worktree);
         assert!(defaults.landing.require_commits_ahead);
+        assert_eq!(defaults.landing.pre_landing_command, "");
         assert!(!defaults.landing.is_plan_configured());
 
         let updated = apply_project_settings_patch(
@@ -20532,7 +20740,8 @@ mod landing_instructions_tests {
                     "test_command": "make test",
                     "conflict_policy": "union",
                     "allow_dirty": true,
-                    "allow_no_commits": true
+                    "allow_no_commits": true,
+                    "pre_landing_command": "git pull --ff-only\necho prep"
                 }
             }),
         )
@@ -20555,6 +20764,10 @@ mod landing_instructions_tests {
         assert!(updated.landing.is_plan_configured());
         assert!(!updated.landing.require_clean_worktree);
         assert!(!updated.landing.require_commits_ahead);
+        assert_eq!(
+            updated.landing.pre_landing_command,
+            "git pull --ff-only\necho prep"
+        );
 
         let merged = apply_project_settings_patch(
             &updated,
@@ -20563,11 +20776,26 @@ mod landing_instructions_tests {
         .expect("partial patch preserves other fields");
         assert_eq!(merged.landing.strategy, Some(LandingStrategy::Squash));
         assert_eq!(merged.landing.test_commands, ["cargo test"]);
+        assert_eq!(
+            merged.landing.pre_landing_command,
+            "git pull --ff-only\necho prep",
+            "partial patch preserves the hook"
+        );
         assert_eq!(merged.ticket_start.branch, "ticket");
+
+        // A hook alone is approval prep, not a landing plan: file
+        // discovery must still supply the strategy/test gate.
+        let hook_only = apply_project_settings_patch(
+            &defaults,
+            &json!({"landing": {"pre_landing_command": "git pull --ff-only"}}),
+        )
+        .expect("hook-only settings");
+        assert!(!hook_only.landing.is_plan_configured());
 
         let reset = apply_project_settings_patch(&updated, &json!({"landing": null}))
             .expect("null resets landing section");
         assert!(reset.landing.strategy.is_none());
+        assert_eq!(reset.landing.pre_landing_command, "");
         assert_eq!(reset.ticket_start.branch, "ticket");
     }
 
@@ -20586,6 +20814,41 @@ mod landing_instructions_tests {
         )
         .expect_err("unknown branch");
         assert!(bad_branch.contains("branch"), "{bad_branch}");
+        let bad_hook = apply_project_settings_patch(
+            &defaults,
+            &json!({"landing": {"pre_landing_command": 123}}),
+        )
+        .expect_err("numeric pre_landing_command");
+        assert!(
+            bad_hook.contains("pre_landing_command"),
+            "{bad_hook}"
+        );
+    }
+
+    #[test]
+    fn pre_landing_output_tail_keeps_the_end() {
+        assert_eq!(output_tail("short", 2000), "short");
+        let long = "a".repeat(50) + &"b".repeat(50);
+        let tail = output_tail(&long, 10);
+        assert_eq!(tail, "b".repeat(10));
+    }
+
+    #[test]
+    fn pre_landing_command_times_out() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcome = runtime
+            .block_on(run_pre_landing_command(
+                ".",
+                "sleep 5",
+                std::time::Duration::from_millis(50),
+            ))
+            .expect("hook runs");
+        assert!(outcome.timed_out, "status: {}", outcome.status);
+        assert!(!outcome.success);
+        assert!(outcome.status.contains("timed out"), "{}", outcome.status);
     }
 
     #[test]

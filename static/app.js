@@ -1837,6 +1837,7 @@ async function loadProjectSettings(projectId) {
   const commands = Array.isArray(landing.test_commands) ? landing.test_commands : [];
   setValue("project-landing-test-commands", commands.join("\n"));
   setValue("project-landing-conflict-policy", landing.conflict_policy || "");
+  setValue("project-landing-pre-command", landing.pre_landing_command || "");
   const cleanEl = $("project-landing-require-clean");
   if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
   const aheadEl = $("project-landing-require-ahead");
@@ -1895,6 +1896,7 @@ async function saveProjectSettings(event) {
       strategy: $("project-landing-strategy")?.value || null,
       test_commands: testCommands,
       conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
+      pre_landing_command: ($("project-landing-pre-command")?.value || "").trim(),
       require_clean_worktree: $("project-landing-require-clean") ? $("project-landing-require-clean").checked : true,
       require_commits_ahead: $("project-landing-require-ahead") ? $("project-landing-require-ahead").checked : true,
     },
