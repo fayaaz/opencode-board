@@ -1,0 +1,295 @@
+{
+  "source": "OpenCode v2.4.5 /api/event SSE envelope {id,type,created,data} shapes captured by tests/session_stream_v2.rs, tests/session_stream.rs and tests/coordinator_chat_inbox.rs",
+  "session_id": "ses_parity",
+  "other_session_id": "ses_parity_other",
+  "frames": [
+    {
+      "id": "evt_001",
+      "type": "session.step.started",
+      "created": 1700000007000,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "agent": "build",
+        "model": {
+          "providerID": "opencode-go",
+          "modelID": "muse-ember-1.1-free"
+        },
+        "started": 1700000007000
+      }
+    },
+    {
+      "id": "evt_002",
+      "type": "session.reasoning.started",
+      "created": 1700000007010,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0
+      }
+    },
+    {
+      "id": "evt_003",
+      "type": "session.reasoning.delta",
+      "created": 1700000007020,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0,
+        "delta": "think "
+      }
+    },
+    {
+      "id": "evt_004",
+      "type": "session.reasoning.delta",
+      "created": 1700000007030,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0,
+        "delta": "more"
+      }
+    },
+    {
+      "id": "evt_005",
+      "type": "session.reasoning.ended",
+      "created": 1700000007040,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0,
+        "text": "think more"
+      }
+    },
+    {
+      "id": "evt_006",
+      "type": "session.text.started",
+      "created": 1700000007100,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0
+      }
+    },
+    {
+      "id": "evt_007",
+      "type": "session.text.delta",
+      "created": 1700000007110,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0,
+        "delta": "Hel"
+      }
+    },
+    {
+      "id": "evt_008",
+      "type": "session.text.delta",
+      "created": 1700000007120,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0,
+        "delta": "lo"
+      }
+    },
+    {
+      "id": "evt_009",
+      "type": "session.text.ended",
+      "created": 1700000007130,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0,
+        "text": "Hello"
+      }
+    },
+    {
+      "id": "evt_009_dup",
+      "type": "session.text.ended",
+      "created": 1700000007130,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "ordinal": 0,
+        "text": "Hello"
+      }
+    },
+    {
+      "id": "evt_010",
+      "type": "session.tool.input.started",
+      "created": 1700000007200,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_v2",
+        "name": "bash"
+      }
+    },
+    {
+      "id": "evt_011",
+      "type": "session.tool.input.delta",
+      "created": 1700000007210,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_v2",
+        "delta": "{\"command\":"
+      }
+    },
+    {
+      "id": "evt_012",
+      "type": "session.tool.input.delta",
+      "created": 1700000007220,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_v2",
+        "delta": "\"ls\"}"
+      }
+    },
+    {
+      "id": "evt_013",
+      "type": "session.tool.input.ended",
+      "created": 1700000007230,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_v2",
+        "text": "{\"command\":\"ls\"}"
+      }
+    },
+    {
+      "id": "evt_014",
+      "type": "session.tool.called",
+      "created": 1700000007240,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_v2",
+        "input": {
+          "command": "ls"
+        },
+        "executed": true
+      }
+    },
+    {
+      "id": "evt_015",
+      "type": "session.tool.progress",
+      "created": 1700000007250,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_v2",
+        "metadata": {
+          "title": "ls"
+        }
+      }
+    },
+    {
+      "id": "evt_016",
+      "type": "session.tool.success",
+      "created": 1700000007260,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_v2",
+        "content": [
+          {
+            "type": "text",
+            "text": "ok"
+          }
+        ],
+        "executed": true
+      }
+    },
+    {
+      "id": "evt_017",
+      "type": "session.tool.failed",
+      "created": 1700000007270,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "id": "tool_fail",
+        "name": "edit",
+        "error": {
+          "message": "permission denied"
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "permission denied"
+          }
+        ],
+        "executed": true
+      }
+    },
+    {
+      "id": "evt_018",
+      "type": "permission.asked",
+      "created": 1700000007300,
+      "data": {
+        "sessionID": "ses_parity",
+        "id": "per_1",
+        "permission": "bash",
+        "patterns": [
+          "ls"
+        ]
+      }
+    },
+    {
+      "id": "evt_019",
+      "type": "session.inbox.enqueued",
+      "created": 1700000007310,
+      "data": {
+        "sessionID": "ses_parity",
+        "id": "inbox_1",
+        "status": "pending",
+        "message": {
+          "text": "follow up"
+        }
+      }
+    },
+    {
+      "id": "evt_020",
+      "type": "session.step.ended",
+      "created": 1700000007400,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "finish": "stop",
+        "cost": 0.001,
+        "tokens": {
+          "total": 3
+        }
+      }
+    },
+    {
+      "id": "evt_021",
+      "type": "session.execution.succeeded",
+      "created": 1700000007500,
+      "data": {
+        "sessionID": "ses_parity"
+      }
+    },
+    {
+      "id": "evt_022",
+      "type": "session.text.delta",
+      "created": 1700000007600,
+      "data": {
+        "sessionID": "ses_parity_other",
+        "assistantMessageID": "msg_other",
+        "ordinal": 0,
+        "delta": "other"
+      }
+    },
+    {
+      "id": "evt_023",
+      "type": "session.execution.failed",
+      "created": 1700000007700,
+      "data": {
+        "sessionID": "ses_parity_other"
+      }
+    }
+  ]
+}
