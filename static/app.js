@@ -634,7 +634,12 @@ function setupOpenInOpenCodeMenus() {
       btn.addEventListener("click", async (event) => {
         event.preventDefault();
         menu.open = false;
-        await handleOpenInOpenCodeAction(menu, btn.dataset.openInOpenCodeAction || "");
+        // Read the action by attribute name, not via dataset: the key derived
+        // from `data-open-in-opencode-action` is `openInOpencodeAction`
+        // (lowercase "c" in "opencode"), so a camel-cased OpenCode dataset
+        // read was always undefined and every action fell through to copying
+        // the bare session id.
+        await handleOpenInOpenCodeAction(menu, btn.getAttribute("data-open-in-opencode-action") || "");
       });
     });
   });

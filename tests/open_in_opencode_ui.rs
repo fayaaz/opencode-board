@@ -203,6 +203,57 @@ async fn app_js_wires_session_ids_directories_and_clipboard() {
     );
 }
 
+/// Regression (board/f396b0a1): "Copy CLI command" copied only the bare
+/// session id. The click wiring read the action via
+/// `btn.dataset.openInOpenCodeAction`, but the DOM dataset key derived from
+/// `data-open-in-opencode-action` is `openInOpencodeAction` (the attribute
+/// segment is all-lowercase "opencode", so only its first letter is
+/// capitalised). The mis-read therefore always yielded "", every action fell
+/// through to the session-id branch in `handleOpenInOpenCodeAction`, and the
+/// full CLI command was never built. Pin the wiring itself — not just the
+/// pure builders — so the action must be read from the attribute that the
+/// markup actually carries.
+#[test]
+fn open_in_opencode_cli_wiring_reads_action_attribute() {
+    let path = app_js_path();
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+
+    assert!(
+        source.contains(r#"getAttribute("data-open-in-opencode-action")"#),
+        "the menu click handler must read the action from the \
+         `data-open-in-opencode-action` attribute the markup carries"
+    );
+    assert!(
+        !source.contains("dataset.openInOpenCodeAction"),
+        "the menu click handler must not read `dataset.openInOpenCodeAction`: \
+         that key never exists for `data-open-in-opencode-action` (the derived \
+         dataset key is `openInOpencodeAction`), so the action was always \"\" \
+         and Copy CLI command fell through to copying the bare session id"
+    );
+
+    // The cli branch must feed the built command (with directory) to the
+    // clipboard helper, and the confirmation must reflect the cli action.
+    let begin = source
+        .find("async function handleOpenInOpenCodeAction")
+        .expect("app.js should define handleOpenInOpenCodeAction");
+    let wiring = &source[begin..];
+    let wiring_end = wiring
+        .find("function setupOpenInOpenCodeMenus")
+        .expect("app.js should define setupOpenInOpenCodeMenus after the handler");
+    let wiring = &wiring[..wiring_end];
+    assert_contains_all(
+        wiring,
+        "handleOpenInOpenCodeAction",
+        &[
+            r#"action === "cli""#,
+            "openInOpenCodeCliCommand(sessionId, openInOpenCodeDirectory(surface))",
+            "await copyChatText(text)",
+            "Copied OpenCode CLI command.",
+        ],
+    );
+}
+
 #[tokio::test]
 async fn style_css_styles_the_open_in_opencode_menu() {
     let app = test_app().await;
