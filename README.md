@@ -396,14 +396,14 @@ agent's own model remains under `pinned_agent_*`. Changing a ticket's model
 after dispatch takes effect on the next dispatch (Retry / re-dispatch), just
 like re-pinning its agent.
 
-### Project settings (ticket start + landing)
+### Project settings (ticket start + review + landing)
 
-Both ticket start-of-work behavior and landing behavior are per-project
-configuration stored in the board's `projects.settings_json` (migration
-`0027_project_settings.sql`). They are editable by humans through the
-project settings API and UI, and by the coordinator through the
-`update_project_settings` board action (aliases
-`update_landing_settings`, `update_ticket_start`). Updating one section or
+Ticket start-of-work behavior, review behavior, and landing behavior are
+per-project configuration stored in the board's `projects.settings_json`
+(migration `0027_project_settings.sql`). They are editable by humans through
+the project settings API and UI, and by the coordinator through the
+`update_project_settings` board action (aliases `update_landing_settings`,
+`update_ticket_start`, `update_review_settings`). Updating one section or
 field preserves the others; explicit `null` resets a section/field.
 
 `GET /api/projects/{id}/settings` returns (and `PUT`/`PATCH
@@ -425,6 +425,14 @@ field preserves the others; explicit `null` resets a section/field.
     "conflict_policy": null,
     "require_clean_worktree": true,
     "require_commits_ahead": true
+  },
+  "review": {
+    "mode": "human",
+    "reviewer_agent_slug": null,
+    "reviewer_model": null,
+    "request_changes": "human",
+    "auto_approve": false,
+    "human_final_gate": true
   }
 }
 ```
@@ -445,6 +453,17 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   attach detached HEAD to the ticket branch and commit remaining dirty
   work on the board's own worktree, posting a card comment with the
   auto-commit and session id; this never blocks Review).
+
+`review` settings hold the review-workflow policy: `mode` is `human`
+(default — a human reviews every finished ticket in Review), `ai`, or
+`hybrid`; `reviewer_agent_slug` / `reviewer_model` name the AI/hybrid
+reviewer; `request_changes` is `human`, `agent` (the reviewer sends changes
+back to the agent), or `comment`; `auto_approve` lets a reviewer approve
+without a human; and `human_final_gate` (default `true`) keeps a human
+final gate before landing. Saving a `review` section (or choosing workflow
+defaults) records the review acknowledgement used by first-review
+onboarding below; the settings response also exposes `review_setup`
+(`configured`/`acknowledged`/`prompted`/`prompt_required`).
 
 `landing` settings hold `strategy` (`merge`/`squash`/`rebase-ff`/
 `mark-done-only`, or `null` to fall back to file discovery),
@@ -473,28 +492,52 @@ Acknowledgement persists once per project; later approvals do not
 re-prompt, and settings stay editable from project settings.
 
 **First-run workflow setup (first Ready ticket):** the first time a ticket
-in a project goes **Ready** (before dispatch/agent start), if the project
-has no stored ticket-start policy or landing plan (and no explicit "use
-defaults" acknowledgement), the board surfaces a clear workflow setup
-prompt once per project: a human-facing comment on that Ready card ("This
-project's ticket workflow isn't configured yet — choose how tickets should
-start (worktree/branch/commit behavior) and how they should land
-(strategy, test command(s), conflict policy)") plus a visible banner in the
-board UI. The banner links to the project settings UI (ticket start +
-landing), and both the banner and prompt offer an explicit **Use
-defaults** choice. Dispatch still proceeds with the permissive defaults so
-the first ticket is never blocked indefinitely. The prompt state is
-persisted (`workflow_setup.prompted`) so later tickets do not re-prompt;
-choosing settings or defaults persists `workflow_setup.acknowledged =
-true` once per project. Projects already configured (saved ticket-start or
-landing settings, local `.opencode/landing.md`, or structured AGENTS.md
-`## Landing`) or explicitly default-acknowledged are not prompted. The
-same state is exposed on `GET /api/projects/{id}/workflow-setup` (aliased
-to the project settings response), and
+in a project goes **Ready** (before dispatch/agent start), if any workflow
+section is unconfigured and unacknowledged (no stored ticket-start policy,
+no landing plan, or no review policy), the board surfaces a clear workflow
+setup prompt once per project: a human-facing comment on that Ready card
+("This project's ticket workflow isn't configured yet — choose how tickets
+should start … land …, and be reviewed (…)") plus a visible banner in the
+board UI. The prompt covers ticket start, landing, and review mode
+(`human` by default, with AI/hybrid review options: reviewer agent/model,
+request-changes behavior, auto-approve, human final gate). The banner
+links to the project settings UI (ticket start + review + landing), and
+both the banner and prompt offer an explicit **Use defaults** choice —
+choosing defaults records human review as the acknowledged default, while
+choosing AI/hybrid review configures the `review` project settings.
+Dispatch still proceeds with the permissive defaults so the first ticket
+is never blocked indefinitely. The prompt state is persisted
+(`workflow_setup.prompted`) so later tickets do not re-prompt; choosing
+settings or defaults persists `workflow_setup.acknowledged = true` once
+per project. Each section is checked independently: a structured AGENTS.md
+`## Landing` section or local landing config alone does **not** skip
+onboarding for an unconfigured ticket-start or review policy. Projects
+with every section configured (saved settings for each, with a structured
+landing file counting only for landing) or explicitly
+default-acknowledged are not prompted. The same state is exposed on
+`GET /api/projects/{id}/workflow-setup` (aliased to the project settings
+response, including `workflow_setup.review`,
+`workflow_setup.review_configured` and `review_prompt_required`), and
 `POST /api/projects/{id}/workflow-setup` accepts `{"use_defaults":true}`
-or ticket-start/landing settings fields; `POST /api/projects/{id}/landing-setup`
-with `{"use_defaults":true}` also acknowledges the workflow prompt.
-Settings remain editable later from project settings.
+or ticket-start/landing/review settings fields;
+`POST /api/projects/{id}/landing-setup` with `{"use_defaults":true}` also
+acknowledges the workflow prompt. Settings remain editable later from
+project settings.
+
+**First-review handoff:** when the first card in a project reaches
+**Review** (finished-session handoff or a manual move) and no review
+policy has been configured or acknowledged, the board posts a one-time,
+human-facing setup prompt on that card (never sent to the agent)
+explaining the default human review gate and offering AI/hybrid review
+configuration (reviewer agent/model, request-changes behavior,
+auto-approve/human final gate), with an explicit **Use defaults (human
+review)** choice (`POST /api/projects/{id}/workflow-setup` with
+`{"use_defaults":true}`, also accepted on the aliased
+`POST /api/projects/{id}/review-setup`). The acknowledgement persists once
+per project (`review_setup.acknowledged`) and never re-prompts; projects
+that already configured AI/hybrid review (or acknowledged human-review
+defaults) are not prompted. The card simply waits in Review as usual —
+showing the prompt never auto-approves anything.
 
 ### Landing follows the project's settings and AGENTS.md
 

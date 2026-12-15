@@ -1841,10 +1841,19 @@ async function loadProjectSettings(projectId) {
   if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
   const aheadEl = $("project-landing-require-ahead");
   if (aheadEl) aheadEl.checked = landing.require_commits_ahead !== false;
+  const review = (settings && (settings.review || (settings.settings && settings.settings.review))) || {};
+  setValue("project-review-mode", review.mode || "human");
+  setValue("project-review-agent", review.reviewer_agent_slug || "");
+  setValue("project-review-model", review.reviewer_model || "");
+  setValue("project-review-request-changes", review.request_changes || "human");
+  const autoApproveEl = $("project-review-auto-approve");
+  if (autoApproveEl) autoApproveEl.checked = review.auto_approve === true;
+  const humanGateEl = $("project-review-human-final-gate");
+  if (humanGateEl) humanGateEl.checked = review.human_final_gate !== false;
   const workflowSetup = (settings && settings.workflow_setup) || {};
   const workflowBanner = $("workflow-setup-banner");
   if (workflowBanner) {
-    const showWorkflowPrompt = workflowSetup.needs_setup === true;
+    const showWorkflowPrompt = workflowSetup.needs_setup === true || workflowSetup.review_prompt_required === true;
     workflowBanner.hidden = !showWorkflowPrompt;
     workflowBanner.dataset.projectId = pid;
   }
@@ -1888,6 +1897,14 @@ async function saveProjectSettings(event) {
       conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
       require_clean_worktree: $("project-landing-require-clean") ? $("project-landing-require-clean").checked : true,
       require_commits_ahead: $("project-landing-require-ahead") ? $("project-landing-require-ahead").checked : true,
+    },
+    review: {
+      mode: $("project-review-mode")?.value || "human",
+      reviewer_agent_slug: ($("project-review-agent")?.value || "").trim() || null,
+      reviewer_model: ($("project-review-model")?.value || "").trim() || null,
+      request_changes: $("project-review-request-changes")?.value || "human",
+      auto_approve: $("project-review-auto-approve") ? $("project-review-auto-approve").checked : false,
+      human_final_gate: $("project-review-human-final-gate") ? $("project-review-human-final-gate").checked : true,
     },
   };
   try {

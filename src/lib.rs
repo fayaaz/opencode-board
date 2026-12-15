@@ -1658,11 +1658,73 @@ impl LandingSettingsConfig {
     }
 }
 
+/// Per-project review workflow configuration. The default (`human`) is the
+/// long-standing behaviour: a finished ticket waits in Review for a human
+/// to approve/request changes. `ai`/`hybrid` record the project's opt-in to
+/// agent review (reviewer agent/model, request-changes behaviour,
+/// auto-approve and whether a human final gate remains).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewSettings {
+    mode: String,
+    reviewer_agent_slug: Option<String>,
+    reviewer_model: Option<String>,
+    request_changes: String,
+    auto_approve: bool,
+    human_final_gate: bool,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        Self {
+            mode: "human".to_owned(),
+            reviewer_agent_slug: None,
+            reviewer_model: None,
+            request_changes: "human".to_owned(),
+            auto_approve: false,
+            human_final_gate: true,
+        }
+    }
+}
+
+impl ReviewSettings {
+    fn is_configured(&self) -> bool {
+        *self != ReviewSettings::default()
+    }
+
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "reviewer_agent_slug": self.reviewer_agent_slug,
+            "reviewer_model": self.reviewer_model,
+            "request_changes": self.request_changes,
+            "auto_approve": self.auto_approve,
+            "human_final_gate": self.human_final_gate,
+        })
+    }
+
+    fn to_api_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "review_mode": self.mode,
+            "reviewer_agent_slug": self.reviewer_agent_slug,
+            "reviewer_agent": self.reviewer_agent_slug,
+            "reviewer_model": self.reviewer_model,
+            "model": self.reviewer_model,
+            "request_changes": self.request_changes,
+            "on_request_changes": self.request_changes,
+            "auto_approve": self.auto_approve,
+            "human_final_gate": self.human_final_gate,
+            "configured": self.is_configured(),
+        })
+    }
+}
+
 /// Per-project configuration persisted in `projects.settings_json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ProjectSettings {
     ticket_start: TicketStartSettings,
     landing: LandingSettingsConfig,
+    review: ReviewSettings,
     /// Landing setup acknowledgement (and, for older projects, the shared
     /// "use defaults" acknowledgement from the first-approval prompt).
     acknowledged: bool,
@@ -1671,6 +1733,11 @@ struct ProjectSettings {
     /// acknowledged using defaults for the combined start+landing setup.
     workflow_prompted: bool,
     workflow_acknowledged: bool,
+    /// First-review review-policy acknowledgement: the project has either
+    /// explicitly chosen the human-review default or configured AI/hybrid
+    /// review, so the one-time first-review prompt must never reappear.
+    review_prompted: bool,
+    review_acknowledged: bool,
 }
 
 impl ProjectSettings {
@@ -1678,9 +1745,12 @@ impl ProjectSettings {
         json!({
             "ticket_start": self.ticket_start.to_storage_json(),
             "landing": self.landing.to_storage_json(),
+            "review": self.review.to_storage_json(),
             "acknowledged": self.acknowledged,
             "workflow_prompted": self.workflow_prompted,
             "workflow_acknowledged": self.workflow_acknowledged,
+            "review_prompted": self.review_prompted,
+            "review_acknowledged": self.review_acknowledged,
         })
     }
 
@@ -1691,12 +1761,15 @@ impl ProjectSettings {
     fn to_api_json(&self) -> Value {
         let ticket_start = self.ticket_start.to_api_json();
         let landing = self.landing.to_api_json();
+        let review = self.review.to_api_json();
         json!({
             "ticket_start": ticket_start,
             "landing": landing,
+            "review": review,
             "settings": {
                 "ticket_start": ticket_start,
                 "landing": landing,
+                "review": review,
             },
         })
     }
@@ -2095,6 +2168,122 @@ fn normalize_landing_settings(
     Ok(next)
 }
 
+fn parse_review_mode_setting(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("human".to_owned());
+    }
+    if let Some(flag) = setting_bool(value) {
+        return Ok(if flag { "ai".to_owned() } else { "human".to_owned() });
+    }
+    let Some(text) = value.as_str() else {
+        return Err("review mode must be a string".to_owned());
+    };
+    match setting_token(text).as_str() {
+        "" | "human" | "human-review" | "manual" | "manual-review" | "none" | "off" => {
+            Ok("human".to_owned())
+        }
+        "ai" | "ai-review" | "agent" | "agent-review" | "automatic" | "auto" | "enabled"
+        | "on" => Ok("ai".to_owned()),
+        "hybrid" | "ai-human" | "human-ai" | "mixed" => Ok("hybrid".to_owned()),
+        other => Err(format!(
+            "unknown review mode `{other}` (allowed: human, ai, hybrid)"
+        )),
+    }
+}
+
+fn parse_request_changes_setting(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("human".to_owned());
+    }
+    if let Some(flag) = setting_bool(value) {
+        return Ok(if flag { "agent".to_owned() } else { "human".to_owned() });
+    }
+    let Some(text) = value.as_str() else {
+        return Err("request_changes must be a string".to_owned());
+    };
+    match setting_token(text).as_str() {
+        "" | "human" | "human-review" | "manual" | "none" | "off" => Ok("human".to_owned()),
+        "agent" | "send-to-agent" | "send_to_agent" | "ai" | "reviewer" | "auto" => {
+            Ok("agent".to_owned())
+        }
+        "comment" | "comment-only" | "note" => Ok("comment".to_owned()),
+        other => Err(format!(
+            "unknown request_changes behavior `{other}` (allowed: human, agent, comment)"
+        )),
+    }
+}
+
+fn optional_trimmed_setting(value: &Value, field: &str) -> Result<Option<String>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(format!("{field} must be a string or null"));
+    };
+    let trimmed = text.trim();
+    Ok(if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    })
+}
+
+fn normalize_review_settings(
+    base: &ReviewSettings,
+    value: &Value,
+) -> Result<ReviewSettings, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("review settings must be a JSON object".to_owned());
+    };
+    let mut next = base.clone();
+    let get = |keys: &[&str]| -> Option<&Value> { keys.iter().find_map(|key| obj.get(*key)) };
+
+    if let Some(raw) = get(&["mode", "review_mode", "reviewMode"]) {
+        next.mode = parse_review_mode_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "reviewer_agent_slug",
+        "reviewer_agent",
+        "reviewer",
+        "agent_slug",
+        "agent",
+    ]) {
+        next.reviewer_agent_slug = optional_trimmed_setting(raw, "reviewer_agent_slug")?;
+    }
+    if let Some(raw) = get(&["reviewer_model", "reviewer_model_id", "model"]) {
+        next.reviewer_model = optional_trimmed_setting(raw, "reviewer_model")?;
+    }
+    if let Some(raw) = get(&[
+        "request_changes",
+        "on_request_changes",
+        "request_changes_behavior",
+        "request-changes",
+    ]) {
+        next.request_changes = parse_request_changes_setting(raw)?;
+    }
+    if let Some(raw) = get(&["auto_approve", "autoApprove", "allow_auto_approve"]) {
+        next.auto_approve = if raw.is_null() {
+            false
+        } else {
+            setting_bool(raw).ok_or_else(|| "auto_approve must be a boolean".to_owned())?
+        };
+    }
+    if let Some(raw) = get(&[
+        "human_final_gate",
+        "require_human_final_gate",
+        "human_gate",
+        "final_gate_human",
+    ]) {
+        next.human_final_gate = if raw.is_null() {
+            true
+        } else {
+            setting_bool(raw)
+                .ok_or_else(|| "human_final_gate must be a boolean".to_owned())?
+        };
+    }
+    Ok(next)
+}
+
 fn first_present_setting<'a>(
     obj: &'a serde_json::Map<String, Value>,
     keys: &[&str],
@@ -2117,6 +2306,19 @@ const LANDING_SECTION_KEYS: [&str; 6] = [
     "landing_config",
     "landingConfig",
     "completion",
+];
+const REVIEW_SECTION_KEYS: [&str; 4] = ["review", "review_settings", "reviewSettings", "review_config"];
+const REVIEW_FIELD_KEYS: [&str; 10] = [
+    "review_mode",
+    "reviewer_agent_slug",
+    "reviewer_agent",
+    "reviewer_model",
+    "request_changes",
+    "on_request_changes",
+    "request_changes_behavior",
+    "auto_approve",
+    "human_final_gate",
+    "require_human_final_gate",
 ];
 const TICKET_START_FIELD_KEYS: [&str; 29] = [
     "worktree",
@@ -2195,6 +2397,9 @@ fn apply_project_settings_patch(
                 }
                 "landing" | "landing-settings" | "landing-config" => {
                     next.landing = LandingSettingsConfig::default();
+                }
+                "review" | "review-settings" | "review-config" => {
+                    next.review = ReviewSettings::default();
                 }
                 "all" => next = ProjectSettings::default(),
                 _ => {}
@@ -2275,6 +2480,47 @@ fn apply_project_settings_patch(
         next.acknowledged = true;
         next.workflow_acknowledged = true;
         next.workflow_prompted = true;
+        // "Use defaults" in the combined workflow setup also records the
+        // human-review default as acknowledged.
+        next.review_acknowledged = true;
+        next.review_prompted = true;
+    }
+    if let Some(raw) = obj.get("review_acknowledged") {
+        next.review_acknowledged = if raw.is_null() {
+            true
+        } else {
+            setting_bool(raw)
+                .ok_or_else(|| "review_acknowledged must be a boolean".to_owned())?
+        };
+    }
+    if let Some(raw) = obj.get("review_prompted") {
+        next.review_prompted = if raw.is_null() {
+            true
+        } else {
+            setting_bool(raw).ok_or_else(|| "review_prompted must be a boolean".to_owned())?
+        };
+    }
+
+    // Note: merely parsing a review section (including re-loading the
+    // stored section) does NOT acknowledge the first-review prompt; the
+    // settings endpoints set `review_acknowledged` when a user explicitly
+    // saves a review policy (see `payload_mentions_review_settings`).
+    if let Some(raw) = first_present_setting(obj, &REVIEW_SECTION_KEYS) {
+        if raw.is_null() {
+            next.review = ReviewSettings::default();
+        } else {
+            next.review = normalize_review_settings(&next.review, raw)?;
+        }
+    } else {
+        let inline: serde_json::Map<String, Value> = obj
+            .iter()
+            .filter(|(key, _)| REVIEW_FIELD_KEYS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !inline.is_empty() {
+            next.review =
+                normalize_review_settings(&next.review, &Value::Object(inline))?;
+        }
     }
 
     if let Some(raw) = first_present_setting(obj, &LANDING_SECTION_KEYS) {
@@ -2309,6 +2555,26 @@ fn apply_project_settings_patch(
     }
 
     Ok(next)
+}
+
+/// Does this settings payload explicitly carry review policy fields (a
+/// review section, inline review fields, or the review acknowledgement
+/// flags)? Explicitly saving those through a settings endpoint acknowledges
+/// the first-review onboarding prompt.
+fn payload_mentions_review_settings(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    if first_present_setting(obj, &REVIEW_SECTION_KEYS).is_some()
+        || obj.contains_key("review_acknowledged")
+        || obj.contains_key("review_prompted")
+        || obj.keys().any(|key| REVIEW_FIELD_KEYS.contains(&key.as_str()))
+    {
+        return true;
+    }
+    obj.get("settings")
+        .map(payload_mentions_review_settings)
+        .unwrap_or(false)
 }
 
 async fn fetch_project_settings(
@@ -2374,18 +2640,37 @@ fn ticket_start_is_configured(ticket_start: &TicketStartSettings) -> bool {
     *ticket_start != TicketStartSettings::default()
 }
 
-/// Has this project configured its ticket workflow (start-of-work policy
-/// and/or an explicit landing plan)? A structured/local landing plan counts
-/// as explicit configuration, just like stored settings; inferred plans do
-/// not. Projects deliberately kept on defaults are covered by the explicit
-/// `acknowledged` / `workflow_acknowledged` flags instead.
+/// Has this project configured its ticket workflow? Every section must be
+/// covered: a ticket-start policy, an explicit landing plan (stored plan or
+/// structured/local landing file; inferred plans do not count), and a
+/// review policy. One configured section never suppresses onboarding for
+/// the others — e.g. a project with only an AGENTS.md landing section
+/// still gets prompted for its unconfigured ticket-start/review policy.
+/// Projects deliberately kept on defaults are covered by the explicit
+/// `acknowledged` / `workflow_acknowledged` (start+landing) and
+/// `review_acknowledged` flags instead.
 fn workflow_setup_configured(main_dir: Option<&str>, settings: &ProjectSettings) -> bool {
     let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
     let landing_plan_configured = settings.landing.is_plan_configured();
     let landing_file_configured = main_dir
         .map(|dir| explicit_landing_plan_present(dir, None))
         .unwrap_or(false);
-    ticket_start_configured || landing_plan_configured || landing_file_configured
+    ticket_start_configured
+        && (landing_plan_configured || landing_file_configured)
+        && settings.review.is_configured()
+}
+
+fn review_setup_info_json(settings: &ProjectSettings) -> Value {
+    let configured = settings.review.is_configured();
+    let acknowledged = settings.review_acknowledged;
+    let prompted = settings.review_prompted;
+    json!({
+        "configured": configured,
+        "acknowledged": acknowledged,
+        "prompted": prompted,
+        "prompt_required": !configured && !acknowledged && !prompted,
+        "review": settings.review.to_api_json(),
+    })
 }
 
 fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) -> Value {
@@ -2395,11 +2680,19 @@ fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) 
         .map(|dir| explicit_landing_plan_present(dir, None))
         .unwrap_or(false);
     let landing_configured = landing_plan_configured || landing_file_configured;
+    let review_configured = settings.review.is_configured();
     let configured = workflow_setup_configured(main_dir, settings);
     let acknowledged = settings.workflow_acknowledged || settings.acknowledged;
-    let needs_setup = !configured && !acknowledged;
+    let review_acknowledged = settings.review_acknowledged;
+    // A section needs setup when it is neither configured nor covered by an
+    // explicit defaults acknowledgement for that section.
+    let needs_setup = (!ticket_start_configured && !acknowledged)
+        || (!landing_configured && !acknowledged)
+        || (!review_configured && !review_acknowledged && !acknowledged);
     let prompted = settings.workflow_prompted;
     let prompt_required = needs_setup && !prompted;
+    let review_prompt_required =
+        !review_configured && !review_acknowledged && !settings.review_prompted;
     let discovered = match main_dir {
         Some(dir) => landing_setup_discovered_json(dir, None, settings),
         None => json!({
@@ -2411,12 +2704,18 @@ fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) 
         "configured": configured,
         "ticket_start_configured": ticket_start_configured,
         "landing_configured": landing_configured,
+        "review_configured": review_configured,
         "acknowledged": acknowledged,
+        "review_acknowledged": review_acknowledged,
+        "review_prompted": settings.review_prompted,
+        "review_prompt_required": review_prompt_required,
         "prompted": prompted,
         "needs_setup": needs_setup,
         "prompt_required": prompt_required,
         "ticket_start": settings.ticket_start.to_api_json(),
         "landing": settings.landing.to_api_json(),
+        "review": settings.review.to_api_json(),
+        "review_setup": review_setup_info_json(settings),
         "discovered": discovered,
     })
 }
@@ -2459,16 +2758,24 @@ fn workflow_setup_prompt_body(
          Current start defaults: worktree={worktree}; branch={branch} \
          (template {template}); dispatch prompt={prompt}; auto-finalize={auto_finalize}.\n\
          Discovered landing defaults: {landing_defaults}; clean ticket worktree {clean}; \
-         at least one commit ahead of main {commits}.\n\n\
+         at least one commit ahead of main {commits}.\n\
+         Review defaults: human review (a human reviews every finished ticket in \
+         Review before approval). You may instead opt into AI review or hybrid \
+         review (AI reviewer agent/model, request-changes behavior, auto-approve \
+         and whether a human final gate remains required).\n\n\
          This first ticket proceeds with the defaults so it is not blocked. Choose how \
-         tickets should start and land here:\n\
+         tickets should start, land, and be reviewed here:\n\
          - Configure the project's workflow in Project settings in the board UI (or the \
          coordinator via the update_project_settings action): PUT /api/projects/{project_id}/settings \
          with {{\"ticket_start\":{{\"worktree\":\"opencode|none\",\"branch\":\"none|ticket\",\
          \"branch_template\":\"board/{{card_id8}}\",\"prompt\":\"none|commit\",\
          \"auto_finalize\":\"none|commit\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
-         mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}}}};\n\
-         - Or explicitly proceed with the current defaults: Use defaults / \
+         mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}},\
+         \"review\":{{\"mode\":\"human|ai|hybrid\",\"reviewer_agent_slug\":\"<slug>\",\
+         \"reviewer_model\":\"<provider/model>\",\"request_changes\":\"human|agent|comment\",\
+         \"auto_approve\":false,\"human_final_gate\":true}}}};\n\
+         - Or explicitly proceed with the current defaults, including human review: \
+         Use defaults (human review) / \
          POST /api/projects/{project_id}/workflow-setup with {{\"use_defaults\":true}} \
          (also accepted by POST /api/projects/{project_id}/landing-setup).\n\
          The prompt/acknowledgement is recorded once per project; subsequent tickets will \
@@ -2500,6 +2807,10 @@ fn project_settings_api_json(
         obj.insert(
             "workflow_setup".to_owned(),
             workflow_setup_info_json(main_dir, settings),
+        );
+        obj.insert(
+            "review_setup".to_owned(),
+            review_setup_info_json(settings),
         );
         obj.insert(
             "acknowledged".to_owned(),
@@ -2547,6 +2858,8 @@ fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "workflow_setup": workflow_setup,
         "ticket_start": settings_json.get("ticket_start").cloned().unwrap_or(Value::Null),
         "landing_settings": settings_json.get("landing").cloned().unwrap_or(Value::Null),
+        "review": settings_json.get("review").cloned().unwrap_or(Value::Null),
+        "review_setup": review_setup_info_json(&settings),
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
     })
@@ -3756,6 +4069,69 @@ async fn maybe_surface_workflow_setup_prompt(
     true
 }
 
+fn review_setup_prompt_body(project_id: &str, settings: &ProjectSettings) -> String {
+    format!(
+        "This project's review policy isn't configured yet — this first finished \
+         ticket has reached Review under the default human review gate: a human \
+         reviews the work and approves (or requests changes) before it can land.\n\n\
+         Current review defaults: mode={mode}; request-changes behavior={request_changes}; \
+         auto-approve={auto_approve}; human final gate={human_final_gate}.\n\n\
+         You can keep human review, or opt into AI review / hybrid review instead:\n\
+         - Configure AI/hybrid review in Project settings in the board UI (or the \
+         coordinator via the update_project_settings action): choose the reviewer \
+         agent (reviewer_agent_slug) and reviewer model (reviewer_model), the \
+         request-changes behavior (human stays in the loop, or the reviewer sends \
+         changes back to the agent / comments only), whether the reviewer may \
+         auto-approve, and whether a human final gate still remains before landing: \
+         PUT /api/projects/{project_id}/settings with \
+         {{\"review\":{{\"mode\":\"ai|hybrid\",\"reviewer_agent_slug\":\"<slug>\",\
+         \"reviewer_model\":\"<provider/model>\",\"request_changes\":\"human|agent|comment\",\
+         \"auto_approve\":false,\"human_final_gate\":true}}}};\n\
+         - Or explicitly keep the default: Use defaults (human review) / \
+         POST /api/projects/{project_id}/workflow-setup with {{\"use_defaults\":true}} \
+         (this records the human-review acknowledgement).\n\
+         This prompt is human-facing (it is not sent to the ticket agent), is \
+         shown once per project at the first Review handoff, and never re-prompts \
+         once acknowledged or configured. Review settings remain editable later \
+         from Project settings.",
+        mode = settings.review.mode,
+        request_changes = settings.review.request_changes,
+        auto_approve = settings.review.auto_approve,
+        human_final_gate = settings.review.human_final_gate,
+    )
+}
+
+/// Surface the one-time first-review review-policy prompt once per project
+/// when the first card reaches Review (finished-session handoff or a manual
+/// move). Human-facing only (never sent to the agent); skipped when a review
+/// policy is already configured or the human-review default was already
+/// acknowledged. The card still waits in Review as usual — nothing is
+/// auto-approved by showing this prompt.
+async fn maybe_surface_review_setup_prompt(
+    state: &AppState,
+    project_id: &str,
+    card_id: &str,
+) -> bool {
+    let Ok(Some(settings)) = fetch_project_settings(&state.pool, project_id).await else {
+        return false;
+    };
+    let info = review_setup_info_json(&settings);
+    if !info["prompt_required"].as_bool().unwrap_or(false) {
+        return false;
+    }
+    let body = review_setup_prompt_body(project_id, &settings);
+    post_workflow_outcome_comment(&state.pool, card_id, &body).await;
+    let mut updated = settings;
+    updated.review_prompted = true;
+    if let Err(err) = save_project_settings(&state.pool, project_id, &updated).await {
+        tracing::error!(
+            "failed to persist review setup prompt state for project {project_id}: {err}"
+        );
+    }
+    publish_board_changed(state, project_id, Some(card_id));
+    true
+}
+
 async fn post_outcome_comment_with_sent(
     pool: &SqlitePool,
     card_id: &str,
@@ -4434,6 +4810,10 @@ async fn put_project_settings(
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
+    if payload_mentions_review_settings(&payload) {
+        updated.review_acknowledged = true;
+        updated.review_prompted = true;
+    }
     save_project_settings(&state.pool, &project_id, &updated)
         .await
         .map_err(internal_error)?;
@@ -4492,6 +4872,10 @@ async fn post_project_landing_setup(
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
+    if payload_mentions_review_settings(&payload) {
+        updated.review_acknowledged = true;
+        updated.review_prompted = true;
+    }
     save_project_settings(&state.pool, &project_id, &updated)
         .await
         .map_err(internal_error)?;
@@ -4550,6 +4934,12 @@ async fn post_project_workflow_setup(
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
+    if use_defaults || payload_mentions_review_settings(&payload) {
+        // Choosing defaults records human review as the acknowledged default;
+        // explicitly saving a review policy acknowledges it likewise.
+        updated.review_acknowledged = true;
+        updated.review_prompted = true;
+    }
     save_project_settings(&state.pool, &project_id, &updated)
         .await
         .map_err(internal_error)?;
@@ -5278,6 +5668,9 @@ async fn create_card(
     if card_list_kind(&state.pool, &list_id).await?.as_deref() == Some("ready") {
         maybe_surface_workflow_setup_prompt(&state, &project_id, &id).await;
     }
+    if card_list_kind(&state.pool, &list_id).await?.as_deref() == Some("review") {
+        maybe_surface_review_setup_prompt(&state, &project_id, &id).await;
+    }
     let row = fetch_card_row(&state.pool, &id)
         .await
         .map_err(internal_error)?;
@@ -5787,6 +6180,9 @@ async fn patch_card(
 
     if new_list_kind.as_deref() == Some("ready") {
         maybe_surface_workflow_setup_prompt(&state, &project_id, &card_id).await;
+    }
+    if new_list_kind.as_deref() == Some("review") {
+        maybe_surface_review_setup_prompt(&state, &project_id, &card_id).await;
     }
 
     let updated = fetch_card_row(&state.pool, &card_id)
@@ -8640,6 +9036,9 @@ async fn coordinator_tick_inner(
                         body.push_str(&summary);
                     }
                     post_outcome_comment(&state.pool, &card_id, &body).await;
+                    // First finished-session handoff: surface the one-time
+                    // human-facing review-policy prompt (once per project).
+                    maybe_surface_review_setup_prompt(state, &project_id, &card_id).await;
                     affected_project_ids.insert(project_id.clone());
                     completed += 1;
                 }
@@ -16340,6 +16739,10 @@ async fn apply_project_settings_action(
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
+    if payload_mentions_review_settings(&patch) {
+        updated.review_acknowledged = true;
+        updated.review_prompted = true;
+    }
     save_project_settings(&state.pool, project_id, &updated)
         .await
         .map_err(|err| err.to_string())?;
@@ -16358,7 +16761,9 @@ async fn apply_project_settings_action(
         "settings": api.get("settings").cloned().unwrap_or(Value::Null),
         "ticket_start": api.get("ticket_start").cloned().unwrap_or(Value::Null),
         "landing": api.get("landing").cloned().unwrap_or(Value::Null),
+        "review": api.get("review").cloned().unwrap_or(Value::Null),
         "landing_setup": api.get("landing_setup").cloned().unwrap_or(Value::Null),
+        "review_setup": api.get("review_setup").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -16432,6 +16837,11 @@ async fn apply_chat_action(
         "update_ticket_start" | "set_ticket_start" | "update_ticket_start_settings"
         | "configure_ticket_start" => {
             apply_project_settings_action(state, project_id, action, Some("ticket_start"))
+                .await
+                .unwrap_or_else(|err| action_error(&op, err))
+        }
+        "update_review_settings" | "set_review_settings" | "update_review" | "configure_review" => {
+            apply_project_settings_action(state, project_id, action, Some("review"))
                 .await
                 .unwrap_or_else(|err| action_error(&op, err))
         }
@@ -18883,7 +19293,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; saving settings acknowledges the first-run landing/workflow setup prompts and use_defaults:true records use of discovered defaults; partial updates preserve other fields). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent_slug?:string,reviewer_model?:string,request_changes?:\"human\"|\"agent\"|\"comment\",auto_approve?:bool,human_final_gate?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; review defaults to human review (a human gates every finished ticket in Review) and only an explicit ai/hybrid review section opts into AI review; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -19647,6 +20057,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         )
         .route(
             "/api/projects/{id}/workflow-setup",
+            get(get_project_settings).post(post_project_workflow_setup),
+        )
+        .route(
+            "/api/projects/{id}/review-setup",
             get(get_project_settings).post(post_project_workflow_setup),
         )
         .route(
