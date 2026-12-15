@@ -402,6 +402,7 @@ struct Setup {
     cookie: String,
     root: PathBuf,
     dir: PathBuf,
+    db_url: String,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
 }
@@ -411,7 +412,8 @@ async fn setup_with_chat_timeout(chat_reply_timeout_secs: u64) -> Setup {
     let dir = project_dir(&root, "alpha");
     let (fake_url, fake) = spawn_fake_opencode().await;
 
-    let mut config = Config::for_test(&temp_database_url());
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
@@ -454,6 +456,7 @@ async fn setup_with_chat_timeout(chat_reply_timeout_secs: u64) -> Setup {
         cookie,
         root,
         dir,
+        db_url,
         project_id,
         fake,
     }
@@ -1671,5 +1674,104 @@ async fn chat_create_agent_action_is_refused_and_writes_no_file() {
     assert!(
         prompts.iter().all(|prompt| !prompt.contains("create_agent{")),
         "coordinator prompt must not offer create_agent: {prompts:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator add_comment delivery to a live card session
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn coordinator_add_comment_delivers_to_in_progress_session() {
+    let s = setup().await;
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Running work",
+        "Already going",
+    )
+    .await;
+    let card_id = id_of(&card, "card");
+
+    // Put the card in progress with a live session, as dispatch would.
+    let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let in_progress_id = list_by_kind(&board, "in_progress")["id"]
+        .as_str()
+        .expect("in_progress list id")
+        .to_owned();
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("pool should connect");
+    sqlx::query("UPDATE cards SET list_id = ?, session_id = 'ses_card_1' WHERE id = ?")
+        .bind(&in_progress_id)
+        .bind(&card_id)
+        .execute(&pool)
+        .await
+        .expect("card should be placed in progress with a session");
+    pool.close().await;
+
+    // No explicit flag: an in-progress card with a session gets the comment.
+    // Explicit send_to_agent:true delivers too; explicit false stays unsent.
+    let reply = reply_with_actions(
+        "Noted.",
+        json!([
+            { "op": "add_comment", "card_id": card_id, "body": "auto scope update" },
+            { "op": "add_comment", "card_id": card_id, "body": "explicit scope update", "send_to_agent": true },
+            { "op": "add_comment", "card_id": card_id, "body": "human only note", "send_to_agent": false },
+        ]),
+    );
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Update the running card").await;
+    assert_eq!(status, StatusCode::OK, "chat should succeed, body: {body}");
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 3, "actions_applied: {applied:?}");
+    for entry in applied {
+        assert_eq!(entry["status"], json!("ok"), "entry: {entry}, body: {body}");
+    }
+    assert_eq!(applied[0]["sent_to_agent"], json!(true), "auto-sent entry: {applied:?}");
+    assert_eq!(applied[1]["sent_to_agent"], json!(true), "explicit entry: {applied:?}");
+    assert_eq!(applied[2]["sent_to_agent"], json!(false), "human-only entry: {applied:?}");
+
+    let comments = list_comments_ok(&s, &card_id).await;
+    let by_body = |needle: &str| {
+        comments
+            .iter()
+            .find(|c| c["body"].as_str() == Some(needle))
+            .unwrap_or_else(|| panic!("comment {needle:?} should exist, got: {comments:?}"))
+    };
+    for needle in ["auto scope update", "explicit scope update"] {
+        let comment = by_body(needle);
+        assert_eq!(comment["sent_to_agent"], json!(true), "{needle}: {comment}");
+        assert!(
+            comment["sent_at"].as_str().is_some_and(|v| !v.is_empty()),
+            "{needle} should have sent_at, got: {comment}"
+        );
+    }
+    let human_only = by_body("human only note");
+    assert_eq!(human_only["sent_to_agent"], json!(false), "{human_only}");
+    assert!(human_only["sent_at"].is_null(), "{human_only}");
+
+    // Both delivered comments reached the card session prompt, with the
+    // author attribution and fresh board CLI token context.
+    let prompts = fake_prompt_texts(&s.fake);
+    for needle in ["auto scope update", "explicit scope update"] {
+        let prompt = prompts
+            .iter()
+            .find(|p| p.contains(needle))
+            .unwrap_or_else(|| panic!("card session should have been prompted with {needle:?}, got: {prompts:?}"));
+        assert!(
+            prompt.contains(&format!("Card comment from {NAME}:")),
+            "prompt should attribute the comment, got: {prompt}"
+        );
+        assert!(
+            prompt.contains("BOARD_TOKEN=") && prompt.contains(&card_id),
+            "prompt should carry board CLI context for the card, got: {prompt}"
+        );
+    }
+    assert!(
+        !prompts.iter().any(|p| p.contains("human only note")),
+        "explicitly unsent comment must not be prompted, got: {prompts:?}"
     );
 }
