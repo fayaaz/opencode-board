@@ -2321,8 +2321,11 @@ function chatStreamEventRunning(event) {
   var et = String(event.event_type || "");
   if (et === "session.execution.succeeded" || et === "session.execution.failed" ||
       et === "session.execution.interrupted" || et === "session.idle") return false;
+  if (et.indexOf("session.step.") === 0 &&
+      (et.slice(-7) === ".failed" || et.slice(-6) === ".error")) return false;
   var status = String(event.status || "");
-  if (status === "idle") return false;
+  if (status === "idle" || status === "step-error" ||
+      status === "error" || status === "failed") return false;
   if (status) return true;
   return et.indexOf("session.execution.started") === 0 ||
     et.indexOf("session.step.") === 0 ||
@@ -2351,6 +2354,9 @@ function chatStreamActivityKind(event) {
     var toolStatus = chatStreamToolStatusOf(event);
     return toolStatus ? "tool-" + toolStatus : "tool-running";
   }
+  if (status === "step-error" || status === "error" || status === "failed" ||
+      (et.indexOf("session.step.") === 0 &&
+       (et.slice(-7) === ".failed" || et.slice(-6) === ".error"))) return "step-error";
   if (status === "thinking" || et.indexOf("session.reasoning.") === 0) return "thinking";
   if (status === "responding" || et.indexOf("session.text.") === 0) return "responding";
   if (et === "session.execution.started") return "waiting-model";
@@ -2373,6 +2379,7 @@ function chatStreamStepLabel(event) {
     case "tool-running": return "Running " + tool + "…";
     case "tool-completed": return tool + " finished";
     case "tool-error": return tool + " failed";
+    case "step-error": return "Step failed";
     case "waiting-permission": return "Waiting for permission";
     case "waiting-answer": return "Waiting for your answer";
     case "queued": return "Queued…";
@@ -2849,6 +2856,7 @@ function chatActivityKindFromLabel(label) {
   if (text.indexOf("Retrying") === 0) return "retrying";
   if (text.indexOf("Queued") === 0) return "queued";
   if (text.indexOf("Waiting for model") === 0) return "waiting-model";
+  if (text.indexOf("Step failed") === 0) return "step-error";
   if (text.indexOf("Thinking") === 0) return "thinking";
   if (text.indexOf("Responding") === 0) return "responding";
   if (text.indexOf("Running ") === 0 || text.indexOf("Preparing ") === 0) return "tool-running";

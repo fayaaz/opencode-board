@@ -302,8 +302,9 @@ fn status_of_event(
         // OpenCode v2 execution lifecycle replaces legacy session.idle/status.
         "session.idle" | "session.execution.succeeded" | "session.execution.failed"
         | "session.execution.interrupted" => return Some("idle"),
+        "session.step.failed" | "session.step.error" => return Some("step-error"),
         "session.execution.started" | "session.step.started" | "session.step.ended"
-        | "session.step.failed" | "session.step.first-token" | "session.step.streamed" => {
+        | "session.step.first-token" | "session.step.streamed" => {
             return Some("running");
         }
         "session.tool.input.started" | "session.tool.input.delta" | "session.tool.input.ended" => {
