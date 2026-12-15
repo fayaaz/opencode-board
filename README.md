@@ -208,29 +208,23 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
    re-dispatch creates the next attempt's worktree, a dirty prior
    attempt worktree is named in a card comment (files + path) so its
    uncommitted work can be rescued instead of silently orphaned.
-2. **Dispatch Ready cards**, in creation order. For each card it picks an
-   agent by the default-agent rules below.
+2. **Dispatch Ready cards**, in creation order.
 
-**Default agent selection.** There is no per-project default-agent setting;
-the choice is made per card, in this order:
-
-1. **Pinned agent** — the agent pinned on the card (drawer **Pinned agent**
-   picker, or `board assign <card-id> <agent-slug>`) is tried first, when it
-   is still enabled and under its `max_concurrent` cap.
-2. **Least-busy custom agent** — otherwise the enabled file-defined custom
-   agent with the fewest In Progress cards (plus Ready cards that already
-   have a session) that is still under its `max_concurrent` cap
-   (`max_concurrent` in the agent file, default 3). Project authors
-   influence this default by which custom agents they define and the caps
-   they set; a project that wants one specific agent to take the work pins
-   it per card (rule 1), so the pick is explicit and visible on the card.
-3. **Built-in `build` agent** — if the project has no enabled custom
-   agents, the built-in `build` agent is used (with OpenCode's default
-   model, unless the ticket picks its own model — see
-   [Picking a model for a ticket](#picking-a-model-for-a-ticket)).
-
-If a project has custom agents but all are at cap (and none is pinned and
-under cap), the card stays in Ready until capacity frees up.
+**Default agent selection.** For each card the board picks the **Pinned agent**
+first (including the built-in `build` sentinel; set in the drawer or via
+`board assign <card-id> <agent-slug>`). Without a usable pin it resolves the
+project's configured `ticket_start.default_agent` (which defaults to the
+built-in `build` agent, not an arbitrary custom agent), preferring that agent
+over the least-busy custom agent. Enabled custom agents in the project are
+the candidates — excluding `mode: subagent` agents, which are never
+auto-dispatched by the board — ordered by fewest In Progress cards.
+If the configured default agent is missing, disabled, or subagent-only,
+dispatch falls back to the built-in `build` agent. When a card is preferring
+a custom candidate (explicit pin or configured default) and all candidates
+are at their `max_concurrent` cap, it stays in Ready. If a project has no
+custom candidates, the built-in `build` agent is used. Newly created cards
+without an explicit pin adopt the project default as their pinned agent
+(built-in `build` when unset).
 
 Dispatch (`dispatch_to_opencode`) then:
 
@@ -464,7 +458,8 @@ or `reset: ["all"]` resets sections).
     "prompt": "none",
     "auto_finalize": "none",
     "commit_message": null,
-    "pre_worktree_command": null
+    "pre_worktree_command": null,
+    "default_agent": "build"
   },
   "landing": {
     "strategy": null,
@@ -489,6 +484,14 @@ or `reset: ["all"]` resets sections).
   }
 }
 ```
+
+In the board UI, the **Project settings** form edits the same fields and
+includes a **Default agent** picker (`build (built-in default)` plus the
+project's agents) for `ticket_start.default_agent`. The new-card drawer
+preselects that project default as the card's pinned agent (built-in `build`
+when unset) and shows the project default/selected agent in a hint below the
+pinned-agent picker; `(no pinned agent)` remains selectable to create an
+explicitly unpinned card.
 
 These are the defaults: permissive and workflow-agnostic, with no forced
 branch/commit workflow and no automatic git mutations. `ticket_start`:
@@ -518,6 +521,23 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   non-zero exit or timeout blocks the card with the command, exit status
   and output tail in `last_error` (fix it and move the card back to
   Ready to retry).
+
+- `default_agent`: agent slug or id for newly created cards and unpinned
+  cards at dispatch; defaults to the built-in `build` agent. `null`, an
+  empty string, and resetting `ticket_start` all resolve back to `build`.
+  The built-in `build` is always valid; any other configured agent must
+  exist for the project and be enabled (unknown slugs/ids and disabled
+  agents are rejected with `400`). Accepts nested
+  `ticket_start.default_agent` or the flat top-level `default_agent`
+  alias (with the usual camelCase/`_`/`-` variants). When a card is
+  created without an explicit agent (API, create-from-session, or
+  coordinator `create_card` action), this default is applied as its
+  pinned agent; an explicit pinned agent (or explicit null/unassigned)
+  overrides it, and dispatch prefers the default agent for unpinned
+  cards before least-busy selection, falling back to built-in `build`
+  when no override is configured. In the Project settings UI this is the
+  **Default agent** select; the new-card drawer preselects it and displays
+  the resolved default in the pinned-agent hint.
 
 **Pre-dispatch preparation.** At pre-dispatch the board performs the
 structured `ticket_start` preparation above — creating the OpenCode
@@ -960,7 +980,9 @@ exactly the agent you defined; OpenCode built-in/global agents are
 discovered upstream (never copied verbatim into a project) and can be
 assigned to a card by slug like any other agent. OpenCode's built-in
 agents (`build`, `plan`, `general`, `explore`) are listed alongside
-custom ones.
+custom ones. Agents whose front matter sets `mode: subagent` are excluded
+from board dispatch candidates (they are not auto-picked or used as a
+configured default at dispatch, though they remain listed/assignable).
 
 The Agents panel is a read-only directory (slug, description, mode,
 model, source file path, orphaned badge) — there is deliberately no
@@ -1312,11 +1334,15 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
   (`ls -ld <project>`) against `APP_UID`/`APP_GID` (default 1002/1002); if it
   differs, rebuild with the host owner's ids: `docker compose up --build -d`.
 - **Card stuck in Ready.** Coordinator disabled (`COORDINATOR_ENABLED`),
-  all custom agents at their `max_concurrent` cap (or the pinned agent
-  disabled), or OpenCode unreachable at dispatch time — dispatch failures go
-  to Blocked, so a card remaining in Ready usually means the coordinator
-  never attempted it. Check `GET /api/coordinator/status`, the logs, and try
-  **Tick now**.
+  OpenCode unreachable at dispatch time, or every dispatch candidate the
+  card could use is at its `max_concurrent` cap (a card whose explicit pin
+  or configured default is busy still tries the other candidates, and only
+  waits when all are at cap; with no default override unpinned cards go
+  straight to built-in `build`, and a missing/disabled/subagent-only
+  default or pin also falls back to `build`). Dispatch failures go to
+  Blocked, so a card remaining in Ready usually means the coordinator never
+  attempted it. Check `GET /api/coordinator/status`, the project's
+  `ticket_start.default_agent` setting, the logs, and try **Tick now**.
 - **Card stuck in In Progress.** Its OpenCode session may still be active, or
   reconciliation was skipped because `/api/session/active` was unreachable.
   Check the session in OpenCode, or Interrupt the card to send it back to Ready.

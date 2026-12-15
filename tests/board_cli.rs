@@ -430,6 +430,20 @@ async fn setup_internal(listener: Option<tokio::net::TcpListener>) -> Setup {
     let (status, _h, listed) = get_json(app.clone(), &format!("/api/projects/{project_id}/agents"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "list agents: {listed}");
     let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
+    let (status, _h, body) = request_json(
+        app.clone(),
+        "PUT",
+        &format!("/api/projects/{project_id}/settings"),
+        Some(&cookie),
+        None,
+        Some(&json!({"ticket_start": {"default_agent": "fast-coder"}})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "setting the project default agent should succeed, got: {body}"
+    );
 
     Setup { app, cookie, root, dir, project_id, agent_id, fake, db_url, board_url }
 }

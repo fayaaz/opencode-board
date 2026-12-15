@@ -1514,6 +1514,10 @@ struct TicketStartSettings {
     /// creation. Unset (`None`) means no commands run; executing it is a
     /// separate concern from storing the setting.
     pre_worktree_command: Option<String>,
+    /// Default agent (slug or agent id) assigned to newly created cards
+    /// and preferred for unpinned cards at dispatch. The built-in `build`
+    /// agent is the default and is always accepted.
+    default_agent: String,
 }
 
 impl Default for TicketStartSettings {
@@ -1526,6 +1530,7 @@ impl Default for TicketStartSettings {
             auto_finalize: "none".to_owned(),
             commit_message: None,
             pre_worktree_command: None,
+            default_agent: "build".to_owned(),
         }
     }
 }
@@ -1587,6 +1592,7 @@ impl TicketStartSettings {
             "auto_finalize": self.auto_finalize,
             "commit_message": self.commit_message,
             "pre_worktree_command": self.pre_worktree_command,
+            "default_agent": self.default_agent,
         })
     }
 
@@ -1614,6 +1620,7 @@ impl TicketStartSettings {
             "commit_on_finish": self.auto_finalize_commit(),
             "commit_message": self.commit_message,
             "pre_worktree_command": self.pre_worktree_command,
+            "default_agent": self.default_agent,
         })
     }
 }
@@ -2308,6 +2315,28 @@ fn parse_commit_toggle(value: &Value, field: &str) -> Result<String, String> {
     }
 }
 
+/// Normalize a default-agent value: unset/empty and the built-in `build`
+/// agent (case-insensitive) all resolve to `build`; any other slug or id is
+/// kept trimmed as given.
+fn normalize_default_agent(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("build") {
+        "build"
+    } else {
+        trimmed
+    }
+}
+
+fn parse_default_agent_setting(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("build".to_owned());
+    }
+    let Some(text) = value.as_str() else {
+        return Err("default_agent must be a string or null".to_owned());
+    };
+    Ok(normalize_default_agent(text).to_owned())
+}
+
 fn normalize_ticket_start_settings(
     base: &TicketStartSettings,
     value: &Value,
@@ -2469,6 +2498,21 @@ fn normalize_ticket_start_settings(
         } else {
             return Err("pre_worktree_command must be a string or null".to_owned());
         }
+    }
+    if let Some(raw) = get(&[
+        "default_agent",
+        "default-agent",
+        "defaultAgent",
+        "default_agent_slug",
+        "default-agent-slug",
+        "defaultAgentSlug",
+        "default_agent_id",
+        "default-agent-id",
+        "defaultAgentId",
+        "agent",
+        "agent_slug",
+    ]) {
+        next.default_agent = parse_default_agent_setting(raw)?;
     }
     Ok(next)
 }
@@ -2778,7 +2822,7 @@ const REVIEW_FIELD_KEYS: &[&str] = &[
     "reviewer",
     "human_final_gate",
 ];
-const TICKET_START_FIELD_KEYS: [&str; 33] = [
+const TICKET_START_FIELD_KEYS: [&str; 44] = [
     "worktree",
     "worktree_mode",
     "worktree_prepare",
@@ -2812,6 +2856,17 @@ const TICKET_START_FIELD_KEYS: [&str; 33] = [
     "pre_worktree_commands",
     "pre_dispatch_command",
     "before_worktree_command",
+    "default_agent",
+    "default-agent",
+    "defaultAgent",
+    "default_agent_slug",
+    "default-agent-slug",
+    "defaultAgentSlug",
+    "default_agent_id",
+    "default-agent-id",
+    "defaultAgentId",
+    "agent",
+    "agent_slug",
 ];
 const LANDING_FIELD_KEYS: [&str; 25] = [
     "strategy",
@@ -3144,6 +3199,206 @@ async fn save_project_settings(
     Ok(())
 }
 
+/// Best-effort ingest of `.opencode/agents/*.md` before resolving a pin or
+/// configured default, so a slug from a just-created file resolves without
+/// the caller having listed agents first. Errors are ignored: the existing
+/// DB cache stays authoritative when the project directory is unavailable.
+async fn sync_project_agent_files_best_effort(state: &AppState, project_id: &str) {
+    if let Ok(Some(directory)) = state.project_directory(project_id).await {
+        let _ = sync_project_agent_files(state, project_id, &directory).await;
+    }
+}
+
+/// Look up a project-scoped agent by id or slug (an id match wins),
+/// returning its id and enabled flag. Shared by pin resolution and settings
+/// validation so both agree on which agent a name refers to.
+async fn find_project_agent(
+    pool: &SqlitePool,
+    project_id: &str,
+    name: &str,
+) -> Result<Option<(String, bool)>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, enabled FROM agents WHERE project_id = ? AND (id = ? OR slug = ?) \
+         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, created_at ASC, rowid ASC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(name)
+    .bind(name)
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| {
+        let enabled: i64 = row.get("enabled");
+        (row.get("id"), enabled != 0)
+    }))
+}
+
+/// Validate the project's configured default agent: the built-in `build`
+/// agent is always valid; any other value must resolve (by slug or id) to
+/// an existing, enabled agent in this project. Invoked after a settings
+/// patch is applied and before it is persisted, so invalid values are
+/// rejected without overwriting the previously stored settings.
+async fn validate_project_default_agent(
+    state: &AppState,
+    project_id: &str,
+    default_agent: &str,
+) -> Result<(), String> {
+    let value = normalize_default_agent(default_agent);
+    if value == "build" {
+        return Ok(());
+    }
+    sync_project_agent_files_best_effort(state, project_id).await;
+    match find_project_agent(&state.pool, project_id, value)
+        .await
+        .map_err(|err| err.to_string())?
+    {
+        None => Err(format!(
+            "unknown agent `{value}`: default_agent must be `build` or an existing enabled agent in this project"
+        )),
+        Some((_, false)) => Err(format!(
+            "agent `{value}` is disabled and cannot be the default agent"
+        )),
+        Some((_, true)) => Ok(()),
+    }
+}
+
+/// Explicit pin input parsed from a create payload or coordinator action.
+/// Presence is significant: a missing key means "apply the project
+/// default"; an explicit null/empty string means "leave unassigned".
+enum PinnedAgentInput {
+    Absent,
+    Unassigned,
+    Named(String),
+}
+
+fn parse_pinned_agent_input(payload: &Value) -> Result<PinnedAgentInput, String> {
+    for key in [
+        "pinned_agent_id",
+        "pinnedAgentId",
+        "pinned_agent_slug",
+        "agent_slug",
+    ] {
+        let Some(value) = payload.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            return Ok(PinnedAgentInput::Unassigned);
+        }
+        let Some(text) = value.as_str() else {
+            return Err(format!("{key} must be a string or null"));
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(PinnedAgentInput::Unassigned);
+        }
+        return Ok(PinnedAgentInput::Named(trimmed.to_owned()));
+    }
+    Ok(PinnedAgentInput::Absent)
+}
+
+/// Resolve an explicit pinned agent (slug or id) for card creation. The
+/// built-in `build` sentinel is always accepted; any other value must match
+/// an enabled agent in the project.
+async fn resolve_named_pinned_agent(
+    pool: &SqlitePool,
+    project_id: &str,
+    name: &str,
+) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("build") {
+        return Ok("build".to_owned());
+    }
+    match find_project_agent(pool, project_id, trimmed)
+        .await
+        .map_err(|err| err.to_string())?
+    {
+        None => Err("unknown agent".to_owned()),
+        Some((_, false)) => Err("agent is disabled".to_owned()),
+        Some((id, true)) => Ok(id),
+    }
+}
+
+/// Resolve the project's configured default agent to the built-in `build`
+/// sentinel or the id of an existing, enabled, project-scoped agent. A
+/// missing or disabled configured default falls back to `build`.
+async fn resolve_default_agent_pin(
+    pool: &SqlitePool,
+    project_id: &str,
+    configured: &str,
+) -> Result<String, sqlx::Error> {
+    let value = normalize_default_agent(configured);
+    if value == "build" {
+        return Ok("build".to_owned());
+    }
+    Ok(match find_project_agent(pool, project_id, value).await? {
+        Some((id, true)) => id,
+        _ => "build".to_owned(),
+    })
+}
+
+/// Failure resolving the agent pin for a newly created card.
+enum PinResolutionError {
+    /// The caller supplied an invalid pin (HTTP 400).
+    Invalid(String),
+    /// Storage or lookup failure (HTTP 500).
+    Internal(String),
+}
+
+impl std::fmt::Display for PinResolutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::Internal(message) => f.write_str(message),
+        }
+    }
+}
+
+impl PinResolutionError {
+    fn into_http(self) -> (StatusCode, Json<Value>) {
+        match self {
+            Self::Invalid(message) => bad_request(&message),
+            Self::Internal(message) => internal_error(message),
+        }
+    }
+}
+
+/// Resolve the pinned agent for a newly created card: apply the project
+/// default only when the caller did not supply a pin at all; an explicit
+/// pin (including null/empty) wins. Shared by the HTTP and coordinator
+/// action creation paths, which map [`PinResolutionError`] to their own
+/// error shape.
+async fn resolve_created_card_pin(
+    state: &AppState,
+    project_id: &str,
+    input: PinnedAgentInput,
+) -> Result<Option<String>, PinResolutionError> {
+    match input {
+        PinnedAgentInput::Unassigned => Ok(None),
+        PinnedAgentInput::Named(name) => {
+            if !name.eq_ignore_ascii_case("build") {
+                sync_project_agent_files_best_effort(state, project_id).await;
+            }
+            resolve_named_pinned_agent(&state.pool, project_id, &name)
+                .await
+                .map(Some)
+                .map_err(PinResolutionError::Invalid)
+        }
+        PinnedAgentInput::Absent => {
+            let settings = fetch_project_settings(&state.pool, project_id)
+                .await
+                .map_err(|err| PinResolutionError::Internal(err.to_string()))?
+                .unwrap_or_default();
+            let default_agent = normalize_default_agent(&settings.ticket_start.default_agent);
+            if default_agent != "build" {
+                sync_project_agent_files_best_effort(state, project_id).await;
+            }
+            resolve_default_agent_pin(&state.pool, project_id, default_agent)
+                .await
+                .map(Some)
+                .map_err(|err| PinResolutionError::Internal(err.to_string()))
+        }
+    }
+}
+
 fn landing_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) -> Value {
     let plan_configured = settings.landing.is_plan_configured();
     let file_configured = main_dir
@@ -3295,6 +3550,7 @@ fn workflow_setup_prompt_body(
          (template {template}); dispatch prompt={prompt}; auto-finalize={auto_finalize}; \
          pre_worktree_command={pre_worktree_command} (optional freeform command run in the \
          main checkout before dispatch; unset means no commands run).\n\
+         default agent={default_agent}.\n\
          Discovered landing defaults: {landing_defaults}; clean ticket worktree {clean}; \
          at least one commit ahead of main {commits}.\n\
          Review defaults: human review (a human reviews every finished ticket in \
@@ -3307,7 +3563,7 @@ fn workflow_setup_prompt_body(
          coordinator via the update_project_settings action): PUT /api/projects/{project_id}/settings \
          with {{\"ticket_start\":{{\"worktree\":\"opencode|none\",\"branch\":\"none|ticket\",\
          \"branch_template\":\"board/{{card_id8}}\",\"prompt\":\"none|commit\",\
-         \"auto_finalize\":\"none|commit\",\"pre_worktree_command\":\"<optional multiline command>\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
+         \"auto_finalize\":\"none|commit\",\"pre_worktree_command\":\"<optional multiline command>\",\"default_agent\":\"build|<agent-slug-or-id>\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
          mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}},\
          \"review\":{{\"mode\":\"human|ai|hybrid\",\"reviewer_agent_slug\":\"<slug>\",\
          \"reviewer_model\":\"<provider/model>\",\"request_changes\":\"human|agent|comment\",\
@@ -3323,6 +3579,8 @@ fn workflow_setup_prompt_body(
         template = ticket_start.branch_template,
         prompt = ticket_start.prompt,
         auto_finalize = ticket_start.auto_finalize,
+        pre_worktree_command = pre_worktree_command,
+        default_agent = ticket_start.default_agent,
     )
 }
 
@@ -5471,6 +5729,9 @@ async fn put_project_settings(
     };
     let mut updated = apply_project_settings_patch(&existing, &payload)
         .map_err(|err| bad_request(&err))?;
+    validate_project_default_agent(&state, &project_id, &updated.ticket_start.default_agent)
+        .await
+        .map_err(|err| bad_request(&err))?;
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
@@ -5533,6 +5794,9 @@ async fn post_project_landing_setup(
     } else {
         existing
     };
+    validate_project_default_agent(&state, &project_id, &updated.ticket_start.default_agent)
+        .await
+        .map_err(|err| bad_request(&err))?;
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
@@ -5595,6 +5859,9 @@ async fn post_project_workflow_setup(
     } else {
         existing
     };
+    validate_project_default_agent(&state, &project_id, &updated.ticket_start.default_agent)
+        .await
+        .map_err(|err| bad_request(&err))?;
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
@@ -6278,17 +6545,11 @@ async fn create_card(
     // Provider and model must be set together (or both omitted).
     let card_model = resolve_card_model(&payload, CardModelSelection::default())
         .map_err(|message| bad_request(&message))?;
-    let pinned_agent_id = payload_string_field(&payload, &["pinned_agent_id", "pinnedAgentId"]);
-    if let Some(pinned) = pinned_agent_id.as_deref() {
-        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE id = ?")
-            .bind(pinned)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(internal_error)?;
-        if exists == 0 {
-            return Err(bad_request("unknown agent"));
-        }
-    }
+    let pinned_input =
+        parse_pinned_agent_input(&payload).map_err(|message| bad_request(&message))?;
+    let pinned_agent_id = resolve_created_card_pin(&state, &project_id, pinned_input)
+        .await
+        .map_err(PinResolutionError::into_http)?;
 
     let (ticket_seq, ticket_key) = allocate_ticket_key(&state.pool, &project_id)
         .await
@@ -6575,9 +6836,7 @@ async fn patch_card(
         || payload.get("pinned_agent_slug").is_some()
         || payload.get("agent_slug").is_some()
     {
-        if let Ok(Some(dir)) = state.project_directory(&project_id).await {
-            let _ = sync_project_agent_files(&state, &project_id, &dir).await;
-        }
+        sync_project_agent_files_best_effort(&state, &project_id).await;
     }
     if let Some(value) = payload.get("pinned_agent_id") {
         if value.is_null() {
@@ -6586,6 +6845,8 @@ async fn patch_card(
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 pinned_agent_id = None;
+            } else if trimmed.eq_ignore_ascii_case("build") {
+                pinned_agent_id = Some("build".to_owned());
             } else {
                 let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE id = ?")
                     .bind(trimmed)
@@ -6626,6 +6887,8 @@ async fn patch_card(
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 pinned_agent_id = None;
+            } else if trimmed.eq_ignore_ascii_case("build") {
+                pinned_agent_id = Some("build".to_owned());
             } else {
                 let by_slug: Option<String> =
                     sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND slug = ?")
@@ -6667,14 +6930,16 @@ async fn patch_card(
         || payload.get("agent_slug").is_some();
     if pin_field_present {
         if let Some(agent_id) = pinned_agent_id.as_deref() {
-            let enabled: Option<i64> =
-                sqlx::query_scalar("SELECT enabled FROM agents WHERE id = ?")
-                    .bind(agent_id)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .map_err(internal_error)?;
-            if enabled == Some(0) {
-                return Err(bad_request("agent is disabled"));
+            if agent_id != "build" {
+                let enabled: Option<i64> =
+                    sqlx::query_scalar("SELECT enabled FROM agents WHERE id = ?")
+                        .bind(agent_id)
+                        .fetch_optional(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                if enabled == Some(0) {
+                    return Err(bad_request("agent is disabled"));
+                }
             }
         }
     }
@@ -7743,6 +8008,13 @@ struct DispatchCandidate {
     variant: Option<String>,
     max_concurrent: i64,
     in_progress_count: i64,
+}
+
+impl DispatchCandidate {
+    /// True when `name` (an agent slug or id) identifies this candidate.
+    fn matches(&self, name: &str) -> bool {
+        self.agent_id.as_deref() == Some(name) || self.slug == name
+    }
 }
 
 async fn list_id_for_kind(
@@ -11598,8 +11870,17 @@ async fn coordinator_tick_inner(
         // since the agents list was last loaded. Read-only w.r.t. files.
         let _ = sync_project_agent_files(state, &project_id, &project_directory).await;
 
+        // Fetch project settings once so the configured default agent can
+        // steer dispatch selection and ticket_start is reused for the prompt.
+        let project_settings = fetch_project_settings(&state.pool, &project_id)
+            .await
+            .map_err(internal_error)?
+            .unwrap_or_default();
+        let ticket_start = project_settings.ticket_start;
+
         // Enabled custom agents for this project, ordered by current
         // in-progress count ASC (ties keep created_at order from the query).
+        // Subagent-mode agents are not board dispatch candidates.
         let agent_rows = sqlx::query(
             "SELECT * FROM agents WHERE project_id = ? AND enabled != 0 \
              ORDER BY created_at ASC, rowid ASC",
@@ -11610,6 +11891,10 @@ async fn coordinator_tick_inner(
         .map_err(internal_error)?;
         let mut candidates: Vec<DispatchCandidate> = Vec::new();
         for agent_row in &agent_rows {
+            let mode: String = agent_row.get("mode");
+            if mode.trim().eq_ignore_ascii_case("subagent") {
+                continue;
+            }
             let agent_id: String = agent_row.get("id");
             let count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM cards c JOIN lists l ON l.id = c.list_id \
@@ -11632,20 +11917,40 @@ async fn coordinator_tick_inner(
         }
         candidates.sort_by_key(|c| c.in_progress_count);
 
-        if let Some(pinned) = pinned_agent_id.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(pos) = candidates
-                .iter()
-                .position(|c| c.agent_id.as_deref() == Some(pinned))
-            {
-                let pinned_candidate = candidates.remove(pos);
-                candidates.insert(0, pinned_candidate);
+        let mut build_directly = false;
+        let mut preferred_pos: Option<usize> = None;
+        if let Some(pinned) = pinned_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if pinned.eq_ignore_ascii_case("build") {
+                build_directly = true;
+            } else if let Some(pos) = candidates.iter().position(|c| c.matches(pinned)) {
+                preferred_pos = Some(pos);
+            }
+        }
+        if !build_directly && preferred_pos.is_none() {
+            // No usable explicit pin: resolve the project default agent
+            // (unset/empty resolves to built-in build). A configured custom
+            // default that is missing, disabled or subagent-only falls back
+            // to built-in build rather than an arbitrary custom agent.
+            let default_agent = normalize_default_agent(&ticket_start.default_agent);
+            if default_agent == "build" {
+                build_directly = true;
+            } else if let Some(pos) = candidates.iter().position(|c| c.matches(default_agent)) {
+                preferred_pos = Some(pos);
+            } else {
+                build_directly = true;
             }
         }
 
-        // Builtin fallback is the candidate only when no enabled custom
-        // agent exists for the project; when customs exist but all are at
-        // cap the card stays Ready (concurrency cap).
-        let mut candidate: DispatchCandidate = if candidates.is_empty() {
+        // Built-in build is chosen directly for explicit build pins and for
+        // unpinned/default-build cards (even when custom agents exist).
+        // Otherwise the preferred custom candidate (explicit pin or project
+        // default) moves to the front and the least-busy candidate under cap
+        // is picked; if all are at cap the card stays Ready.
+        let mut candidate: DispatchCandidate = if build_directly {
             DispatchCandidate {
                 slug: "build".to_owned(),
                 agent_id: None,
@@ -11656,6 +11961,10 @@ async fn coordinator_tick_inner(
                 in_progress_count: 0,
             }
         } else {
+            if let Some(pos) = preferred_pos {
+                let preferred = candidates.remove(pos);
+                candidates.insert(0, preferred);
+            }
             let Some(found) = candidates
                 .iter()
                 .find(|c| c.in_progress_count < c.max_concurrent)
@@ -11675,12 +11984,6 @@ async fn coordinator_tick_inner(
             candidate.model_id = ticket_model.model_id.clone();
             candidate.variant = ticket_model.variant.clone();
         }
-
-        let project_settings = fetch_project_settings(&state.pool, &project_id)
-            .await
-            .map_err(internal_error)?
-            .unwrap_or_default();
-        let ticket_start = project_settings.ticket_start;
         let mut prompt = format!("Please complete the following task.\n\nTitle: {title}\n");
         if !description.is_empty() {
             prompt.push_str(&format!("\nDescription:\n{description}\n"));
@@ -13125,8 +13428,17 @@ async fn post_card_create_task_from_session(
     if let Some(list_id) = payload_string_field(&payload, &["list_id"]) {
         create_payload["list_id"] = json!(list_id);
     }
-    if let Some(pinned) = payload_string_field(&payload, &["pinned_agent_id", "pinnedAgentId"]) {
-        create_payload["pinned_agent_id"] = json!(pinned);
+    // Forward pin presence (including explicit null/empty = unassigned) so
+    // create_card can apply the project default only when no key was sent.
+    for key in [
+        "pinned_agent_id",
+        "pinnedAgentId",
+        "pinned_agent_slug",
+        "agent_slug",
+    ] {
+        if let Some(value) = payload.get(key) {
+            create_payload[key] = value.clone();
+        }
     }
     match create_card(State(state), user, Json(create_payload)).await {
         Ok(response) => Ok(response.into_response()),
@@ -18511,6 +18823,10 @@ async fn apply_create_card_action(
         _ => "[]".to_owned(),
     };
     let card_model = resolve_card_model(action, CardModelSelection::default())?;
+    let pinned_input = parse_pinned_agent_input(action)?;
+    let pinned_agent_id = resolve_created_card_pin(state, project_id, pinned_input)
+        .await
+        .map_err(|err| err.to_string())?;
     let position = chat_max_position(&state.pool, &list_id).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -18523,7 +18839,7 @@ async fn apply_create_card_action(
           pinned_agent_id, agent_id, session_id, worktree_dir, branch, attempts, last_error, \
           created_by, created_at, updated_at, ticket_seq, ticket_key, \
           model_provider_id, model_id, model_variant) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(project_id)
@@ -18533,6 +18849,7 @@ async fn apply_create_card_action(
     .bind(&priority)
     .bind(&labels)
     .bind(position)
+    .bind(&pinned_agent_id)
     .bind(user_id)
     .bind(&now)
     .bind(&now)
@@ -18964,9 +19281,7 @@ async fn apply_assign_agent_action(
         .ok_or_else(|| "agent not found".to_owned())?
         .trim()
         .to_owned();
-    if let Ok(Some(dir)) = state.project_directory(project_id).await {
-        let _ = sync_project_agent_files(state, project_id, &dir).await;
-    }
+    sync_project_agent_files_best_effort(state, project_id).await;
     let agent_id: Option<String> =
         sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND slug = ?")
             .bind(project_id)
@@ -19569,6 +19884,7 @@ async fn apply_project_settings_action(
         None => Value::Object(payload),
     };
     let mut updated = apply_project_settings_patch(&existing, &patch)?;
+    validate_project_default_agent(state, project_id, &updated.ticket_start.default_agent).await?;
     updated.acknowledged = true;
     updated.workflow_acknowledged = true;
     updated.workflow_prompted = true;
@@ -22750,7 +23066,7 @@ async fn post_coordinator_chat(
              ```\n\
              Each action is a flat JSON object with an \"op\" field; never use the nested \
              {\"create_card\":{...}} shape (operation name as an object key). Ops: \
-             create_card{title,list_kind?,description?,priority?,labels?,provider_id?,model_id?,variant?}, \
+             create_card{title,list_kind?,description?,priority?,labels?,provider_id?,model_id?,variant?,pinned_agent_id?}, \
              update_card{card_id,...}, move_card{card_id,to}, \
              assign_agent{card_id,agent_slug}, \
              assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
@@ -22759,7 +23075,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -22856,6 +23172,13 @@ async fn post_coordinator_chat(
                     ));
                 }
             }
+            // Always carry the current project settings (including
+            // ticket_start.default_agent) so a follow-up never acts on a
+            // stale default agent or workflow configuration.
+            followup_context.push_str(&format!(
+                "Project settings: {}\n",
+                board_snapshot.settings.to_storage_json()
+            ));
         }
         if token_expiry_note {
             followup_context.push_str(

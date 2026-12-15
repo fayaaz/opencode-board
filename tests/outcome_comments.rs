@@ -805,6 +805,19 @@ async fn create_fast_coder(s: &Setup) -> String {
         }),
     )
     .await;
+    let (status, _h, body) = request_json(
+        s.app.clone(),
+        "PUT",
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+        Some(&json!({"ticket_start": {"default_agent": "fast-coder"}})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "setting the project default agent should succeed, got: {body}"
+    );
     id_of(&agent, "agent")
 }
 

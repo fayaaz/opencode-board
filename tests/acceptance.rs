@@ -919,6 +919,19 @@ async fn concurrency_counts_pending() {
         &agent_payload("solo-coder", 1),
     )
     .await;
+    let (status, _h, body) = request_json(
+        s.app.clone(),
+        "PUT",
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+        Some(&json!({"ticket_start": {"default_agent": "solo-coder"}})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PUT project default agent should succeed, got: {body}"
+    );
     let first = create_ready_card(
         s.app.clone(),
         &s.cookie,

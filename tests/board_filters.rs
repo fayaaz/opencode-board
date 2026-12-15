@@ -469,7 +469,7 @@ async fn board_label_and_agent_query_filters() {
     let plain_card = create_card_ok(
         app.clone(),
         &cookie,
-        &json!({ "project_id": project_id, "title": "Plain card", "labels": ["feature"] }),
+        &json!({ "project_id": project_id, "title": "Plain card", "labels": ["feature"], "pinned_agent_id": null }),
     )
     .await;
     let bug_id = bug_card["id"].as_str().expect("bug card id").to_owned();

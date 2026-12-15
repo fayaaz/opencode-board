@@ -1951,6 +1951,67 @@ function setProjectSettingsStatus(text) {
   if (el) el.textContent = text || "";
 }
 
+async function loadProjectAgentsForSettings(projectId) {
+  const key = String(projectId);
+  if (Array.isArray(agentsByProjectId[key])) return agentsByProjectId[key];
+  try {
+    const data = await fetchJson(`/api/projects/${projectId}/agents`);
+    const agents = asArray(data, ["agents"]);
+    agentsByProjectId[key] = agents;
+    return agents;
+  } catch (e) {
+    return [];
+  }
+}
+
+function populateProjectDefaultAgentSelect(agents, selected) {
+  const select = $("project-ticket-default-agent");
+  if (!select) return;
+  select.innerHTML = "";
+  const addOption = (value, label) => {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = label;
+    select.appendChild(opt);
+  };
+  addOption("build", "build (built-in default)");
+  const seen = new Set(["build"]);
+  const list = Array.isArray(agents) ? agents : [];
+  for (const agent of list) {
+    if (!agent) continue;
+    const id = agent.id != null ? String(agent.id) : "";
+    const slug = agent.slug != null ? String(agent.slug) : "";
+    if (!id && !slug) continue;
+    if (id === "build" || slug === "build") continue;
+    const value = slug || id;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    const name =
+      agent.name && String(agent.name) !== value ? " — " + String(agent.name) : "";
+    addOption(value, value + name);
+  }
+  let desired = selected == null ? "" : String(selected).trim();
+  if (!desired || desired === "build") {
+    select.value = "build";
+    return;
+  }
+  let matched = "";
+  if (seen.has(desired)) {
+    matched = desired;
+  } else {
+    const byAlias = list.find((agent) => {
+      if (!agent) return false;
+      return String(agent.id || "") === desired || String(agent.slug || "") === desired;
+    });
+    if (byAlias) matched = String(byAlias.slug || byAlias.id || "");
+  }
+  if (!matched) {
+    addOption(desired, desired + " (unavailable)");
+    matched = desired;
+  }
+  select.value = matched || "build";
+}
+
 async function loadProjectSettings(projectId) {
   const section = $("project-settings-section");
   if (!section) return;
@@ -1970,6 +2031,8 @@ async function loadProjectSettings(projectId) {
     return;
   }
   if (String(currentProjectId || "") !== String(pid) || isAllProjectsView) return;
+  const agentsForDefault = await loadProjectAgentsForSettings(pid);
+  if (String(currentProjectId || "") !== String(pid) || isAllProjectsView) return;
   section.hidden = false;
   const ticket = (settings && (settings.ticket_start || (settings.settings && settings.settings.ticket_start))) || {};
   const landing = (settings && (settings.landing || (settings.settings && settings.settings.landing))) || {};
@@ -1985,6 +2048,7 @@ async function loadProjectSettings(projectId) {
   setValue("project-ticket-auto-finalize", ticket.auto_finalize || "none");
   setValue("project-ticket-commit-message", ticket.commit_message || "");
   setValue("project-ticket-pre-worktree-command", ticket.pre_worktree_command || "");
+  populateProjectDefaultAgentSelect(agentsForDefault, ticket.default_agent);
   setValue("project-landing-strategy", landing.strategy || "");
   const commands = Array.isArray(landing.test_commands) ? landing.test_commands : [];
   setValue("project-landing-test-commands", commands.join("\n"));
@@ -2046,6 +2110,7 @@ async function saveProjectSettings(event) {
       auto_finalize: $("project-ticket-auto-finalize")?.value || "none",
       commit_message: ($("project-ticket-commit-message")?.value || "").trim() || null,
       pre_worktree_command: ($("project-ticket-pre-worktree-command")?.value || "").trim() || null,
+      default_agent: $("project-ticket-default-agent")?.value || "build",
     },
     landing: {
       strategy: $("project-landing-strategy")?.value || null,
@@ -6292,6 +6357,101 @@ async function loadDrawerModelOptions(card) {
   updateDrawerModelPreview();
 }
 
+function updateDrawerPinnedAgentHint(options) {
+  const el = $("drawer-pinned-agent-hint");
+  if (!el) return;
+  const opts = options || {};
+  const select = $("drawer-pinned-agent");
+  const builtinLabel = "build (built-in default)";
+  const defaultLabel =
+    opts.defaultLabel ||
+    (select && select.dataset && select.dataset.defaultAgentLabel) ||
+    builtinLabel;
+  if (opts.isNewCard) {
+    const selectedValue = select ? String(select.value || "") : "";
+    const selectedOpt =
+      select && select.options
+        ? Array.from(select.options).find((option) => option.value === selectedValue)
+        : null;
+    const selectedLabel = selectedOpt
+      ? selectedOpt.textContent
+      : selectedValue || "(no pinned agent)";
+    el.textContent =
+      "Project default agent: " +
+      defaultLabel +
+      ". Selected pinned agent: " +
+      selectedLabel +
+      ". Change the project default in Project settings.";
+  } else {
+    el.textContent =
+      "This card's pinned agent. New cards use the project's default agent " +
+      "(configured in Project settings; default: " +
+      builtinLabel +
+      ").";
+  }
+}
+
+async function loadNewCardDefaultAgent(projectId, agents) {
+  const stillNewCardForProject = () => {
+    if (currentCard || !pendingCreateFromSession) return false;
+    const activeProjectId =
+      pendingCreateFromSession.project_id || currentProjectId || null;
+    return String(activeProjectId || "") === String(projectId || "");
+  };
+  if (!projectId || !stillNewCardForProject()) return;
+  let settings = null;
+  try {
+    settings = await fetchJson(`/api/projects/${projectId}/settings`);
+  } catch (e) {
+    settings = null;
+  }
+  if (!stillNewCardForProject()) return;
+  const select = $("drawer-pinned-agent");
+  if (!select) return;
+  const ticket =
+    (settings &&
+      (settings.ticket_start ||
+        (settings.settings && settings.settings.ticket_start))) ||
+    {};
+  const desiredRaw = ticket.default_agent;
+  const desired = desiredRaw == null ? "" : String(desiredRaw).trim();
+  const list =
+    Array.isArray(agents) && agents.length
+      ? agents
+      : agentsByProjectId[String(projectId)] || [];
+  const options = Array.from(select.options || []);
+  const optionFor = (value) =>
+    options.find((option) => option.value === String(value)) || null;
+  let resolvedValue = "build";
+  let resolvedLabel = "build (built-in default)";
+  if (desired && desired.toLowerCase() !== "build") {
+    const matchedAgent = list.find((agent) => {
+      if (!agent) return false;
+      const id = agent.id != null ? String(agent.id) : "";
+      const slug = agent.slug != null ? String(agent.slug) : "";
+      return id === desired || slug === desired;
+    });
+    let matchedOption = null;
+    if (matchedAgent) {
+      const id = matchedAgent.id != null ? String(matchedAgent.id) : "";
+      const slug = matchedAgent.slug != null ? String(matchedAgent.slug) : "";
+      matchedOption = optionFor(id) || optionFor(slug);
+    }
+    if (!matchedOption) matchedOption = optionFor(desired);
+    if (matchedOption) {
+      resolvedValue = matchedOption.value;
+      resolvedLabel = matchedOption.textContent || matchedOption.value;
+    }
+  }
+  const builtinOption = optionFor("build");
+  if (resolvedValue === "build" && builtinOption) {
+    resolvedLabel = builtinOption.textContent || resolvedLabel;
+  }
+  select.value = resolvedValue;
+  if (select.dataset) select.dataset.defaultAgentLabel = resolvedLabel;
+  updateDrawerPinnedAgentHint({ isNewCard: true, defaultLabel: resolvedLabel });
+}
+
 async function loadAgentsForDrawer(card) {
   const select = $("drawer-pinned-agent");
   select.innerHTML = "";
@@ -6299,19 +6459,33 @@ async function loadAgentsForDrawer(card) {
   empty.value = "";
   empty.textContent = "(no pinned agent)";
   select.appendChild(empty);
+  const builtin = document.createElement("option");
+  builtin.value = "build";
+  builtin.textContent = "build (built-in default)";
+  select.appendChild(builtin);
   let agents = [];
   // In the All-projects view the card may belong to another project than
   // the currently selected one; its pinned-agent list comes from its own
   // project (cards carry project_id).
-  const drawerProjectId = (card && card.project_id) || currentProjectId;
-  if (!drawerProjectId) return agents;
+  const drawerProjectId =
+    (card && card.project_id) ||
+    (pendingCreateFromSession && pendingCreateFromSession.project_id) ||
+    currentProjectId;
+  if (!drawerProjectId) {
+    if (card && card.pinned_agent_id) select.value = card.pinned_agent_id;
+    return agents;
+  }
   try {
     const data = await fetchJson(`/api/projects/${drawerProjectId}/agents`);
     agents = asArray(data, ["agents"]);
     for (const agent of agents) {
+      if (!agent) continue;
+      const value = agent.id != null ? String(agent.id) : "";
+      if (!value) continue;
+      const slug = agent.slug || agent.name || value;
+      if (value === "build" || slug === "build") continue;
       const opt = document.createElement("option");
-      opt.value = agent.id;
-      const slug = agent.slug || agent.name || agent.id;
+      opt.value = value;
       const modelLabel =
         agent.provider_id || agent.model_id
           ? formatProviderModel(agent.provider_id, agent.model_id, agent.variant)
@@ -6371,6 +6545,7 @@ async function openDrawer(card) {
   }
   $("drawer-labels").value = labelsToText(card.labels);
   const drawerAgents = await loadAgentsForDrawer(card);
+  updateDrawerPinnedAgentHint({ isNewCard: false });
   await loadDrawerModelOptions(card);
   const assignedAgent =
     (drawerAgents || []).find((a) => a.id === card.agent_id) || null;
@@ -9814,7 +9989,41 @@ function openNewCardForm(prefill) {
   priorityEl.value = opts.priority || "medium";
   $("drawer-labels").value =
     opts.labelsText || labelsToText(opts.labels) || "sessions, ai";
-  loadAgentsForDrawer(null).catch(() => {});
+  const newCardProjectId =
+    pendingCreateFromSession.project_id || currentProjectId || null;
+  // loadAgentsForDrawer(null) synchronously re-populates the select with the
+  // empty + built-in build options before it awaits the project's agents, so
+  // only the preselected value and hint need setting here.
+  const newCardAgents = loadAgentsForDrawer(null);
+  const pinnedSelectEl = $("drawer-pinned-agent");
+  if (pinnedSelectEl) {
+    pinnedSelectEl.value = "build";
+    if (pinnedSelectEl.dataset) {
+      pinnedSelectEl.dataset.defaultAgentLabel = "build (built-in default)";
+    }
+  }
+  updateDrawerPinnedAgentHint({
+    isNewCard: true,
+    defaultLabel: "build (built-in default)",
+  });
+  newCardAgents
+    .then((agents) => {
+      if (currentCard || !pendingCreateFromSession) return;
+      if (
+        String(pendingCreateFromSession.project_id || currentProjectId || "") !==
+        String(newCardProjectId || "")
+      ) {
+        return;
+      }
+      const select = $("drawer-pinned-agent");
+      if (select) select.value = "build";
+      updateDrawerPinnedAgentHint({
+        isNewCard: true,
+        defaultLabel: "build (built-in default)",
+      });
+      return loadNewCardDefaultAgent(newCardProjectId, agents);
+    })
+    .catch(() => {});
   loadDrawerModelOptions({
     project_id: pendingCreateFromSession.project_id,
     model_provider_id: opts.modelProviderId || opts.model_provider_id || opts.provider_id || "",
@@ -11160,6 +11369,14 @@ function wireEvents() {
       const currentModel = drawerTicketModelValues();
       populateDrawerModelSelect(event.target.value, currentModel.model_id);
       updateDrawerModelPreview();
+    });
+  }
+  const drawerPinnedAgentSelect = $("drawer-pinned-agent");
+  if (drawerPinnedAgentSelect) {
+    drawerPinnedAgentSelect.addEventListener("change", () => {
+      updateDrawerPinnedAgentHint({
+        isNewCard: !!pendingCreateFromSession && !currentCard,
+      });
     });
   }
   const drawerModelSelect = $("drawer-model-select");

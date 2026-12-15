@@ -2067,3 +2067,329 @@ async fn chat_update_review_settings_alias_and_context() {
     assert_eq!(settings["review"]["max_rounds"], json!(2));
     assert_eq!(settings["review"]["auto_approve"], json!(false));
 }
+
+// ---------------------------------------------------------------------------
+// Per-project default agent via coordinator (slice 1: action + context)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn project_default_agent_coordinator_action_persists_and_context_includes_default() {
+    let s = setup().await;
+    let agent_id = create_fast_coder(&s).await;
+
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Set the default agent.",
+            json!([{
+                "op": "update_project_settings",
+                "ticket_start": { "default_agent": "fast-coder" }
+            }]),
+        )],
+    );
+    let (status, body) = post_chat(
+        &s,
+        &s.project_id,
+        "Make fast-coder the default agent for new cards",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("update_project_settings"));
+    assert_eq!(
+        applied[0]["status"],
+        json!("ok"),
+        "update_project_settings with a known default_agent should succeed, got: {applied:?} body: {body}"
+    );
+    assert_eq!(
+        applied[0]["ticket_start"]["default_agent"],
+        json!("fast-coder"),
+        "action result should return the persisted default_agent, got: {applied:?}"
+    );
+
+    // Persisted via the project settings API.
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(
+        settings["ticket_start"]["default_agent"],
+        json!("fast-coder"),
+        "coordinator-set default_agent should persist, got: {settings}"
+    );
+
+    // First-turn priming advertises default_agent in the
+    // update_project_settings schema and snapshots the then-current
+    // default (build).
+    let prompts = fake_prompt_texts(&s.fake);
+    let first = prompts.first().cloned().unwrap_or_default();
+    assert!(
+        first.contains("update_project_settings{"),
+        "coordinator prompt should advertise update_project_settings: {first}"
+    );
+    assert!(
+        first.contains("default_agent"),
+        "coordinator priming schema should advertise default_agent in update_project_settings: {first}"
+    );
+    let first_compact: String = first.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        first_compact.contains("\"default_agent\":\"build\""),
+        "priming snapshot should include current default_agent=build, got: {first}"
+    );
+
+    // A later turn's context includes the now-current default_agent.
+    queue_replies(&s.fake, vec!["All set.".to_owned()]);
+    let (status, body2) = post_chat(&s, &s.project_id, "Thanks").await;
+    assert_eq!(status, StatusCode::OK, "second chat: {body2}");
+    let prompts = fake_prompt_texts(&s.fake);
+    let second = prompts.get(1).cloned().unwrap_or_default();
+    let second_compact: String = second.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        second_compact.contains("\"default_agent\":\"fast-coder\"")
+            || second_compact.contains(&format!("\"default_agent\":\"{agent_id}\"")),
+        "coordinator context on a later turn should include current default_agent (fast-coder slug or its id {agent_id}), got: {second}"
+    );
+
+    // Flat top-level alias via the coordinator; built-in build accepted.
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Reset the default agent to build.",
+            json!([{ "op": "update_project_settings", "default_agent": "build" }]),
+        )],
+    );
+    let (status, body3) =
+        post_chat(&s, &s.project_id, "Use the built-in build agent by default").await;
+    assert_eq!(status, StatusCode::OK, "third chat: {body3}");
+    let applied = actions_applied(&body3);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(
+        applied[0]["status"],
+        json!("ok"),
+        "flat default_agent alias should succeed, got: {applied:?}"
+    );
+    assert_eq!(
+        applied[0]["ticket_start"]["default_agent"],
+        json!("build"),
+        "flat default_agent alias should persist build in the action result, got: {applied:?}"
+    );
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(
+        settings["ticket_start"]["default_agent"],
+        json!("build"),
+        "flat default_agent alias should persist build, got: {settings}"
+    );
+}
+
+#[tokio::test]
+async fn project_default_agent_coordinator_action_rejects_unknown_agent() {
+    let s = setup().await;
+    let _agent_id = create_fast_coder(&s).await;
+
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Trying.",
+            json!([{
+                "op": "update_project_settings",
+                "ticket_start": { "default_agent": "no-such-agent" }
+            }]),
+        )],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "Make no-such-agent the default agent").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should still succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("update_project_settings"));
+    assert_eq!(
+        applied[0]["status"],
+        json!("error"),
+        "unknown default_agent via coordinator should be an action error, got: {applied:?} body: {body}"
+    );
+    let error = applied[0]["error"].as_str().unwrap_or_else(|| {
+        panic!(
+            "error action should carry a string error, got: {}",
+            applied[0]
+        )
+    });
+    let lower = error.to_ascii_lowercase();
+    assert!(
+        lower.contains("unknown"),
+        "coordinator error for unknown default_agent should mention unknown, got: {error:?} applied: {applied:?}"
+    );
+    assert!(
+        lower.contains("agent"),
+        "coordinator error for unknown default_agent should mention the agent, got: {error:?} applied: {applied:?}"
+    );
+
+    // Flat alias with an unknown agent is likewise an action error.
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions(
+            "Trying the alias.",
+            json!([{ "op": "update_project_settings", "default_agent": "missing-agent" }]),
+        )],
+    );
+    let (status, body2) =
+        post_chat(&s, &s.project_id, "Make missing-agent the default agent").await;
+    assert_eq!(status, StatusCode::OK, "second chat: {body2}");
+    let applied = actions_applied(&body2);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(
+        applied[0]["status"],
+        json!("error"),
+        "unknown flat default_agent via coordinator should be an action error, got: {applied:?}"
+    );
+    let error2 = applied[0]["error"].as_str().unwrap_or_else(|| {
+        panic!(
+            "error action should carry a string error, got: {}",
+            applied[0]
+        )
+    });
+    assert!(
+        error2.to_ascii_lowercase().contains("unknown"),
+        "coordinator error for unknown flat default_agent should mention unknown, got: {error2:?}"
+    );
+
+    // Rejected values must not persist; the default remains build.
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(
+        settings["ticket_start"]["default_agent"],
+        json!("build"),
+        "rejected unknown default_agent must not persist, got: {settings}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-project default agent on coordinator create_card (slice 2)
+// ---------------------------------------------------------------------------
+
+async fn coordinator_create_card_and_fetch(s: &Setup, message: &str, action: Value) -> Value {
+    queue_replies(
+        &s.fake,
+        vec![reply_with_actions("Created.", json!([action]))],
+    );
+    let (status, body) = post_chat(s, &s.project_id, message).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?} body: {body}");
+    assert_eq!(applied[0]["op"], json!("create_card"), "applied: {applied:?}");
+    assert_eq!(
+        applied[0]["status"],
+        json!("ok"),
+        "create_card action should succeed, got: {applied:?} body: {body}"
+    );
+    let card_id = applied[0]["card_id"].as_str().unwrap_or_else(|| {
+        panic!("create_card result should carry a card_id, got: {}", applied[0])
+    });
+    fetch_card_ok(s.app.clone(), &s.cookie, card_id).await
+}
+
+#[tokio::test]
+async fn create_card_action_applies_default_agent_and_respects_explicit_pin() {
+    let s = setup().await;
+    let fast_id = create_fast_coder(&s).await;
+
+    // No project default override and no pinned agent in the action:
+    // the created card pins the built-in build sentinel.
+    let fetched = coordinator_create_card_and_fetch(
+        &s,
+        "Create a card",
+        json!({ "op": "create_card", "title": "Coordinator default build card", "list_kind": "backlog" }),
+    )
+    .await;
+    assert_eq!(
+        fetched["pinned_agent_id"],
+        json!("build"),
+        "coordinator create_card without pinned should pin built-in build when no project default is configured, got: {fetched}"
+    );
+
+    // An explicit custom pinned agent id in the action is stored as supplied.
+    let fetched = coordinator_create_card_and_fetch(
+        &s,
+        "Create a pinned card",
+        json!({ "op": "create_card", "title": "Coordinator explicit fast card", "list_kind": "backlog", "pinned_agent_id": fast_id }),
+    )
+    .await;
+    assert_eq!(
+        fetched["pinned_agent_id"],
+        json!(fast_id),
+        "coordinator create_card with explicit pinned_agent_id should store that agent id, got: {fetched}"
+    );
+
+    // Configure fast-coder as the project default (by slug) via the
+    // settings API, then an action without a pin resolves to its DB id.
+    let (status, _h, settings) = request_json(
+        s.app.clone(),
+        "PUT",
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+        Some(&json!({"ticket_start": {"default_agent": "fast-coder"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PUT settings: {settings}");
+    let fetched = coordinator_create_card_and_fetch(
+        &s,
+        "Create another card",
+        json!({ "op": "create_card", "title": "Coordinator project default card", "list_kind": "backlog" }),
+    )
+    .await;
+    assert_eq!(
+        fetched["pinned_agent_id"],
+        json!(fast_id),
+        "coordinator create_card without pinned should pin the project default agent id, got: {fetched}"
+    );
+
+    // Explicit null in the action leaves the card unassigned.
+    let fetched = coordinator_create_card_and_fetch(
+        &s,
+        "Create an unassigned card",
+        json!({ "op": "create_card", "title": "Coordinator unassigned card", "list_kind": "backlog", "pinned_agent_id": null }),
+    )
+    .await;
+    assert!(
+        fetched["pinned_agent_id"].is_null(),
+        "coordinator create_card with explicit pinned_agent_id null should stay unassigned, got: {fetched}"
+    );
+
+    // Explicit build in the action overrides the project default.
+    let fetched = coordinator_create_card_and_fetch(
+        &s,
+        "Create a build card",
+        json!({ "op": "create_card", "title": "Coordinator build card", "list_kind": "backlog", "pinned_agent_id": "build" }),
+    )
+    .await;
+    assert_eq!(
+        fetched["pinned_agent_id"],
+        json!("build"),
+        "coordinator create_card with explicit pinned_agent_id=build should pin build, got: {fetched}"
+    );
+}
