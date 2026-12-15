@@ -973,7 +973,9 @@ async fn chat_update_move_assign_comment_delete() {
         "card A should be pinned to fast-coder, got: {fetched}"
     );
 
-    // Comment added to A, authored by the requesting (bootstrap) user.
+    // Comment added via the coordinator's board-actions is authored by the
+    // Coordinator, not the requesting human user (author_id NULL keeps it
+    // out of the human's own-comment/edit/delete identity in the UI/API).
     let comments = list_comments_ok(&s, &card_a_id).await;
     let note = comments
         .iter()
@@ -981,8 +983,12 @@ async fn chat_update_move_assign_comment_delete() {
         .unwrap_or_else(|| panic!("card A should have the coordinator comment, got: {comments:?}"));
     assert_eq!(
         note["author_name"],
-        json!(NAME),
-        "comment author should be the bootstrap user, got: {note}"
+        json!("Coordinator"),
+        "coordinator action comment author should be Coordinator, got: {note}"
+    );
+    assert!(
+        note["author_id"].is_null(),
+        "coordinator action comment author_id should be NULL, got: {note}"
     );
 
     // Card B is gone.
@@ -1003,6 +1009,110 @@ async fn chat_update_move_assign_comment_delete() {
     assert!(
         prompt_text.contains("fast-coder"),
         "fake prompt should contain the fast-coder agent slug, got: {prompt_text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3b. coordinator add_comment is Coordinator-authored, not member-owned
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn chat_add_comment_not_attributed_to_member_and_not_member_deletable() {
+    let s = setup().await;
+
+    // Create a non-admin member and log them in.
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/users",
+        &json!({
+            "email": "member@example.com",
+            "name": "Member User",
+            "password": "member-password-123",
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "admin creating member user should succeed, got body: {body}"
+    );
+    let (status, headers, body) = post_json(
+        s.app.clone(),
+        "/api/auth/login",
+        &json!({ "email": "member@example.com", "password": "member-password-123" }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "member login should succeed, got body: {body}"
+    );
+    let member_cookie = session_cookie_pair(&headers);
+
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Card for member chat",
+        "card",
+    )
+    .await;
+    let card_id = id_of(&card, "card");
+
+    let reply = reply_with_actions(
+        "Noted.",
+        json!([
+            { "op": "add_comment", "card_id": card_id, "body": "Coordinator from member chat" },
+        ]),
+    );
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat", s.project_id),
+        &json!({ "message": "Add a note" }),
+        Some(&member_cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "member coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    let comments = list_comments_ok(&s, &card_id).await;
+    let note = comments
+        .iter()
+        .find(|c| c["body"].as_str() == Some("Coordinator from member chat"))
+        .unwrap_or_else(|| panic!("card should have the coordinator comment, got: {comments:?}"));
+    assert_eq!(
+        note["author_name"],
+        json!("Coordinator"),
+        "coordinator action comment author should be Coordinator, got: {note}"
+    );
+    assert!(
+        note["author_id"].is_null(),
+        "coordinator action comment author_id should be NULL, got: {note}"
+    );
+    let comment_id = note["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("comment should have an id, got: {note}"));
+
+    // The acting member must not be able to delete it as if it were their own.
+    let (status, _h, body) = request_json(
+        s.app.clone(),
+        "DELETE",
+        &format!("/api/cards/{card_id}/comments/{comment_id}"),
+        Some(&member_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "member deleting coordinator-authored comment should be 403, got body: {body}"
     );
 }
 
@@ -1762,8 +1872,8 @@ async fn coordinator_add_comment_delivers_to_in_progress_session() {
             .find(|p| p.contains(needle))
             .unwrap_or_else(|| panic!("card session should have been prompted with {needle:?}, got: {prompts:?}"));
         assert!(
-            prompt.contains(&format!("Card comment from {NAME}:")),
-            "prompt should attribute the comment, got: {prompt}"
+            prompt.contains("Card comment from Coordinator:"),
+            "prompt should attribute the comment to Coordinator, got: {prompt}"
         );
         assert!(
             prompt.contains("BOARD_TOKEN=") && prompt.contains(&card_id),
