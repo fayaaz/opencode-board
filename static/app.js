@@ -83,6 +83,14 @@ const sessionDrafts = sessionChatDrafts;
 let pendingSessionAttachments = [];
 let sessionChatSendInFlight = false;
 let sessionChatRunning = false;
+// Live activity indicator state (both chat surfaces): the current step
+// label ("Thinking…", "Running bash…", "Reconnecting…", …), when the
+// turn started, and when the last real stream activity arrived. A 1s
+// ticker re-renders the elapsed/last-activity hint from this state so a
+// long wait never looks frozen, and ticks off to idle when it stops.
+let chatActivityTicker = null;
+let coordinatorChatActivityState = { active: false, kind: "", label: "", startedAt: 0, lastActivityAt: 0 };
+let sessionChatActivityState = { active: false, kind: "", label: "", startedAt: 0, lastActivityAt: 0 };
 // WebUI composer parity: messages sent while the agent is busy queue
 // here (visible + removable) and flush in order once idle.
 let sessionChatQueue = [];
@@ -1286,6 +1294,11 @@ function renderChatQueuedList(containerId, entries, onRemove) {
   (entries || []).forEach((entry, i) => {
     const chip = document.createElement("span");
     chip.className = "chat-queued-chip";
+    const stateLabel = document.createElement("span");
+    stateLabel.className = "chat-queued-label";
+    stateLabel.textContent = "Queued";
+    chip.appendChild(stateLabel);
+    chip.appendChild(document.createTextNode(" "));
     const label = document.createElement("span");
     label.className = "chat-queued-text";
     label.textContent = entry.label;
@@ -1477,6 +1490,19 @@ function cardTicketModel(card) {
 function setLiveIndicator(text) {
   const el = $("live-indicator");
   if (el) el.textContent = text;
+  // Mirror connection state into busy chat surfaces only: a reconnect
+  // mid-turn reads "Reconnecting…", and the reconnect resync reads
+  // "Refreshing transcript…", instead of a frozen step label.
+  if (text === "Reconnecting…") {
+    setChatConnectionActivity("Reconnecting…", "reconnecting");
+  } else if (text === "Live") {
+    ["coordinator", "session"].forEach((surface) => {
+      const state = chatActivityStateFor(surface);
+      if (state.active && state.kind === "reconnecting") {
+        updateChatActivity(surface, { running: true, label: "Refreshing transcript…", kind: "refreshing", touch: false });
+      }
+    });
+  }
 }
 
 function scheduleLiveReconnect() {
@@ -1976,6 +2002,7 @@ const SESSION_CHAT_ID_MAP = {
   "coordinator-chat-title": "session-viewer-title",
   "coordinator-chat-status": "session-viewer-status",
   "coordinator-chat-messages": "session-viewer-body",
+  "coordinator-chat-activity": "session-chat-activity",
   "coordinator-chat-jump-latest": "session-viewer-jump-latest",
   "coordinator-chat-find-input": "session-viewer-find-input",
   "coordinator-chat-find-prev": "session-viewer-find-prev",
@@ -2184,6 +2211,13 @@ function chatStreamMergePart(messages, event, state) {
   if (hasPart) {
     part = event.part;
     if (part.id === undefined || part.id === null) part.id = partKey;
+    // Live reasoning snapshots carry a visible "thinking" status until
+    // the reasoning.ended snapshot clears it, so the collapsed block
+    // reads as active while it streams and settles when it finishes.
+    if (part && String(part.type || "").toLowerCase() === "reasoning") {
+      if (String(event.event_type || "").indexOf("session.reasoning.ended") === 0) delete part.status;
+      else if (!part.status) part.status = "thinking";
+    }
     if (isTool && index >= 0 && message.content[index] && typeof message.content[index] === "object") {
       // Tool lifecycle snapshots are partial (progress/success omit the name
       // and input): merge over the existing part instead of replacing it.
@@ -2255,7 +2289,12 @@ function chatStreamMergePart(messages, event, state) {
       type: kind === "reasoning" ? "reasoning" : "text",
       text: event.text,
     };
+    if (kind === "reasoning" &&
+        String(event.event_type || "").indexOf("session.reasoning.ended") !== 0) {
+      part.status = "thinking";
+    }
   } else {
+    var partType = kind || event.part_type || "text";
     if (index >= 0) {
       part = message.content[index];
       part.text = (typeof part.text === "string" ? part.text : "") + event.delta;
@@ -2263,9 +2302,13 @@ function chatStreamMergePart(messages, event, state) {
       part = {
         id: partKey,
         messageID: messageKey,
-        type: kind || event.part_type || "text",
+        type: partType,
         text: event.delta,
       };
+    }
+    if (String(partType).toLowerCase() === "reasoning") {
+      if (String(event.event_type || "").indexOf("session.reasoning.ended") === 0) delete part.status;
+      else part.status = "thinking";
     }
   }
   if (index >= 0) message.content[index] = part;
@@ -2285,7 +2328,35 @@ function chatStreamEventRunning(event) {
     et.indexOf("session.step.") === 0 ||
     et.indexOf("session.text.") === 0 ||
     et.indexOf("session.reasoning.") === 0 ||
+    et.indexOf("session.retry") === 0 ||
+    et.indexOf("session.reconnect") === 0 ||
     et.indexOf("session.tool.") === 0;
+}
+
+function chatStreamActivityKind(event) {
+  if (!event || typeof event !== "object") return "idle";
+  var status = String(event.status || "").toLowerCase();
+  var et = String(event.event_type || "").toLowerCase();
+  if (status === "waiting-permission" || et.indexOf("permission") !== -1) return "waiting-permission";
+  if (status === "waiting-answer" || et.indexOf("question") !== -1) return "waiting-answer";
+  if (status === "reconnecting" || et.indexOf("reconnect") !== -1) return "reconnecting";
+  if (status === "retrying" || et.indexOf("retry") !== -1) return "retrying";
+  if (status === "refreshing" || status === "resyncing" || status === "resync" ||
+      et.indexOf("resync") !== -1 || et.indexOf("refresh") !== -1) return "refreshing";
+  if (status === "queued" || status === "queue") return "queued";
+  if (status === "waiting" || status === "waiting-model" || status === "waiting-for-model") return "waiting-model";
+  if (status === "tool-pending" || status === "tool-running" ||
+      status === "tool-completed" || status === "tool-error") return status;
+  if (et.indexOf("session.tool.") === 0) {
+    var toolStatus = chatStreamToolStatusOf(event);
+    return toolStatus ? "tool-" + toolStatus : "tool-running";
+  }
+  if (status === "thinking" || et.indexOf("session.reasoning.") === 0) return "thinking";
+  if (status === "responding" || et.indexOf("session.text.") === 0) return "responding";
+  if (et === "session.execution.started") return "waiting-model";
+  if (status === "running" || et.indexOf("session.step.") === 0 ||
+      et.indexOf("session.execution.started") === 0) return "running";
+  return status ? status : "idle";
 }
 
 function chatStreamStepLabel(event) {
@@ -2293,19 +2364,9 @@ function chatStreamStepLabel(event) {
   var part = event.part && typeof event.part === "object" ? event.part : null;
   var tool = event.tool_name || event.name || event.tool ||
     (part && (part.tool || part.name)) || "tool";
-  var effectiveStatus = String(event.status || "");
-  if (!effectiveStatus || effectiveStatus === "unknown") {
-    var et = String(event.event_type || "");
-    if (et.indexOf("session.reasoning.") === 0) effectiveStatus = "thinking";
-    else if (et.indexOf("session.text.") === 0) effectiveStatus = "responding";
-    else if (et.indexOf("session.tool.") === 0) {
-      var toolStatus = chatStreamToolStatusOf(event);
-      effectiveStatus = toolStatus ? "tool-" + toolStatus : "";
-    } else if (et.indexOf("session.step.") === 0 || et.indexOf("session.execution.started") === 0) {
-      effectiveStatus = "running";
-    }
-  }
+  var effectiveStatus = chatStreamActivityKind(event);
   switch (effectiveStatus) {
+    case "waiting-model": return "Waiting for model…";
     case "thinking": return "Thinking…";
     case "responding": return "Responding…";
     case "tool-pending": return "Preparing " + tool + "…";
@@ -2314,9 +2375,77 @@ function chatStreamStepLabel(event) {
     case "tool-error": return tool + " failed";
     case "waiting-permission": return "Waiting for permission";
     case "waiting-answer": return "Waiting for your answer";
+    case "queued": return "Queued…";
+    case "refreshing": return "Refreshing transcript…";
+    case "reconnecting": return "Reconnecting…";
+    case "retrying": return "Retrying…";
     case "running": return "Working…";
     default: return "";
   }
+}
+
+// Activity labels are the step labels: one vocabulary for the status
+// pill, the in-transcript activity indicator and the typing bubble.
+function chatStreamActivityLabel(event) {
+  return chatStreamStepLabel(event);
+}
+
+function formatChatElapsedMs(ms) {
+  var n = Number(ms);
+  if (!isFinite(n) || n < 0) return "";
+  var totalSeconds = Math.floor(n / 1000);
+  if (totalSeconds < 60) return totalSeconds + "s";
+  var minutes = Math.floor(totalSeconds / 60);
+  var seconds = totalSeconds - minutes * 60;
+  return minutes + "m " + (seconds < 10 ? "0" : "") + seconds + "s";
+}
+
+function chatActivityElapsedLabel(startMs, nowMs) {
+  return formatChatElapsedMs(Number(nowMs) - Number(startMs));
+}
+
+// A turn is only "stalled-looking" when no real stream activity has
+// arrived for a while; the indicator then says so explicitly instead of
+// sitting on a stale step label.
+function chatActivityIsStalled(lastActivityAt, nowMs, thresholdMs) {
+  var last = Number(lastActivityAt);
+  var now = Number(nowMs);
+  var threshold = Number(thresholdMs);
+  if (!isFinite(threshold) || threshold <= 0) threshold = 20000;
+  if (!isFinite(last) || last <= 0 || !isFinite(now)) return false;
+  return now - last >= threshold;
+}
+
+function chatActivityLabelFromParts(parts) {
+  if (!Array.isArray(parts)) return "";
+  var lastReasoning = null;
+  var lastText = null;
+  for (var i = 0; i < parts.length; i += 1) {
+    var part = parts[i];
+    if (!part || typeof part !== "object") continue;
+    var type = String(part.type || "").toLowerCase();
+    if (type === "tool") {
+      var toolStatus = String((part.state && part.state.status) || part.status || "").toLowerCase();
+      var toolName = part.tool || part.name || "tool";
+      if (toolStatus === "running" || toolStatus === "pending" || toolStatus === "streaming" || toolStatus === "") {
+        return (toolStatus === "pending" ? "Preparing " : "Running ") + toolName + "…";
+      }
+      if (toolStatus === "error") return toolName + " failed";
+    } else if (type === "reasoning") {
+      lastReasoning = part;
+    } else if (type === "text") {
+      lastText = part;
+    }
+  }
+  if (lastReasoning) {
+    var rStatus = String(lastReasoning.status || (lastReasoning.state && lastReasoning.state.status) || "").toLowerCase();
+    var rTime = lastReasoning.time && typeof lastReasoning.time === "object" ? lastReasoning.time : {};
+    var rFinished = rTime.end !== undefined || rTime.completed !== undefined;
+    if (rStatus === "thinking" || (!rFinished && rStatus !== "completed")) return "Thinking…";
+  }
+  if (lastText) return "Responding…";
+  if (lastReasoning) return "Thinking…";
+  return "Working…";
 }
 
 function chatStreamMatchesSession(event, sessionId) {
@@ -2437,6 +2566,7 @@ function resetChatStreamCaches(surface) {
     sessionChatNextCursor = null;
     sessionChatCursorUrl = null;
     sessionChatLoadingOlder = false;
+    updateChatActivity("session", { running: false });
   }
   if (scope === "coordinator" || scope === "all") {
     coordinatorTranscriptMessages = [];
@@ -2444,6 +2574,7 @@ function resetChatStreamCaches(surface) {
     coordinatorUpstreamSessionId = "";
     coordinatorChatNextCursor = null;
     coordinatorChatLoadingOlder = false;
+    updateChatActivity("coordinator", { running: false });
   }
 }
 
@@ -2675,6 +2806,164 @@ function scheduleSessionGatesRefresh(cardId) {
   }, 250);
 }
 
+// ---------------------------------------------------------------- live activity indicator
+// One visible, animated indicator per chat surface (transcript/status
+// area) so a thinking/tool-running/refreshing/reconnecting turn never
+// looks stalled: the current step label plus an elapsed clock and a
+// last-activity hint that ticks every second while work is in flight.
+function chatActivityStateFor(surface) {
+  return surface === "session" ? sessionChatActivityState : coordinatorChatActivityState;
+}
+
+function chatActivityElementFor(surface) {
+  return surface === "session"
+    ? ($("session-streaming-indicator") || $("session-chat-activity"))
+    : $("coordinator-chat-activity");
+}
+
+function chatActivityKindFromLabel(label) {
+  const text = String(label || "");
+  if (text.indexOf("Waiting for permission") === 0) return "waiting-permission";
+  if (text.indexOf("Waiting for your answer") === 0) return "waiting-answer";
+  if (text.indexOf("Reconnecting") === 0) return "reconnecting";
+  if (text.indexOf("Refreshing") === 0 || text.indexOf("Resync") === 0) return "refreshing";
+  if (text.indexOf("Retrying") === 0) return "retrying";
+  if (text.indexOf("Queued") === 0) return "queued";
+  if (text.indexOf("Waiting for model") === 0) return "waiting-model";
+  if (text.indexOf("Thinking") === 0) return "thinking";
+  if (text.indexOf("Responding") === 0) return "responding";
+  if (text.indexOf("Running ") === 0 || text.indexOf("Preparing ") === 0) return "tool-running";
+  if (text.indexOf("Working") === 0) return "running";
+  return "";
+}
+
+function chatActivityText(state, now) {
+  const label = state.label || "Working…";
+  const elapsed = state.startedAt ? formatChatElapsedMs(now - state.startedAt) : "";
+  if (chatActivityIsStalled(state.lastActivityAt, now)) {
+    const idleFor = formatChatElapsedMs(now - state.lastActivityAt);
+    return label + (idleFor ? " · no activity for " + idleFor : "") + (elapsed ? " · " + elapsed + " elapsed" : "");
+  }
+  return label + (elapsed ? " · " + elapsed + " elapsed" : "");
+}
+
+function renderChatActivityIndicator(surface, now) {
+  const state = chatActivityStateFor(surface);
+  const at = now || Date.now();
+  const el = chatActivityElementFor(surface);
+  if (el) {
+    el.hidden = !state.active;
+    const base = surface === "session"
+      ? "session-streaming-indicator chat-activity-indicator"
+      : "chat-activity-indicator coordinator-chat-activity";
+    const kind = state.kind || chatActivityKindFromLabel(state.label);
+    const waiting = kind === "waiting-permission" || kind === "waiting-answer" || kind === "waiting-model";
+    const stalled = state.active && chatActivityIsStalled(state.lastActivityAt, at);
+    el.className = base +
+      (state.active ? " is-running" : "") +
+      (waiting ? " is-waiting" : "") +
+      (kind === "reconnecting" || kind === "retrying" ? " is-reconnecting" : "") +
+      (kind === "refreshing" ? " is-refreshing" : "") +
+      (stalled ? " is-stalled" : "");
+    if (kind) el.dataset.activityKind = kind;
+    if (state.active) el.textContent = chatActivityText(state, at);
+    el.setAttribute("aria-live", "polite");
+  }
+  if (surface !== "session" && state.active) {
+    const typing = document.querySelector(".coordinator-chat-typing");
+    const typingText = typing ? String(typing.textContent || "") : "";
+    // Keep a legacy partial-reply bubble's text; only tick the bubble
+    // when it is carrying an activity label.
+    if (typing && (/^(Coordinator is thinking|Thinking|Working|Responding|Waiting|Running|Preparing|Reconnecting|Refreshing|Retrying)/.test(typingText) || typingText.indexOf("elapsed") !== -1)) {
+      typing.textContent = chatActivityText(state, at);
+    }
+  }
+  if (surface === "session" && state.active) {
+    const typingEl = $("session-chat-typing");
+    if (typingEl && !typingEl.hidden) typingEl.textContent = chatActivityText(state, at);
+  }
+  return state;
+}
+
+function startChatActivityTicker() {
+  if (chatActivityTicker) return;
+  chatActivityTicker = setInterval(tickChatActivityIndicators, 1000);
+}
+
+function stopChatActivityTicker() {
+  if (!chatActivityTicker) return;
+  clearInterval(chatActivityTicker);
+  chatActivityTicker = null;
+}
+
+function tickChatActivityIndicators() {
+  const now = Date.now();
+  renderChatActivityIndicator("coordinator", now);
+  renderChatActivityIndicator("session", now);
+  if (!coordinatorChatActivityState.active && !sessionChatActivityState.active) {
+    stopChatActivityTicker();
+  }
+}
+
+function updateChatActivity(surface, opts) {
+  const options = opts || {};
+  const state = chatActivityStateFor(surface);
+  const now = Date.now();
+  const running = options.running !== undefined
+    ? !!options.running
+    : (!!options.label || state.active);
+  if (!running) {
+    state.active = false;
+    state.kind = "";
+    state.label = "";
+    state.startedAt = 0;
+    state.lastActivityAt = 0;
+    renderChatActivityIndicator(surface, now);
+    if (!coordinatorChatActivityState.active && !sessionChatActivityState.active) stopChatActivityTicker();
+    return state;
+  }
+  if (!state.active) {
+    state.active = true;
+    state.startedAt = Number(options.startedAt) || now;
+    state.lastActivityAt = now;
+  }
+  if (options.label) state.label = String(options.label);
+  else if (!state.label) state.label = "Waiting for model…";
+  if (options.kind) state.kind = String(options.kind);
+  else state.kind = chatActivityKindFromLabel(state.label);
+  // Real stream/send activity touches lastActivityAt; ticker and
+  // reconnect/refresh relabels pass touch:false so a genuine stall
+  // (no events for a while) is labelled as stalled instead of hidden.
+  if (options.touch !== false) state.lastActivityAt = now;
+  startChatActivityTicker();
+  renderChatActivityIndicator(surface, now);
+  return state;
+}
+
+function setChatActivityIndicator(surface, opts) {
+  return updateChatActivity(surface, opts);
+}
+
+function noteChatStreamActivity(surface, event) {
+  const label = chatStreamStepLabel(event);
+  return updateChatActivity(surface, {
+    running: chatStreamEventRunning(event) || !!label,
+    label,
+    kind: chatStreamActivityKind(event),
+  });
+}
+
+// Reconnect/resync relabels only surfaces that are actually busy: an
+// idle chat keeps just the global live pill, a busy one says
+// "Reconnecting…" then "Refreshing transcript…" instead of freezing.
+function setChatConnectionActivity(label, kind) {
+  ["coordinator", "session"].forEach((surface) => {
+    const state = chatActivityStateFor(surface);
+    if (!state.active) return;
+    updateChatActivity(surface, { running: true, label, kind, touch: false });
+  });
+}
+
 function handleSessionStreamEvent(data) {
   if (!data || data.type !== "session_event") return;
   // Inbox events have no transcript part: they only change the
@@ -2719,6 +3008,7 @@ function handleSessionStreamEvent(data) {
       }
     }
     if (chatStreamResyncKind(observed.kind)) {
+      updateChatActivity("session", { running: true, label: "Refreshing transcript…", kind: "refreshing", touch: false });
       const cardId = (currentCard && currentCard.id) || lastSessionCardId;
       if (cardId) {
         if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
@@ -2762,6 +3052,7 @@ function handleSessionStreamEvent(data) {
       }
     }
     if (chatStreamResyncKind(observed.kind)) {
+      updateChatActivity("coordinator", { running: true, label: "Refreshing transcript…", kind: "refreshing", touch: false });
       const pid = currentProjectId;
       if (pid && !isAllProjectsView) {
         if (coordinatorChatReloadTimer) clearTimeout(coordinatorChatReloadTimer);
@@ -3049,10 +3340,20 @@ function updateChatNearBottom(listEl) {
 
 function setCoordinatorChatStatus(running, label) {
   const el = $("coordinator-chat-status");
-  if (!el) return;
-  const text = running ? "● " + (label || "running") : "";
-  el.textContent = text;
-  el.className = "chat-shell-status" + (running ? " is-running" : "");
+  const effectiveLabel = running
+    ? (label || coordinatorChatActivityState.label || "Waiting for model…")
+    : "";
+  if (el) {
+    el.textContent = running ? "● " + effectiveLabel : "";
+    const kind = chatActivityKindFromLabel(effectiveLabel);
+    const waiting = kind === "waiting-permission" || kind === "waiting-answer" || kind === "waiting-model";
+    el.className = "chat-shell-status" +
+      (running ? " is-running" : "") +
+      (waiting ? " is-waiting" : "") +
+      (kind === "reconnecting" || kind === "retrying" ? " is-reconnecting" : "") +
+      (kind === "refreshing" ? " is-refreshing" : "");
+  }
+  updateChatActivity("coordinator", { running: !!running, label: effectiveLabel });
 }
 
 function showCoordinatorChatTyping(text) {
@@ -3069,7 +3370,9 @@ function showCoordinatorChatTyping(text) {
     listEl.appendChild(el);
   }
   el.textContent = text || "Coordinator is thinking…";
-  setCoordinatorChatStatus(true);
+  setCoordinatorChatStatus(true, text && text !== "Coordinator is thinking…"
+    ? "Responding…"
+    : "Thinking…");
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return el;
 }
@@ -3559,7 +3862,11 @@ function handleCoordinatorChatPartial(data) {
     }
     const items = liveItems || [{ id: "live-partial", type: "assistant", content: liveParts }];
     renderChatMessages(items, liveEl, { surface: "coordinator" });
-    setCoordinatorChatStatus(true);
+    const liveActivityParts = [];
+    items.forEach((item) => {
+      (transcriptMessageParts(item) || []).forEach((part) => liveActivityParts.push(part));
+    });
+    setCoordinatorChatStatus(true, chatActivityLabelFromParts(liveActivityParts));
     if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
     return;
   }
@@ -8564,7 +8871,10 @@ function updateSessionComposerState() {
   }
   const streamingEl = $("session-streaming-indicator");
   if (streamingEl) {
-    streamingEl.hidden = !(sessionChatRunning || sessionChatSendInFlight);
+    streamingEl.hidden = !(sessionChatRunning || sessionChatSendInFlight || sessionChatActivityState.active);
+    if (sessionChatActivityState.active) {
+      streamingEl.textContent = chatActivityText(sessionChatActivityState, Date.now());
+    }
   }
 }
 
@@ -8614,6 +8924,15 @@ function updateSessionChatStatus(state) {
     typingEl.hidden = !(opts.running && !waiting);
     typingEl.textContent = stepLabel || "Agent is working…";
   }
+  updateChatActivity("session", {
+    running: !!(opts.running || waiting),
+    label: waiting
+      ? (waitingPermission ? "Waiting for permission" : "Waiting for your answer")
+      : (stepLabel || (opts.running ? "Waiting for model…" : "")),
+    kind: waiting
+      ? (waitingPermission ? "waiting-permission" : "waiting-answer")
+      : chatActivityKindFromLabel(stepLabel),
+  });
   updateSessionComposerState();
   // The turn finished: deliver the oldest queued follow-up, in order.
   if (!opts.running && !waiting) flushSessionChatQueue();
@@ -8707,6 +9026,7 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
   sessionChatSendDepth += 1;
   sessionChatSendInFlight = true;
   sessionChatRunning = true;
+  updateChatActivity("session", { running: true, label: "Waiting for model…", kind: "waiting-model" });
   updateSessionComposerState();
   appendOptimisticSessionMessage(text, files);
   let ok = false;

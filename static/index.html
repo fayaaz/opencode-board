@@ -230,7 +230,7 @@
       <section id="coordinator-chat-section" class="chat-shell">
         <div class="chat-shell-header coordinator-chat-header">
           <h2>Coordinator Chat</h2>
-          <span id="coordinator-chat-status" class="chat-shell-status"></span>
+          <span id="coordinator-chat-status" class="chat-shell-status" role="status" aria-live="polite"></span>
           <div id="coordinator-chat-controls" class="chat-shell-controls">
             <label>Provider
               <select id="chat-provider-select"></select>
@@ -264,6 +264,7 @@
           <div class="chat-transcript-wrap">
             <div id="coordinator-chat-messages" class="coordinator-chat-messages chat-shell-transcript" role="log" aria-live="polite" aria-label="Coordinator transcript" tabindex="0"></div>
             <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" aria-label="Jump to latest message" aria-keyshortcuts="End" hidden>Jump to latest</button>
+            <div id="coordinator-chat-activity" class="chat-activity-indicator coordinator-chat-activity" role="status" aria-live="polite" hidden></div>
             <div class="chat-find-bar" role="search">
               <input id="coordinator-chat-find-input" class="chat-find-input" type="search" placeholder="Find in chat…" aria-label="Find in coordinator chat">
               <button id="coordinator-chat-find-prev" class="chat-find-prev" type="button" title="Previous match" aria-label="Previous match">↑</button>
@@ -360,7 +361,8 @@
                 <button id="coordinator-chat-find-next" class="chat-find-next" type="button" title="Next match" aria-label="Next match">↓</button>
                 <span id="coordinator-chat-find-count" class="chat-find-count" role="status" aria-live="polite"></span>
               </div>
-              <div id="session-streaming-indicator" class="session-streaming-indicator" hidden>Agent is working…</div>
+              <div id="coordinator-chat-activity" class="chat-activity-indicator coordinator-chat-activity" role="status" aria-live="polite" hidden></div>
+              <div id="session-streaming-indicator" class="session-streaming-indicator chat-activity-indicator" hidden>Agent is working…</div>
             </div>
             <div id="session-permissions" class="chat-shell-permissions"></div>
             <form id="coordinator-chat-form" class="chat-shell-composer">
@@ -559,7 +561,8 @@
         <span id="session-viewer-find-count" class="chat-find-count" role="status" aria-live="polite"></span>
       </div>
     </div>
-    <div id="session-streaming-indicator" class="session-streaming-indicator" hidden>● Agent is working…</div>
+    <div id="session-chat-activity" class="chat-activity-indicator session-chat-activity" role="status" aria-live="polite" hidden></div>
+    <div id="session-streaming-indicator" class="session-streaming-indicator chat-activity-indicator" hidden>● Agent is working…</div>
     <div id="session-chat-typing" class="chat-typing" hidden>Agent is working…</div>
     <form id="session-chat-form" class="session-chat-composer chat-composer">
       <label class="sr-only" for="session-chat-input">Message the session</label>

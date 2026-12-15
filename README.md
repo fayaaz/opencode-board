@@ -254,6 +254,12 @@ transcript rather than raw JSON: tool calls show their name, running/done/error
 status, structured inputs/outputs and file diffs (`+`/`-` lines); reasoning is
 collapsible; fenced code keeps its language; Markdown links open safely in a
 new tab; and user attachments render inline as thumbnails or filenames.
+While a turn is in flight, both chats show a live activity indicator (step
+label such as “Thinking…”, “Running <tool>…”, “Waiting for model…”,
+“Refreshing transcript…” or “Reconnecting…”, with elapsed time and a
+no-activity hint when a wait goes quiet) so streaming reasoning/tool
+activity is visible immediately, queued follow-ups are labelled
+“Queued”, and completion/error transitions clear it cleanly.
 Coordinator prompts that prepend board-added context (a board delta, compact
 snapshot or system note) before the trailing `User message:` marker render the
 human's own text in the user bubble and show the injected context separately
