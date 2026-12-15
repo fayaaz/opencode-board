@@ -732,3 +732,56 @@ async fn followup_response_exposes_board_context_separately_from_user_message() 
         "system_context must not include the user message/marker, got:\n{context}"
     );
 }
+
+#[tokio::test]
+async fn missing_stored_reply_is_detected_as_divergence_and_reconciled() {
+    let s = setup().await;
+    let card = create_card_ok(&s, "Divergence-visible card").await;
+    let card_id = id_of(&card);
+
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    // Simulate a stored-transcript loss: the upstream session still has
+    // the assistant reply, but the board's stored coordinator message is
+    // gone (so no coordinator body is stored for this session).
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool connects");
+    let deleted = sqlx::query(
+        "DELETE FROM chat_messages WHERE project_id = ? AND role = 'coordinator'",
+    )
+    .bind(&s.project_id)
+    .execute(&pool)
+    .await
+    .expect("deleting stored coordinator reply succeeds");
+    assert!(deleted.rows_affected() > 0, "a stored coordinator reply existed");
+    pool.close().await;
+
+    let (status, body) = post_chat(&s, "second turn").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn2 = &prompts[1];
+    let lower = turn2.to_lowercase();
+    assert!(
+        lower.contains("transcript divergence"),
+        "a stored/upstream divergence must be surfaced to the coordinator, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("Lists/cards:") && turn2.contains(&card_id),
+        "divergence reconciliation should carry a fresh board snapshot with current cards, got:\n{turn2}"
+    );
+    assert!(
+        !turn2.contains("You are the board coordinator"),
+        "divergence reconciliation must not resend the full system prompt, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("second turn"),
+        "turn 2 still carries the user message, got:\n{turn2}"
+    );
+}
