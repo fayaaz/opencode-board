@@ -625,6 +625,8 @@ body.chat-modal-open { overflow: hidden; }
 .sv-attachment { display: inline-flex; align-items: center; gap: 6px; margin: 2px 4px 2px 0; }
 .sv-attachment-name { font-size: 11px; }
 .sv-link { color: var(--accent); text-decoration: underline; }
+.sv-autolink { word-break: break-word; }
+.sv-md-image { display: block; max-width: 100%; max-height: 320px; width: auto; height: auto; object-fit: contain; border: 1px solid var(--border); border-radius: 6px; margin: 6px 0; background: var(--code-bg); }
 .sv-inline-gate { border: 1px solid var(--border-strong); border-left: 3px solid var(--warn); border-radius: 8px; padding: 8px 10px; margin: 8px 0; background: var(--panel); }
 .session-viewer.waiting-for-input { border-color: var(--warn); }
 .session-viewer.waiting-for-input .chat-shell-header { background: var(--panel-2); }
@@ -657,6 +659,7 @@ body.chat-modal-open { overflow: hidden; }
 .chat-copy-btn:focus-visible, .chat-copy-btn.is-copied { opacity: 1; }
 .chat-copy-btn:hover, .sv-code-copy-btn:hover { color: var(--text); border-color: var(--accent); }
 .chat-copy-btn.is-copied { color: var(--ok); border-color: var(--ok); }
+.sv-code-copy.is-copied { color: var(--ok); }
 pre.sv-code { position: relative; }
 .sv-code-copy-btn { position: absolute; top: 6px; right: 6px; }
 pre.sv-code:hover .sv-code-copy-btn, .sv-code-copy-btn:focus-visible { opacity: 1; }

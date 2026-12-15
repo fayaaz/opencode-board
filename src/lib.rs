@@ -20838,6 +20838,36 @@ fn validated_prompt_files(
     Ok(chat_files)
 }
 
+/// Metadata-only file parts persisted with a stored chat message: enough for
+/// the fallback history to show what the user attached (name + mime) when the
+/// upstream transcript is unavailable, without storing or re-serving the
+/// attachment bytes (they already went upstream).
+fn stored_chat_file_parts(files: &[Value]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|file| {
+            let name = file
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("attachment");
+            let mime = file
+                .get("uri")
+                .and_then(Value::as_str)
+                .and_then(|uri| uri.strip_prefix("data:"))
+                .and_then(|rest| rest.split(';').next())
+                .filter(|mime| !mime.is_empty())
+                .unwrap_or("application/octet-stream");
+            json!({
+                "type": "file",
+                "filename": name,
+                "mime": mime,
+                "source": { "type": "inline" },
+            })
+        })
+        .collect()
+}
+
 /// One card's worth of the board snapshot last sent to a coordinator
 /// upstream session. Follow-up turns diff the live board against the
 /// stored snapshot and send only the changed cards (a compact delta),
@@ -21973,13 +22003,16 @@ async fn post_coordinator_chat(
     // still a durable admission handle for the UI.
     let upstream_message_id = coordinator_admission_id(&prompt_response);
 
-    // Persist the user message now that the prompt succeeded.
+    // Persist the user message now that the prompt succeeded. Attachment
+    // metadata (never the bytes) rides along so the stored-history fallback
+    // still shows files when the upstream transcript fetch fails.
     let user_message_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
+    let stored_user_parts = stored_chat_file_parts(&chat_files);
     sqlx::query(
         "INSERT INTO chat_messages \
-         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, created_at) \
-         VALUES (?, ?, ?, 'user', ?, ?, ?, '[]', ?)",
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, actions_json, parts_json, created_at) \
+         VALUES (?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?)",
     )
     .bind(&user_message_id)
     .bind(&project_id)
@@ -21987,6 +22020,7 @@ async fn post_coordinator_chat(
     .bind(&user.id)
     .bind(&user.name)
     .bind(&message)
+    .bind(serde_json::to_string(&stored_user_parts).unwrap_or_else(|_| "[]".to_owned()))
     .bind(&now)
     .execute(&state.pool)
     .await

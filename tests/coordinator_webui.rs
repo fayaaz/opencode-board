@@ -761,6 +761,52 @@ async fn attachments_forwarded_as_file_parts() {
         last["text"].as_str().is_some_and(|t| t.contains("look")),
         "upstream prompt should still carry the text alongside files, got: {last}"
     );
+
+    // The stored user message keeps metadata-only file parts so the
+    // coordinator stored-history fallback can still show the attachment
+    // when the upstream transcript fetch is unavailable.
+    let (status, _h, history) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat/messages", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get chat history should succeed, got status {status} body: {history}"
+    );
+    let user_message = history["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .find(|m| m["role"] == json!("user") && m["body"] == json!("look"))
+        })
+        .unwrap_or_else(|| {
+            panic!("history should contain the stored user message, got: {history}")
+        });
+    let parts = user_message["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("stored user message should carry parts, got: {user_message}"));
+    let file_part = parts
+        .iter()
+        .find(|p| p["type"] == json!("file"))
+        .unwrap_or_else(|| panic!("stored user parts should include a file part, got: {parts:?}"));
+    assert_eq!(
+        file_part["filename"],
+        json!("notes.txt"),
+        "file part: {file_part}"
+    );
+    assert_eq!(
+        file_part["mime"],
+        json!("text/plain"),
+        "file part: {file_part}"
+    );
+    assert!(
+        !user_message.to_string().contains("aGVsbG8="),
+        "stored attachment metadata must not embed the bytes, got: {user_message}"
+    );
 }
 
 // ---------------------------------------------------------------------------
