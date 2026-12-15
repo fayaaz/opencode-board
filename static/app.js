@@ -4201,6 +4201,67 @@ function restoreCoordinatorChatTurnState(turns, userTexts) {
   dropCoordinatorChatOptimisticIfRepresented($("coordinator-chat-messages"), userTexts || []);
 }
 
+// Render the additive `turns` array returned by the messages endpoint:
+// one node per non-completed turn, after the transcript/stored messages,
+// so reloading mid-turn shows the coordinator's progress instead of a
+// hanging user message. Repeated reloads replace the turn nodes (never
+// duplicate them). Failed turns render their error safely and offer a
+// Retry control that resets the turn server-side and reloads the chat
+// for the captured project id.
+function renderCoordinatorChatTurns(listEl, pid, turns) {
+  if (!listEl) return;
+  listEl
+    .querySelectorAll(":scope > .coordinator-chat-turn")
+    .forEach((el) => el.remove());
+  const list = Array.isArray(turns) ? turns : [];
+  if (!list.length) return;
+  const anchor = listEl.querySelector(":scope > [data-chat-preserve]");
+  for (const turn of list) {
+    if (!turn || !turn.id) continue;
+    const el = document.createElement("div");
+    el.className = "coordinator-chat-turn";
+    el.setAttribute("data-turn-status", turn.status);
+    const meta = document.createElement("div");
+    meta.className = "coordinator-chat-meta coordinator-chat-turn-meta";
+    meta.textContent = "Coordinator turn · " + (turn.status || "");
+    el.appendChild(meta);
+    const body = document.createElement("div");
+    body.className = "coordinator-chat-body coordinator-chat-turn-body";
+    if (turn.status === "failed") {
+      body.classList.add("is-error");
+      body.textContent = turn.error || "Coordinator turn failed.";
+      el.appendChild(body);
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "coordinator-chat-turn-retry";
+      retryBtn.textContent = "Retry";
+      retryBtn.addEventListener("click", async () => {
+        retryBtn.disabled = true;
+        try {
+          await fetchJson(
+            `/api/projects/${pid}/coordinator-chat/turns/${turn.id}/retry`,
+            jsonOptions("POST", {})
+          );
+        } catch (e) {
+          setMessage("Failed to retry Coordinator turn: " + e.message);
+        }
+        await loadCoordinatorChat(pid).catch(() => {});
+      });
+      el.appendChild(retryBtn);
+    } else {
+      const text = String(turn.reply_text || "").trim();
+      if (text) {
+        body.innerHTML = chatMessageHtml(text);
+      } else {
+        body.textContent = "Coordinator is working…";
+      }
+      el.appendChild(body);
+    }
+    if (anchor) listEl.insertBefore(el, anchor);
+    else listEl.appendChild(el);
+  }
+}
+
 function coordinatorInboxActiveItems() {
   return coordinatorChatInboxItems.filter((item) => {
     const status = String((item && item.status) || "").toLowerCase();
@@ -4626,6 +4687,7 @@ async function loadCoordinatorChat(projectId) {
     )
     .map((message) => message.body || message.text || "");
   restoreCoordinatorChatTurnState(storedTurns, userTexts);
+  renderCoordinatorChatTurns(listEl, pid, storedTurns);
   restoreCoordinatorChatQueue();
   // Active session is known now: re-render so only this target's chips show.
   renderCoordinatorChatQueue();

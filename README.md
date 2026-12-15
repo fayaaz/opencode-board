@@ -391,6 +391,14 @@ keys its optimistic user bubble by that id (re-keying it from the POST
 response, rolling it back on rejection), restores the pending bubble,
 running status, **Stop** button and queue mode after a refresh, and keeps
 queued composer messages in a local outbox that is restored on reload.
+The coordinator tick reconciles turns a timed-out or disconnected capture
+left behind (late text, tool parts and board-actions applied exactly
+once), re-claims a crashed finalize after its lease expires, and fails a
+turn whose upstream session is gone with no progress past a grace window
+so it never stays pending silently. Failed turns stay visible with their
+error and a **Retry** control backed by
+`POST …/coordinator-chat/turns/{turnId}/retry`, which resets the turn and
+reconciles it immediately.
 When the upstream exposes its inbox, `GET …/coordinator-chat/inbox`
 proxies `GET /api/session/{id}/inbox` (normalized to
 `{id,message,status,raw}` items, degrading to an empty list on older

@@ -375,6 +375,10 @@ input[type="checkbox"] { width: auto; }
 .coordinator-chat-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .coordinator-chat-action-ok { color: var(--ok); }
 .coordinator-chat-action-error { color: var(--danger); }
+.coordinator-chat-turn { border: 1px dashed var(--border-strong); border-radius: 10px; padding: 8px 12px; background: var(--panel-3); align-self: stretch; }
+.coordinator-chat-turn[data-turn-status="failed"] { border-color: var(--danger); }
+.coordinator-chat-turn-body.is-error { color: var(--danger); }
+.coordinator-chat-turn-retry { margin-top: 6px; align-self: flex-start; }
 #coordinator-chat-form { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
 #coordinator-chat-form:focus-within { border-color: var(--border-strong); }
 #coordinator-chat-form label { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); }
