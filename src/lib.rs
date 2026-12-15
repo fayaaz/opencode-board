@@ -1253,6 +1253,10 @@ async fn create_session(pool: &SqlitePool, user_id: &str) -> anyhow::Result<Stri
 /// bound rather than the expected lifetime.
 const API_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
 
+/// Upper bound for the optional per-project `pre_worktree_command` hook run
+/// before dispatch creates a worktree/session.
+const PRE_WORKTREE_COMMAND_TIMEOUT_SECS: u64 = 300;
+
 async fn revoke_api_tokens_for_card(
     pool: &SqlitePool,
     card_id: &str,
@@ -1494,6 +1498,10 @@ struct TicketStartSettings {
     auto_finalize: String,
     /// Optional template for the auto-commit message.
     commit_message: Option<String>,
+    /// Optional freeform multiline command to run before dispatch/worktree
+    /// creation. Unset (`None`) means no commands run; executing it is a
+    /// separate concern from storing the setting.
+    pre_worktree_command: Option<String>,
 }
 
 impl Default for TicketStartSettings {
@@ -1505,6 +1513,7 @@ impl Default for TicketStartSettings {
             prompt: "none".to_owned(),
             auto_finalize: "none".to_owned(),
             commit_message: None,
+            pre_worktree_command: None,
         }
     }
 }
@@ -1565,6 +1574,7 @@ impl TicketStartSettings {
             "prompt": self.prompt,
             "auto_finalize": self.auto_finalize,
             "commit_message": self.commit_message,
+            "pre_worktree_command": self.pre_worktree_command,
         })
     }
 
@@ -1591,6 +1601,7 @@ impl TicketStartSettings {
             "auto_commit": self.auto_finalize_commit(),
             "commit_on_finish": self.auto_finalize_commit(),
             "commit_message": self.commit_message,
+            "pre_worktree_command": self.pre_worktree_command,
         })
     }
 }
@@ -1951,6 +1962,25 @@ fn normalize_ticket_start_settings(
             return Err("commit_message must be a string".to_owned());
         }
     }
+    if let Some(raw) = get(&[
+        "pre_worktree_command",
+        "pre_worktree_commands",
+        "pre_dispatch_command",
+        "before_worktree_command",
+    ]) {
+        if raw.is_null() {
+            next.pre_worktree_command = None;
+        } else if let Some(text) = raw.as_str() {
+            let trimmed = text.trim();
+            next.pre_worktree_command = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        } else {
+            return Err("pre_worktree_command must be a string or null".to_owned());
+        }
+    }
     Ok(next)
 }
 
@@ -2118,7 +2148,7 @@ const LANDING_SECTION_KEYS: [&str; 6] = [
     "landingConfig",
     "completion",
 ];
-const TICKET_START_FIELD_KEYS: [&str; 29] = [
+const TICKET_START_FIELD_KEYS: [&str; 33] = [
     "worktree",
     "worktree_mode",
     "worktree_prepare",
@@ -2148,6 +2178,10 @@ const TICKET_START_FIELD_KEYS: [&str; 29] = [
     "commit_prompt",
     "require_commit",
     "tell_agent_to_commit",
+    "pre_worktree_command",
+    "pre_worktree_commands",
+    "pre_dispatch_command",
+    "before_worktree_command",
 ];
 const LANDING_FIELD_KEYS: [&str; 20] = [
     "strategy",
@@ -2449,6 +2483,11 @@ fn workflow_setup_prompt_body(
     } else {
         "not required"
     };
+    let pre_worktree_command = ticket_start
+        .pre_worktree_command
+        .as_deref()
+        .map(|cmd| format!("{cmd:?}"))
+        .unwrap_or_else(|| "null (unset; no commands run)".to_owned());
     format!(
         "This project's ticket workflow isn't configured yet — choose how tickets should \
          start (worktree/branch/commit behavior) and how they should land (strategy, test \
@@ -2457,7 +2496,9 @@ fn workflow_setup_prompt_body(
          landing plan has been stored, and no \"use defaults\" acknowledgement has been \
          recorded yet.\n\n\
          Current start defaults: worktree={worktree}; branch={branch} \
-         (template {template}); dispatch prompt={prompt}; auto-finalize={auto_finalize}.\n\
+         (template {template}); dispatch prompt={prompt}; auto-finalize={auto_finalize}; \
+         pre_worktree_command={pre_worktree_command} (optional freeform command run in the \
+         main checkout before dispatch; unset means no commands run).\n\
          Discovered landing defaults: {landing_defaults}; clean ticket worktree {clean}; \
          at least one commit ahead of main {commits}.\n\n\
          This first ticket proceeds with the defaults so it is not blocked. Choose how \
@@ -2466,7 +2507,7 @@ fn workflow_setup_prompt_body(
          coordinator via the update_project_settings action): PUT /api/projects/{project_id}/settings \
          with {{\"ticket_start\":{{\"worktree\":\"opencode|none\",\"branch\":\"none|ticket\",\
          \"branch_template\":\"board/{{card_id8}}\",\"prompt\":\"none|commit\",\
-         \"auto_finalize\":\"none|commit\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
+         \"auto_finalize\":\"none|commit\",\"pre_worktree_command\":\"<optional multiline command>\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
          mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}}}};\n\
          - Or explicitly proceed with the current defaults: Use defaults / \
          POST /api/projects/{project_id}/workflow-setup with {{\"use_defaults\":true}} \
@@ -7556,6 +7597,98 @@ async fn ensure_ticket_branch(worktree: &str, branch: &str) -> Result<(), String
     }
 }
 
+/// Keep the last ~2000 characters of combined hook output (the tail), so a
+/// failure `last_error` stays bounded while the actionable final lines —
+/// including any trailing marker — survive truncation.
+fn pre_worktree_output_tail(combined: &str) -> String {
+    const MAX_TAIL_CHARS: usize = 2000;
+    let trimmed = combined.trim();
+    let char_count = trimmed.chars().count();
+    if char_count <= MAX_TAIL_CHARS {
+        return trimmed.to_owned();
+    }
+    let tail: String = trimmed.chars().skip(char_count - MAX_TAIL_CHARS).collect();
+    tail.trim().to_owned()
+}
+
+/// Run the optional per-project `ticket_start.pre_worktree_command` hook in
+/// the project main checkout before any worktree/session is created. Runs in
+/// both worktree modes (`opencode` and `none`) and regardless of git-ness.
+/// Empty/unset command is a no-op (current behaviour). On success a
+/// human-facing Coordinator comment records the command; on non-zero exit,
+/// spawn failure or timeout this returns `Err` (whose message carries the
+/// command, exit status and truncated output tail) and the caller fails
+/// dispatch into Blocked (retryable) without creating a worktree.
+async fn run_pre_worktree_command(
+    state: &AppState,
+    card_id: &str,
+    project_directory: &str,
+    ticket_start: &TicketStartSettings,
+) -> Result<(), String> {
+    let Some(command) = ticket_start
+        .pre_worktree_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+    else {
+        return Ok(());
+    };
+
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(project_directory)
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(PRE_WORKTREE_COMMAND_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await;
+
+    match output {
+        Err(_) => Err(format!(
+            "pre-worktree command timed out after {PRE_WORKTREE_COMMAND_TIMEOUT_SECS} seconds: `{command}`"
+        )),
+        Ok(Err(err)) => Err(format!(
+            "pre-worktree command could not run: `{command}`: {err}"
+        )),
+        Ok(Ok(output)) => {
+            // stdout then stderr, so the last printed line ends up at the
+            // end of the combined text and survives tail truncation.
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            let tail = pre_worktree_output_tail(&combined);
+            if output.status.success() {
+                let mut body =
+                    format!("Pre-worktree command succeeded: `{command}` (exit 0)");
+                if !tail.is_empty() {
+                    body.push_str("\n\nOutput tail:\n");
+                    body.push_str(&tail);
+                }
+                post_landing_outcome_comment(&state.pool, card_id, &body).await;
+                Ok(())
+            } else if tail.is_empty() {
+                Err(format!(
+                    "pre-worktree command failed: `{command}` ({})",
+                    output.status
+                ))
+            } else {
+                Err(format!(
+                    "pre-worktree command failed: `{command}` ({}): {tail}",
+                    output.status
+                ))
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_to_opencode(
     state: &AppState,
@@ -7567,6 +7700,11 @@ async fn dispatch_to_opencode(
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    // Optional project hook: runs in the main checkout before any worktree
+    // (in either worktree mode). A failure aborts dispatch here, before
+    // POST /api/worktree, and the caller marks the card Blocked/retryable.
+    run_pre_worktree_command(state, card_id, project_directory, ticket_start).await?;
+
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
     let project_is_git = is_git_dir(project_directory);
@@ -18883,7 +19021,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; saving settings acknowledges the first-run landing/workflow setup prompts and use_defaults:true records use of discovered defaults; partial updates preserve other fields). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; saving settings acknowledges the first-run landing/workflow setup prompts and use_defaults:true records use of discovered defaults; partial updates preserve other fields). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -20155,6 +20293,124 @@ mod landing_instructions_tests {
             .expect("null resets landing section");
         assert!(reset.landing.strategy.is_none());
         assert_eq!(reset.ticket_start.branch, "ticket");
+    }
+
+    #[test]
+    fn ticket_start_pre_worktree_command_defaults_patches_and_validates() {
+        let defaults = ProjectSettings::default();
+        let default_start = defaults.ticket_start.to_api_json();
+        assert!(
+            default_start.as_object().unwrap().contains_key("pre_worktree_command"),
+            "default ticket_start API JSON must contain pre_worktree_command key: {default_start}"
+        );
+        assert_eq!(
+            default_start["pre_worktree_command"],
+            json!(null),
+            "default ticket_start.pre_worktree_command must be null/unset: {default_start}"
+        );
+        let storage = defaults.ticket_start.to_storage_json();
+        assert!(
+            storage.as_object().unwrap().contains_key("pre_worktree_command"),
+            "default storage JSON must contain pre_worktree_command key: {storage}"
+        );
+        assert_eq!(
+            storage["pre_worktree_command"],
+            json!(null),
+            "default storage JSON must expose pre_worktree_command as null"
+        );
+
+        let updated = apply_project_settings_patch(
+            &defaults,
+            &json!({
+                "ticket_start": {
+                    "pre_worktree_command": "  echo hello\nnpm install  "
+                }
+            }),
+        )
+        .expect("pre_worktree_command string should be accepted");
+        let start = updated.ticket_start.to_api_json();
+        assert_eq!(
+            start["pre_worktree_command"],
+            json!("echo hello\nnpm install"),
+            "pre_worktree_command must be stored trimmed (multiline preserved): {start}"
+        );
+        assert_eq!(updated.ticket_start.branch, "none", "other ticket_start fields preserved");
+        assert!(
+            ticket_start_is_configured(&updated.ticket_start),
+            "setting pre_worktree_command alone should mark ticket_start configured"
+        );
+
+        let cleared_empty = apply_project_settings_patch(
+            &updated,
+            &json!({"ticket_start": {"pre_worktree_command": "   "}}),
+        )
+        .expect("whitespace-only pre_worktree_command clears");
+        assert_eq!(
+            cleared_empty.ticket_start.to_api_json()["pre_worktree_command"],
+            json!(null),
+            "whitespace-only must clear to null"
+        );
+
+        let cleared_null = apply_project_settings_patch(
+            &updated,
+            &json!({"ticket_start": {"pre_worktree_command": null}}),
+        )
+        .expect("null pre_worktree_command clears");
+        assert_eq!(
+            cleared_null.ticket_start.to_api_json()["pre_worktree_command"],
+            json!(null),
+            "null must clear to null"
+        );
+
+        let merged = apply_project_settings_patch(
+            &updated,
+            &json!({"ticket_start": {"branch": "ticket"}}),
+        )
+        .expect("partial patch preserves pre_worktree_command");
+        assert_eq!(merged.ticket_start.to_api_json()["pre_worktree_command"], json!("echo hello\nnpm install"));
+        assert_eq!(merged.ticket_start.branch, "ticket");
+
+        let reset_section = apply_project_settings_patch(&updated, &json!({"ticket_start": null}))
+            .expect("ticket_start null resets section");
+        assert_eq!(
+            reset_section.ticket_start.to_api_json()["pre_worktree_command"],
+            json!(null),
+            "ticket_start null reset must clear pre_worktree_command"
+        );
+
+        let reset_list = apply_project_settings_patch(
+            &updated,
+            &json!({"reset": ["ticket_start"]}),
+        )
+        .expect("reset list resets ticket_start");
+        assert_eq!(
+            reset_list.ticket_start.to_api_json()["pre_worktree_command"],
+            json!(null),
+            "reset [ticket_start] must clear pre_worktree_command"
+        );
+
+        let inline = apply_project_settings_patch(
+            &defaults,
+            &json!({"pre_worktree_command": "echo inline"}),
+        )
+        .expect("inline top-level pre_worktree_command should be accepted");
+        assert_eq!(
+            inline.ticket_start.to_api_json()["pre_worktree_command"],
+            json!("echo inline"),
+            "inline top-level patch must set pre_worktree_command"
+        );
+
+        for bad in [json!(42), json!(true), json!(["echo hi"]), json!({"cmd": "echo hi"})] {
+            let err = apply_project_settings_patch(
+                &defaults,
+                &json!({"ticket_start": {"pre_worktree_command": bad}}),
+            )
+            .expect_err("non-string pre_worktree_command must be rejected");
+            assert!(
+                err.contains("pre_worktree_command"),
+                "validation error should mention pre_worktree_command, got: {err}"
+            );
+        }
     }
 
     #[test]

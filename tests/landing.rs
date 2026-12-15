@@ -3495,6 +3495,7 @@ async fn first_ready_unconfigured_prompts_once_and_use_defaults_persists() {
         "conflict policy",
         "use_defaults",
         "/settings",
+        "pre_worktree_command",
     ] {
         assert!(
             body.contains(needle),

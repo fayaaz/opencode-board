@@ -1902,7 +1902,8 @@ async fn chat_updates_project_settings_and_they_persist_in_coordinator_context()
                 "branch": "ticket",
                 "branch_template": "feature/{card_id8}",
                 "prompt": "commit",
-                "auto_finalize": "commit"
+                "auto_finalize": "commit",
+                "pre_worktree_command": "  echo prep\nnpm ci  "
             },
             "landing": {
                 "strategy": "rebase-ff",
@@ -1929,6 +1930,11 @@ async fn chat_updates_project_settings_and_they_persist_in_coordinator_context()
         json!("ticket"),
         "action result should expose saved settings: {applied:?}"
     );
+    assert_eq!(
+        applied[0]["ticket_start"]["pre_worktree_command"],
+        json!("echo prep\nnpm ci"),
+        "action result should expose saved pre_worktree_command: {applied:?}"
+    );
 
     // Persisted via the project settings API.
     let (status, _h, settings) = get_json(
@@ -1945,6 +1951,11 @@ async fn chat_updates_project_settings_and_they_persist_in_coordinator_context()
     );
     assert_eq!(settings["ticket_start"]["prompt"], json!("commit"));
     assert_eq!(settings["ticket_start"]["auto_finalize"], json!("commit"));
+    assert_eq!(
+        settings["ticket_start"]["pre_worktree_command"],
+        json!("echo prep\nnpm ci"),
+        "coordinator update_project_settings must persist pre_worktree_command: {settings}"
+    );
     assert_eq!(settings["landing"]["strategy"], json!("rebase-ff"));
     assert_eq!(
         settings["landing"]["test_commands"],

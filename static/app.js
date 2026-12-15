@@ -1833,6 +1833,7 @@ async function loadProjectSettings(projectId) {
   setValue("project-ticket-prompt", ticket.prompt || "none");
   setValue("project-ticket-auto-finalize", ticket.auto_finalize || "none");
   setValue("project-ticket-commit-message", ticket.commit_message || "");
+  setValue("project-ticket-pre-worktree-command", ticket.pre_worktree_command || "");
   setValue("project-landing-strategy", landing.strategy || "");
   const commands = Array.isArray(landing.test_commands) ? landing.test_commands : [];
   setValue("project-landing-test-commands", commands.join("\n"));
@@ -1881,6 +1882,7 @@ async function saveProjectSettings(event) {
       prompt: $("project-ticket-prompt")?.value || "none",
       auto_finalize: $("project-ticket-auto-finalize")?.value || "none",
       commit_message: ($("project-ticket-commit-message")?.value || "").trim() || null,
+      pre_worktree_command: ($("project-ticket-pre-worktree-command")?.value || "").trim() || null,
     },
     landing: {
       strategy: $("project-landing-strategy")?.value || null,

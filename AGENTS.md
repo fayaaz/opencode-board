@@ -414,7 +414,11 @@ plan keeps the local-file -> AGENTS.md -> inference -> ask-the-user fallback
 above, and ambiguous/missing configuration still asks (`needs-input`)
 rather than guessing. Separate per-project ticket-start settings
 (`ticket_start`: `worktree`, `branch`, `branch_template`, `prompt`,
-`auto_finalize`, `commit_message`) control dispatch/reconcile behavior; the
+`auto_finalize`, `commit_message`, `pre_worktree_command`) control
+dispatch/reconcile behavior; `pre_worktree_command` is an optional
+freeform multiline string (default unset/`null`, no commands run) stored
+in `projects.settings_json` and editable via the project settings
+API/UI and the coordinator `update_project_settings` action; the
 defaults (`worktree: opencode`, `branch: none`, `prompt: none`,
 `auto_finalize: none`) are permissive and perform no forced branch/commit
 workflow or automatic git mutations. Other projects need not configure

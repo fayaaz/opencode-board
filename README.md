@@ -417,7 +417,8 @@ field preserves the others; explicit `null` resets a section/field.
     "branch_template": "board/{card_id8}",
     "prompt": "none",
     "auto_finalize": "none",
-    "commit_message": null
+    "commit_message": null,
+    "pre_worktree_command": null
   },
   "landing": {
     "strategy": null,
@@ -445,6 +446,15 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   attach detached HEAD to the ticket branch and commit remaining dirty
   work on the board's own worktree, posting a card comment with the
   auto-commit and session id; this never blocks Review).
+- `pre_worktree_command`: optional freeform multiline string (`null` by
+  default, meaning no commands run) naming a command to run in the main
+  checkout before dispatch/worktree creation, e.g. `git pull --ff-only`.
+  Stored trimmed; whitespace-only or `null` clears it; non-string values
+  are rejected. It runs via `sh -c` in both worktree modes, with a
+  300-second timeout; success is recorded as a card comment, while a
+  non-zero exit or timeout blocks the card with the command, exit status
+  and output tail in `last_error` (fix it and move the card back to
+  Ready to retry).
 
 `landing` settings hold `strategy` (`merge`/`squash`/`rebase-ff`/
 `mark-done-only`, or `null` to fall back to file discovery),
