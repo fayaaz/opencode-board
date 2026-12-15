@@ -89,8 +89,8 @@ let sessionChatRunning = false;
 // ticker re-renders the elapsed/last-activity hint from this state so a
 // long wait never looks frozen, and ticks off to idle when it stops.
 let chatActivityTicker = null;
-let coordinatorChatActivityState = { active: false, kind: "", label: "", startedAt: 0, lastActivityAt: 0 };
-let sessionChatActivityState = { active: false, kind: "", label: "", startedAt: 0, lastActivityAt: 0 };
+let coordinatorChatActivityState = { active: false, kind: "", label: "", startedAt: 0, lastActivityAt: 0, reconnectOnly: false };
+let sessionChatActivityState = { active: false, kind: "", label: "", startedAt: 0, lastActivityAt: 0, reconnectOnly: false };
 // WebUI composer parity: messages sent while the agent is busy queue
 // here (visible + removable) and flush in order once idle.
 let sessionChatQueue = [];
@@ -1490,19 +1490,28 @@ function cardTicketModel(card) {
 function setLiveIndicator(text) {
   const el = $("live-indicator");
   if (el) el.textContent = text;
-  // Mirror connection state into busy chat surfaces only: a reconnect
-  // mid-turn reads "Reconnecting…", and the reconnect resync reads
-  // "Refreshing transcript…", instead of a frozen step label.
+  // Mirror connection state into every chat surface: idle chats announce the
+  // reconnect too (accessibility live region), while busy ones transition to
+  // "Refreshing transcript…" on Live instead of freezing.
   if (text === "Reconnecting…") {
     setChatConnectionActivity("Reconnecting…", "reconnecting");
   } else if (text === "Live") {
-    ["coordinator", "session"].forEach((surface) => {
-      const state = chatActivityStateFor(surface);
-      if (state.active && state.kind === "reconnecting") {
-        updateChatActivity(surface, { running: true, label: "Refreshing transcript…", kind: "refreshing", touch: false });
-      }
-    });
+    settleChatConnectionActivity();
   }
+}
+
+// Connection restored: busy surfaces relabel to the resync, surfaces that only
+// announced the reconnect settle back to idle (never a frozen "Reconnecting…").
+function settleChatConnectionActivity() {
+  ["coordinator", "session"].forEach((surface) => {
+    const state = chatActivityStateFor(surface);
+    if (!state.active || state.kind !== "reconnecting") return;
+    if (state.reconnectOnly) {
+      updateChatActivity(surface, { running: false });
+    } else {
+      updateChatActivity(surface, { running: true, label: "Refreshing transcript…", kind: "refreshing", touch: false });
+    }
+  });
 }
 
 function scheduleLiveReconnect() {
@@ -2015,7 +2024,126 @@ const SESSION_CHAT_ID_MAP = {
   "coordinator-chat-send-btn": "session-chat-send-btn",
   "coordinator-chat-interrupt-btn": "session-chat-stop-btn",
   "coordinator-chat-clear-btn": "session-viewer-close-btn",
+  "coordinator-chat-error": "session-chat-error",
+  "coordinator-chat-retry": "session-chat-retry",
 };
+
+// Inline chat error + failed-send/load retry state, keyed by surface
+// ("coordinator" / "session"). Both live chat surfaces share the same
+// role=alert error element and Retry button contract.
+const chatFailedRetryBySurface = { coordinator: null, session: null };
+
+function chatErrorElementFor(surface) {
+  return surface === "session" ? $("session-chat-error") : $("coordinator-chat-error");
+}
+
+function chatRetryElementFor(surface) {
+  return surface === "session" ? $("session-chat-retry") : $("coordinator-chat-retry");
+}
+
+function setChatError(surface, message) {
+  const el = chatErrorElementFor(surface);
+  if (!el) return;
+  el.textContent = message || "";
+  el.hidden = !message;
+}
+
+function clearChatError(surface) {
+  setChatError(surface, "");
+}
+
+// Shared tail for inline chat errors: reveal the role=alert region (callers
+// resolve it for their surface) and arm the Retry button.
+function showChatRetryPrompt(surface, err, message) {
+  setChatError(surface, message);
+  if (err) err.setAttribute("role", "alert");
+  const retry = chatRetryElementFor(surface);
+  if (retry) retry.hidden = false;
+}
+
+function showChatFailedSend(surface, failed, errorMessage) {
+  const info = failed || {};
+  chatFailedRetryBySurface[surface] = {
+    kind: "send",
+    surface,
+    text: String(info.text || ""),
+    files: Array.isArray(info.files) ? info.files.slice() : [],
+    target: info.target || null,
+    cardId: info.cardId || null,
+    clearComposer: info.clearComposer !== false,
+  };
+  showChatRetryPrompt(
+    surface,
+    chatErrorElementFor(surface),
+    String(errorMessage || "Message failed")
+  );
+}
+
+function showChatLoadError(surface, errorMessage) {
+  chatFailedRetryBySurface[surface] = surface === "session"
+    ? {
+        kind: "load",
+        surface,
+        cardId: lastSessionCardId || (currentCard && currentCard.id) || null,
+      }
+    : {
+        kind: "load",
+        surface,
+        projectId: currentProjectId || null,
+      };
+  showChatRetryPrompt(
+    surface,
+    chatErrorElementFor(surface),
+    String(errorMessage || "Failed to load messages")
+  );
+}
+
+function clearChatFailedSend(surface) {
+  chatFailedRetryBySurface[surface] = null;
+  clearChatError(surface);
+  const retry = chatRetryElementFor(surface);
+  if (retry) retry.hidden = true;
+}
+
+async function retryFailedChatSend(surface) {
+  const failed = chatFailedRetryBySurface[surface];
+  if (!failed) return;
+  if (failed.kind === "load") {
+    if (surface === "session") {
+      if (failed.cardId) await loadSessionMessages(failed.cardId);
+    } else if (failed.projectId) {
+      await loadCoordinatorChat(failed.projectId);
+    }
+    return;
+  }
+  if (surface === "coordinator") {
+    const input = $("coordinator-chat-input");
+    if (input && input.value.trim() === String(failed.text || "").trim()) {
+      input.value = "";
+    }
+    await sendCoordinatorChatMessage(failed.text, failed.files || [], failed.target);
+  } else if (surface === "session") {
+    await sendSessionChatWith(
+      failed.text,
+      failed.files || [],
+      failed.cardId,
+      failed.clearComposer !== false
+    );
+  }
+}
+
+function wireChatFailedRetryButtons() {
+  ["coordinator", "session"].forEach((surface) => {
+    const retry = chatRetryElementFor(surface);
+    if (!retry) return;
+    if (retry.dataset && retry.dataset.chatRetryWired === "1") return;
+    if (retry.dataset) retry.dataset.chatRetryWired = "1";
+    retry.addEventListener("click", async (event) => {
+      if (event && event.preventDefault) event.preventDefault();
+      await retryFailedChatSend(surface);
+    });
+  });
+}
 
 // BEGIN chat-stream-pure
 // Pure, DOM-free reducer for live per-part chat streaming. It is kept
@@ -2937,6 +3065,7 @@ function updateChatActivity(surface, opts) {
     state.label = "";
     state.startedAt = 0;
     state.lastActivityAt = 0;
+    state.reconnectOnly = false;
     renderChatActivityIndicator(surface, now);
     if (!coordinatorChatActivityState.active && !sessionChatActivityState.active) stopChatActivityTicker();
     return state;
@@ -2950,6 +3079,7 @@ function updateChatActivity(surface, opts) {
   else if (!state.label) state.label = "Waiting for model…";
   if (options.kind) state.kind = String(options.kind);
   else state.kind = chatActivityKindFromLabel(state.label);
+  if (state.kind !== "reconnecting") state.reconnectOnly = false;
   // Real stream/send activity touches lastActivityAt; ticker and
   // reconnect/refresh relabels pass touch:false so a genuine stall
   // (no events for a while) is labelled as stalled instead of hidden.
@@ -2972,14 +3102,19 @@ function noteChatStreamActivity(surface, event) {
   });
 }
 
-// Reconnect/resync relabels only surfaces that are actually busy: an
-// idle chat keeps just the global live pill, a busy one says
-// "Reconnecting…" then "Refreshing transcript…" instead of freezing.
+// Reconnect/resync announces on both surfaces (idle or busy) so the live
+// activity region reflects the connection state; busy surfaces later
+// transition to "Refreshing transcript…" on Live, idle ones return to idle.
 function setChatConnectionActivity(label, kind) {
   ["coordinator", "session"].forEach((surface) => {
     const state = chatActivityStateFor(surface);
-    if (!state.active) return;
-    updateChatActivity(surface, { running: true, label, kind, touch: false });
+    // An outage announces repeatedly (socket close, scheduled retry, connect):
+    // keep the first classification so a busy surface is never downgraded to
+    // reconnect-only and hidden when the socket comes back.
+    const alreadyReconnecting = state.active && state.kind === "reconnecting";
+    const wasBusy = state.active && !alreadyReconnecting;
+    const updated = updateChatActivity(surface, { running: true, label, kind, touch: false });
+    if (kind === "reconnecting" && !alreadyReconnecting) updated.reconnectOnly = !wasBusy;
   });
 }
 
@@ -3151,6 +3286,7 @@ function mountChatShell(host, options) {
     file: root.querySelector(".chat-shell-file"),
     chips: root.querySelector(".chat-shell-attachments"),
     error: root.querySelector(".chat-shell-error"),
+    retry: root.querySelector(".chat-shell-retry"),
     attachments: [], busy: false,
     onSend: opts.onSend || null, onStop: opts.onStop || null,
     errorPrefix: opts.errorPrefix || "Message failed",
@@ -3225,13 +3361,20 @@ function mountChatShells() {
     coordinatorChatShell.input = $("coordinator-chat-input");
     coordinatorChatShell.send = $("coordinator-chat-send-btn");
     coordinatorChatShell.stop = $("coordinator-chat-interrupt-btn");
+    coordinatorChatShell.form = $("coordinator-chat-form");
+    coordinatorChatShell.error = $("coordinator-chat-error");
+    coordinatorChatShell.retry = $("coordinator-chat-retry");
   }
   if (sessionChatShell) {
     sessionChatShell.transcript = $("session-viewer-body");
     sessionChatShell.input = $("session-chat-input");
     sessionChatShell.send = $("session-chat-send-btn");
     sessionChatShell.stop = $("session-chat-stop-btn");
+    sessionChatShell.form = $("session-chat-form");
+    sessionChatShell.error = $("session-chat-error");
+    sessionChatShell.retry = $("session-chat-retry");
   }
+  wireChatFailedRetryButtons();
   return { coordinatorChatShell, sessionChatShell };
 }
 
@@ -3563,6 +3706,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
   // the reconciler publishes the finalized chat_message — clearing
   // provisional UI here is what made the turn look stopped/blank.
   let chatPending = false;
+  if (isCurrentTarget()) clearChatFailedSend("coordinator");
   try {
     const payload = { message };
     if (files && files.length) payload.files = files;
@@ -3618,6 +3762,19 @@ async function sendCoordinatorChatMessage(message, files, target) {
       clearCoordinatorChatProvisional();
       setMessage("Coordinator Chat failed: " + e.message);
       await loadCoordinatorChat(pid).catch(() => {});
+      showChatFailedSend("coordinator", {
+        kind: "send",
+        text: message,
+        files: files || [],
+        target: captured,
+      }, "Coordinator Chat failed: " + e.message);
+      const composerInput = $("coordinator-chat-input");
+      if (composerInput && !composerInput.value) composerInput.value = message;
+      if (pendingChatAttachments.length === 0 && files && files.length) {
+        pendingChatAttachments = files.slice();
+        renderChatAttachmentChips();
+      }
+      saveCoordinatorDraft();
     }
   } finally {
     if (chatPending && isCurrentTarget()) {
@@ -4233,6 +4390,8 @@ async function loadCoordinatorChat(projectId) {
   const isCurrent = () => coordinatorChatIsCurrent(pid, generation);
   const listEl = $("coordinator-chat-messages");
   if (!listEl) return;
+  clearChatError("coordinator");
+  let loadFailed = false;
   // Watermark at load start: live events arriving during the awaits
   // below merge into coordinatorTranscriptMessages and must survive
   // the fetched snapshot (see mergeChatLiveArrivals). Recaptured when
@@ -4278,10 +4437,12 @@ async function loadCoordinatorChat(projectId) {
     );
   } catch (e) {
     if (!isCurrent()) return;
+    loadFailed = true;
     coordinatorUpstreamSessionId = "";
     coordinatorStreamState = chatStreamStateInit("", "");
     coordinatorTranscriptMessages = [];
     setMessage("Failed to load Coordinator Chat: " + e.message);
+    showChatLoadError("coordinator", "Failed to load Coordinator Chat: " + e.message);
   }
   if (!isCurrent()) return;
   // One shared conversation (chat parity 6/6): the full OpenCode session
@@ -4334,6 +4495,8 @@ async function loadCoordinatorChat(projectId) {
   } catch (e) {
     if (!isCurrent()) return;
     renderedTranscript = false;
+    loadFailed = true;
+    showChatLoadError("coordinator", "Failed to load Coordinator Chat: " + e.message);
   }
   if (!isCurrent()) return;
   if (!renderedTranscript) {
@@ -4386,6 +4549,7 @@ async function loadCoordinatorChat(projectId) {
   refreshCoordinatorChatInbox(pid).catch(() => {});
   await loadCoordinatorChatSettings(pid, generation);
   if (!isCurrent()) return;
+  if (!loadFailed) clearChatFailedSend("coordinator");
   restoreCoordinatorDraft();
 }
 
@@ -9058,7 +9222,8 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
   sessionChatRunning = true;
   updateChatActivity("session", { running: true, label: "Waiting for model…", kind: "waiting-model" });
   updateSessionComposerState();
-  appendOptimisticSessionMessage(text, files);
+  const optimisticEl = appendOptimisticSessionMessage(text, files);
+  clearChatFailedSend("session");
   let ok = false;
   try {
     const payload = { text };
@@ -9075,6 +9240,7 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
     const bodyEl = $("session-viewer-body");
     if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
   } catch (e) {
+    if (optimisticEl && optimisticEl.remove) optimisticEl.remove();
     // Failed sends restore the draft (text + attachments) and show the error.
     if (inputEl && !inputEl.value && String(cardId) === String(currentCard ? currentCard.id : "")) {
       inputEl.value = text;
@@ -9083,6 +9249,13 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
     renderSessionAttachmentChips();
     saveSessionDraft();
     setMessage("Failed to send session message: " + e.message);
+    showChatFailedSend("session", {
+      kind: "send",
+      text,
+      files: files || [],
+      cardId,
+      clearComposer: clearComposer !== false,
+    }, "Failed to send session message: " + e.message);
     if (inputEl) inputEl.focus();
   } finally {
     sessionChatSendDepth = Math.max(0, sessionChatSendDepth - 1);
@@ -9151,10 +9324,12 @@ function renderSessionMessagesError(container, message) {
   if (!container) return;
   const err = document.createElement("div");
   err.className = "sv-error";
+  err.setAttribute("role", "alert");
   err.textContent = "Failed to load session messages: " + message;
   err.dataset.chatKey = "__error__";
   err.dataset.chatSig = chatSigOf(err.textContent);
   patchChatMessageList(container, [err], { jumpButtonId: "session-viewer-jump-latest" });
+  showChatLoadError("session", "Failed to load session messages: " + message);
 }
 
 // Load one older page of the viewed session transcript (called when the
@@ -9253,6 +9428,7 @@ async function loadSessionMessages(cardId, options) {
   );
   bindLoadOlderOnScroll(bodyEl, loadOlderSessionTranscript);
   let messages = [];
+  let loadFailed = false;
   try {
     const messagesUrl = viewingChildId
       ? `/api/cards/${id}/sessions/${encodeURIComponent(viewingChildId)}/messages`
@@ -9278,9 +9454,11 @@ async function loadSessionMessages(cardId, options) {
       arrivals
     );
   } catch (e) {
+    loadFailed = true;
     renderSessionMessagesError(bodyEl, e.message);
     setMessage("Failed to load session messages: " + e.message);
   }
+  if (!loadFailed) clearChatFailedSend("session");
   updateSessionViewNav();
   // Gates load even when the transcript fetch failed: a pending
   // permission/question is exactly what the user needs to see.

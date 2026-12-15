@@ -288,7 +288,12 @@ label such as “Thinking…”, “Running <tool>…”, “Waiting for model�
 “Refreshing transcript…” or “Reconnecting…”, with elapsed time and a
 no-activity hint when a wait goes quiet) so streaming reasoning/tool
 activity is visible immediately, queued follow-ups are labelled
-“Queued”, and completion/error transitions clear it cleanly.
+“Queued”, and completion/error transitions clear it cleanly. A dropped
+connection announces “Reconnecting…” on both chats (idle ones settle back
+when live again, busy ones move on to “Refreshing transcript…”), and a
+failed send or load shows an inline `role=alert` error with **Retry** in
+the chat it belongs to — the composer draft is kept and the optimistic
+bubble is removed.
 Coordinator prompts that prepend board-added context (a board delta, compact
 snapshot or system note) before the trailing `User message:` marker render the
 human's own text in the user bubble and show the injected context separately
