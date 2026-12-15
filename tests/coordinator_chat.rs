@@ -1997,3 +1997,62 @@ async fn chat_update_landing_settings_alias_persists_without_file_edits() {
         "coordinator settings updates must persist in board storage, not write files"
     );
 }
+
+#[tokio::test]
+async fn chat_update_review_settings_alias_and_context() {
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec![
+            reply_with_actions(
+                "Configured review workflow.",
+                json!([{
+                    "op": "update_review_settings",
+                    "mode": "hybrid",
+                    "reviewer_agent": "reviewer",
+                    "reviewer_provider_id": "anthropic",
+                    "reviewer_model": "claude-sonnet-5",
+                    "on_request_changes": "human",
+                    "max_rounds": 2,
+                    "auto_approve": false
+                }]),
+            ),
+            "Noted.".to_owned(),
+        ],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "Use hybrid review").await;
+    assert_eq!(status, StatusCode::OK, "first chat: {body}");
+    let applied = actions_applied(&body);
+    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
+    assert_eq!(applied[0]["review"]["mode"], json!("hybrid"));
+    assert_eq!(applied[0]["review"]["reviewer_agent"], json!("reviewer"));
+    assert_eq!(applied[0]["review"]["max_rounds"], json!(2));
+    assert_eq!(applied[0]["review"]["auto_approve"], json!(false));
+
+    // First-turn priming advertises review settings and the op.
+    let prompts = fake_prompt_texts(&s.fake);
+    let first = prompts.first().cloned().unwrap_or_default();
+    assert!(
+        first.contains("update_project_settings{") && first.contains("review?:"),
+        "coordinator prompt advertises review settings: {first}"
+    );
+    assert!(
+        first.contains("Review workflow settings:") && first.contains("\"mode\":\"human\""),
+        "coordinator context includes current review settings: {first}"
+    );
+
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(settings["review"]["mode"], json!("hybrid"));
+    assert_eq!(settings["review"]["reviewer_agent"], json!("reviewer"));
+    assert_eq!(settings["review"]["reviewer_provider_id"], json!("anthropic"));
+    assert_eq!(settings["review"]["reviewer_model"], json!("claude-sonnet-5"));
+    assert_eq!(settings["review"]["on_request_changes"], json!("human"));
+    assert_eq!(settings["review"]["max_rounds"], json!(2));
+    assert_eq!(settings["review"]["auto_approve"], json!(false));
+}

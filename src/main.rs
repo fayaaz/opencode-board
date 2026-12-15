@@ -88,6 +88,12 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .unwrap_or(60);
     let landing_test_command = env_or("LANDING_TEST_COMMAND", "cargo test");
+    let review_timeout_secs: u64 = env_or("REVIEW_TIMEOUT_SECS", "300")
+        .parse()
+        .unwrap_or(300);
+    let review_poll_interval_ms: u64 = env_or("REVIEW_POLL_INTERVAL_MS", "200")
+        .parse()
+        .unwrap_or(200);
 
     let config = Config {
         database_url,
@@ -101,6 +107,8 @@ async fn main() -> anyhow::Result<()> {
         acceptance_grace_secs,
         chat_reply_timeout_secs,
         landing_test_command,
+        review_timeout_secs,
+        review_poll_interval_ms,
     };
 
     let app = build_app(config).await?;

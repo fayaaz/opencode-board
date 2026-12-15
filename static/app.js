@@ -1823,6 +1823,7 @@ async function loadProjectSettings(projectId) {
   section.hidden = false;
   const ticket = (settings && (settings.ticket_start || (settings.settings && settings.settings.ticket_start))) || {};
   const landing = (settings && (settings.landing || (settings.settings && settings.settings.landing))) || {};
+  const review = (settings && (settings.review || (settings.settings && settings.settings.review))) || {};
   const setValue = (id, value) => {
     const el = $(id);
     if (el) el.value = value == null ? "" : String(value);
@@ -1841,6 +1842,17 @@ async function loadProjectSettings(projectId) {
   if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
   const aheadEl = $("project-landing-require-ahead");
   if (aheadEl) aheadEl.checked = landing.require_commits_ahead !== false;
+  setValue("project-review-mode", review.mode || "human");
+  setValue("project-review-agent", review.reviewer_agent || "");
+  setValue("project-review-provider", review.reviewer_provider_id || "");
+  setValue("project-review-model", review.reviewer_model || "");
+  setValue("project-review-variant", review.reviewer_variant || "");
+  setValue("project-review-context", review.context || "transcript");
+  setValue("project-review-prompt", review.prompt || "");
+  setValue("project-review-on-request-changes", review.on_request_changes || "auto");
+  setValue("project-review-max-rounds", review.max_rounds == null ? 3 : review.max_rounds);
+  const reviewAutoApprove = $("project-review-auto-approve");
+  if (reviewAutoApprove) reviewAutoApprove.checked = review.auto_approve !== false;
   const workflowSetup = (settings && settings.workflow_setup) || {};
   const workflowBanner = $("workflow-setup-banner");
   if (workflowBanner) {
@@ -1888,6 +1900,22 @@ async function saveProjectSettings(event) {
       conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
       require_clean_worktree: $("project-landing-require-clean") ? $("project-landing-require-clean").checked : true,
       require_commits_ahead: $("project-landing-require-ahead") ? $("project-landing-require-ahead").checked : true,
+    },
+    review: {
+      mode: $("project-review-mode")?.value || "human",
+      reviewer_agent: ($("project-review-agent")?.value || "").trim() || null,
+      reviewer_provider_id: ($("project-review-provider")?.value || "").trim() || null,
+      reviewer_model: ($("project-review-model")?.value || "").trim() || null,
+      reviewer_variant: ($("project-review-variant")?.value || "").trim() || null,
+      context: $("project-review-context")?.value || "transcript",
+      prompt: ($("project-review-prompt")?.value || "").trim() || null,
+      on_request_changes: $("project-review-on-request-changes")?.value || "auto",
+      max_rounds: (() => {
+        const raw = $("project-review-max-rounds")?.value;
+        const parsed = parseInt(raw, 10);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 3;
+      })(),
+      auto_approve: $("project-review-auto-approve") ? $("project-review-auto-approve").checked : true,
     },
   };
   try {
@@ -5186,6 +5214,47 @@ function landingShortCommit(card) {
   return ((card && card.landing_commit) || "").slice(0, 7);
 }
 
+function reviewBadgeText(card) {
+  const status = card && card.review_status;
+  const verdict = card && card.review_verdict;
+  if (!status && !verdict) return "";
+  if (status === "reviewing") return "AI reviewing…";
+  if (status === "failed") return "AI review failed";
+  if (status === "needs_human") {
+    return verdict === "request_changes" ? "AI: changes — needs human" : "AI needs human";
+  }
+  if (status === "request_changes") return "AI requested changes";
+  if (status === "approved") {
+    return verdict === "approve" ? "AI approved" : "AI review approved";
+  }
+  if (verdict === "approve") return "AI approved";
+  if (verdict === "request_changes") return "AI requested changes";
+  if (verdict === "needs_human") return "AI needs human";
+  return "Review: " + String(status || verdict);
+}
+
+function reviewDrawerText(card) {
+  if (!card || (!card.review_status && !card.review_verdict)) return "";
+  const parts = [];
+  const text = reviewBadgeText(card);
+  if (text) parts.push(text);
+  if (card.review_agent) {
+    let reviewer = card.review_agent;
+    if (card.review_provider_id && card.review_model) {
+      reviewer += " (" + card.review_provider_id + "/" + card.review_model;
+      if (card.review_variant) reviewer += "#" + card.review_variant;
+      reviewer += ")";
+    }
+    parts.push("reviewer " + reviewer);
+  }
+  if (card.review_rounds != null && Number(card.review_rounds) > 0) {
+    parts.push("round " + String(card.review_rounds));
+  }
+  if (card.review_feedback) parts.push("feedback: " + String(card.review_feedback));
+  if (card.review_error) parts.push("error: " + String(card.review_error));
+  return parts.join(" · ");
+}
+
 function landingDrawerText(card) {
   const status = card && card.landing_status;
   const branch = (card && card.landing_branch) || "ticket branch";
@@ -5229,6 +5298,15 @@ function updateDrawerLandingRow(card) {
   }
   const choiceRow = $("drawer-landing-choice");
   if (choiceRow) choiceRow.hidden = status !== "needs-input";
+  updateDrawerReviewRow(card);
+}
+
+function updateDrawerReviewRow(card) {
+  const row = $("drawer-review-row");
+  const textEl = $("drawer-review-text");
+  const text = reviewDrawerText(card);
+  if (row) row.hidden = !text;
+  if (textEl) textEl.textContent = text;
 }
 
 function stopLandingPoll() {
@@ -5481,6 +5559,15 @@ function renderCard(card, options) {
     }
     badge.className = "badge landing-badge" + variant;
     badge.textContent = text;
+    meta.appendChild(badge);
+  }
+  const reviewText = reviewBadgeText(card);
+  if (reviewText) {
+    const badge = document.createElement("span");
+    badge.className = "badge review-badge";
+    badge.textContent = reviewText;
+    const detail = reviewDrawerText(card);
+    if (detail) badge.title = detail;
     meta.appendChild(badge);
   }
   if (sourceSessionId) {
@@ -6154,6 +6241,10 @@ function closeDrawer() {
   if (landingRow) landingRow.hidden = true;
   const landingText = $("drawer-landing-text");
   if (landingText) landingText.textContent = "";
+  const reviewRow = $("drawer-review-row");
+  if (reviewRow) reviewRow.hidden = true;
+  const reviewText = $("drawer-review-text");
+  if (reviewText) reviewText.textContent = "";
   const landingChoice = $("drawer-landing-choice");
   if (landingChoice) landingChoice.hidden = true;
   // Closing the drawer cancels any in-flight "create task from session"

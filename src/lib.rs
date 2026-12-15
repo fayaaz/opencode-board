@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -103,6 +105,12 @@ pub struct Config {
     /// of truth for landing; there is no per-project board-side
     /// landing configuration.
     pub landing_test_command: String,
+    /// Maximum time an AI review session may take before the review is
+    /// marked failed/needs-human (env `REVIEW_TIMEOUT_SECS`, default 300).
+    pub review_timeout_secs: u64,
+    /// Poll interval while waiting for an AI reviewer reply (env
+    /// `REVIEW_POLL_INTERVAL_MS`, default 200).
+    pub review_poll_interval_ms: u64,
 }
 
 impl Config {
@@ -119,6 +127,8 @@ impl Config {
             acceptance_grace_secs: 60,
             chat_reply_timeout_secs: 60,
             landing_test_command: "true".to_owned(),
+            review_timeout_secs: 300,
+            review_poll_interval_ms: 200,
         }
     }
 }
@@ -146,6 +156,8 @@ struct AppState {
     tx: broadcast::Sender<String>,
     landing_test_command: String,
     landing_lock: Arc<tokio::sync::Mutex<()>>,
+    review_timeout_secs: u64,
+    review_poll_interval_ms: u64,
 }
 
 fn publish_json(state: &AppState, payload: Value) {
@@ -1658,11 +1670,457 @@ impl LandingSettingsConfig {
     }
 }
 
+/// Per-project review workflow configuration (`review` section of
+/// `projects.settings_json`). The default is the existing human review gate:
+/// no AI review runs and humans approve/request changes.
+///
+/// Modes:
+/// - `human`: unchanged human gate (default).
+/// - `ai`: an AI reviewer runs when a card reaches Review. `approve` starts
+///   the normal serialized landing job immediately when `auto_approve` is
+///   true, otherwise stays in Review with the verdict for human approval.
+///   `request_changes` can auto-send feedback to the card session (bounded
+///   by `max_rounds`) or leave for a human. `needs_human` leaves the card in
+///   Review with the verdict visible.
+/// - `hybrid`: AI reviews first, but AI approval never auto-starts landing;
+///   the card stays in human Review for final approval. Request-changes
+///   follows `on_request_changes` within `max_rounds`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewSettings {
+    mode: String,
+    reviewer_agent: Option<String>,
+    reviewer_provider_id: Option<String>,
+    reviewer_model: Option<String>,
+    reviewer_variant: Option<String>,
+    prompt: Option<String>,
+    /// `transcript` (default) gives the reviewer title/description, the
+    /// card session transcript summary, diff/changed files and test context;
+    /// `fresh` runs the reviewer in a fresh session with only the card
+    /// title/description and the review prompt.
+    context: String,
+    /// `auto` (default) auto-sends request-changes feedback to the card
+    /// session and returns the card to In Progress (up to `max_rounds`);
+    /// `human` leaves request-changes verdicts for a human.
+    on_request_changes: String,
+    max_rounds: u32,
+    auto_approve: bool,
+    /// Automatic review trigger. `review` (default) runs when the card
+    /// reaches Review.
+    trigger: String,
+    /// Optional per-project reviewer timeout override (seconds).
+    timeout_secs: Option<u64>,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        Self {
+            mode: "human".to_owned(),
+            reviewer_agent: None,
+            reviewer_provider_id: None,
+            reviewer_model: None,
+            reviewer_variant: None,
+            prompt: None,
+            context: "transcript".to_owned(),
+            on_request_changes: "auto".to_owned(),
+            max_rounds: 3,
+            auto_approve: true,
+            trigger: "review".to_owned(),
+            timeout_secs: None,
+        }
+    }
+}
+
+impl ReviewSettings {
+    fn is_ai_mode(&self) -> bool {
+        self.mode == "ai" || self.mode == "hybrid"
+    }
+
+    fn is_hybrid(&self) -> bool {
+        self.mode == "hybrid"
+    }
+
+    fn auto_starts_landing(&self) -> bool {
+        self.mode == "ai" && self.auto_approve
+    }
+
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "reviewer_agent": self.reviewer_agent,
+            "reviewer_provider_id": self.reviewer_provider_id,
+            "reviewer_model": self.reviewer_model,
+            "reviewer_variant": self.reviewer_variant,
+            "prompt": self.prompt,
+            "context": self.context,
+            "on_request_changes": self.on_request_changes,
+            "max_rounds": self.max_rounds,
+            "auto_approve": self.auto_approve,
+            "trigger": self.trigger,
+            "timeout_secs": self.timeout_secs,
+        })
+    }
+
+    fn to_api_json(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "review_mode": self.mode,
+            "reviewer_agent": self.reviewer_agent,
+            "agent": self.reviewer_agent,
+            "agent_slug": self.reviewer_agent,
+            "reviewer": self.reviewer_agent,
+            "reviewer_provider_id": self.reviewer_provider_id,
+            "reviewer_model": self.reviewer_model,
+            "reviewer_variant": self.reviewer_variant,
+            "prompt": self.prompt,
+            "review_prompt": self.prompt,
+            "prompt_template": self.prompt,
+            "context": self.context,
+            "review_context": self.context,
+            "reviewer_context": self.context,
+            "reads_transcript": self.context == "transcript",
+            "fresh_session": self.context == "fresh",
+            "on_request_changes": self.on_request_changes,
+            "auto_send_request_changes": self.on_request_changes == "auto",
+            "max_rounds": self.max_rounds,
+            "auto_approve": self.auto_approve,
+            "trigger": self.trigger,
+            "timeout_secs": self.timeout_secs,
+            "ai_enabled": self.is_ai_mode(),
+            "requires_human_approval": !self.auto_starts_landing(),
+            "configured": *self != ReviewSettings::default(),
+        })
+    }
+}
+
+fn review_token(value: &str) -> String {
+    value
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-")
+}
+
+fn parse_review_mode(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("human".to_owned());
+    }
+    let Some(text) = value.as_str() else {
+        return Err("review mode must be a string".to_owned());
+    };
+    match review_token(text).as_str() {
+        "" | "human" | "manual" | "default" | "off" | "none" | "human-review" => {
+            Ok("human".to_owned())
+        }
+        "ai" | "auto" | "automatic" | "agent" | "ai-review" | "ai-reviewer"
+        | "replace-human" | "ai-gate" => Ok("ai".to_owned()),
+        "hybrid" | "ai-first" | "ai-human" | "ai-then-human" | "ai-first-then-human"
+        | "ai-advisory" | "advisory" | "ai-plus-human" => Ok("hybrid".to_owned()),
+        other => Err(format!(
+            "unknown review mode `{other}` (allowed: human, ai, hybrid)"
+        )),
+    }
+}
+
+fn parse_review_context(value: &Value, field: &str) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("transcript".to_owned());
+    }
+    if let Some(flag) = setting_bool(value) {
+        let fresh_key = matches!(
+            review_token(field).as_str(),
+            "fresh-session"
+                | "use-fresh-session"
+                | "reviewer-fresh-session"
+                | "fresh"
+        );
+        let reads_transcript = if fresh_key { !flag } else { flag };
+        return Ok(if reads_transcript {
+            "transcript".to_owned()
+        } else {
+            "fresh".to_owned()
+        });
+    }
+    let Some(text) = value.as_str() else {
+        return Err("review context must be a string or boolean".to_owned());
+    };
+    match review_token(text).as_str() {
+        "" | "transcript" | "full" | "read" | "card" | "session" | "transcript-diff"
+        | "transcript-and-diff" | "diff" | "all" | "context" => Ok("transcript".to_owned()),
+        "fresh" | "none" | "minimal" | "prompt-only" | "no-context" | "title"
+        | "title-only" => Ok("fresh".to_owned()),
+        other => Err(format!(
+            "unknown review context `{other}` (allowed: transcript, fresh)"
+        )),
+    }
+}
+
+fn parse_on_request_changes(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("auto".to_owned());
+    }
+    if let Some(flag) = setting_bool(value) {
+        return Ok(if flag { "auto" } else { "human" }.to_owned());
+    }
+    let Some(text) = value.as_str() else {
+        return Err("on_request_changes must be a string or boolean".to_owned());
+    };
+    match review_token(text).as_str() {
+        "" | "auto" | "agent" | "send" | "auto-send" | "send-to-agent" | "return"
+        | "return-to-agent" | "in-progress" | "loop" | "automatic" => Ok("auto".to_owned()),
+        "human" | "manual" | "leave" | "leave-for-human" | "none" | "off" | "disabled" => {
+            Ok("human".to_owned())
+        }
+        other => Err(format!(
+            "unknown on_request_changes setting `{other}` (allowed: auto, human)"
+        )),
+    }
+}
+
+fn parse_max_rounds(value: &Value) -> Result<u32, String> {
+    if value.is_null() {
+        return Ok(ReviewSettings::default().max_rounds);
+    }
+    let raw = match value {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_i64().filter(|n| *n >= 0).map(|n| n as u64)),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    let Some(rounds) = raw else {
+        return Err("max_rounds must be a non-negative integer".to_owned());
+    };
+    if rounds > 100 {
+        return Err("max_rounds must be at most 100".to_owned());
+    }
+    Ok(rounds as u32)
+}
+
+fn parse_review_trigger(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("review".to_owned());
+    }
+    let Some(text) = value.as_str() else {
+        return Err("review trigger must be a string".to_owned());
+    };
+    match review_token(text).as_str() {
+        "" | "review" | "on-review" | "on-review-entry" | "review-entry" | "when-review"
+        | "auto" | "automatic" => Ok("review".to_owned()),
+        other => Err(format!(
+            "unknown review trigger `{other}` (allowed: review)"
+        )),
+    }
+}
+
+fn review_optional_string(value: &Value, field: &str) -> Result<Option<String>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(format!("{field} must be a string or null"));
+    };
+    let trimmed = text.trim();
+    Ok(if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    })
+}
+
+fn normalize_review_settings(
+    base: &ReviewSettings,
+    value: &Value,
+) -> Result<ReviewSettings, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("review settings must be a JSON object".to_owned());
+    };
+    let mut next = base.clone();
+    let get = |keys: &[&'static str]| -> Option<(&'static str, &Value)> {
+        keys.iter()
+            .find_map(|key| obj.get(*key).map(|value| (*key, value)))
+    };
+
+    if let Some((_, raw)) = get(&["mode", "review_mode", "reviewMode", "type"]) {
+        next.mode = parse_review_mode(raw)?;
+    }
+    if let Some((_, raw)) = get(&[
+        "reviewer_agent",
+        "reviewerAgent",
+        "review_agent",
+        "agent_slug",
+        "agent",
+        "reviewer",
+    ]) {
+        next.reviewer_agent = review_optional_string(raw, "reviewer_agent")?;
+    }
+    let context_field = get(&[
+        "context",
+        "review_context",
+        "reviewContext",
+        "reviewer_context",
+        "reviewerContext",
+        "transcript",
+        "reads_transcript",
+        "read_transcript",
+        "use_transcript",
+        "include_transcript",
+        "fresh_session",
+        "use_fresh_session",
+        "reviewer_fresh_session",
+    ]);
+    if let Some((field, raw)) = context_field {
+        next.context = parse_review_context(raw, field)?;
+    }
+    if let Some((_, raw)) = get(&[
+        "prompt",
+        "review_prompt",
+        "reviewPrompt",
+        "review_prompt_template",
+        "reviewPromptTemplate",
+        "prompt_template",
+        "promptTemplate",
+        "template",
+        "instructions",
+        "review_instructions",
+    ]) {
+        next.prompt = review_optional_string(raw, "prompt")?;
+    }
+    if let Some((_, raw)) = get(&[
+        "on_request_changes",
+        "onRequestChanges",
+        "request_changes",
+        "on_changes",
+        "feedback_mode",
+    ]) {
+        next.on_request_changes = parse_on_request_changes(raw)?;
+    }
+    if let Some((_, raw)) = get(&[
+        "max_rounds",
+        "maxRounds",
+        "max_review_rounds",
+        "maxReviewRounds",
+        "rounds",
+    ]) {
+        next.max_rounds = parse_max_rounds(raw)?;
+    }
+    if let Some((_, raw)) = get(&["auto_approve", "autoApprove", "auto_land", "land_on_approve"]) {
+        next.auto_approve = if raw.is_null() {
+            ReviewSettings::default().auto_approve
+        } else {
+            setting_bool(raw).ok_or_else(|| "auto_approve must be a boolean".to_owned())?
+        };
+    }
+    if let Some((_, raw)) = get(&["trigger", "review_trigger", "when"]) {
+        next.trigger = parse_review_trigger(raw)?;
+    }
+    if let Some((_, raw)) = get(&["timeout_secs", "timeout", "review_timeout_secs"]) {
+        if raw.is_null() {
+            next.timeout_secs = None;
+        } else {
+            let Some(secs) = raw
+                .as_u64()
+                .or_else(|| raw.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
+            else {
+                return Err("review timeout_secs must be a non-negative integer".to_owned());
+            };
+            next.timeout_secs = Some(secs.max(1));
+        }
+    }
+
+    let provider_present = [
+        "reviewer_provider_id",
+        "reviewerProviderId",
+        "review_provider_id",
+        "provider_id",
+        "providerId",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key));
+    let model_present = [
+        "reviewer_model",
+        "reviewerModel",
+        "review_model",
+        "model",
+        "model_id",
+        "modelId",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key));
+    let variant_present = [
+        "reviewer_variant",
+        "reviewerVariant",
+        "review_variant",
+        "variant",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key));
+    let mut provider_cleared = false;
+    let mut model_cleared = false;
+    if provider_present {
+        if let Some((_, raw)) = get(&[
+            "reviewer_provider_id",
+            "reviewerProviderId",
+            "review_provider_id",
+            "provider_id",
+            "providerId",
+        ]) {
+            next.reviewer_provider_id = review_optional_string(raw, "reviewer_provider_id")?;
+            provider_cleared = next.reviewer_provider_id.is_none();
+        }
+    }
+    if model_present {
+        if let Some((_, raw)) = get(&[
+            "reviewer_model",
+            "reviewerModel",
+            "review_model",
+            "model",
+            "model_id",
+            "modelId",
+        ]) {
+            next.reviewer_model = review_optional_string(raw, "reviewer_model")?;
+            model_cleared = next.reviewer_model.is_none();
+        }
+    }
+    if variant_present {
+        if let Some((_, raw)) = get(&[
+            "reviewer_variant",
+            "reviewerVariant",
+            "review_variant",
+            "variant",
+        ]) {
+            next.reviewer_variant = review_optional_string(raw, "reviewer_variant")?;
+        }
+    }
+    // Accept a combined `provider/model#variant` string in reviewer_model.
+    if let Some(model) = next.reviewer_model.clone() {
+        if model.contains('/') && (next.reviewer_provider_id.is_none() || model_present) {
+            let (base, variant) = match model.split_once('#') {
+                Some((base, variant)) => (base, Some(variant.trim().to_owned())),
+                None => (model.as_str(), None),
+            };
+            if let Some((provider, model_id)) = base.split_once('/') {
+                let provider = provider.trim();
+                let model_id = model_id.trim();
+                if !provider.is_empty() && !model_id.is_empty() {
+                    next.reviewer_provider_id = Some(provider.to_owned());
+                    next.reviewer_model = Some(model_id.to_owned());
+                    if !variant_present {
+                        next.reviewer_variant =
+                            variant.filter(|text| !text.is_empty());
+                    }
+                }
+            }
+        }
+    }
+    let _ = (provider_cleared, model_cleared);
+    Ok(next)
+}
+
 /// Per-project configuration persisted in `projects.settings_json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ProjectSettings {
     ticket_start: TicketStartSettings,
     landing: LandingSettingsConfig,
+    review: ReviewSettings,
     /// Landing setup acknowledgement (and, for older projects, the shared
     /// "use defaults" acknowledgement from the first-approval prompt).
     acknowledged: bool,
@@ -1678,6 +2136,7 @@ impl ProjectSettings {
         json!({
             "ticket_start": self.ticket_start.to_storage_json(),
             "landing": self.landing.to_storage_json(),
+            "review": self.review.to_storage_json(),
             "acknowledged": self.acknowledged,
             "workflow_prompted": self.workflow_prompted,
             "workflow_acknowledged": self.workflow_acknowledged,
@@ -1691,12 +2150,15 @@ impl ProjectSettings {
     fn to_api_json(&self) -> Value {
         let ticket_start = self.ticket_start.to_api_json();
         let landing = self.landing.to_api_json();
+        let review = self.review.to_api_json();
         json!({
             "ticket_start": ticket_start,
             "landing": landing,
+            "review": review,
             "settings": {
                 "ticket_start": ticket_start,
                 "landing": landing,
+                "review": review,
             },
         })
     }
@@ -2118,6 +2580,57 @@ const LANDING_SECTION_KEYS: [&str; 6] = [
     "landingConfig",
     "completion",
 ];
+const REVIEW_SECTION_KEYS: [&str; 8] = [
+    "review",
+    "review_settings",
+    "reviewSettings",
+    "review_config",
+    "reviewConfig",
+    "reviewer",
+    "review_workflow",
+    "reviewWorkflow",
+];
+const REVIEW_INLINE_FIELD_KEYS: [&str; 39] = [
+    "review_mode",
+    "reviewer_agent",
+    "reviewerAgent",
+    "review_agent",
+    "reviewer_provider_id",
+    "reviewerProviderId",
+    "review_provider_id",
+    "reviewer_model",
+    "reviewerModel",
+    "review_model",
+    "reviewer_variant",
+    "reviewerVariant",
+    "review_variant",
+    "review_prompt",
+    "reviewPrompt",
+    "review_prompt_template",
+    "reviewPromptTemplate",
+    "review_context",
+    "reviewContext",
+    "reviewer_context",
+    "reviewerContext",
+    "reads_transcript",
+    "read_transcript",
+    "use_transcript",
+    "include_transcript",
+    "fresh_session",
+    "use_fresh_session",
+    "reviewer_fresh_session",
+    "on_request_changes",
+    "onRequestChanges",
+    "max_rounds",
+    "maxRounds",
+    "auto_approve",
+    "autoApprove",
+    "auto_land",
+    "review_trigger",
+    "review_instructions",
+    "review_workflow",
+    "reviewer",
+];
 const TICKET_START_FIELD_KEYS: [&str; 29] = [
     "worktree",
     "worktree_mode",
@@ -2195,6 +2708,31 @@ fn apply_project_settings_patch(
                 }
                 "landing" | "landing-settings" | "landing-config" => {
                     next.landing = LandingSettingsConfig::default();
+                }
+                "review" | "review-settings" | "review-config" | "reviewer"
+                | "review-workflow" => {
+                    next.review = ReviewSettings::default();
+                }
+                "all" => next = ProjectSettings::default(),
+                _ => {}
+            }
+        }
+    }
+    if let Some(reset_obj) = obj.get("reset").and_then(Value::as_object) {
+        for (key, raw) in reset_obj {
+            if !setting_bool(raw).unwrap_or(false) {
+                continue;
+            }
+            match setting_token(key).as_str() {
+                "ticket-start" | "start" | "ticket" | "dispatch" => {
+                    next.ticket_start = TicketStartSettings::default();
+                }
+                "landing" | "landing-settings" | "landing-config" => {
+                    next.landing = LandingSettingsConfig::default();
+                }
+                "review" | "review-settings" | "review-config" | "reviewer"
+                | "review-workflow" => {
+                    next.review = ReviewSettings::default();
                 }
                 "all" => next = ProjectSettings::default(),
                 _ => {}
@@ -2308,6 +2846,48 @@ fn apply_project_settings_patch(
         }
     }
 
+    if let Some(raw) = first_present_setting(obj, &REVIEW_SECTION_KEYS) {
+        if raw.is_null() {
+            next.review = ReviewSettings::default();
+        } else {
+            next.review = normalize_review_settings(&next.review, raw)?;
+        }
+    } else {
+        let inline: serde_json::Map<String, Value> = obj
+            .iter()
+            .filter(|(key, _)| {
+                REVIEW_INLINE_FIELD_KEYS.contains(&key.as_str())
+                    || matches!(
+                        key.as_str(),
+                        "review_mode"
+                            | "prompt"
+                            | "prompt_template"
+                            | "context"
+                            | "trigger"
+                            | "instructions"
+                    )
+            })
+            .filter(|(key, _)| {
+                // `prompt`/`instructions` also belong to ticket_start when
+                // present alongside start fields; only treat them as review
+                // inline when no ticket_start section was supplied and a
+                // review-specific key is present. Handled below.
+                REVIEW_INLINE_FIELD_KEYS.contains(&key.as_str())
+                    || matches!(
+                        key.as_str(),
+                        "review_mode"
+                            | "prompt_template"
+                            | "context"
+                            | "trigger"
+                    )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !inline.is_empty() {
+            next.review = normalize_review_settings(&next.review, &Value::Object(inline))?;
+        }
+    }
+
     Ok(next)
 }
 
@@ -2417,6 +2997,7 @@ fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) 
         "prompt_required": prompt_required,
         "ticket_start": settings.ticket_start.to_api_json(),
         "landing": settings.landing.to_api_json(),
+        "review": settings.review.to_api_json(),
         "discovered": discovered,
     })
 }
@@ -2467,7 +3048,11 @@ fn workflow_setup_prompt_body(
          with {{\"ticket_start\":{{\"worktree\":\"opencode|none\",\"branch\":\"none|ticket\",\
          \"branch_template\":\"board/{{card_id8}}\",\"prompt\":\"none|commit\",\
          \"auto_finalize\":\"none|commit\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
-         mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}}}};\n\
+         mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}},\
+         \"review\":{{\"mode\":\"human|ai|hybrid\",\"reviewer_agent\":\"<slug>\",\
+         \"on_request_changes\":\"auto|human\",\"max_rounds\":3,\"auto_approve\":true}}}} \
+         (review defaults to human; AI/hybrid review is optional and current review settings \
+         are included in coordinator context);\n\
          - Or explicitly proceed with the current defaults: Use defaults / \
          POST /api/projects/{project_id}/workflow-setup with {{\"use_defaults\":true}} \
          (also accepted by POST /api/projects/{project_id}/landing-setup).\n\
@@ -2491,8 +3076,10 @@ fn project_settings_api_json(
         obj.insert("project_id".to_owned(), Value::String(id.to_owned()));
         let ticket_start = obj.get("ticket_start").cloned().unwrap_or(Value::Null);
         let landing = obj.get("landing").cloned().unwrap_or(Value::Null);
+        let review = obj.get("review").cloned().unwrap_or(Value::Null);
         obj.insert("start".to_owned(), ticket_start);
         obj.insert("landing_settings".to_owned(), landing);
+        obj.insert("review_settings".to_owned(), review);
         obj.insert(
             "landing_setup".to_owned(),
             landing_setup_info_json(main_dir, settings),
@@ -2547,6 +3134,7 @@ fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "workflow_setup": workflow_setup,
         "ticket_start": settings_json.get("ticket_start").cloned().unwrap_or(Value::Null),
         "landing_settings": settings_json.get("landing").cloned().unwrap_or(Value::Null),
+        "review_settings": settings_json.get("review").cloned().unwrap_or(Value::Null),
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
     })
@@ -3119,6 +3707,51 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             .try_get::<Option<String>, _>("landing_commit")
             .ok()
             .flatten(),
+        "review_status": row
+            .try_get::<Option<String>, _>("review_status")
+            .ok()
+            .flatten(),
+        "review_verdict": row
+            .try_get::<Option<String>, _>("review_verdict")
+            .ok()
+            .flatten(),
+        "review_feedback": row
+            .try_get::<Option<String>, _>("review_feedback")
+            .ok()
+            .flatten(),
+        "review_agent": row
+            .try_get::<Option<String>, _>("review_agent")
+            .ok()
+            .flatten(),
+        "review_provider_id": row
+            .try_get::<Option<String>, _>("review_provider_id")
+            .ok()
+            .flatten(),
+        "review_model": row
+            .try_get::<Option<String>, _>("review_model")
+            .ok()
+            .flatten(),
+        "review_variant": row
+            .try_get::<Option<String>, _>("review_variant")
+            .ok()
+            .flatten(),
+        "review_session_id": row
+            .try_get::<Option<String>, _>("review_session_id")
+            .ok()
+            .flatten(),
+        "review_rounds": row
+            .try_get::<Option<i64>, _>("review_rounds")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        "review_error": row
+            .try_get::<Option<String>, _>("review_error")
+            .ok()
+            .flatten(),
+        "review_updated_at": row
+            .try_get::<Option<String>, _>("review_updated_at")
+            .ok()
+            .flatten(),
         "ticket_key": row
             .try_get::<Option<String>, _>("ticket_key")
             .ok()
@@ -3185,6 +3818,52 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         );
         obj.insert("effective_model_id".to_owned(), opt(&ticket_model_id));
         obj.insert("effective_variant".to_owned(), opt(&ticket_model_variant));
+        // Review workflow status/audit aliases + nested object for API/UI.
+        let review_status = obj.get("review_status").cloned().unwrap_or(Value::Null);
+        let review_verdict = obj.get("review_verdict").cloned().unwrap_or(Value::Null);
+        let review_feedback = obj.get("review_feedback").cloned().unwrap_or(Value::Null);
+        let review_agent = obj.get("review_agent").cloned().unwrap_or(Value::Null);
+        let review_provider_id = obj
+            .get("review_provider_id")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let review_model = obj.get("review_model").cloned().unwrap_or(Value::Null);
+        let review_variant = obj.get("review_variant").cloned().unwrap_or(Value::Null);
+        let review_session_id = obj
+            .get("review_session_id")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let review_rounds = obj.get("review_rounds").cloned().unwrap_or(json!(0));
+        let review_error = obj.get("review_error").cloned().unwrap_or(Value::Null);
+        let review_updated_at = obj
+            .get("review_updated_at")
+            .cloned()
+            .unwrap_or(Value::Null);
+        obj.insert("reviewer_agent".to_owned(), review_agent.clone());
+        obj.insert(
+            "reviewer_provider_id".to_owned(),
+            review_provider_id.clone(),
+        );
+        obj.insert("reviewer_model".to_owned(), review_model.clone());
+        obj.insert("reviewer_variant".to_owned(), review_variant.clone());
+        obj.insert(
+            "reviewer_session_id".to_owned(),
+            review_session_id.clone(),
+        );
+        obj.insert("review_round".to_owned(), review_rounds.clone());
+        let mut review = serde_json::Map::new();
+        review.insert("status".to_owned(), review_status);
+        review.insert("verdict".to_owned(), review_verdict);
+        review.insert("feedback".to_owned(), review_feedback);
+        review.insert("agent".to_owned(), review_agent);
+        review.insert("provider_id".to_owned(), review_provider_id);
+        review.insert("model".to_owned(), review_model);
+        review.insert("variant".to_owned(), review_variant);
+        review.insert("session_id".to_owned(), review_session_id);
+        review.insert("rounds".to_owned(), review_rounds);
+        review.insert("error".to_owned(), review_error);
+        review.insert("updated_at".to_owned(), review_updated_at);
+        obj.insert("review".to_owned(), Value::Object(review));
     }
     value
 }
@@ -4371,6 +5050,7 @@ async fn create_project(
             "settings": settings_json.clone(),
             "ticket_start": settings_json.get("ticket_start").cloned().unwrap_or(Value::Null),
             "landing_settings": settings_json.get("landing").cloned().unwrap_or(Value::Null),
+            "review_settings": settings_json.get("review").cloned().unwrap_or(Value::Null),
             "created_at": now,
         })),
     ))
@@ -5732,6 +6412,16 @@ async fn patch_card(
     .bind(session_seen_active)
     .bind(&card_id)
     .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    reset_card_review_generation(
+        &state.pool,
+        &card_id,
+        old_list_kind.as_deref() != Some("review")
+            && new_list_kind.as_deref() == Some("review"),
+        old_list_kind.as_deref() == Some("review")
+            && new_list_kind.as_deref() != Some("review"),
+    )
     .await
     .map_err(internal_error)?;
 
@@ -8056,6 +8746,1521 @@ async fn auto_finalize_ticket_worktree(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Project-configurable review workflows (human / AI / hybrid)
+// ---------------------------------------------------------------------------
+
+fn opencode_session_id_from_value(value: &Value) -> Option<String> {
+    value
+        .get("data")
+        .and_then(|data| data.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("id").and_then(Value::as_str))
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(|data| data.get("sessionID"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| value.get("sessionID").and_then(Value::as_str))
+        .or_else(|| value.get("sessionId").and_then(Value::as_str))
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(|data| data.get("sessionId"))
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn truncate_chars_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("\n… (truncated)");
+    out
+}
+
+fn push_unique_file(files: &mut Vec<String>, raw: &str) {
+    let cleaned = raw.trim().trim_matches('"');
+    if cleaned.is_empty() || cleaned == "/dev/null" {
+        return;
+    }
+    let cleaned = cleaned
+        .trim_start_matches("b/")
+        .trim_start_matches("a/")
+        .to_owned();
+    if !files.contains(&cleaned) {
+        files.push(cleaned);
+    }
+}
+
+fn collect_review_diff(
+    value: &Value,
+    files: &mut Vec<String>,
+    parts: &mut Vec<String>,
+) {
+    match value {
+        Value::Null => {}
+        Value::String(text) => {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("diff --git ") {
+                    if let Some((_, right)) = rest.split_once(" b/") {
+                        push_unique_file(files, right);
+                    }
+                } else if let Some(rest) = line.strip_prefix("+++ ") {
+                    push_unique_file(files, rest);
+                } else if let Some(rest) = line.strip_prefix("--- ") {
+                    push_unique_file(files, rest);
+                }
+            }
+            if !text.trim().is_empty() {
+                parts.push(text.to_owned());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_review_diff(item, files, parts);
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "file", "path", "filename", "new", "newPath", "new_path", "name",
+            ] {
+                if let Some(name) = map.get(key).and_then(Value::as_str) {
+                    if key != "name" || map.get("diff").is_none() && map.get("patch").is_none()
+                    {
+                        push_unique_file(files, name);
+                    } else if key == "name" {
+                        push_unique_file(files, name);
+                    }
+                }
+            }
+            let mut handled = false;
+            for key in ["diff", "patch", "content"] {
+                if let Some(inner) = map.get(key) {
+                    if !inner.is_null() {
+                        handled = true;
+                        collect_review_diff(inner, files, parts);
+                    }
+                }
+            }
+            if let Some(inner) = map.get("files") {
+                handled = true;
+                collect_review_diff(inner, files, parts);
+            }
+            if let Some(inner) = map.get("data") {
+                if !inner.is_null() {
+                    handled = true;
+                    collect_review_diff(inner, files, parts);
+                }
+            }
+            if !handled && !map.is_empty() {
+                if let Ok(text) = serde_json::to_string(value) {
+                    parts.push(text);
+                }
+            }
+        }
+        _ => {
+            if let Ok(text) = serde_json::to_string(value) {
+                parts.push(text);
+            }
+        }
+    }
+}
+
+fn normalize_review_verdict_token(raw: &str) -> Option<&'static str> {
+    let token = raw
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '{' | '}' | '.' | ','
+                    | ';' | ':' | '!'
+            )
+        })
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_");
+    match token.as_str() {
+        "approve" | "approved" | "approval" | "lgtm" | "pass" | "passed" | "accept"
+        | "accepted" | "ok" | "ship" | "ship_it" => Some("approve"),
+        "request_changes" | "requestchanges" | "request_change" | "changes_requested"
+        | "changes" | "change_requested" | "revise" | "revision" | "reject" | "rejected"
+        | "needs_changes" | "changes_needed" | "fix" | "fixes_needed" => {
+            Some("request_changes")
+        }
+        "needs_human" | "need_human" | "needs_human_review" | "human" | "human_review"
+        | "escalate" | "escalated" | "escalation" | "needs_review" | "uncertain"
+        | "unknown" | "review" => Some("needs_human"),
+        _ => None,
+    }
+}
+
+fn review_key_value_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = trimmed
+        .trim_start_matches(['-', '*', '#', '>', ' '])
+        .trim()
+        .trim_start_matches("**")
+        .trim();
+    let (left, right) = cleaned.split_once(':').or_else(|| cleaned.split_once('='))?;
+    let key = left
+        .trim()
+        .trim_matches('*')
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_");
+    let value = right
+        .trim()
+        .trim_start_matches("**")
+        .trim()
+        .trim_matches('*')
+        .trim_matches('`')
+        .trim_matches('"')
+        .to_owned();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, value))
+}
+
+fn review_verdict_from_json(value: &Value) -> Option<(String, String)> {
+    let candidates: Vec<&Value> = {
+        let mut out = vec![value];
+        if let Some(inner) = value.get("review") {
+            out.push(inner);
+        }
+        if let Some(inner) = value.get("data") {
+            out.push(inner);
+        }
+        out
+    };
+    for obj_value in candidates {
+        let Some(obj) = obj_value.as_object() else {
+            continue;
+        };
+        let verdict_raw = ["verdict", "review_verdict", "decision", "result", "status"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(Value::as_str));
+        let Some(verdict_raw) = verdict_raw else {
+            continue;
+        };
+        let Some(verdict) = normalize_review_verdict_token(verdict_raw) else {
+            continue;
+        };
+        let feedback = [
+            "feedback",
+            "reason",
+            "summary",
+            "comments",
+            "notes",
+            "details",
+            "message",
+            "explanation",
+        ]
+        .iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+        return Some((verdict.to_owned(), feedback));
+    }
+    None
+}
+
+/// Parse a structured AI reviewer verdict from assistant text. Tolerant of
+/// JSON (`{"verdict":"approve","feedback":"..."}`), fenced JSON and the
+/// default `REVIEW_VERDICT: ...` / `REVIEW_FEEDBACK: ...` lines.
+fn parse_review_verdict_text(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(found) = review_verdict_from_json(&value) {
+            return Some(found);
+        }
+    }
+    // Fenced JSON / inline JSON object.
+    let mut json_candidates: Vec<String> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(start_rel) = trimmed[search_from..].find("```") {
+        let start = search_from + start_rel + 3;
+        let Some(end_rel) = trimmed[start..].find("```") else {
+            break;
+        };
+        let end = start + end_rel;
+        let mut inside = trimmed[start..end].trim();
+        if let Some(rest) = inside.strip_prefix("json") {
+            inside = rest.trim();
+        }
+        if inside.starts_with('{') {
+            json_candidates.push(inside.to_owned());
+        }
+        search_from = end + 3;
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if end > start {
+            json_candidates.push(trimmed[start..=end].to_owned());
+        }
+    }
+    for candidate in json_candidates {
+        if let Ok(value) = serde_json::from_str::<Value>(&candidate) {
+            if let Some(found) = review_verdict_from_json(&value) {
+                return Some(found);
+            }
+        }
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut verdict: Option<String> = None;
+    let mut verdict_line: Option<usize> = None;
+    let mut feedback: Option<String> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let Some((key, value)) = review_key_value_line(line) else {
+            continue;
+        };
+        match key.as_str() {
+            "review_verdict" | "verdict" | "decision" | "review_result" | "result"
+            | "recommendation" => {
+                if let Some(normalized) = normalize_review_verdict_token(&value) {
+                    verdict = Some(normalized.to_owned());
+                    verdict_line = Some(index);
+                }
+            }
+            "review_feedback" | "feedback" | "reason" | "summary" | "comments"
+            | "notes" | "details" => {
+                if !value.is_empty() {
+                    feedback = Some(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    if verdict.is_none() {
+        for line in lines.iter().rev() {
+            let lower = line.to_ascii_lowercase();
+            if !lower.contains("verdict") && !lower.contains("decision") {
+                continue;
+            }
+            for (needle, mapped) in [
+                ("needs human", "needs_human"),
+                ("needs_human", "needs_human"),
+                ("request changes", "request_changes"),
+                ("request_changes", "request_changes"),
+                ("changes requested", "request_changes"),
+                ("approve", "approve"),
+                ("approved", "approve"),
+                ("lgtm", "approve"),
+            ] {
+                if lower.contains(needle) {
+                    verdict = Some(mapped.to_owned());
+                    verdict_line = Some(lines.iter().position(|l| *l == *line).unwrap_or(0));
+                    break;
+                }
+            }
+            if verdict.is_some() {
+                break;
+            }
+        }
+    }
+    let verdict = verdict?;
+    let feedback = feedback.unwrap_or_else(|| {
+        if let Some(index) = verdict_line {
+            let rest = lines[index + 1..].join("\n");
+            let rest = rest.trim();
+            if rest.is_empty() {
+                trimmed.chars().take(4000).collect()
+            } else {
+                // Drop a leading feedback label if present.
+                rest.lines()
+                    .skip_while(|line| {
+                        let lower = line.trim().to_ascii_lowercase();
+                        lower.starts_with("review_feedback")
+                            || lower.starts_with("feedback:")
+                            || lower.is_empty()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_owned()
+            }
+        } else {
+            trimmed.chars().take(4000).collect()
+        }
+    });
+    Some((
+        verdict,
+        truncate_chars_text(feedback.trim(), 4000),
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct ReviewAudit {
+    agent: String,
+    provider_id: Option<String>,
+    model: Option<String>,
+    variant: Option<String>,
+    session_id: Option<String>,
+}
+
+impl ReviewAudit {
+    fn model_label(&self) -> String {
+        let mut label = match (&self.provider_id, &self.model) {
+            (Some(provider), Some(model)) => format!("{provider}/{model}"),
+            (None, Some(model)) => model.clone(),
+            (Some(provider), None) => provider.clone(),
+            (None, None) => return "default".to_owned(),
+        };
+        if let Some(variant) = self.variant.as_deref().filter(|v| !v.trim().is_empty()) {
+            label.push('#');
+            label.push_str(variant.trim());
+        }
+        label
+    }
+}
+
+async fn resolve_review_audit(
+    state: &AppState,
+    project_id: &str,
+    settings: &ReviewSettings,
+) -> ReviewAudit {
+    let agent = settings
+        .reviewer_agent
+        .clone()
+        .filter(|slug| !slug.trim().is_empty())
+        .unwrap_or_else(|| "build".to_owned());
+    let mut provider_id = settings.reviewer_provider_id.clone();
+    let mut model = settings.reviewer_model.clone();
+    let mut variant = settings.reviewer_variant.clone();
+    if provider_id.is_none() || model.is_none() {
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT provider_id, model_id, variant FROM agents \
+             WHERE project_id = ? AND slug = ?",
+        )
+        .bind(project_id)
+        .bind(&agent)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            let row_provider = row
+                .try_get::<Option<String>, _>("provider_id")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let row_model = row
+                .try_get::<Option<String>, _>("model_id")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let row_variant = row
+                .try_get::<Option<String>, _>("variant")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if provider_id.is_none() {
+                provider_id = row_provider;
+            }
+            if model.is_none() {
+                model = row_model;
+            }
+            if variant.is_none() {
+                variant = row_variant;
+            }
+        }
+    }
+    ReviewAudit {
+        agent,
+        provider_id,
+        model,
+        variant,
+        session_id: None,
+    }
+}
+
+fn ai_review_comment_body(
+    verdict: &str,
+    feedback: &str,
+    audit: &ReviewAudit,
+    round: u32,
+    action_note: &str,
+) -> String {
+    let mut body = format!(
+        "AI review verdict: {verdict}\nReviewer agent: {}\nReviewer model: {}\n\
+         Review session: {}\nRound: {round}",
+        audit.agent,
+        audit.model_label(),
+        audit.session_id.as_deref().unwrap_or("none"),
+    );
+    if !feedback.trim().is_empty() {
+        body.push_str("\n\nFeedback:\n");
+        body.push_str(feedback.trim());
+    }
+    if !action_note.trim().is_empty() {
+        body.push_str("\n\n");
+        body.push_str(action_note.trim());
+    }
+    body
+}
+
+fn build_ai_review_prompt(
+    card_id: &str,
+    title: &str,
+    description: &str,
+    transcript_summary: &str,
+    diff_files: &[String],
+    diff_text: &str,
+    test_context: &str,
+    settings: &ReviewSettings,
+) -> String {
+    let verdict_instructions = "Respond with your final structured verdict in this exact format:\n\
+REVIEW_VERDICT: approve | request_changes | needs_human\n\
+REVIEW_FEEDBACK: <concise, actionable feedback>\n\n\
+Use `approve` only when the card is complete and correct, `request_changes` for concrete \
+fixes the implementer can make, and `needs_human` when human judgement is required or the \
+change is ambiguous/risky.";
+    let files_text = if diff_files.is_empty() {
+        "none reported".to_owned()
+    } else {
+        diff_files.join("\n")
+    };
+    let context_section = if settings.context == "fresh" {
+        format!(
+            "Card: {card_id}\nTitle: {title}\n\nDescription:\n{}\n",
+            if description.trim().is_empty() {
+                "(no description)"
+            } else {
+                description.trim()
+            }
+        )
+    } else {
+        format!(
+            "Card: {card_id}\nTitle: {title}\n\nDescription:\n{}\n\n\
+Session transcript summary:\n{}\n\n\
+Changed files:\n{}\n\n\
+Diff:\n{}\n\n\
+Test context:\n{}\n",
+            if description.trim().is_empty() {
+                "(no description)"
+            } else {
+                description.trim()
+            },
+            if transcript_summary.trim().is_empty() {
+                "(no transcript available)"
+            } else {
+                transcript_summary.trim()
+            },
+            files_text,
+            if diff_text.trim().is_empty() {
+                "(no diff available)"
+            } else {
+                diff_text.trim()
+            },
+            if test_context.trim().is_empty() {
+                "(no test context available)"
+            } else {
+                test_context.trim()
+            }
+        )
+    };
+    if let Some(template) = settings
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut rendered = template
+            .replace("{{card_id}}", card_id)
+            .replace("{{title}}", title)
+            .replace("{{description}}", description)
+            .replace("{{transcript}}", transcript_summary)
+            .replace("{{diff}}", diff_text)
+            .replace("{{files}}", &files_text)
+            .replace("{{test_context}}", test_context)
+            .replace("{{verdict_instructions}}", verdict_instructions)
+            .replace("{{context}}", &context_section);
+        if !template.contains("{{") {
+            rendered.push_str("\n\n");
+            rendered.push_str(&context_section);
+        }
+        if !rendered.contains("REVIEW_VERDICT") {
+            rendered.push_str("\n\n");
+            rendered.push_str(verdict_instructions);
+        }
+        return rendered;
+    }
+    format!(
+        "You are an independent code reviewer for the OpenCode Board. Review the completed \
+         card below and give a structured verdict. Do not modify files or call board mutation \
+         tools; only review and report.\n\n{context_section}\n{verdict_instructions}"
+    )
+}
+
+enum ReviewerRunError {
+    Aborted,
+    Failed(String),
+}
+
+fn transcript_has_running_tool_part(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("tool") {
+                let status = map
+                    .get("state")
+                    .and_then(|state| state.get("status"))
+                    .and_then(Value::as_str);
+                if matches!(status, Some("running") | Some("pending")) {
+                    return true;
+                }
+            }
+            map.values().any(transcript_has_running_tool_part)
+        }
+        Value::Array(items) => items.iter().any(transcript_has_running_tool_part),
+        _ => false,
+    }
+}
+
+fn reviewer_reply_is_terminal(value: &Value) -> bool {
+    let Some(last) = sorted_assistant_items(value).into_iter().last() else {
+        return false;
+    };
+    if let Some(finish) = last.get("finish").and_then(Value::as_str) {
+        return !matches!(finish, "tool-calls" | "tool_calls" | "tool-call");
+    }
+    if last
+        .get("time")
+        .and_then(|time| time.get("completed"))
+        .is_some()
+    {
+        return true;
+    }
+    false
+}
+
+async fn run_reviewer_session(
+    state: &AppState,
+    card_id: &str,
+    audit: &mut ReviewAudit,
+    review_round: u32,
+    directory: &str,
+    prompt: &str,
+    timeout_override_secs: Option<u64>,
+) -> Result<Vec<String>, (Option<String>, ReviewerRunError)> {
+    let session_resp = state
+        .oc_post(
+            "/api/session",
+            &json!({ "location": { "directory": directory } }),
+        )
+        .await
+        .map_err(|err| (None, ReviewerRunError::Failed(err)))?;
+    let session_id = opencode_session_id_from_value(&session_resp).ok_or_else(|| {
+        (
+            None,
+            ReviewerRunError::Failed("opencode session response missing id".to_owned()),
+        )
+    })?;
+    audit.session_id = Some(session_id.clone());
+    let now = Utc::now().to_rfc3339();
+    let _ = sqlx::query(
+        "UPDATE cards SET review_session_id = ?, review_agent = ?, \
+         review_provider_id = ?, review_model = ?, review_variant = ?, \
+         review_updated_at = ? WHERE id = ? AND review_status = 'reviewing'",
+    )
+    .bind(&session_id)
+    .bind(&audit.agent)
+    .bind(&audit.provider_id)
+    .bind(&audit.model)
+    .bind(&audit.variant)
+    .bind(&now)
+    .bind(card_id)
+    .execute(&state.pool)
+    .await;
+
+    let fail = |error: String, session_id: &str| {
+        (Some(session_id.to_owned()), ReviewerRunError::Failed(error))
+    };
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/agent"),
+            &json!({ "agent": audit.agent }),
+        )
+        .await
+        .map_err(|err| fail(format!("could not assign reviewer agent: {err}"), &session_id))?;
+    if let (Some(provider_id), Some(model_id)) =
+        (audit.provider_id.as_deref(), audit.model.as_deref())
+    {
+        let mut body = json!({
+            "model": {
+                "id": model_id,
+                "providerID": provider_id,
+            }
+        });
+        if let Some(variant) = audit.variant.as_deref().filter(|v| !v.trim().is_empty()) {
+            body["model"]["variant"] = json!(variant);
+        }
+        state
+            .oc_post(&format!("/api/session/{session_id}/model"), &body)
+            .await
+            .map_err(|err| fail(format!("could not assign reviewer model: {err}"), &session_id))?;
+    }
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt }),
+        )
+        .await
+        .map_err(|err| fail(format!("could not prompt reviewer session: {err}"), &session_id))?;
+    let _ = review_round;
+
+    let timeout_secs = timeout_override_secs
+        .unwrap_or(state.review_timeout_secs)
+        .max(1);
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(timeout_secs);
+    let poll_interval =
+        std::time::Duration::from_millis(state.review_poll_interval_ms.max(1));
+    let mut previous_reply_snapshot: Option<String> = None;
+    loop {
+        match sqlx::query(
+            "SELECT c.review_status AS review_status, c.landing_status AS landing_status, \
+             l.kind AS kind FROM cards c JOIN lists l ON l.id = c.list_id WHERE c.id = ?",
+        )
+        .bind(card_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some(row)) => {
+                let kind: String = row.get("kind");
+                let status: Option<String> = row.get("review_status");
+                let landing: Option<String> = row.get("landing_status");
+                let landing_active = matches!(
+                    landing.as_deref(),
+                    Some("landing" | "landed" | "needs-input")
+                );
+                if kind != "review" || status.as_deref() != Some("reviewing") || landing_active
+                {
+                    let _ = state
+                        .oc_post(
+                            &format!("/api/session/{session_id}/interrupt"),
+                            &json!({}),
+                        )
+                        .await;
+                    return Err((Some(session_id), ReviewerRunError::Aborted));
+                }
+            }
+            Ok(None) => {
+                let _ = state
+                    .oc_post(
+                        &format!("/api/session/{session_id}/interrupt"),
+                        &json!({}),
+                    )
+                    .await;
+                return Err((Some(session_id), ReviewerRunError::Aborted));
+            }
+            Err(_) => {}
+        }
+        let now_instant = tokio::time::Instant::now();
+        if now_instant >= deadline {
+            let _ = state
+                .oc_post(
+                    &format!("/api/session/{session_id}/interrupt"),
+                    &json!({}),
+                )
+                .await;
+            return Err((
+                Some(session_id),
+                ReviewerRunError::Failed(format!(
+                    "reviewer session timed out after {timeout_secs}s"
+                )),
+            ));
+        }
+        let remaining = deadline - now_instant;
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+        match state
+            .oc_get_value(&format!("/api/session/{session_id}/message"))
+            .await
+        {
+            Ok(value) => {
+                let texts = extract_assistant_texts(&value);
+                if !texts.is_empty() {
+                    let active = match state.oc_get_value("/api/session/active").await {
+                        Ok(active_value) => parse_active_sessions(&active_value),
+                        Err(_) => None,
+                    };
+                    let is_active = active
+                        .as_ref()
+                        .map(|set| set.contains(&session_id))
+                        .unwrap_or(false);
+                    if !is_active {
+                        return Ok(texts);
+                    }
+                    let running_tool = transcript_has_running_tool_part(&value);
+                    let terminal = reviewer_reply_is_terminal(&value);
+                    let snapshot = texts.join("\n");
+                    let stable = previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
+                    if !running_tool && (terminal || stable) {
+                        return Ok(texts);
+                    }
+                    previous_reply_snapshot = Some(snapshot);
+                }
+            }
+            Err(_err) => {}
+        }
+    }
+}
+
+async fn finish_ai_review_failure(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    audit: &ReviewAudit,
+    round: u32,
+    error: &str,
+    feedback_excerpt: Option<&str>,
+) {
+    let now = Utc::now().to_rfc3339();
+    let result = sqlx::query(
+        "UPDATE cards SET review_status = 'failed', review_verdict = 'needs_human', \
+         review_feedback = ?, review_error = ?, review_session_id = COALESCE(?, review_session_id), \
+         review_agent = ?, review_provider_id = ?, review_model = ?, review_variant = ?, \
+         review_updated_at = ?, updated_at = ? \
+         WHERE id = ? AND review_status = 'reviewing'",
+    )
+    .bind(feedback_excerpt)
+    .bind(error)
+    .bind(audit.session_id.as_deref())
+    .bind(&audit.agent)
+    .bind(&audit.provider_id)
+    .bind(&audit.model)
+    .bind(&audit.variant)
+    .bind(&now)
+    .bind(&now)
+    .bind(card_id)
+    .execute(&state.pool)
+    .await;
+    match result {
+        Ok(done) if done.rows_affected() == 0 => return,
+        Err(err) => {
+            tracing::error!("review: failed to persist failure for card {card_id}: {err}");
+            return;
+        }
+        _ => {}
+    }
+    let mut body = format!(
+        "AI review failed: {error}\nReviewer agent: {}\nReviewer model: {}\n\
+         Review session: {}\nRound: {round}\n\n\
+         Verdict: needs_human — the card was left in Review for human review.",
+        audit.agent,
+        audit.model_label(),
+        audit.session_id.as_deref().unwrap_or("none"),
+    );
+    if let Some(excerpt) = feedback_excerpt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.push_str("\n\nReviewer response excerpt:\n");
+        body.push_str(&truncate_chars_text(excerpt, 1500));
+    }
+    post_outcome_comment_with_sent(&state.pool, card_id, &body, false).await;
+    publish_board_changed(state, project_id, Some(card_id));
+}
+
+async fn apply_ai_review_outcome(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    settings: &ReviewSettings,
+    round: u32,
+    audit: &ReviewAudit,
+    texts: &[String],
+) {
+    let row = match fetch_card_row(&state.pool, card_id).await {
+        Ok(Some(row)) => row,
+        _ => return,
+    };
+    let list_id: String = row.get("list_id");
+    let kind = match card_list_kind(&state.pool, &list_id).await {
+        Ok(kind) => kind,
+        Err(_) => return,
+    };
+    let status: Option<String> = row
+        .try_get::<Option<String>, _>("review_status")
+        .ok()
+        .flatten();
+    let landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    if kind.as_deref() != Some("review")
+        || status.as_deref() != Some("reviewing")
+        || matches!(
+            landing_status.as_deref(),
+            Some("landing" | "landed" | "needs-input")
+        )
+    {
+        return;
+    }
+    let combined: String = texts
+        .iter()
+        .rev()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let Some((verdict, feedback)) = parse_review_verdict_text(&combined) else {
+        finish_ai_review_failure(
+            state,
+            card_id,
+            project_id,
+            audit,
+            round,
+            "reviewer response did not contain a recognised verdict (approve, request_changes or needs_human)",
+            Some(&combined),
+        )
+        .await;
+        return;
+    };
+    let now = Utc::now().to_rfc3339();
+    match verdict.as_str() {
+        "approve" => {
+            let auto_land = settings.auto_starts_landing();
+            let action_note = if auto_land {
+                "Auto-approve is enabled: starting the normal serialized landing job (preflight, configured/discovered landing plan and test gate still apply).".to_owned()
+            } else if settings.is_hybrid() {
+                "Hybrid mode: AI approval is advisory — the card stays in Review for final human approval.".to_owned()
+            } else {
+                "auto_approve is disabled: the card stays in Review with the AI approval verdict for final human approval.".to_owned()
+            };
+            let updated = sqlx::query(
+                "UPDATE cards SET review_status = 'approved', review_verdict = 'approve', \
+                 review_feedback = ?, review_error = NULL, review_agent = ?, \
+                 review_provider_id = ?, review_model = ?, review_variant = ?, \
+                 review_session_id = COALESCE(?, review_session_id), \
+                 review_updated_at = ?, updated_at = ? \
+                 WHERE id = ? AND review_status = 'reviewing'",
+            )
+            .bind(&feedback)
+            .bind(&audit.agent)
+            .bind(&audit.provider_id)
+            .bind(&audit.model)
+            .bind(&audit.variant)
+            .bind(audit.session_id.as_deref())
+            .bind(&now)
+            .bind(&now)
+            .bind(card_id)
+            .execute(&state.pool)
+            .await;
+            match updated {
+                Ok(done) if done.rows_affected() == 0 => return,
+                Err(err) => {
+                    tracing::error!("review: failed to record approve for card {card_id}: {err}");
+                    return;
+                }
+                _ => {}
+            }
+            let body = ai_review_comment_body(
+                "approve",
+                &feedback,
+                audit,
+                round,
+                &action_note,
+            );
+            post_outcome_comment_with_sent(&state.pool, card_id, &body, false).await;
+            publish_board_changed(state, project_id, Some(card_id));
+            if auto_land {
+                if let Err((_status, Json(err))) =
+                    start_landing_for_review_card(state, card_id).await
+                {
+                    let message = err
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("could not start landing")
+                        .to_owned();
+                    let fail_now = Utc::now().to_rfc3339();
+                    let _ = sqlx::query(
+                        "UPDATE cards SET review_status = 'needs_human', \
+                         review_error = ?, review_updated_at = ?, updated_at = ? \
+                         WHERE id = ? AND review_status = 'approved'",
+                    )
+                    .bind(format!(
+                        "AI auto-approve could not start landing: {message}"
+                    ))
+                    .bind(&fail_now)
+                    .bind(&fail_now)
+                    .bind(card_id)
+                    .execute(&state.pool)
+                    .await;
+                    post_outcome_comment_with_sent(
+                        &state.pool,
+                        card_id,
+                        &format!(
+                            "AI auto-approve could not start the landing job: {message}. \
+                             The card remains in Review for human review."
+                        ),
+                        false,
+                    )
+                    .await;
+                    publish_board_changed(state, project_id, Some(card_id));
+                }
+            }
+        }
+        "request_changes" => {
+            let rounds_allowed = settings.on_request_changes == "auto"
+                && round <= settings.max_rounds;
+            let session_id: Option<String> = row
+                .try_get::<Option<String>, _>("session_id")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            if rounds_allowed {
+                let send_error = if let Some(session_id) = session_id.as_deref() {
+                    let _ = session_id;
+                    let prompt_feedback = format!(
+                        "AI reviewer requested changes (review round {round}):\n{feedback}"
+                    );
+                    match deliver_card_feedback(
+                        state,
+                        card_id,
+                        project_id,
+                        &row,
+                        &prompt_feedback,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(()) => None,
+                        Err((_status, Json(err))) => Some(
+                            err.get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("could not send feedback to card session")
+                                .to_owned(),
+                        ),
+                    }
+                } else {
+                    Some("card has no session to send feedback to".to_owned())
+                };
+                if send_error.is_none() {
+                    let Some(in_progress_id) =
+                        list_id_for_kind(&state.pool, project_id, "in_progress")
+                            .await
+                            .ok()
+                            .flatten()
+                    else {
+                        finish_ai_review_failure(
+                            state,
+                            card_id,
+                            project_id,
+                            audit,
+                            round,
+                            "in_progress list missing; could not return card to In Progress",
+                            Some(&feedback),
+                        )
+                        .await;
+                        return;
+                    };
+                    let updated = sqlx::query(
+                        "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+                         review_status = 'request_changes', review_verdict = 'request_changes', \
+                         review_feedback = ?, review_error = NULL, review_agent = ?, \
+                         review_provider_id = ?, review_model = ?, review_variant = ?, \
+                         review_session_id = COALESCE(?, review_session_id), \
+                         review_updated_at = ?, updated_at = ? \
+                         WHERE id = ? AND review_status = 'reviewing' AND list_id = ?",
+                    )
+                    .bind(&in_progress_id)
+                    .bind(&feedback)
+                    .bind(&audit.agent)
+                    .bind(&audit.provider_id)
+                    .bind(&audit.model)
+                    .bind(&audit.variant)
+                    .bind(audit.session_id.as_deref())
+                    .bind(&now)
+                    .bind(&now)
+                    .bind(card_id)
+                    .bind(&list_id)
+                    .execute(&state.pool)
+                    .await;
+                    match updated {
+                        Ok(done) if done.rows_affected() == 0 => return,
+                        Err(err) => {
+                            tracing::error!(
+                                "review: failed to return card {card_id} to in_progress: {err}"
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                    let body = ai_review_comment_body(
+                        "request_changes",
+                        &feedback,
+                        audit,
+                        round,
+                        &format!(
+                            "Feedback was sent to the card session and the card returned to In Progress (review round {round} of max_rounds={}).",
+                            settings.max_rounds
+                        ),
+                    );
+                    post_outcome_comment_with_sent(&state.pool, card_id, &body, true).await;
+                    publish_board_changed(state, project_id, Some(card_id));
+                } else {
+                    let reason = send_error.unwrap_or_default();
+                    let error_text = format!(
+                        "could not auto-send reviewer feedback to the card session: {reason}; \
+                         leaving the card in Review for human review"
+                    );
+                    let updated = sqlx::query(
+                        "UPDATE cards SET review_status = 'needs_human', \
+                         review_verdict = 'request_changes', review_feedback = ?, \
+                         review_error = ?, review_agent = ?, review_provider_id = ?, \
+                         review_model = ?, review_variant = ?, \
+                         review_session_id = COALESCE(?, review_session_id), \
+                         review_updated_at = ?, updated_at = ? \
+                         WHERE id = ? AND review_status = 'reviewing'",
+                    )
+                    .bind(&feedback)
+                    .bind(&error_text)
+                    .bind(&audit.agent)
+                    .bind(&audit.provider_id)
+                    .bind(&audit.model)
+                    .bind(&audit.variant)
+                    .bind(audit.session_id.as_deref())
+                    .bind(&now)
+                    .bind(&now)
+                    .bind(card_id)
+                    .execute(&state.pool)
+                    .await;
+                    match updated {
+                        Ok(done) if done.rows_affected() == 0 => return,
+                        Err(err) => {
+                            tracing::error!(
+                                "review: failed to record send failure for card {card_id}: {err}"
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                    let body = ai_review_comment_body(
+                        "request_changes",
+                        &feedback,
+                        audit,
+                        round,
+                        &format!("{error_text}."),
+                    );
+                    post_outcome_comment_with_sent(&state.pool, card_id, &body, false).await;
+                    publish_board_changed(state, project_id, Some(card_id));
+                }
+            } else {
+                let note = if settings.on_request_changes != "auto" {
+                    "on_request_changes is set to human — left in Review for human decision."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Review round limit reached ({round}/{}) — left in Review for human decision.",
+                        settings.max_rounds
+                    )
+                };
+                let updated = sqlx::query(
+                    "UPDATE cards SET review_status = 'needs_human', \
+                     review_verdict = 'request_changes', review_feedback = ?, \
+                     review_error = NULL, review_agent = ?, review_provider_id = ?, \
+                     review_model = ?, review_variant = ?, \
+                     review_session_id = COALESCE(?, review_session_id), \
+                     review_updated_at = ?, updated_at = ? \
+                     WHERE id = ? AND review_status = 'reviewing'",
+                )
+                .bind(&feedback)
+                .bind(&audit.agent)
+                .bind(&audit.provider_id)
+                .bind(&audit.model)
+                .bind(&audit.variant)
+                .bind(audit.session_id.as_deref())
+                .bind(&now)
+                .bind(&now)
+                .bind(card_id)
+                .execute(&state.pool)
+                .await;
+                match updated {
+                    Ok(done) if done.rows_affected() == 0 => return,
+                    Err(err) => {
+                        tracing::error!(
+                            "review: failed to record request_changes for card {card_id}: {err}"
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+                let body = ai_review_comment_body(
+                    "request_changes",
+                    &feedback,
+                    audit,
+                    round,
+                    &note,
+                );
+                post_outcome_comment_with_sent(&state.pool, card_id, &body, false).await;
+                publish_board_changed(state, project_id, Some(card_id));
+            }
+        }
+        _ => {
+            let updated = sqlx::query(
+                "UPDATE cards SET review_status = 'needs_human', \
+                 review_verdict = 'needs_human', review_feedback = ?, review_error = NULL, \
+                 review_agent = ?, review_provider_id = ?, review_model = ?, \
+                 review_variant = ?, review_session_id = COALESCE(?, review_session_id), \
+                 review_updated_at = ?, updated_at = ? \
+                 WHERE id = ? AND review_status = 'reviewing'",
+            )
+            .bind(&feedback)
+            .bind(&audit.agent)
+            .bind(&audit.provider_id)
+            .bind(&audit.model)
+            .bind(&audit.variant)
+            .bind(audit.session_id.as_deref())
+            .bind(&now)
+            .bind(&now)
+            .bind(card_id)
+            .execute(&state.pool)
+            .await;
+            match updated {
+                Ok(done) if done.rows_affected() == 0 => return,
+                Err(err) => {
+                    tracing::error!(
+                        "review: failed to record needs_human for card {card_id}: {err}"
+                    );
+                    return;
+                }
+                _ => {}
+            }
+            let body = ai_review_comment_body(
+                "needs_human",
+                &feedback,
+                audit,
+                round,
+                "The reviewer asked for human judgement — the card stays in Review with this verdict visible.",
+            );
+            post_outcome_comment_with_sent(&state.pool, card_id, &body, false).await;
+            publish_board_changed(state, project_id, Some(card_id));
+        }
+    }
+}
+
+async fn run_ai_review(
+    state: AppState,
+    card_id: String,
+    project_id: String,
+    settings: ReviewSettings,
+) {
+    let row = match fetch_card_row(&state.pool, &card_id).await {
+        Ok(Some(row)) => row,
+        _ => return,
+    };
+    let list_id: String = row.get("list_id");
+    let kind = card_list_kind(&state.pool, &list_id).await.ok().flatten();
+    let status: Option<String> = row
+        .try_get::<Option<String>, _>("review_status")
+        .ok()
+        .flatten();
+    if kind.as_deref() != Some("review") || status.as_deref() != Some("reviewing") {
+        return;
+    }
+    let title: String = row.get("title");
+    let description: String = row.get("description");
+    let card_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let worktree_dir: Option<String> = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let review_rounds: i64 = row
+        .try_get::<Option<i64>, _>("review_rounds")
+        .ok()
+        .flatten()
+        .unwrap_or(1)
+        .max(1);
+    let review_round = review_rounds as u32;
+    let project_directory: String = sqlx::query_scalar::<_, String>(
+        "SELECT directory FROM projects WHERE id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let review_directory = worktree_dir
+        .as_ref()
+        .filter(|dir| Path::new(dir.as_str()).exists())
+        .cloned()
+        .unwrap_or_else(|| project_directory.clone());
+
+    let mut audit = resolve_review_audit(&state, &project_id, &settings).await;
+    let mut transcript_summary = String::new();
+    let mut diff_files: Vec<String> = Vec::new();
+    let mut diff_text = String::new();
+    let mut test_context = String::new();
+    if settings.context == "transcript" {
+        if let Some(session_id) = card_session_id.as_deref() {
+            match state
+                .oc_get_value(&format!("/api/session/{session_id}/message"))
+                .await
+            {
+                Ok(value) => {
+                    let texts = extract_assistant_texts(&value);
+                    let joined = texts
+                        .iter()
+                        .rev()
+                        .take(6)
+                        .map(|text| text.trim())
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    transcript_summary = truncate_chars_text(&joined, 6000);
+                    if transcript_summary.trim().is_empty() {
+                        transcript_summary = "(card session has no assistant transcript)".to_owned();
+                    }
+                }
+                Err(err) => {
+                    transcript_summary =
+                        format!("(could not load card session transcript: {err})");
+                }
+            }
+            match state
+                .oc_get_value(&format!("/api/session/{session_id}/diff"))
+                .await
+            {
+                Ok(value) => {
+                    let mut parts: Vec<String> = Vec::new();
+                    collect_review_diff(&value, &mut diff_files, &mut parts);
+                    diff_text = truncate_chars_text(&parts.join("\n\n"), 5000);
+                }
+                Err(err) => {
+                    if diff_text.is_empty() {
+                        diff_text = format!("(could not load session diff: {err})");
+                    }
+                }
+            }
+        }
+        if diff_files.is_empty() {
+            if let Some(dir) = worktree_dir.as_deref() {
+                let (ok, out) = run_git(dir, &["status", "--porcelain"]).await;
+                if ok {
+                    for line in out.lines() {
+                        let path = line.get(3..).unwrap_or(line).trim();
+                        let path = path.rsplit_once(" -> ").map(|(_, p)| p).unwrap_or(path);
+                        push_unique_file(&mut diff_files, path);
+                    }
+                }
+            }
+        }
+        let landing_settings = fetch_project_settings(&state.pool, &project_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .landing;
+        let commands = if landing_settings.test_commands.is_empty() {
+            "(none configured; landing falls back to LANDING_TEST_COMMAND)".to_owned()
+        } else {
+            landing_settings
+                .test_commands
+                .iter()
+                .map(|cmd| format!("- {cmd}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut recent_test_notes: Vec<String> = Vec::new();
+        if let Ok(rows) = sqlx::query_scalar::<_, String>(
+            "SELECT body FROM card_comments WHERE card_id = ? \
+             ORDER BY created_at DESC, rowid DESC LIMIT 12",
+        )
+        .bind(&card_id)
+        .fetch_all(&state.pool)
+        .await
+        {
+            for body in rows {
+                let lower = body.to_ascii_lowercase();
+                if lower.contains("test")
+                    || lower.contains("landing")
+                    || lower.contains("verif")
+                    || lower.contains("pass")
+                    || lower.contains("fail")
+                {
+                    recent_test_notes.push(truncate_chars_text(body.trim(), 500));
+                    if recent_test_notes.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        recent_test_notes.reverse();
+        test_context = format!(
+            "Configured landing test command(s):\n{commands}\n\nRecent test/landing notes:\n{}",
+            if recent_test_notes.is_empty() {
+                "(none)".to_owned()
+            } else {
+                recent_test_notes.join("\n---\n")
+            }
+        );
+    }
+
+    let prompt = build_ai_review_prompt(
+        &card_id,
+        &title,
+        &description,
+        &transcript_summary,
+        &diff_files,
+        &diff_text,
+        &test_context,
+        &settings,
+    );
+    let session_result = run_reviewer_session(
+        &state,
+        &card_id,
+        &mut audit,
+        review_round,
+        &review_directory,
+        &prompt,
+        settings.timeout_secs,
+    )
+    .await;
+    match session_result {
+        Err((_session_id, ReviewerRunError::Aborted)) => {
+            return;
+        }
+        Err((_session_id, ReviewerRunError::Failed(error))) => {
+            finish_ai_review_failure(
+                &state,
+                &card_id,
+                &project_id,
+                &audit,
+                review_round,
+                &error,
+                None,
+            )
+            .await;
+        }
+        Ok(texts) => {
+            apply_ai_review_outcome(
+                &state,
+                &card_id,
+                &project_id,
+                &settings,
+                review_round,
+                &audit,
+                &texts,
+            )
+            .await;
+        }
+    }
+}
+
+/// Claim review cards in AI/hybrid projects whose AI review has not run yet
+/// and start each reviewer in a fresh background session (never blocking the
+/// coordinator tick). The claim is an atomic conditional UPDATE so
+/// overlapping ticks cannot double-review a card.
+async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT c.id AS id, c.project_id AS project_id \
+         FROM cards c JOIN lists l ON l.id = c.list_id \
+         WHERE l.kind = 'review' \
+         AND (c.review_status IS NULL OR c.review_status = 'pending') \
+         ORDER BY c.updated_at ASC, c.rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut started = 0usize;
+    for row in rows {
+        let card_id: String = row.get("id");
+        let project_id: String = row.get("project_id");
+        let settings = fetch_project_settings(&state.pool, &project_id)
+            .await
+            .map_err(internal_error)?
+            .unwrap_or_default();
+        if !settings.review.is_ai_mode() || settings.review.trigger != "review" {
+            continue;
+        }
+        let now = Utc::now().to_rfc3339();
+        let claimed = sqlx::query(
+            "UPDATE cards SET review_status = 'reviewing', review_verdict = NULL, \
+             review_feedback = NULL, review_error = NULL, \
+             review_agent = NULL, review_provider_id = NULL, review_model = NULL, \
+             review_variant = NULL, review_session_id = NULL, \
+             review_rounds = review_rounds + 1, review_updated_at = ?, updated_at = ? \
+             WHERE id = ? AND (review_status IS NULL OR review_status = 'pending')",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        if claimed.rows_affected() == 0 {
+            continue;
+        }
+        publish_board_changed(state, &project_id, Some(&card_id));
+        let review_state = state.clone();
+        let review_card_id = card_id.clone();
+        let review_project_id = project_id.clone();
+        let review_settings = settings.review;
+        tokio::spawn(async move {
+            run_ai_review(
+                review_state,
+                review_card_id,
+                review_project_id,
+                review_settings,
+            )
+            .await;
+        });
+        started += 1;
+    }
+    Ok(started)
+}
+
+/// Clear per-generation review verdict/status when a card enters Review so
+/// the project's configured review workflow runs for the new generation
+/// (review_rounds stays cumulative for loop bounding/audit). Also clear the
+/// in-flight marker when leaving Review so a stale reviewer result cannot
+/// overwrite a human action.
+async fn reset_card_review_generation(
+    pool: &SqlitePool,
+    card_id: &str,
+    entering_review: bool,
+    leaving_review: bool,
+) -> Result<(), sqlx::Error> {
+    if entering_review || leaving_review {
+        sqlx::query(
+            "UPDATE cards SET review_status = NULL, review_verdict = NULL, \
+             review_feedback = NULL, review_error = NULL, review_updated_at = NULL \
+             WHERE id = ?",
+        )
+        .bind(card_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn coordinator_tick_inner(
     state: &AppState,
 ) -> Result<(u64, u64, u64, u64), (StatusCode, Json<Value>)> {
@@ -8619,6 +10824,9 @@ async fn coordinator_tick_inner(
                         "UPDATE cards SET list_id = ?, session_seen_active = 0, \
                          permission_pending = 0, \
                          permission_request_id = NULL, live_child_sessions = '[]', \
+                         review_status = NULL, review_verdict = NULL, \
+                         review_feedback = NULL, review_error = NULL, \
+                         review_updated_at = NULL, \
                          updated_at = ? WHERE id = ?",
                     )
                         .bind(&review_id)
@@ -9157,6 +11365,11 @@ async fn coordinator_tick_inner(
             }
         }
     }
+
+    // Review workflows: claim cards in Review whose project configured an
+    // AI/hybrid reviewer and start each reviewer in the background. The
+    // default `human` mode never matches, so behaviour is unchanged.
+    let _ = process_pending_ai_reviews(state).await?;
 
     if dispatched + completed + failed + accepted > 0 || permission_changed {
         for affected_project_id in &affected_project_ids {
@@ -13429,12 +15642,15 @@ async fn run_landing(state: AppState, card_id: String) {
     publish_board_changed(&state, &project_id, Some(&card_id));
 }
 
-async fn approve_card(
-    State(state): State<AppState>,
-    _user: AuthUser,
-    AxumPath(card_id): AxumPath<String>,
-) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
-    let row = fetch_card_row(&state.pool, &card_id)
+/// Start the normal serialized landing job for a card in Review. Shared by
+/// the human Approve endpoint and AI-review auto-approval: both paths run
+/// exactly the same preflight/discovered-plan/test-gate landing job (the
+/// reviewer never merges directly or bypasses landing policy).
+async fn start_landing_for_review_card(
+    state: &AppState,
+    card_id: &str,
+) -> Result<(StatusCode, Value), (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, card_id)
         .await
         .map_err(internal_error)?;
     let Some(row) = row else {
@@ -13486,9 +15702,9 @@ async fn approve_card(
             .await
             .map_err(internal_error)?;
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
-        let updated = updated_card_json(&state, &card_id).await?;
-        publish_board_changed(&state, &project_id, Some(&card_id));
-        return Ok((StatusCode::OK, Json(updated)).into_response());
+        let updated = updated_card_json(state, &card_id).await?;
+        publish_board_changed(state, &project_id, Some(&card_id));
+        return Ok((StatusCode::OK, updated));
     }
 
     if landing_status.as_deref() == Some("landing") {
@@ -13506,7 +15722,7 @@ async fn approve_card(
         .execute(&state.pool)
         .await
         .map_err(internal_error)?;
-    publish_board_changed(&state, &project_id, Some(&card_id));
+    publish_board_changed(state, &project_id, Some(&card_id));
     let landing_state = state.clone();
     let landing_card_id = card_id.clone();
     tokio::spawn(async move {
@@ -13514,9 +15730,17 @@ async fn approve_card(
     });
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "status": "landing", "card_id": card_id })),
-    )
-        .into_response())
+        json!({ "status": "landing", "card_id": card_id }),
+    ))
+}
+
+async fn approve_card(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let (status, body) = start_landing_for_review_card(&state, &card_id).await?;
+    Ok((status, Json(body)).into_response())
 }
 
 /// Answer a landing `needs-input` prompt: persist the user's choice
@@ -14297,7 +16521,9 @@ async fn send_card_comment_to_agent(
             .ok_or_else(|| internal_error("in_progress list missing"))?;
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+            "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+             review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
+             review_error = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(&in_progress_id)
         .bind(&now)
@@ -14314,6 +16540,59 @@ async fn send_card_comment_to_agent(
     };
     publish_board_changed(&state, &project_id, Some(&card_id));
     Ok(Json(comment_json(&row)))
+}
+
+/// Deliver feedback to the card's existing session using the same
+/// follow-up path as human Request changes: reuse the card's board CLI
+/// token when valid (re-mint only when needed), send pending attachments,
+/// prompt the session, and mark included comments/attachments sent.
+async fn deliver_card_feedback(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    row: &sqlx::sqlite::SqliteRow,
+    feedback: &str,
+    include_comments: bool,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let session_id: Option<String> = row.get("session_id");
+    let Some(session_id) = session_id.filter(|s| !s.is_empty()) else {
+        return Err(bad_request("card has no session"));
+    };
+    let unsent = if include_comments {
+        unsent_comments(&state.pool, card_id).await?
+    } else {
+        Vec::new()
+    };
+    let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
+    let prompt_text = if unsent.is_empty() {
+        feedback.to_owned()
+    } else {
+        format!("{}{}", feedback, comments_prompt_section(&unsent))
+    };
+    // Follow-up: keep the card's existing `board` CLI token when it is
+    // still valid, so a comment/feedback prompt does not repeat the CLI
+    // help block or rotate credentials mid-session.
+    let agent_slug: Option<String> = row.get("agent_slug");
+    let (credentials_section, unsent_attachment_ids) = follow_up_prompt_sections(
+        state,
+        card_id,
+        project_id,
+        &session_id,
+        agent_slug.as_deref(),
+    )
+    .await?;
+    // Images attached since the last prompt travel with the feedback.
+    let prompt_text = format!("{prompt_text}{credentials_section}");
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt_text }),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    mark_comments_sent(&state.pool, &unsent_ids).await?;
+    mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
+    Ok(())
 }
 
 async fn request_changes_card(
@@ -14343,54 +16622,27 @@ async fn request_changes_card(
     if feedback.is_empty() {
         return Err(bad_request("feedback is required"));
     }
-    let session_id: Option<String> = row.get("session_id");
-    let Some(session_id) = session_id.filter(|s| !s.is_empty()) else {
-        return Err(bad_request("card has no session"));
-    };
     let include_comments = payload
         .get("include_comments")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let unsent = if include_comments {
-        unsent_comments(&state.pool, &card_id).await?
-    } else {
-        Vec::new()
-    };
-    let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
-    let prompt_text = if unsent.is_empty() {
-        feedback.clone()
-    } else {
-        format!("{}{}", feedback, comments_prompt_section(&unsent))
-    };
-    // Follow-up: keep the card's existing `board` CLI token when it is
-    // still valid, so a comment/feedback prompt does not repeat the CLI
-    // help block or rotate credentials mid-session.
-    let agent_slug: Option<String> = row.get("agent_slug");
-    let (credentials_section, unsent_attachment_ids) = follow_up_prompt_sections(
+    deliver_card_feedback(
         &state,
         &card_id,
         &project_id,
-        &session_id,
-        agent_slug.as_deref(),
+        &row,
+        &feedback,
+        include_comments,
     )
     .await?;
-    // Images attached since the last prompt travel with the feedback.
-    let prompt_text = format!("{prompt_text}{credentials_section}");
-    state
-        .oc_post(
-            &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": prompt_text }),
-        )
-        .await
-        .map_err(bad_gateway)?;
-    mark_comments_sent(&state.pool, &unsent_ids).await?;
-    mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
     let in_progress_id = list_id_for_kind(&state.pool, &project_id, "in_progress")
         .await?
         .ok_or_else(|| internal_error("in_progress list missing"))?;
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+        "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+         review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
+         review_error = NULL, updated_at = ? WHERE id = ?",
     )
     .bind(&in_progress_id)
     .bind(&now)
@@ -15825,6 +18077,14 @@ async fn apply_update_card_action(
     .execute(&state.pool)
     .await
     .map_err(|err| err.to_string())?;
+    reset_card_review_generation(
+        &state.pool,
+        &card_id,
+        old_kind.as_deref() != Some("review") && new_kind.as_deref() == Some("review"),
+        old_kind.as_deref() == Some("review") && new_kind.as_deref() != Some("review"),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
     if landing_present && landing_status.as_deref() == Some("landed") {
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
     }
@@ -15900,6 +18160,14 @@ async fn apply_move_card_action(
     .bind(&card_id)
     .bind(project_id)
     .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    reset_card_review_generation(
+        &state.pool,
+        &card_id,
+        old_kind.as_deref() != Some("review") && kind == "review",
+        old_kind.as_deref() == Some("review") && kind != "review",
+    )
     .await
     .map_err(|err| err.to_string())?;
     Ok(json!({
@@ -16151,7 +18419,9 @@ async fn apply_add_comment_action(
                 .map_err(|(_, Json(err))| err.to_string())?
                 .ok_or_else(|| "in_progress list missing".to_owned())?;
             sqlx::query(
-                "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+                "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+                 review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
+                 review_error = NULL, updated_at = ? WHERE id = ?",
             )
             .bind(&in_progress_id)
             .bind(Utc::now().to_rfc3339())
@@ -16358,6 +18628,8 @@ async fn apply_project_settings_action(
         "settings": api.get("settings").cloned().unwrap_or(Value::Null),
         "ticket_start": api.get("ticket_start").cloned().unwrap_or(Value::Null),
         "landing": api.get("landing").cloned().unwrap_or(Value::Null),
+        "review": api.get("review").cloned().unwrap_or(Value::Null),
+        "review_settings": api.get("review").cloned().unwrap_or(Value::Null),
         "landing_setup": api.get("landing_setup").cloned().unwrap_or(Value::Null),
     }))
 }
@@ -16432,6 +18704,12 @@ async fn apply_chat_action(
         "update_ticket_start" | "set_ticket_start" | "update_ticket_start_settings"
         | "configure_ticket_start" => {
             apply_project_settings_action(state, project_id, action, Some("ticket_start"))
+                .await
+                .unwrap_or_else(|err| action_error(&op, err))
+        }
+        "update_review_settings" | "set_review_settings" | "configure_review"
+        | "update_review" => {
+            apply_project_settings_action(state, project_id, action, Some("review"))
                 .await
                 .unwrap_or_else(|err| action_error(&op, err))
         }
@@ -18138,6 +20416,10 @@ fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> Str
         "Project settings: {}\n",
         snapshot.settings.to_storage_json()
     ));
+    out.push_str(&format!(
+        "Review workflow settings: {}\n",
+        snapshot.settings.review.to_storage_json()
+    ));
     out
 }
 
@@ -18883,7 +21165,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; saving settings acknowledges the first-run landing/workflow setup prompts and use_defaults:true records use of discovered defaults; partial updates preserve other fields). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; review mode defaults to \"human\" (current human gate), \"ai\" runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, \"hybrid\" keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts and use_defaults:true records use of discovered defaults; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -19536,6 +21818,8 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         coordinator_interval_secs: config.coordinator_interval_secs,
         acceptance_timeout_secs: config.acceptance_timeout_secs,
         acceptance_grace_secs: config.acceptance_grace_secs,
+        review_timeout_secs: config.review_timeout_secs,
+        review_poll_interval_ms: config.review_poll_interval_ms,
         chat_reply_timeout_secs: config.chat_reply_timeout_secs,
         board_url,
         tx,
