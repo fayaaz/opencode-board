@@ -173,20 +173,22 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
      session list and idle is stale and does not block; a synchronous tool
      part with no child link always blocks. Descendant activity also counts
      toward seen-active, and a parent never seen active this residency
-     still finishes when every known descendant is idle, the transcript has
-     output, and stage-1 git evidence passes. Live child session ids are
-     surfaced on the card as `live_child_session_ids` (and a badge in the
-     UI). Only positive, corroborated running signals block finishing —
-     absent/unknown status fields and failed discovery fetches never wedge
-     a card on their own.
-   - **Stage 1, git evidence (git projects with a ticket worktree):**
-     HEAD on the ticket branch (not detached), a clean worktree, and at
-     least one commit ahead of the merge-base with the project base
-     branch. Failing this gate (or producing no assistant output) moves
-     the card to **Blocked** with the failing gate and remedy in
-     `last_error` instead of **Review**; a failed transcript fetch does
-     not bypass the git gate. Non-git projects keep the output-based
-     Review once liveness clears.
+     still finishes when every known descendant is idle and the transcript
+     has output. Live child session ids are surfaced on the card as
+     `live_child_session_ids` (and a badge in the UI). Only positive,
+     corroborated running signals block finishing — absent/unknown status
+     fields and failed discovery fetches never wedge a card on their own.
+   - **No git-state gate at Review:** ending a session with assistant output
+     always reaches **Review**; detached HEAD, a dirty worktree or zero
+     commits are never a Review block. If the project's
+     `ticket_start.auto_finalize` setting is `commit`, reconcile first does
+     best-effort recovery on the ticket worktree (attach detached HEAD to
+     the configured branch template and commit dirty work, posting a card
+     comment with the auto-commit and session id); defaults perform no git
+     mutations. Landing preflight remains the place that surfaces
+     clean/branch/commits-ahead problems and remedies. A transcript with no
+     assistant output still moves the card to **Blocked** with `last_error`;
+     non-git projects keep the output-based Review once liveness clears.
    Ending a card's work (Interrupt, session Stop, manual move to
    Blocked/Done, session abandonment on retry/redispatch, delete)
    interrupts the whole session tree, descendants first, so no orphaned
@@ -204,7 +206,12 @@ Dispatch (`dispatch_to_opencode`) then:
 
 - `POST /api/worktree` — creates a worktree named `task-<card-id-prefix>`
   (skipped, falling back to the project directory, if the project has no
-  OpenCode project id);
+  OpenCode project id or its `ticket_start.worktree` setting is `none`).
+  Per-project `ticket_start` settings can also have the board check out a
+  configured branch template at dispatch (recording the branch on the
+  card) and include commit/branch instructions in the prompt. Defaults are
+  permissive: no branch handling, no commit prompt, and OpenCode's
+  detached worktree untouched;
 - `POST /api/session` in that worktree/project directory;
 - `POST /api/session/{id}/agent` (and `/model` for the effective
   provider/model — see below);
@@ -386,25 +393,88 @@ agent's own model remains under `pinned_agent_*`. Changing a ticket's model
 after dispatch takes effect on the next dispatch (Retry / re-dispatch), just
 like re-pinning its agent.
 
-### Landing follows the project's AGENTS.md
+### Project settings (ticket start + landing)
 
-Approving a card with a worktree does not run a board-side recipe, and
-there is **no per-project landing configuration in the board** (no DB
-settings, config UI, or per-project env/schema for landing strategies).
-Instead, the serialized landing job discovers the landing plan in this
-precedence order, so two projects land differently purely because their
-local/project files differ:
+Both ticket start-of-work behavior and landing behavior are per-project
+configuration stored in the board's `projects.settings_json` (migration
+`0027_project_settings.sql`). They are editable by humans through the
+project settings API and UI, and by the coordinator through the
+`update_project_settings` board action (aliases
+`update_landing_settings`, `update_ticket_start`). Updating one section or
+field preserves the others; explicit `null` resets a section/field.
 
-1. **Local `.opencode/landing.md` in the main checkout** — landing is a
+`GET /api/projects/{id}/settings` returns (and `PUT`/`PATCH
+/api/projects/{id}/settings` updates) JSON shaped like:
+
+```json
+{
+  "ticket_start": {
+    "worktree": "opencode",
+    "branch": "none",
+    "branch_template": "board/{card_id8}",
+    "prompt": "none",
+    "auto_finalize": "none",
+    "commit_message": null
+  },
+  "landing": {
+    "strategy": null,
+    "test_commands": [],
+    "conflict_policy": null,
+    "require_clean_worktree": true,
+    "require_commits_ahead": true
+  }
+}
+```
+
+These are the defaults: permissive and workflow-agnostic, with no forced
+branch/commit workflow and no automatic git mutations. `ticket_start`:
+
+- `worktree`: `opencode` (default; use OpenCode's worktree) or `none`
+  (run in the project directory without creating a worktree).
+- `branch`: `none` (default) or `ticket` (create/check out the rendered
+  `branch_template` in the worktree at dispatch and record it on the
+  card). The template supports `{card_id8}`, `{id8}`, `{card_id}` and
+  `{id}` placeholders.
+- `prompt`: `none` (default) or `commit` (include commit/branch
+  instructions in the dispatch prompt). No branch/commit requirement is
+  emitted when this is `none`.
+- `auto_finalize`: `none` (default) or `commit` (at reconcile, best-effort
+  attach detached HEAD to the ticket branch and commit remaining dirty
+  work on the board's own worktree, posting a card comment with the
+  auto-commit and session id; this never blocks Review).
+
+`landing` settings hold `strategy` (`merge`/`squash`/`rebase-ff`/
+`mark-done-only`, or `null` to fall back to file discovery),
+`test_commands` (array, empty falls back to `LANDING_TEST_COMMAND`),
+`conflict_policy`, and optional `require_clean_worktree` /
+`require_commits_ahead` booleans (default `true`, matching landing
+preflight). The same coordinator action accepts partial updates and common
+field aliases, for example:
+
+```json
+{"op":"update_project_settings","ticket_start":{"branch":"ticket","prompt":"commit","auto_finalize":"commit"},"landing":{"strategy":"squash","test_commands":["cargo test"]}}
+```
+
+### Landing follows the project's settings and AGENTS.md
+
+Approving a card with a worktree does not run a hardcoded board recipe.
+The serialized landing job discovers the landing plan in this precedence
+order:
+
+1. **Per-project landing settings in the board** (`projects.settings_json`,
+   edited via the API/UI or the coordinator action above). These take
+   precedence over files, are stored outside the ticket worktree, and
+   cannot be rewritten by a ticket branch.
+2. **Local `.opencode/landing.md` in the main checkout** — landing is a
    local board workflow, so the board keeps it as local state in the
    project directory (same structured keys as below, no heading
    required). It is read from the main checkout only, never from a
    ticket worktree, and is not committed as part of a landed branch
    (consider gitignoring it). You, the coordinator, or the board itself
    (below) can create/update it.
-2. **Structured `## Landing` section in AGENTS.md** (behaviour unchanged
+3. **Structured `## Landing` section in AGENTS.md** (behaviour unchanged
    when present and unambiguous).
-3. **Inferred plan** from the whole project guidance (authoritative
+4. **Inferred plan** from the whole project guidance (authoritative
    AGENTS.md plus main-checkout `docs/releasing.md` /
    `.opencode/memory.md` when present) when exactly one strategy and a
    test gate are discernible — e.g. a project documenting
@@ -414,15 +484,16 @@ local/project files differ:
    never silently — and after a successful landing the agreed plan is
    written to the local `.opencode/landing.md` in main only, so the
    next approval is deterministic.
-4. **Ask you.** When none of the above is confident (conflicting
+5. **Ask you.** When none of the above is confident (conflicting
    strategies, no discernible test command, nothing to infer from),
    approval posts a "needs your decision" comment, sets
    `landing_status="needs-input"`, and offers merge / squash /
    rebase-ff / mark-done-only / cancel in the card drawer (or
    `POST /api/cards/{id}/landing-choice`). Your choice is persisted to
-   the local file (main checkout only) and landing starts with it;
-   cancel clears the pill. Genuinely conflicting instructions are
-   surfaced and asked, never silently guessed.
+   the local file and board project settings (main checkout only for the
+   file) and landing starts with it; cancel clears the pill. Genuinely
+   conflicting instructions are surfaced and asked, never silently
+   guessed.
 
 The structured keys (this repository's own `AGENTS.md` §11 is the
 canonical AGENTS.md example):
@@ -449,6 +520,12 @@ canonical AGENTS.md example):
 - `conflict-policy:` is free text quoted on the card when a merge
   conflict aborts landing, alongside the conflicted file list.
 
+The scheduler/coordinator surfaces the saved `ticket_start` and `landing`
+settings in its context and can update them with the
+`update_project_settings` action; no hand-editing of files is required.
+Landing preflight itself still runs in the isolated landing worktree with
+the discovered/configured test-command(s), and failures are surfaced there.
+
 The **main checkout** is authoritative throughout (the ticket-worktree
 AGENTS.md copy is used only when main has none; the local file and
 inference supplements are main-only), so a ticket cannot rewrite its
@@ -458,9 +535,11 @@ logged inferences. (A card with no worktree keeps the pre-landing
 behaviour: Approve simply moves it to Done.)
 
 Landing then preflights step by step — ticket worktree **clean**
-(agents must commit before review; staged/uncommitted worktree changes
-are named at the `preflight-ticket-worktree` step) → ticket branch
-ahead of its merge-base → main checkout on a branch (unrelated dirty
+(staged/uncommitted worktree changes are named at the
+`preflight-ticket-worktree` step unless the configured
+`require_clean_worktree` is false) → ticket branch ahead of its
+merge-base (unless configured `require_commits_ahead` is false) → main
+checkout on a branch (unrelated dirty
 files in main never block; dirty *overlapping* files refuse the final
 fast-forward) — merges or squashes `--no-commit` (or rebases detached
 for `rebase-ff`) in the isolated landing worktree (stale bases merge

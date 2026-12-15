@@ -1673,3 +1673,115 @@ async fn chat_create_agent_action_is_refused_and_writes_no_file() {
         "coordinator prompt must not offer create_agent: {prompts:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 11. update_project_settings board-action
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn chat_updates_project_settings_and_they_persist_in_coordinator_context() {
+    let s = setup().await;
+    let reply = reply_with_actions(
+        "Updated the project settings.",
+        json!([{
+            "op": "update_project_settings",
+            "ticket_start": {
+                "worktree": "opencode",
+                "branch": "ticket",
+                "branch_template": "feature/{card_id8}",
+                "prompt": "commit",
+                "auto_finalize": "commit"
+            },
+            "landing": {
+                "strategy": "rebase-ff",
+                "test_commands": ["cargo test --test landing"],
+                "conflict_policy": "union for additive changes",
+                "require_clean_worktree": false
+            }
+        }]),
+    );
+    queue_replies(&s.fake, vec![reply]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Configure this project's workflow").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("update_project_settings"));
+    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
+    assert_eq!(
+        applied[0]["ticket_start"]["branch"],
+        json!("ticket"),
+        "action result should expose saved settings: {applied:?}"
+    );
+
+    // Persisted via the project settings API.
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(settings["ticket_start"]["branch"], json!("ticket"));
+    assert_eq!(
+        settings["ticket_start"]["branch_template"],
+        json!("feature/{card_id8}")
+    );
+    assert_eq!(settings["ticket_start"]["prompt"], json!("commit"));
+    assert_eq!(settings["ticket_start"]["auto_finalize"], json!("commit"));
+    assert_eq!(settings["landing"]["strategy"], json!("rebase-ff"));
+    assert_eq!(
+        settings["landing"]["test_commands"],
+        json!(["cargo test --test landing"])
+    );
+    assert_eq!(settings["landing"]["require_clean_worktree"], json!(false));
+
+    // First-turn priming advertises the op and includes current settings.
+    let prompts = fake_prompt_texts(&s.fake);
+    let first = prompts.first().cloned().unwrap_or_default();
+    assert!(
+        first.contains("update_project_settings{"),
+        "coordinator prompt should advertise update_project_settings: {first}"
+    );
+}
+
+#[tokio::test]
+async fn chat_update_landing_settings_alias_persists_without_file_edits() {
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec![
+            reply_with_actions(
+                "Primed.",
+                json!([{ "op": "update_landing_settings", "strategy": "squash", "test_commands": ["true"] }]),
+            ),
+            "All set.".to_owned(),
+        ],
+    );
+    let (status, body) = post_chat(&s, &s.project_id, "Use squash landing").await;
+    assert_eq!(status, StatusCode::OK, "first chat: {body}");
+    let applied = actions_applied(&body);
+    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
+    assert_eq!(applied[0]["landing"]["strategy"], json!("squash"));
+    let (status, body2) = post_chat(&s, &s.project_id, "Anything else?").await;
+    assert_eq!(status, StatusCode::OK, "second chat: {body2}");
+
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(settings["landing"]["strategy"], json!("squash"));
+    assert_eq!(settings["landing"]["test_commands"], json!(["true"]));
+    // Existing file-based guidance was not required/edited.
+    assert!(
+        !s.dir.join(".opencode").join("landing.md").exists(),
+        "coordinator settings updates must persist in board storage, not write files"
+    );
+}

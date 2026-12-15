@@ -143,10 +143,26 @@ fn ticket_branch(card_id: &str) -> String {
     format!("board/{}", &card_id[..8.min(card_id.len())])
 }
 
-/// Switch the (detached) ticket worktree onto its ticket branch.
+/// Switch the ticket worktree onto its ticket branch (idempotent when
+/// the board already checked the branch out at dispatch).
 fn checkout_ticket_branch(worktree: &Path, card_id: &str) {
     let branch = ticket_branch(card_id);
-    git_ok(worktree, &["checkout", "-b", &branch]);
+    let current = git_ok(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if current == branch {
+        return;
+    }
+    let exists = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if exists {
+        git_ok(worktree, &["checkout", &branch]);
+    } else {
+        git_ok(worktree, &["checkout", "-b", &branch]);
+    }
 }
 
 /// Write + commit a file in the ticket worktree (simulated agent work).
@@ -736,6 +752,31 @@ async fn patch_json(
     cookie: Option<&str>,
 ) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PATCH", uri, cookie, Some(payload)).await
+}
+
+async fn put_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "PUT", uri, cookie, Some(payload)).await
+}
+
+async fn put_project_settings(s: &Setup, project_id: &str, payload: &Value) -> Value {
+    let (status, _h, body) = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        payload,
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PUT project settings should succeed, got: {body}"
+    );
+    body
 }
 
 struct Setup {
@@ -1650,7 +1691,18 @@ async fn non_git_in_place_unchanged() {
 /// session_id, worktree). The worktree starts detached at the base
 /// commit, clean, with zero commits ahead.
 async fn drive_real_git_to_in_progress(s: &Setup, title: &str) -> (String, String, String, PathBuf) {
+    drive_real_git_to_in_progress_with_settings(s, title, None).await
+}
+
+async fn drive_real_git_to_in_progress_with_settings(
+    s: &Setup,
+    title: &str,
+    settings: Option<Value>,
+) -> (String, String, String, PathBuf) {
     let (_main_dir, project_id) = setup_real_git_project(s).await;
+    if let Some(settings) = settings {
+        let _ = put_project_settings(s, &project_id, &settings).await;
+    }
     let _agent = create_agent_ok(
         s.app.clone(),
         &s.cookie,
@@ -1699,91 +1751,400 @@ async fn assert_blocked_with(s: &Setup, project_id: &str, card_id: &str, needles
 }
 
 #[tokio::test]
-async fn zero_commits_on_ticket_branch_blocks_instead_of_review() {
+async fn project_settings_api_defaults_persist_and_patch() {
     let s = setup().await;
-    let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress(&s, "No commits work").await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
 
-    // On the ticket branch and clean, but the branch has no commits
-    // ahead of its merge-base with the base branch: nothing to review.
-    checkout_ticket_branch(&worktree, &card_id);
+    let (status, _h, defaults) =
+        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
+            .await;
+    assert_eq!(status, StatusCode::OK, "GET settings should succeed: {defaults}");
+    assert_eq!(defaults["ticket_start"]["worktree"], json!("opencode"));
+    assert_eq!(defaults["ticket_start"]["branch"], json!("none"));
+    assert_eq!(defaults["ticket_start"]["prompt"], json!("none"));
+    assert_eq!(defaults["ticket_start"]["auto_finalize"], json!("none"));
+    assert!(defaults["landing"]["strategy"].is_null());
+    assert_eq!(defaults["landing"]["configured"], json!(false));
 
-    set_message_mode_normal(&s.fake);
-    let tick3 = finish_tick(&s, &session_id).await;
-    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
-    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
-    let branch = ticket_branch(&card_id);
-    assert_blocked_with(
+    let updated = put_project_settings(
         &s,
         &project_id,
-        &card_id,
-        &["before any commit", &branch],
+        &json!({
+            "ticket_start": {
+                "branch": "ticket",
+                "branch_template": "feature/{card_id8}",
+                "prompt_commit": true,
+                "auto_finalize": "commit"
+            },
+            "landing": {
+                "strategy": "squash",
+                "test_commands": ["make test"],
+                "conflict_policy": "union for additive changes"
+            }
+        }),
     )
     .await;
+    assert_eq!(updated["ticket_start"]["branch"], json!("ticket"));
+    assert_eq!(updated["ticket_start"]["prompt"], json!("commit"));
+    assert_eq!(updated["ticket_start"]["auto_finalize"], json!("commit"));
+    assert_eq!(updated["landing"]["strategy"], json!("squash"));
+    assert_eq!(updated["landing"]["test_commands"], json!(["make test"]));
+
+    let (status, _h, persisted) =
+        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(persisted["ticket_start"], updated["ticket_start"]);
+    assert_eq!(persisted["landing"], updated["landing"]);
+
+    let projects = list_projects_ok(&s).await;
+    let project = find_project_by_directory(&projects, &s.root.join("repo"));
+    assert_eq!(project["settings"]["ticket_start"]["branch"], json!("ticket"));
+    assert_eq!(project["settings"]["landing"]["strategy"], json!("squash"));
+
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"landing": {"test_commands": ["cargo test"]}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH settings: {patched}");
+    assert_eq!(patched["landing"]["strategy"], json!("squash"));
+    assert_eq!(patched["landing"]["test_commands"], json!(["cargo test"]));
+    assert_eq!(patched["ticket_start"]["branch"], json!("ticket"));
+
+    let (status, _h, bad) = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"landing": {"strategy": "bogus"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "invalid strategy: {bad}");
 }
 
 #[tokio::test]
-async fn dirty_worktree_blocks_naming_files() {
+async fn configured_ticket_start_checks_out_branch_and_prompt_instructs_commit() {
+    let s = setup().await;
+    let (project_id, card_id, _session_id, worktree) =
+        drive_real_git_to_in_progress_with_settings(
+            &s,
+            "Configured dispatch work",
+            Some(json!({
+                "ticket_start": {
+                    "worktree": "opencode",
+                    "branch": "ticket",
+                    "branch_template": "feature/{card_id8}",
+                    "prompt": "commit",
+                    "auto_finalize": "commit"
+                }
+            })),
+        )
+        .await;
+
+    let branch = format!("feature/{}", &card_id[..8]);
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["branch"],
+        json!(branch),
+        "configured dispatch should record the configured branch on the card, got: {card}"
+    );
+    assert_eq!(
+        git_ok(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch,
+        "dispatch should check out the configured ticket branch in the worktree"
+    );
+    let prompts = s
+        .fake
+        .lock()
+        .expect("fake state lock")
+        .prompt_bodies
+        .join("\n");
+    assert!(
+        prompts.contains(&branch) && prompts.contains("already on"),
+        "configured dispatch prompt should tell the agent the worktree is already on {branch}: {prompts}"
+    );
+    assert!(
+        prompts.contains("commit"),
+        "configured dispatch prompt should instruct committing work: {prompts}"
+    );
+    assert!(
+        !prompts.contains(&format!("board/{}", &card_id[..8])),
+        "custom branch template should not hardcode the board/<id8> branch: {prompts}"
+    );
+    let _ = project_id;
+}
+
+#[tokio::test]
+async fn configured_worktree_none_runs_in_project_directory_without_worktree() {
+    let s = setup().await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
+    let _ = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"worktree": "none", "branch": "none"}}),
+    )
+    .await;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "No worktree configured",
+        "Run in project directory",
+    )
+    .await;
+
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "tick body: {body}");
+    assert_eq!(body["failed"], json!(0), "tick body: {body}");
+    assert_eq!(
+        worktree_calls(&s.fake),
+        0,
+        "worktree=none must not call POST /api/worktree"
+    );
+    let expected_dir = std::fs::canonicalize(s.root.join("repo"))
+        .unwrap_or_else(|_| s.root.join("repo"))
+        .display()
+        .to_string();
+    assert_eq!(
+        last_session_directory(&s.fake),
+        expected_dir,
+        "session should run in the project directory"
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(card["worktree_dir"].is_null(), "card should have no worktree: {card}");
+}
+
+#[tokio::test]
+async fn default_permissive_dirty_detached_zero_commit_reaches_review_without_git_side_effects() {
     let s = setup().await;
     let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress(&s, "Dirty worktree work").await;
+        drive_real_git_to_in_progress(&s, "Permissive worktree work").await;
 
-    // Committed work on the ticket branch, then left dirty.
-    checkout_ticket_branch(&worktree, &card_id);
-    commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
+    assert_eq!(
+        git_ok(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD",
+        "default project dispatch must not create or check out a ticket branch"
+    );
     std::fs::write(worktree.join("dirty.txt"), "uncommitted\n")
         .expect("dirty.txt should be writable");
 
     set_message_mode_normal(&s.fake);
     let tick3 = finish_tick(&s, &session_id).await;
-    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
-    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
-    assert_blocked_with(
-        &s,
-        &project_id,
-        &card_id,
-        &["dirty", "dirty.txt", "ticket branch"],
-    )
-    .await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "default project must not block Review on dirty/detached/no-commit worktree"
+    );
+    assert_eq!(
+        git_ok(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD",
+        "default project reconcile must not mutate git state"
+    );
+    let porcelain = git_ok(&worktree, &["status", "--porcelain"]);
+    assert!(
+        porcelain.contains("dirty.txt"),
+        "default project must leave uncommitted work untouched, got: {porcelain:?}"
+    );
+    let comments = list_comments_ok(&s, &card_id).await;
+    let joined = coordinator_comments(&comments)
+        .iter()
+        .filter_map(|c| c["body"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined.to_ascii_lowercase().contains("auto-commit"),
+        "default project must not post auto-commit comments, got: {joined}"
+    );
 }
 
 #[tokio::test]
-async fn detached_head_blocks_instead_of_review() {
+async fn configured_none_settings_are_permissive() {
     let s = setup().await;
     let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress(&s, "Detached head work").await;
+        drive_real_git_to_in_progress_with_settings(
+            &s,
+            "Explicit permissive worktree work",
+            Some(json!({
+                "ticket_start": {
+                    "worktree": "opencode",
+                    "branch": "none",
+                    "prompt": "none",
+                    "auto_finalize": "none"
+                }
+            })),
+        )
+        .await;
 
-    // Clean and genuinely ahead, but HEAD is detached (not on the
-    // ticket branch): there is no ticket branch to land.
+    assert_eq!(
+        git_ok(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD",
+        "permissive settings must not check out a ticket branch"
+    );
+    commit_worktree_file(&worktree, "feature.txt", "hello\n", "detached work");
+    std::fs::write(worktree.join("dirty.txt"), "uncommitted\n")
+        .expect("dirty.txt should be writable");
+
+    set_message_mode_normal(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "permissive settings must keep output-based Review"
+    );
+}
+
+#[tokio::test]
+async fn zero_commits_reaches_review_without_git_evidence_gate() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress_with_settings(
+            &s,
+            "No commits work",
+            Some(json!({
+                "ticket_start": {"branch": "ticket", "branch_template": "board/{card_id8}", "auto_finalize": "none"}
+            })),
+        )
+        .await;
+
+    checkout_ticket_branch(&worktree, &card_id);
+    set_message_mode_normal(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "reconcile must no longer block Review on zero commits"
+    );
+}
+
+#[tokio::test]
+async fn configured_dirty_worktree_auto_committed_and_reaches_review() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress_with_settings(
+            &s,
+            "Dirty worktree work",
+            Some(json!({
+                "ticket_start": {
+                    "branch": "ticket",
+                    "branch_template": "board/{card_id8}",
+                    "prompt": "commit",
+                    "auto_finalize": "commit"
+                }
+            })),
+        )
+        .await;
+
+    std::fs::write(worktree.join("dirty.txt"), "uncommitted\n")
+        .expect("dirty.txt should be writable");
+
+    set_message_mode_normal(&s.fake);
+    let tick3 = finish_tick(&s, &session_id).await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "configured dirty worktree should be auto-committed and reach Review"
+    );
+    let branch = ticket_branch(&card_id);
+    assert_eq!(
+        git_ok(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch
+    );
+    assert_eq!(
+        git_ok(&worktree, &["status", "--porcelain"]),
+        "",
+        "auto-finalized worktree should be clean"
+    );
+    let ahead: i64 = git_ok(&worktree, &["rev-list", "--count", "HEAD", "^master"])
+        .parse()
+        .unwrap_or(0);
+    assert!(ahead >= 1, "auto-commit should be ahead of base, got {ahead}");
+    let comments = list_comments_ok(&s, &card_id).await;
+    let _c = find_coordinator_comment(
+        &comments,
+        &["auto-commit", "dirty.txt", &session_id],
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "expected a Coordinator comment recording the auto-commit, file and session id, got: {comments:?}"
+        )
+    });
+}
+
+#[tokio::test]
+async fn configured_detached_worktree_reattached_to_ticket_branch_and_reaches_review() {
+    let s = setup().await;
+    let (project_id, card_id, session_id, worktree) =
+        drive_real_git_to_in_progress_with_settings(
+            &s,
+            "Detached head work",
+            Some(json!({
+                "ticket_start": {
+                    "branch": "ticket",
+                    "branch_template": "board/{card_id8}",
+                    "prompt": "commit",
+                    "auto_finalize": "commit"
+                }
+            })),
+        )
+        .await;
+
+    git_ok(&worktree, &["checkout", "--detach", "HEAD"]);
     commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
 
     set_message_mode_normal(&s.fake);
     let tick3 = finish_tick(&s, &session_id).await;
-    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
-    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
-    assert_blocked_with(&s, &project_id, &card_id, &["detached"]).await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "configured detached worktree should be reattached and reach Review"
+    );
+    let branch = ticket_branch(&card_id);
+    assert_eq!(
+        git_ok(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch,
+        "detached HEAD should be reattached to {branch}"
+    );
+    assert_eq!(git_ok(&worktree, &["status", "--porcelain"]), "");
+    let ahead: i64 = git_ok(&worktree, &["rev-list", "--count", "HEAD", "^master"])
+        .parse()
+        .unwrap_or(0);
+    assert!(ahead >= 1, "detached commit should be preserved on {branch}, ahead={ahead}");
+    let comments = list_comments_ok(&s, &card_id).await;
+    let _c = find_coordinator_comment(&comments, &[&branch, &session_id])
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a Coordinator comment recording the branch attach and session id, got: {comments:?}"
+            )
+        });
 }
 
 #[tokio::test]
-async fn transcript_fetch_failure_with_zero_commits_blocks() {
+async fn transcript_fetch_failure_with_zero_commits_reaches_review() {
     let s = setup().await;
     let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress(&s, "Unfetchable zero-commit work").await;
+        drive_real_git_to_in_progress_with_settings(
+            &s,
+            "Unfetchable zero-commit work",
+            Some(json!({"ticket_start": {"branch": "ticket", "auto_finalize": "none"}})),
+        )
+        .await;
 
     checkout_ticket_branch(&worktree, &card_id);
-
-    // A failed transcript fetch must not bypass a failing git gate.
     set_message_mode_fail(&s.fake);
     let tick3 = finish_tick(&s, &session_id).await;
-    assert_eq!(tick3["completed"], json!(0), "tick3: {tick3}");
-    assert_eq!(tick3["failed"], json!(1), "tick3: {tick3}");
-    assert_blocked_with(
-        &s,
-        &project_id,
-        &card_id,
-        &["before any commit"],
-    )
-    .await;
+    assert_eq!(tick3["completed"], json!(1), "tick3: {tick3}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "review",
+        "failed transcript fetch must still reach Review (no git gate)"
+    );
 }
 
 #[tokio::test]

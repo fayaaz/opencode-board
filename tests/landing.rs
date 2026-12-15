@@ -712,6 +712,31 @@ async fn patch_json(
     request_json(app, "PATCH", uri, cookie, Some(payload)).await
 }
 
+async fn put_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "PUT", uri, cookie, Some(payload)).await
+}
+
+async fn put_project_settings(s: &Setup, project_id: &str, payload: &Value) -> Value {
+    let (status, _h, body) = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        payload,
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PUT project settings should succeed, got: {body}"
+    );
+    body
+}
+
 struct Setup {
     app: Router,
     cookie: String,
@@ -1752,7 +1777,7 @@ async fn dispatch_prompt_has_landing_instructions() {
         &s.cookie,
         &env.project_id,
         "Prompted landing work",
-        "Prompt must mention the ticket branch",
+        "Default permissive project",
     )
     .await;
 
@@ -1766,45 +1791,75 @@ async fn dispatch_prompt_has_landing_instructions() {
     let joined = bodies.join("\n");
     let branch = format!("board/{}", card_id8(&card_id));
     assert!(
-        joined.contains("board/"),
-        "dispatch prompt should contain \"board/\", got prompts: {bodies:?}"
-    );
-    assert!(
-        joined.contains(&branch),
-        "dispatch prompt should instruct committing on branch {branch:?}, got prompts: {bodies:?}"
+        joined.contains("Landing is automatic after approval"),
+        "dispatch prompt should still describe automatic landing, got prompts: {bodies:?}"
     );
     assert!(
         joined.contains("main checkout"),
         "dispatch prompt should instruct never committing/merging into the \"main checkout\", got prompts: {bodies:?}"
     );
+    assert!(
+        !joined.contains(&branch),
+        "default permissive project must not get hardcoded branch/commit instructions for {branch:?}, got prompts: {bodies:?}"
+    );
 }
 
-// ---------------------------------------------------------------------------
-// 7. Landing works without any configured git identity
-//
-// Live container bug: the board process (appuser, empty HOME, no
-// ~/.gitconfig) has no git user.name/email, so the landing merge commit
-// fails with "Committer identity unknown". Host tests mask this via the
-// developer's global ~/.gitconfig (and repos set up by other tests carry
-// a repo-local user config).
-//
-// Contract (future implementation): landing git invocations must set a
-// fallback identity env (GIT_AUTHOR_NAME="opencode-board",
-// GIT_AUTHOR_EMAIL="board@local", GIT_COMMITTER_NAME/EMAIL same) when not
-// already set in process env — in the `run_git` helper or landing-specific
-// git calls.
-//
-// This test therefore, BEFORE `build_app`:
-//   - sets GIT_CONFIG_NOSYSTEM=1 and HOME=<fresh empty temp dir>,
-//   - removes any GIT_AUTHOR_*/GIT_COMMITTER_* env identity,
-//   - builds the temp repos with `-c user.*` flags ONLY for setup commits
-//     (no repo-local user config is ever written, so no identity exists
-//     anywhere: not global, not system, not local, not env).
-// It then drives a card to review, commits worktree work with `-c` flags
-// (setup only), approves, and expects the landing merge commit to succeed.
-// Env is restored before any assertion on the collected values, so a RED
-// failure does not poison later tests sharing this process.
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn dispatch_prompt_has_configured_commit_instructions() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "ticket_start": {
+                "branch": "ticket",
+                "branch_template": "board/{card_id8}",
+                "prompt": "commit",
+                "auto_finalize": "commit"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Prompted configured work",
+        "Prompt must mention the configured ticket branch",
+    )
+    .await;
+
+    let _session_id = dispatch_pending(s, &env.project_id, &card_id).await;
+
+    let bodies = prompt_bodies(&s.fake);
+    let joined = bodies.join("\n");
+    let branch = format!("board/{}", card_id8(&card_id));
+    assert!(
+        joined.contains(&branch),
+        "configured dispatch prompt should instruct committing on branch {branch:?}, got prompts: {bodies:?}"
+    );
+    assert!(
+        joined.contains("already on") && joined.contains("commit"),
+        "configured dispatch prompt should say the worktree is already on the branch and must commit, got prompts: {bodies:?}"
+    );
+    assert!(
+        joined.contains("main checkout"),
+        "dispatch prompt should instruct never committing/merging into the \"main checkout\", got prompts: {bodies:?}"
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["branch"],
+        json!(branch),
+        "configured dispatch should record the checked-out ticket branch, got: {card}"
+    );
+    assert_eq!(
+        git_ok(&env.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch,
+        "configured dispatch should check out the ticket branch in the worktree"
+    );
+}
 
 #[tokio::test]
 async fn landing_works_without_configured_git_identity() {
@@ -2671,6 +2726,114 @@ async fn ticket_worktree_local_landing_cannot_override_main_config() {
         card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
         "done",
         "main AGENTS.md gate (`true`) must win over the ticket-worktree local file (exit 9)"
+    );
+}
+
+#[tokio::test]
+async fn project_landing_settings_override_file_guidance_and_persist() {
+    // AGENTS.md says merge with failing test `exit 7`; per-project board
+    // settings say squash with `true` and must take precedence.
+    let agents = agents_md_with("merge", "exit 7", "union for additive changes");
+    let env = setup_git_with_agents(None, Some(&agents)).await;
+    let s = &env.s;
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "squash",
+                "test_commands": ["true"],
+                "conflict_policy": "union for additive changes"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(saved["landing"]["strategy"], json!("squash"));
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Project-configured landing work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "project-settings landing should succeed"
+    );
+    let parents = git_ok(&env.main_dir, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "project landing settings squash should produce a single-parent commit, got: {parents:?}"
+    );
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    assert!(
+        !merges.contains("land ticket"),
+        "squash configured in board settings must override AGENTS.md merge: {merges:?}"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("project landing settings"),
+        "outcome comment should name the project landing settings source, got: {bodies}"
+    );
+    let (status, _h, persisted) =
+        get_json(s.app.clone(), &format!("/api/projects/{}/settings", env.project_id), Some(&s.cookie))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(persisted["landing"]["strategy"], json!("squash"));
+}
+
+#[tokio::test]
+async fn project_landing_settings_can_allow_dirty_worktree() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["true"],
+                "require_clean_worktree": false
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Dirty allowed landing work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    std::fs::write(env.worktree.join("scratch.txt"), "uncommitted scratch\n")
+        .expect("scratch.txt should be writable");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "require_clean_worktree=false should let landing proceed despite a dirty worktree"
+    );
+    assert!(env.main_dir.join("feature.txt").exists());
+    assert!(
+        !env.main_dir.join("scratch.txt").exists(),
+        "uncommitted scratch file must not be merged into main"
     );
 }
 

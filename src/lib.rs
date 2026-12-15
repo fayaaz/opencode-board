@@ -1468,6 +1468,851 @@ fn is_git_dir(directory: &str) -> bool {
     Path::new(directory).join(".git").exists()
 }
 
+/// Per-project ticket start/dispatch behavior. Defaults are deliberately
+/// permissive and workflow-agnostic: use OpenCode's default worktree, do
+/// not create/checkout a ticket branch, do not add commit instructions to
+/// the dispatch prompt, and never auto-finalize or mutate git state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TicketStartSettings {
+    /// `"opencode"` (default: create/use OpenCode worktree) or `"none"`
+    /// (run in the project directory without a worktree).
+    worktree: String,
+    /// `"none"` (default: no branch handling) or `"ticket"` (create/
+    /// checkout the configured ticket branch at dispatch and use it in
+    /// prompt/auto-finalize behavior).
+    branch: String,
+    /// Template for the ticket branch name, rendered with `{card_id8}`,
+    /// `{card_id}`, `{id8}` / `{id}` placeholders. Only used when
+    /// branch handling is enabled (or auto-finalize attaches detached).
+    branch_template: String,
+    /// `"none"` (default) or `"commit"` (include commit/branch
+    /// instructions in the dispatch prompt).
+    prompt: String,
+    /// `"none"` (default) or `"commit"` (board repairs detached/dirty
+    /// worktrees at reconcile by attaching the ticket branch and
+    /// committing remaining changes with a card comment).
+    auto_finalize: String,
+    /// Optional template for the auto-commit message.
+    commit_message: Option<String>,
+}
+
+impl Default for TicketStartSettings {
+    fn default() -> Self {
+        Self {
+            worktree: "opencode".to_owned(),
+            branch: "none".to_owned(),
+            branch_template: "board/{card_id8}".to_owned(),
+            prompt: "none".to_owned(),
+            auto_finalize: "none".to_owned(),
+            commit_message: None,
+        }
+    }
+}
+
+impl TicketStartSettings {
+    fn branch_enabled(&self) -> bool {
+        self.branch == "ticket"
+    }
+
+    fn prompt_commit(&self) -> bool {
+        self.prompt == "commit"
+    }
+
+    fn auto_finalize_commit(&self) -> bool {
+        self.auto_finalize == "commit"
+    }
+
+    fn resolve_branch(&self, card_id: &str) -> String {
+        let template = self.branch_template.trim();
+        let template = if template.is_empty() {
+            "board/{card_id8}"
+        } else {
+            template
+        };
+        let id8 = card_id8(card_id);
+        template
+            .replace("{card_id8}", &id8)
+            .replace("{id8}", &id8)
+            .replace("{card_id}", card_id)
+            .replace("{id}", card_id)
+    }
+
+    fn resolve_commit_message(&self, card_id: &str) -> String {
+        if let Some(template) = self
+            .commit_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let id8 = card_id8(card_id);
+            return template
+                .replace("{card_id8}", &id8)
+                .replace("{id8}", &id8)
+                .replace("{card_id}", card_id)
+                .replace("{id}", card_id);
+        }
+        format!(
+            "board: auto-commit uncommitted work for ticket {}",
+            card_id8(card_id)
+        )
+    }
+
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "worktree": self.worktree,
+            "branch": self.branch,
+            "branch_template": self.branch_template,
+            "prompt": self.prompt,
+            "auto_finalize": self.auto_finalize,
+            "commit_message": self.commit_message,
+        })
+    }
+
+    fn to_api_json(&self) -> Value {
+        json!({
+            "worktree": self.worktree,
+            "worktree_mode": self.worktree,
+            "prepare_worktree": self.worktree == "opencode",
+            "use_worktree": self.worktree == "opencode",
+            "branch": self.branch,
+            "branch_mode": self.branch,
+            "branch_handling": self.branch,
+            "create_branch": self.branch_enabled(),
+            "checkout_branch": self.branch_enabled(),
+            "branch_template": self.branch_template,
+            "branch_name": self.branch_template,
+            "prompt": self.prompt,
+            "prompt_mode": self.prompt,
+            "prompt_instructions": self.prompt,
+            "prompt_commit": self.prompt_commit(),
+            "commit_instructions": self.prompt_commit(),
+            "auto_finalize": self.auto_finalize,
+            "auto_finalize_mode": self.auto_finalize,
+            "auto_commit": self.auto_finalize_commit(),
+            "commit_on_finish": self.auto_finalize_commit(),
+            "commit_message": self.commit_message,
+        })
+    }
+}
+
+/// Per-project landing configuration. Empty plan fields fall back to the
+/// existing file-based discovery (`local .opencode/landing.md` ->
+/// `AGENTS.md ## Landing` -> inference -> ask); a configured plan takes
+/// precedence over those files. Worktree requirement toggles apply to
+/// whichever plan is used (defaults match the existing landing preflight).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LandingSettingsConfig {
+    strategy: Option<LandingStrategy>,
+    test_commands: Vec<String>,
+    conflict_policy: Option<String>,
+    require_clean_worktree: bool,
+    require_commits_ahead: bool,
+}
+
+impl Default for LandingSettingsConfig {
+    fn default() -> Self {
+        Self {
+            strategy: None,
+            test_commands: Vec::new(),
+            conflict_policy: None,
+            require_clean_worktree: true,
+            require_commits_ahead: true,
+        }
+    }
+}
+
+impl LandingSettingsConfig {
+    fn is_plan_configured(&self) -> bool {
+        self.strategy.is_some()
+            || !self.test_commands.is_empty()
+            || self
+                .conflict_policy
+                .as_deref()
+                .is_some_and(|policy| !policy.trim().is_empty())
+    }
+
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "strategy": self.strategy.map(|strategy| strategy.as_str()),
+            "test_commands": self.test_commands,
+            "conflict_policy": self.conflict_policy,
+            "require_clean_worktree": self.require_clean_worktree,
+            "require_commits_ahead": self.require_commits_ahead,
+        })
+    }
+
+    fn to_api_json(&self) -> Value {
+        let strategy = self.strategy.map(|strategy| strategy.as_str());
+        json!({
+            "strategy": strategy,
+            "landing_strategy": strategy,
+            "test_commands": self.test_commands,
+            "test_command": self.test_commands.first(),
+            "conflict_policy": self.conflict_policy,
+            "require_clean_worktree": self.require_clean_worktree,
+            "require_commits_ahead": self.require_commits_ahead,
+            "allow_dirty_worktree": !self.require_clean_worktree,
+            "allow_no_commits": !self.require_commits_ahead,
+            "configured": self.is_plan_configured(),
+        })
+    }
+}
+
+/// Per-project configuration persisted in `projects.settings_json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProjectSettings {
+    ticket_start: TicketStartSettings,
+    landing: LandingSettingsConfig,
+}
+
+impl ProjectSettings {
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "ticket_start": self.ticket_start.to_storage_json(),
+            "landing": self.landing.to_storage_json(),
+        })
+    }
+
+    fn to_storage_string(&self) -> String {
+        serde_json::to_string(&self.to_storage_json()).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    fn to_api_json(&self) -> Value {
+        let ticket_start = self.ticket_start.to_api_json();
+        let landing = self.landing.to_api_json();
+        json!({
+            "ticket_start": ticket_start,
+            "landing": landing,
+            "settings": {
+                "ticket_start": ticket_start,
+                "landing": landing,
+            },
+        })
+    }
+}
+
+fn project_settings_from_stored(raw: &str) -> ProjectSettings {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return ProjectSettings::default();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return ProjectSettings::default();
+    };
+    apply_project_settings_patch(&ProjectSettings::default(), &value)
+        .unwrap_or_default()
+}
+
+fn project_settings_from_row(row: &sqlx::sqlite::SqliteRow) -> ProjectSettings {
+    let raw: String = row
+        .try_get::<Option<String>, _>("settings_json")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    project_settings_from_stored(&raw)
+}
+
+fn setting_token(value: &str) -> String {
+    value.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn setting_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number.as_i64().map(|n| n != 0),
+        Value::String(text) => match setting_token(text).as_str() {
+            "true" | "yes" | "on" | "1" | "enabled" | "enable" => Some(true),
+            "false" | "no" | "off" | "0" | "disabled" | "disable" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_worktree_setting(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("opencode".to_owned());
+    }
+    if let Some(flag) = setting_bool(value) {
+        return Ok(if flag { "opencode" } else { "none" }.to_owned());
+    }
+    let Some(text) = value.as_str() else {
+        return Err("worktree must be a string or boolean".to_owned());
+    };
+    match setting_token(text).as_str() {
+        "" | "opencode" | "default" | "worktree" | "git-worktree" | "create" | "enabled"
+        | "enable" | "on" => Ok("opencode".to_owned()),
+        "none" | "off" | "disabled" | "disable" | "in-place" | "project" | "directory" => {
+            Ok("none".to_owned())
+        }
+        other => Err(format!(
+            "unknown worktree setting `{other}` (allowed: opencode, none)"
+        )),
+    }
+}
+
+fn parse_branch_setting(value: &Value) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("none".to_owned());
+    }
+    if let Some(flag) = setting_bool(value) {
+        return Ok(if flag { "ticket" } else { "none" }.to_owned());
+    }
+    let Some(text) = value.as_str() else {
+        return Err("branch must be a string or boolean".to_owned());
+    };
+    match setting_token(text).as_str() {
+        "" | "none" | "off" | "disabled" | "disable" | "in-place" | "leave" => {
+            Ok("none".to_owned())
+        }
+        "ticket" | "ticket-branch" | "branch" | "create" | "checkout" | "auto" | "required"
+        | "board" | "enabled" | "on" => Ok("ticket".to_owned()),
+        other => Err(format!(
+            "unknown branch setting `{other}` (allowed: none, ticket)"
+        )),
+    }
+}
+
+fn parse_commit_toggle(value: &Value, field: &str) -> Result<String, String> {
+    if value.is_null() {
+        return Ok("none".to_owned());
+    }
+    if let Some(flag) = setting_bool(value) {
+        return Ok(if flag { "commit" } else { "none" }.to_owned());
+    }
+    let Some(text) = value.as_str() else {
+        return Err(format!("{field} must be a string or boolean"));
+    };
+    match setting_token(text).as_str() {
+        "" | "none" | "off" | "disabled" | "disable" | "optional" | "never" => {
+            Ok("none".to_owned())
+        }
+        "commit" | "auto" | "auto-commit" | "auto-finalize" | "finalize" | "required"
+        | "enabled" | "on" | "commit-and-clean" => {
+            Ok("commit".to_owned())
+        }
+        other => Err(format!(
+            "unknown {field} setting `{other}` (allowed: none, commit)"
+        )),
+    }
+}
+
+fn normalize_ticket_start_settings(
+    base: &TicketStartSettings,
+    value: &Value,
+) -> Result<TicketStartSettings, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("ticket_start settings must be a JSON object".to_owned());
+    };
+    let mut next = base.clone();
+    let get = |keys: &[&str]| -> Option<&Value> {
+        keys.iter().find_map(|key| obj.get(*key))
+    };
+
+    if let Some(raw) = get(&[
+        "worktree",
+        "worktree_mode",
+        "worktree_prepare",
+        "worktree_preparation",
+        "prepare_worktree",
+        "use_worktree",
+        "worktree_enabled",
+    ]) {
+        next.worktree = parse_worktree_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "branch",
+        "branch_mode",
+        "branch_handling",
+        "branch_strategy",
+        "create_branch",
+        "checkout_branch",
+        "ticket_branch_enabled",
+    ]) {
+        let branch_template_present = get(&[
+            "branch_template",
+            "branch_name",
+            "branch_pattern",
+            "ticket_branch_template",
+            "ticket_branch_name",
+            "branch_format",
+        ])
+        .is_some();
+        let raw_template = raw.as_str().map(str::trim).filter(|text| {
+            let token = setting_token(text);
+            !token.is_empty()
+                && !matches!(
+                    token.as_str(),
+                    "none"
+                        | "off"
+                        | "disabled"
+                        | "disable"
+                        | "in-place"
+                        | "leave"
+                        | "ticket"
+                        | "ticket-branch"
+                        | "branch"
+                        | "create"
+                        | "checkout"
+                        | "auto"
+                        | "required"
+                        | "board"
+                        | "enabled"
+                        | "on"
+                        | "true"
+                        | "yes"
+                        | "false"
+                        | "no"
+                )
+                && (token.contains('{') || token.contains('/'))
+        });
+        if let Some(template) = raw_template {
+            next.branch = "ticket".to_owned();
+            if !branch_template_present {
+                next.branch_template = template.to_owned();
+            }
+        } else {
+            next.branch = parse_branch_setting(raw)?;
+        }
+    }
+    if let Some(raw) = get(&[
+        "branch_template",
+        "branch_name",
+        "branch_pattern",
+        "ticket_branch_template",
+        "ticket_branch_name",
+        "branch_format",
+    ]) {
+        if raw.is_null() {
+            next.branch_template = TicketStartSettings::default().branch_template;
+        } else if let Some(text) = raw.as_str() {
+            let trimmed = text.trim();
+            next.branch_template = if trimmed.is_empty() {
+                TicketStartSettings::default().branch_template
+            } else {
+                trimmed.to_owned()
+            };
+        } else {
+            return Err("branch_template must be a string".to_owned());
+        }
+    }
+    if let Some(raw) = get(&[
+        "prompt",
+        "prompt_mode",
+        "prompt_instructions",
+        "instructions",
+        "commit_instructions",
+        "prompt_commit",
+        "commit_prompt",
+        "require_commit",
+        "tell_agent_to_commit",
+        "commit_instruction",
+    ]) {
+        next.prompt = parse_commit_toggle(raw, "prompt")?;
+    }
+    if let Some(raw) = get(&[
+        "auto_finalize",
+        "auto_finalize_mode",
+        "auto_commit",
+        "commit_on_finish",
+        "auto_commit_on_finish",
+        "auto_finalize_worktree",
+        "finalize",
+    ]) {
+        next.auto_finalize = parse_commit_toggle(raw, "auto_finalize")?;
+    }
+    if let Some(raw) = get(&[
+        "commit_message",
+        "auto_commit_message",
+        "finalize_commit_message",
+        "commit_message_template",
+    ]) {
+        if raw.is_null() {
+            next.commit_message = None;
+        } else if let Some(text) = raw.as_str() {
+            let trimmed = text.trim();
+            next.commit_message = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        } else {
+            return Err("commit_message must be a string".to_owned());
+        }
+    }
+    Ok(next)
+}
+
+fn parse_strategy_setting(value: &Value) -> Result<Option<LandingStrategy>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err("landing strategy must be a string or null".to_owned());
+    };
+    let norm = text
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .trim_end_matches(['.', ','])
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-");
+    if norm.is_empty() || norm == "auto" || norm == "discover" || norm == "none" {
+        return Ok(None);
+    }
+    landing_strategy_from_name(&norm)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "unknown landing strategy `{norm}` (allowed: merge, squash, rebase-ff, mark-done-only)"
+            )
+        })
+}
+
+fn parse_test_commands_setting(value: &Value) -> Result<Vec<String>, String> {
+    let mut commands: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let command = strip_wrapping_backticks(raw);
+        if !command.is_empty() && !commands.contains(&command) {
+            commands.push(command);
+        }
+    };
+    match value {
+        Value::Null => {}
+        Value::String(text) => push(text),
+        Value::Array(items) => {
+            for item in items {
+                let Some(command) = item.as_str() else {
+                    return Err("test_commands entries must be strings".to_owned());
+                };
+                push(command);
+            }
+        }
+        _ => return Err("test_commands must be a string or array of strings".to_owned()),
+    }
+    Ok(commands)
+}
+
+fn normalize_landing_settings(
+    base: &LandingSettingsConfig,
+    value: &Value,
+) -> Result<LandingSettingsConfig, String> {
+    let Some(obj) = value.as_object() else {
+        return Err("landing settings must be a JSON object".to_owned());
+    };
+    let mut next = base.clone();
+    let get = |keys: &[&str]| -> Option<&Value> {
+        keys.iter().find_map(|key| obj.get(*key))
+    };
+
+    if let Some(raw) = get(&["strategy", "landing_strategy", "mode"]) {
+        next.strategy = parse_strategy_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "test_commands",
+        "test-commands",
+        "tests",
+        "test_command",
+        "test-command",
+        "test",
+    ]) {
+        next.test_commands = parse_test_commands_setting(raw)?;
+    }
+    if let Some(raw) = get(&["conflict_policy", "conflict-policy", "conflicts"]) {
+        if raw.is_null() {
+            next.conflict_policy = None;
+        } else if let Some(text) = raw.as_str() {
+            let trimmed = text.trim();
+            next.conflict_policy = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        } else {
+            return Err("conflict_policy must be a string or null".to_owned());
+        }
+    }
+    if let Some(raw) = get(&[
+        "require_clean_worktree",
+        "require-clean-worktree",
+        "clean_worktree",
+        "require_clean",
+        "worktree_clean",
+    ]) {
+        if raw.is_null() {
+            next.require_clean_worktree = true;
+        } else {
+            let flag = setting_bool(raw)
+                .ok_or_else(|| "require_clean_worktree must be a boolean".to_owned())?;
+            next.require_clean_worktree = flag;
+        }
+    }
+    if let Some(raw) = get(&["allow_dirty_worktree", "allow_dirty", "allow_uncommitted"]) {
+        if raw.is_null() {
+            next.require_clean_worktree = true;
+        } else {
+            let flag = setting_bool(raw)
+                .ok_or_else(|| "allow_dirty_worktree must be a boolean".to_owned())?;
+            next.require_clean_worktree = !flag;
+        }
+    }
+    if let Some(raw) = get(&[
+        "require_commits_ahead",
+        "require-commits-ahead",
+        "require_commit_ahead",
+        "require_commits",
+        "commits_ahead",
+    ]) {
+        if raw.is_null() {
+            next.require_commits_ahead = true;
+        } else {
+            let flag = setting_bool(raw)
+                .ok_or_else(|| "require_commits_ahead must be a boolean".to_owned())?;
+            next.require_commits_ahead = flag;
+        }
+    }
+    if let Some(raw) = get(&["allow_no_commits", "allow_empty_branch", "allow_zero_commits"]) {
+        if raw.is_null() {
+            next.require_commits_ahead = true;
+        } else {
+            let flag = setting_bool(raw)
+                .ok_or_else(|| "allow_no_commits must be a boolean".to_owned())?;
+            next.require_commits_ahead = !flag;
+        }
+    }
+    Ok(next)
+}
+
+fn first_present_setting<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a Value> {
+    keys.iter().find_map(|key| obj.get(*key))
+}
+
+const TICKET_START_SECTION_KEYS: [&str; 6] = [
+    "ticket_start",
+    "ticketStart",
+    "start",
+    "start_of_work",
+    "ticket_start_settings",
+    "dispatch",
+];
+const LANDING_SECTION_KEYS: [&str; 6] = [
+    "landing",
+    "landing_settings",
+    "landingSettings",
+    "landing_config",
+    "landingConfig",
+    "completion",
+];
+const TICKET_START_FIELD_KEYS: [&str; 29] = [
+    "worktree",
+    "worktree_mode",
+    "worktree_prepare",
+    "worktree_preparation",
+    "prepare_worktree",
+    "use_worktree",
+    "worktree_enabled",
+    "branch",
+    "branch_mode",
+    "branch_handling",
+    "branch_strategy",
+    "create_branch",
+    "checkout_branch",
+    "ticket_branch_enabled",
+    "branch_template",
+    "branch_name",
+    "branch_pattern",
+    "ticket_branch_template",
+    "ticket_branch_name",
+    "branch_format",
+    "prompt",
+    "prompt_mode",
+    "prompt_instructions",
+    "instructions",
+    "commit_instructions",
+    "prompt_commit",
+    "commit_prompt",
+    "require_commit",
+    "tell_agent_to_commit",
+];
+const LANDING_FIELD_KEYS: [&str; 20] = [
+    "strategy",
+    "landing_strategy",
+    "mode",
+    "test_commands",
+    "test-commands",
+    "tests",
+    "test_command",
+    "test-command",
+    "test",
+    "conflict_policy",
+    "conflict-policy",
+    "conflicts",
+    "require_clean_worktree",
+    "require-clean-worktree",
+    "clean_worktree",
+    "require_clean",
+    "worktree_clean",
+    "require_commits_ahead",
+    "require-commits-ahead",
+    "require_commit_ahead",
+];
+
+fn apply_project_settings_patch(
+    existing: &ProjectSettings,
+    payload: &Value,
+) -> Result<ProjectSettings, String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("settings payload must be a JSON object".to_owned());
+    };
+    let mut next = existing.clone();
+    if obj
+        .get("reset")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        next = ProjectSettings::default();
+    }
+    if let Some(items) = obj.get("reset").and_then(Value::as_array) {
+        for item in items.iter().filter_map(Value::as_str) {
+            match setting_token(item).as_str() {
+                "ticket-start" | "start" | "ticket" | "dispatch" => {
+                    next.ticket_start = TicketStartSettings::default();
+                }
+                "landing" | "landing-settings" | "landing-config" => {
+                    next.landing = LandingSettingsConfig::default();
+                }
+                "all" => next = ProjectSettings::default(),
+                _ => {}
+            }
+        }
+    }
+    if let Some(inner) = obj.get("settings").filter(|value| value.is_object()) {
+        next = apply_project_settings_patch(&next, inner)?;
+    }
+
+    if let Some(raw) = first_present_setting(obj, &TICKET_START_SECTION_KEYS) {
+        if raw.is_null() {
+            next.ticket_start = TicketStartSettings::default();
+        } else {
+            next.ticket_start = normalize_ticket_start_settings(&next.ticket_start, raw)?;
+        }
+    } else {
+        let inline: serde_json::Map<String, Value> = obj
+            .iter()
+            .filter(|(key, _)| {
+                TICKET_START_FIELD_KEYS.contains(&key.as_str())
+                    || matches!(
+                        key.as_str(),
+                        "auto_finalize"
+                            | "auto_finalize_mode"
+                            | "auto_commit"
+                            | "commit_on_finish"
+                            | "auto_commit_on_finish"
+                            | "auto_finalize_worktree"
+                            | "finalize"
+                            | "commit_message"
+                            | "auto_commit_message"
+                            | "finalize_commit_message"
+                            | "commit_message_template"
+                            | "commit_instruction"
+                    )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !inline.is_empty() {
+            next.ticket_start = normalize_ticket_start_settings(
+                &next.ticket_start,
+                &Value::Object(inline),
+            )?;
+        }
+    }
+
+    if let Some(raw) = first_present_setting(obj, &LANDING_SECTION_KEYS) {
+        if raw.is_null() {
+            next.landing = LandingSettingsConfig::default();
+        } else {
+            next.landing = normalize_landing_settings(&next.landing, raw)?;
+        }
+    } else {
+        let inline: serde_json::Map<String, Value> = obj
+            .iter()
+            .filter(|(key, _)| {
+                LANDING_FIELD_KEYS.contains(&key.as_str())
+                    || matches!(
+                        key.as_str(),
+                        "allow_dirty_worktree"
+                            | "allow_dirty"
+                            | "allow_uncommitted"
+                            | "require_commits"
+                            | "commits_ahead"
+                            | "allow_no_commits"
+                            | "allow_empty_branch"
+                            | "allow_zero_commits"
+                    )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !inline.is_empty() {
+            next.landing =
+                normalize_landing_settings(&next.landing, &Value::Object(inline))?;
+        }
+    }
+
+    Ok(next)
+}
+
+async fn fetch_project_settings(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<Option<ProjectSettings>, sqlx::Error> {
+    let row = sqlx::query("SELECT settings_json FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let raw: Option<String> = row
+        .try_get::<Option<String>, _>("settings_json")
+        .ok()
+        .flatten();
+    Ok(Some(project_settings_from_stored(
+        raw.as_deref().unwrap_or("{}"),
+    )))
+}
+
+async fn save_project_settings(
+    pool: &SqlitePool,
+    project_id: &str,
+    settings: &ProjectSettings,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    let raw = settings.to_storage_string();
+    sqlx::query("UPDATE projects SET settings_json = ?, updated_at = ? WHERE id = ?")
+        .bind(&raw)
+        .bind(&now)
+        .bind(project_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+fn project_settings_api_json(project_id: Option<&str>, settings: &ProjectSettings) -> Value {
+    let mut value = settings.to_api_json();
+    if let (Some(id), Some(obj)) = (project_id, value.as_object_mut()) {
+        obj.insert("project_id".to_owned(), Value::String(id.to_owned()));
+        let ticket_start = obj.get("ticket_start").cloned().unwrap_or(Value::Null);
+        let landing = obj.get("landing").cloned().unwrap_or(Value::Null);
+        obj.insert("start".to_owned(), ticket_start);
+        obj.insert("landing_settings".to_owned(), landing);
+    }
+    value
+}
+
 fn derive_prefix(name: &str) -> String {
     let prefix: String = name
         .chars()
@@ -1486,6 +2331,8 @@ fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let directory: String = row.get::<String, _>("directory");
     let is_git = is_git_dir(&directory);
     let name: String = row.get::<String, _>("name");
+    let settings = project_settings_from_row(row);
+    let settings_json = settings.to_api_json();
     json!({
         "id": row.get::<String, _>("id"),
         "name": name.clone(),
@@ -1493,6 +2340,9 @@ fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "directory": directory,
         "is_git": is_git,
         "opencode_project_id": row.get::<Option<String>, _>("opencode_project_id"),
+        "settings": settings_json.clone(),
+        "ticket_start": settings_json.get("ticket_start").cloned().unwrap_or(Value::Null),
+        "landing_settings": settings_json.get("landing").cloned().unwrap_or(Value::Null),
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
     })
@@ -1692,18 +2542,33 @@ fn card_id8(card_id: &str) -> String {
     card_id.chars().take(8).collect()
 }
 
-/// Dispatch-prompt section instructing the agent to commit its work on
-/// the ticket branch in its worktree so it can be landed automatically.
-fn landing_prompt_section(card_id: &str) -> String {
-    let branch = format!("board/{}", card_id8(card_id));
+/// Dispatch-prompt section instructing the agent how its work reaches
+/// Review/landing. Commit/branch instructions are included only when the
+/// project's configured ticket-start behavior asks for them; the board
+/// stays workflow-agnostic by default and never hardcodes a branch name
+/// or commit requirement.
+fn landing_prompt_section(card_id: &str, ticket_start: &TicketStartSettings) -> String {
+    let workflow = if ticket_start.prompt_commit() {
+        if ticket_start.branch_enabled() {
+            let branch = ticket_start.resolve_branch(card_id);
+            format!(
+                "Your worktree is already on branch {branch} — keep your work on \
+                 that branch, commit all changes there, and leave the ticket \
+                 worktree clean before finishing (staged or uncommitted worktree \
+                 changes cannot be landed). "
+            )
+        } else {
+            "Commit all changes in your worktree before finishing and leave it \
+             clean (staged or uncommitted worktree changes cannot be landed). "
+                .to_owned()
+        }
+    } else {
+        String::new()
+    };
     format!(
-        "\nLanding: Work only in your assigned worktree. Commit your work \
-         on branch {branch} (if you are in detached HEAD, create it with \
-         `git checkout -b {branch}`), and leave the ticket worktree clean \
-         before finishing — commit all work on {branch} first, because \
-         staged or uncommitted worktree changes cannot be landed. Never \
+        "\nLanding: Work only in your assigned worktree. {workflow}Never \
          commit to or merge into the main checkout. Landing is automatic \
-         after approval and follows the project's local \
+         after approval and follows the project's board settings, the local \
          `.opencode/landing.md` in the main checkout when present, \
          otherwise the `## Landing` section of the project's AGENTS.md \
          in the main checkout (strategy, test-command(s), conflict \
@@ -3150,7 +4015,7 @@ async fn list_projects(
     // `board` CLI discovers its scoped project from BOARD_TOKEN alone).
     let rows = if let Some(scope) = &user.api_token {
         sqlx::query(
-            "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+            "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
              FROM projects WHERE id = ? ORDER BY created_at ASC, rowid ASC",
         )
         .bind(&scope.project_id)
@@ -3159,7 +4024,7 @@ async fn list_projects(
         .map_err(internal_error)?
     } else {
         sqlx::query(
-            "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+            "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
              FROM projects ORDER BY created_at ASC, rowid ASC",
         )
         .fetch_all(&state.pool)
@@ -3238,6 +4103,8 @@ async fn create_project(
     publish_board_changed(&state, &id, None);
 
     let is_git = is_git_dir(&directory);
+    let settings = ProjectSettings::default();
+    let settings_json = settings.to_api_json();
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -3246,9 +4113,58 @@ async fn create_project(
             "name": name,
             "directory": directory,
             "is_git": is_git,
+            "settings": settings_json.clone(),
+            "ticket_start": settings_json.get("ticket_start").cloned().unwrap_or(Value::Null),
+            "landing_settings": settings_json.get("landing").cloned().unwrap_or(Value::Null),
             "created_at": now,
         })),
     ))
+}
+
+async fn get_project_settings(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
+    let Some(settings) = fetch_project_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Err(not_found());
+    };
+    Ok(Json(project_settings_api_json(Some(&project_id), &settings)))
+}
+
+async fn put_project_settings(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    user.require_project_scope(&project_id)?;
+    let Some(existing) = fetch_project_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Err(not_found());
+    };
+    let updated = apply_project_settings_patch(&existing, &payload)
+        .map_err(|err| bad_request(&err))?;
+    save_project_settings(&state.pool, &project_id, &updated)
+        .await
+        .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(project_settings_api_json(Some(&project_id), &updated)))
+}
+
+async fn patch_project_settings(
+    state: State<AppState>,
+    user: AuthUser,
+    project_id: AxumPath<String>,
+    payload: Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    put_project_settings(state, user, project_id, payload).await
 }
 
 /// Canonical board column kinds, in display order. The All-projects board
@@ -3425,7 +4341,7 @@ async fn all_projects_board_response(
     params: &BoardFilterParams,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
     let project_rows = sqlx::query(
-        "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+        "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
          FROM projects ORDER BY created_at ASC, rowid ASC",
     )
     .fetch_all(&state.pool)
@@ -3589,7 +4505,7 @@ async fn get_board(
     }
     user.require_project_scope(&project_id)?;
     let project_row = sqlx::query(
-        "SELECT id, name, directory, opencode_project_id, created_at, updated_at \
+        "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
          FROM projects WHERE id = ?",
     )
     .bind(&project_id)
@@ -6212,6 +7128,33 @@ fn copy_agent_files(
     Ok(())
 }
 
+/// Check out the ticket branch in a fresh worktree for opted-in
+/// projects. Idempotent when already on the branch; creates it when
+/// absent, otherwise checks out the existing branch.
+async fn ensure_ticket_branch(worktree: &str, branch: &str) -> Result<(), String> {
+    let (ok, out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    if !ok {
+        return Err(format!("could not determine worktree branch: {}", out.trim()));
+    }
+    if out.trim() == branch {
+        return Ok(());
+    }
+    let ref_name = format!("refs/heads/{branch}");
+    let branch_exists = run_git(worktree, &["show-ref", "--verify", "--quiet", &ref_name])
+        .await
+        .0;
+    let (ok, out) = if branch_exists {
+        run_git(worktree, &["checkout", branch]).await
+    } else {
+        run_git(worktree, &["checkout", "-b", branch]).await
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(out.trim().to_owned())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_to_opencode(
     state: &AppState,
@@ -6221,16 +7164,18 @@ async fn dispatch_to_opencode(
     project_directory: &str,
     prompt: &str,
     attempts_before_increment: i64,
+    ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
     let project_is_git = is_git_dir(project_directory);
     let mut warning: Option<String> = None;
+    let worktree_preparation_enabled = ticket_start.worktree != "none";
     let directory: String = match opencode_project_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter(|_| project_is_git)
+        .filter(|_| project_is_git && worktree_preparation_enabled)
     {
         Some(pid) => {
             let short: String = card_id.chars().take(8).collect();
@@ -6259,12 +7204,30 @@ async fn dispatch_to_opencode(
                     "Not a git repository: running in the project directory without a worktree"
                         .to_owned(),
                 );
+            } else if !worktree_preparation_enabled {
+                warning = Some(
+                    "Worktree preparation disabled by project settings: running in the \
+                     project directory"
+                        .to_owned(),
+                );
             }
             project_directory.to_owned()
         }
     };
 
     if let Some(worktree) = worktree_dir.as_deref() {
+        if ticket_start.branch_enabled() {
+            let expected = ticket_start.resolve_branch(card_id);
+            let (is_real_repo, _) = run_git(worktree, &["rev-parse", "--git-dir"]).await;
+            if is_real_repo {
+                ensure_ticket_branch(worktree, &expected).await.map_err(|err| {
+                    format!(
+                        "could not prepare ticket branch {expected} in worktree {worktree}: {err}"
+                    )
+                })?;
+                branch = Some(expected);
+            }
+        }
         let assigned_agent_file_path: Option<String> = match candidate
             .agent_id
             .as_deref()
@@ -6571,179 +7534,125 @@ fn descendant_session_ids(
     out
 }
 
-/// Outcome of the git-evidence gate (OPENCO-68), distinguishing
-/// "the gate does not apply" from "real evidence was checked and
-/// passed" — the finish loop's seen-active backstop (OPENCO-70) may
-/// only lean on the latter.
-enum TicketGitEvidence {
-    /// Non-git project / no worktree / fake non-git fixture worktree:
-    /// legacy output-based behaviour applies.
-    NotApplicable,
-    /// Real git evidence was checked and passes (on the ticket
-    /// branch, clean, ≥1 commit ahead of the merge-base).
-    Pass,
-    /// Real git evidence was checked and failed; the message names
-    /// the failing gate and its remedy.
-    Failure(String),
-}
-
-/// Git-evidence gate for the finish transition (OPENCO-68): when the
-/// card has a ticket worktree in a git project, Review must be earned
-/// by evidence in that worktree — HEAD on a ticket branch (not
-/// detached), a clean tree, and at least one commit ahead of the
-/// branch's merge-base with the project base branch. A transcript
-/// fetch failure never bypasses this gate: callers run it for both
-/// the output and fetch-failure outcomes.
-async fn ticket_worktree_git_evidence(
+/// Deterministic opt-in recovery for projects whose ticket-start settings
+/// enable `auto_finalize: commit`: if HEAD is detached, attach/create the
+/// configured ticket branch (preserving detached commits); if the tree is
+/// dirty, stage and commit remaining work on the current branch. Returns
+/// a human-readable summary of repairs (None when nothing needed repair).
+/// The caller gates this on the project settings — unconfigured projects
+/// get no automatic git mutations.
+async fn auto_finalize_ticket_worktree(
     project_directory: &str,
     worktree_dir: &str,
     card_id: &str,
-) -> TicketGitEvidence {
+    ticket_start: &TicketStartSettings,
+) -> Result<Option<String>, String> {
     let worktree = worktree_dir.trim();
     if worktree.is_empty() || project_directory.trim().is_empty() {
-        return TicketGitEvidence::NotApplicable;
+        return Ok(None);
     }
     let (project_real_git, _) = run_git(project_directory, &["rev-parse", "--git-dir"]).await;
     if !project_real_git && !is_git_dir(project_directory) {
-        // Non-git project: legacy output-based behaviour.
-        return TicketGitEvidence::NotApplicable;
+        return Ok(None);
     }
     let worktree_git_entry = Path::new(worktree).join(".git").exists();
     if !worktree_git_entry && !project_real_git {
-        // Fake fixture (`.git` placeholder project + plain mkdir
-        // worktree): no real git evidence exists to judge.
-        return TicketGitEvidence::NotApplicable;
+        return Ok(None);
     }
 
-    let expected_branch = format!("board/{}", card_id8(card_id));
+    let expected_branch = ticket_start.resolve_branch(card_id);
+    let mut actions: Vec<String> = Vec::new();
 
-    // (1) HEAD must be on the ticket branch, not detached.
     let (ok, out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     if !ok {
-        return TicketGitEvidence::Failure(format!(
-            "could not verify ticket worktree evidence in {worktree}: {} — check that the \
-             ticket worktree exists and is a git worktree on the ticket branch \
-             {expected_branch}, then Retry",
-            out.trim()
-        ));
+        return Err(format!("could not determine worktree branch: {}", out.trim()));
     }
-    let current_branch = out.trim().to_owned();
-    if current_branch == "HEAD" || current_branch.is_empty() {
-        return TicketGitEvidence::Failure(format!(
-            "ticket worktree is in detached HEAD state (not on the ticket branch \
-             {expected_branch}) — check out {expected_branch} in the ticket worktree, \
-             commit all work there and leave the worktree clean, then Retry"
+    let current = out.trim().to_owned();
+    if current == "HEAD" || current.is_empty() {
+        let ref_name = format!("refs/heads/{expected_branch}");
+        let branch_exists = run_git(worktree, &["show-ref", "--verify", "--quiet", &ref_name])
+            .await
+            .0;
+        let (ok, out) = if branch_exists {
+            let branch_is_ancestor =
+                run_git(worktree, &["merge-base", "--is-ancestor", &expected_branch, "HEAD"])
+                    .await
+                    .0;
+            if branch_is_ancestor {
+                run_git(worktree, &["checkout", "-B", &expected_branch]).await
+            } else {
+                run_git(worktree, &["checkout", &expected_branch]).await
+            }
+        } else {
+            run_git(worktree, &["checkout", "-b", &expected_branch]).await
+        };
+        if !ok {
+            return Err(format!(
+                "could not attach detached HEAD to ticket branch {expected_branch}: {}",
+                out.trim()
+            ));
+        }
+        actions.push(format!(
+            "attached detached HEAD to ticket branch {expected_branch}"
         ));
     }
 
-    // (2) The worktree must be clean.
-    let (ok, out) = run_git(worktree, &["status", "--porcelain"]).await;
+    let (ok, branch_out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let branch = if ok && !branch_out.trim().is_empty() {
+        branch_out.trim().to_owned()
+    } else {
+        expected_branch
+    };
+
+    let (ok, porcelain) = run_git(worktree, &["status", "--porcelain"]).await;
     if !ok {
-        return TicketGitEvidence::Failure(format!(
-            "could not verify ticket worktree is clean in {worktree}: {} — check that the \
-             ticket worktree exists and is still a git worktree, then Retry",
-            out.trim()
+        return Err(format!(
+            "could not determine ticket worktree status: {}",
+            porcelain.trim()
         ));
     }
-    if !out.trim().is_empty() {
-        let files: Vec<String> = out
+    if !porcelain.trim().is_empty() {
+        let files: Vec<String> = porcelain
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(|line| {
                 let path = line.get(3..).unwrap_or(line).trim();
                 match path.rsplit_once(" -> ") {
                     Some((_, renamed)) => renamed.trim().to_owned(),
-                    None => path.to_owned(),
+                    None => path.trim_matches('"').to_owned(),
                 }
             })
             .collect();
-        return TicketGitEvidence::Failure(format!(
-            "ticket worktree is dirty: {} — commit all work on the ticket branch \
-             {expected_branch} and leave the worktree clean, then Retry",
+        let (ok, out) = run_git(worktree, &["add", "-A"]).await;
+        if !ok {
+            return Err(format!("could not stage uncommitted work: {}", out.trim()));
+        }
+        let message = ticket_start.resolve_commit_message(card_id);
+        let (ok, out) = run_git(worktree, &["commit", "-m", &message]).await;
+        if !ok {
+            return Err(format!(
+                "could not auto-commit uncommitted work: {}",
+                out.trim()
+            ));
+        }
+        let (ok, hash) = run_git(worktree, &["rev-parse", "--short", "HEAD"]).await;
+        let hash = if ok { hash.trim().to_owned() } else { String::new() };
+        let hash_note = if hash.is_empty() {
+            String::new()
+        } else {
+            format!(" {hash}")
+        };
+        actions.push(format!(
+            "auto-commit{hash_note} on branch {branch} included: {}",
             files.join(", ")
         ));
     }
 
-    // (3) The ticket branch must carry at least one commit ahead of
-    // its merge-base with the project base branch.
-    let base_ref = project_base_ref(project_directory, worktree).await;
-    let Some(base_ref) = base_ref else {
-        return TicketGitEvidence::Failure(format!(
-            "could not determine the project base branch for ticket worktree {worktree} — \
-             check that the main checkout is a git checkout on a branch, then Retry"
-        ));
-    };
-    let (ok, out) = run_git(worktree, &["merge-base", &base_ref, "HEAD"]).await;
-    if !ok || out.trim().is_empty() {
-        return TicketGitEvidence::Failure(format!(
-            "could not determine the merge-base of {current_branch} and the project base \
-             branch {base_ref}: {} — check that the ticket branch shares history with \
-             {base_ref}, commit all work on the ticket branch and leave the worktree \
-             clean, then Retry",
-            out.trim()
-        ));
+    if actions.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(actions.join("; ")))
     }
-    let merge_base = out.trim().to_owned();
-    let ahead_arg = format!("{merge_base}..HEAD");
-    let (ok, out) = run_git(worktree, &["rev-list", "--count", &ahead_arg]).await;
-    if !ok {
-        return TicketGitEvidence::Failure(format!(
-            "could not count commits on {current_branch} ahead of its merge-base: {} — \
-             check that the ticket worktree is still a git worktree, then Retry",
-            out.trim()
-        ));
-    }
-    let ahead: i64 = out.trim().parse().unwrap_or(0);
-    if ahead == 0 {
-        return TicketGitEvidence::Failure(format!(
-            "session ended before any commit on {expected_branch}: branch \
-             {current_branch} has no commits ahead of its merge-base with the project \
-             base branch {base_ref} (zero commits ahead) — commit all work on the \
-             ticket branch {expected_branch} in the ticket worktree and leave it \
-             clean, then Retry"
-        ));
-    }
-    TicketGitEvidence::Pass
-}
-
-/// `Some(last_error)` when real git evidence fails, `None` when it
-/// passes or the gate does not apply.
-async fn ticket_worktree_git_failure(
-    project_directory: &str,
-    worktree_dir: &str,
-    card_id: &str,
-) -> Option<String> {
-    match ticket_worktree_git_evidence(project_directory, worktree_dir, card_id).await {
-        TicketGitEvidence::Failure(message) => Some(message),
-        TicketGitEvidence::NotApplicable | TicketGitEvidence::Pass => None,
-    }
-}
-
-/// The project base ref for the git-evidence gate: the main checkout's
-/// current branch, its HEAD when detached, else `main`/`master` when
-/// either exists in the shared repository.
-async fn project_base_ref(project_directory: &str, worktree: &str) -> Option<String> {
-    let (ok, out) = run_git(project_directory, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    if ok {
-        let branch = out.trim().to_owned();
-        if !branch.is_empty() && branch != "HEAD" {
-            return Some(branch);
-        }
-        let (ok, out) = run_git(project_directory, &["rev-parse", "HEAD"]).await;
-        if ok && !out.trim().is_empty() {
-            return Some(out.trim().to_owned());
-        }
-    }
-    for candidate in ["main", "master"] {
-        let verify = format!("refs/heads/{candidate}");
-        if run_git(worktree, &["rev-parse", "--verify", &verify])
-            .await
-            .0
-        {
-            return Some(candidate.to_owned());
-        }
-    }
-    None
 }
 
 async fn coordinator_tick_inner(
@@ -7208,50 +8117,71 @@ async fn coordinator_tick_inner(
                     .map_err(internal_error)?;
                     continue;
                 }
+                let worktree_dir: String = row
+                    .get::<Option<String>, _>("worktree_dir")
+                    .unwrap_or_default();
+                let project_directory: String = row
+                    .get::<Option<String>, _>("project_directory")
+                    .unwrap_or_default();
+                let project_settings = fetch_project_settings(&state.pool, &project_id)
+                    .await
+                    .map_err(internal_error)?
+                    .unwrap_or_default();
+                let ticket_start = project_settings.ticket_start;
+                let no_output = matches!(&transcript_texts, Some(texts) if texts.is_empty());
+                // Opt-in deterministic recovery: only when the project's
+                // ticket-start settings enable auto_finalize: commit. It is
+                // best-effort and never blocks Review — landing preflight
+                // remains the place that verifies what a merge really needs.
+                if !no_output && ticket_start.auto_finalize_commit() {
+                    match auto_finalize_ticket_worktree(
+                        &project_directory,
+                        &worktree_dir,
+                        &card_id,
+                        &ticket_start,
+                    )
+                    .await
+                    {
+                        Ok(Some(summary)) => {
+                            post_outcome_comment(
+                                &state.pool,
+                                &card_id,
+                                &format!(
+                                    "Auto-finalized ticket worktree for session {session_id}: \
+                                     {summary} (attempt {attempts})."
+                                ),
+                            )
+                            .await;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            post_outcome_comment(
+                                &state.pool,
+                                &card_id,
+                                &format!(
+                                    "Auto-finalize could not repair ticket worktree \
+                                     {worktree_dir} for session {session_id}: {err} — \
+                                     leaving the card in Review; fix or commit the \
+                                     worktree before landing (attempt {attempts})."
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                }
                 if seen == 0 {
                     // Backstop (OPENCO-70): the parent was never seen
                     // active in this residency (e.g. a short final turn
                     // between ticks), yet every known descendant session
-                    // is idle, the transcript has output, and real git
-                    // evidence passes — finish instead of wedging in
-                    // in_progress forever. Without known descendants or
-                    // proven git evidence the manual re-entry guard
-                    // still applies.
-                    let worktree_dir: String = row
-                        .get::<Option<String>, _>("worktree_dir")
-                        .unwrap_or_default();
-                    let project_directory: String = row
-                        .get::<Option<String>, _>("project_directory")
-                        .unwrap_or_default();
+                    // is idle and the transcript has output — finish
+                    // instead of wedging in in_progress forever. Without
+                    // known descendants or output the manual re-entry
+                    // guard still applies. No git-state gate blocks Review.
                     let has_output = matches!(&transcript_texts, Some(texts) if !texts.is_empty());
-                    let git_passes = matches!(
-                        ticket_worktree_git_evidence(
-                            &project_directory,
-                            &worktree_dir,
-                            &card_id,
-                        )
-                        .await,
-                        TicketGitEvidence::Pass
-                    );
-                    if descendants.is_empty() || !has_output || !git_passes {
+                    if descendants.is_empty() || !has_output {
                         continue;
                     }
                 }
-                let no_output = matches!(&transcript_texts, Some(texts) if texts.is_empty());
-                // Git-evidence gate (stage 1, OPENCO-68): runs for both
-                // the output and fetch-failure outcomes — a failed
-                // transcript fetch must not bypass a failing gate.
-                let git_failure = if no_output {
-                    None
-                } else {
-                    let worktree_dir: String = row
-                        .get::<Option<String>, _>("worktree_dir")
-                        .unwrap_or_default();
-                    let project_directory: String = row
-                        .get::<Option<String>, _>("project_directory")
-                        .unwrap_or_default();
-                    ticket_worktree_git_failure(&project_directory, &worktree_dir, &card_id).await
-                };
                 if no_output {
                     if let Some(blocked_id) =
                         list_id_for_kind(&state.pool, &project_id, "blocked").await?
@@ -7266,33 +8196,6 @@ async fn coordinator_tick_inner(
                         )
                         .bind(&blocked_id)
                         .bind(err_msg)
-                        .bind(&now)
-                        .bind(&card_id)
-                        .execute(&state.pool)
-                        .await
-                        .map_err(internal_error)?;
-                        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
-                        post_outcome_comment(
-                            &state.pool,
-                            &card_id,
-                            &format!("Agent {label} failed: {err_msg} (attempt {attempts})."),
-                        )
-                        .await;
-                        affected_project_ids.insert(project_id.clone());
-                        failed += 1;
-                    }
-                } else if let Some(err_msg) = git_failure {
-                    if let Some(blocked_id) =
-                        list_id_for_kind(&state.pool, &project_id, "blocked").await?
-                    {
-                        sqlx::query(
-                            "UPDATE cards SET list_id = ?, last_error = ?, \
-                             session_seen_active = 0, \
-                             permission_pending = 0, permission_request_id = NULL, \
-                             updated_at = ? WHERE id = ?",
-                        )
-                        .bind(&blocked_id)
-                        .bind(&err_msg)
                         .bind(&now)
                         .bind(&card_id)
                         .execute(&state.pool)
@@ -7679,6 +8582,11 @@ async fn coordinator_tick_inner(
             candidate.variant = ticket_model.variant.clone();
         }
 
+        let project_settings = fetch_project_settings(&state.pool, &project_id)
+            .await
+            .map_err(internal_error)?
+            .unwrap_or_default();
+        let ticket_start = project_settings.ticket_start;
         let mut prompt = format!("Please complete the following task.\n\nTitle: {title}\n");
         if !description.is_empty() {
             prompt.push_str(&format!("\nDescription:\n{description}\n"));
@@ -7693,7 +8601,7 @@ async fn coordinator_tick_inner(
              will then resume.\n",
         );
         prompt.push_str(&checklist_prompt_section(card_id, &description));
-        prompt.push_str(&landing_prompt_section(card_id));
+        prompt.push_str(&landing_prompt_section(card_id, &ticket_start));
 
         let unsent = unsent_comments(&state.pool, card_id).await?;
         let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
@@ -7728,6 +8636,7 @@ async fn coordinator_tick_inner(
             &project_directory,
             &prompt,
             attempts_before_increment,
+            &ticket_start,
         )
         .await;
 
@@ -9876,6 +10785,10 @@ fn landing_strategy_from_name(norm: &str) -> Option<LandingStrategy> {
 /// Where a landing plan came from (discovery precedence order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LandingOrigin {
+    /// Per-project landing settings saved in the board database (edited
+    /// via project settings API/UI or coordinator actions). Highest
+    /// precedence and never editable from a ticket worktree.
+    ProjectConfig,
     /// `<main>/.opencode/landing.md` — local board workflow state in
     /// the main checkout, authoritative, never read from a ticket
     /// worktree.
@@ -9892,6 +10805,7 @@ enum LandingOrigin {
 impl LandingOrigin {
     fn describe(self) -> &'static str {
         match self {
+            LandingOrigin::ProjectConfig => "project landing settings",
             LandingOrigin::LocalConfig => "local .opencode/landing.md",
             LandingOrigin::AgentsMd => "AGENTS.md landing section",
             LandingOrigin::Inferred => "inferred landing plan",
@@ -9899,7 +10813,7 @@ impl LandingOrigin {
     }
 }
 
-/// The board-parsed landing instructions for a landing run.
+/// The board-parsed/configured landing instructions for a landing run.
 #[derive(Clone, Debug)]
 struct LandingInstructions {
     /// Path of the source actually used (main checkout wins; ticket
@@ -9908,6 +10822,10 @@ struct LandingInstructions {
     strategy: LandingStrategy,
     test_commands: Vec<String>,
     conflict_policy: Option<String>,
+    /// Landing-relevant worktree requirements (defaults preserve the
+    /// existing preflight: clean worktree + commits ahead of base).
+    require_clean_worktree: bool,
+    require_commits_ahead: bool,
     origin: LandingOrigin,
     /// Evidence lines (`path: text`) behind an inferred plan; empty
     /// for structured sources.
@@ -10148,6 +11066,8 @@ fn parse_landing_keys(
         strategy,
         test_commands,
         conflict_policy,
+        require_clean_worktree: true,
+        require_commits_ahead: true,
         origin: LandingOrigin::AgentsMd,
         evidence: Vec::new(),
     })
@@ -10204,16 +11124,48 @@ fn inference_sources(main_dir: &str, worktree: &str) -> Vec<(PathBuf, String)> {
 
 /// Discover the landing instructions for a landing run, in precedence
 /// order:
-/// 1. Local `.opencode/landing.md` in the MAIN checkout only.
-/// 2. Structured `## Landing` section in AGENTS.md (main checkout
+/// 1. Per-project landing settings saved in the board database
+///    (edited via project settings API/UI or coordinator actions).
+/// 2. Local `.opencode/landing.md` in the MAIN checkout only.
+/// 3. Structured `## Landing` section in AGENTS.md (main checkout
 ///    authoritative; ticket-worktree copy only as fallback when main
 ///    has none, so a ticket cannot rewrite its own gate).
-/// 3. A plan inferred from the whole project guidance
+/// 4. A plan inferred from the whole project guidance
 ///    (`infer_landing_plan`) when confident.
-/// 4. Otherwise `NeedsInput` — approval asks the user instead of
+/// 5. Otherwise `NeedsInput` — approval asks the user instead of
 ///    guessing (conflicting instructions are surfaced, not resolved
 ///    silently).
-fn discover_landing(main_dir: &str, worktree: &str) -> LandingDiscovery {
+///
+/// Project landing settings' worktree requirement toggles apply to
+/// whichever plan wins; a fully configured project plan takes precedence
+/// over file-based guidance (which remains the backward-compatible
+/// fallback/import source).
+fn discover_landing(
+    main_dir: &str,
+    worktree: &str,
+    settings: &ProjectSettings,
+) -> LandingDiscovery {
+    let apply_requirements = |mut instr: LandingInstructions| -> LandingInstructions {
+        instr.require_clean_worktree = settings.landing.require_clean_worktree;
+        instr.require_commits_ahead = settings.landing.require_commits_ahead;
+        instr
+    };
+
+    // 0. Per-project landing settings stored in the board.
+    if settings.landing.is_plan_configured() {
+        let landing = &settings.landing;
+        return LandingDiscovery::Ready(LandingInstructions {
+            source_path: "project settings".to_owned(),
+            strategy: landing.strategy.unwrap_or(LandingStrategy::Merge),
+            test_commands: landing.test_commands.clone(),
+            conflict_policy: landing.conflict_policy.clone(),
+            require_clean_worktree: landing.require_clean_worktree,
+            require_commits_ahead: landing.require_commits_ahead,
+            origin: LandingOrigin::ProjectConfig,
+            evidence: Vec::new(),
+        });
+    }
+
     // 1. Local config in the main checkout.
     let local = local_landing_path(main_dir);
     if local.is_file() {
@@ -10222,7 +11174,7 @@ fn discover_landing(main_dir: &str, worktree: &str) -> LandingDiscovery {
             Ok(content) => match parse_local_landing_instructions(&content, &source) {
                 Ok(mut instr) => {
                     instr.origin = LandingOrigin::LocalConfig;
-                    LandingDiscovery::Ready(instr)
+                    LandingDiscovery::Ready(apply_requirements(instr))
                 }
                 Err(err) => LandingDiscovery::NeedsInput {
                     reason: format!(
@@ -10263,9 +11215,9 @@ fn discover_landing(main_dir: &str, worktree: &str) -> LandingDiscovery {
                 }
             };
             return match parse_landing_instructions(&content, &source) {
-                Ok(instr) => LandingDiscovery::Ready(instr),
+                Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
                 Err(err) => match infer_landing_plan(&inference_sources(main_dir, worktree)) {
-                    Ok(instr) => LandingDiscovery::Ready(instr),
+                    Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
                     Err((why, evidence)) => LandingDiscovery::NeedsInput {
                         reason: format!("{err}; inference was not confident: {why}"),
                         evidence,
@@ -10279,7 +11231,7 @@ fn discover_landing(main_dir: &str, worktree: &str) -> LandingDiscovery {
     // No AGENTS.md anywhere: inference may still succeed from
     // main-checkout supplements (e.g. releasing docs).
     match infer_landing_plan(&inference_sources(main_dir, worktree)) {
-        Ok(instr) => LandingDiscovery::Ready(instr),
+        Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
         Err((why, evidence)) => LandingDiscovery::NeedsInput {
             reason: format!(
                 "no AGENTS.md found in the main checkout ({}) or the ticket worktree ({}), \
@@ -10714,6 +11666,8 @@ fn infer_landing_plan(
         strategy,
         test_commands,
         conflict_policy,
+        require_clean_worktree: true,
+        require_commits_ahead: true,
         origin: LandingOrigin::Inferred,
         evidence,
     })
@@ -11047,9 +12001,18 @@ async fn run_landing(state: AppState, card_id: String) {
     // card lands. When nothing is confident, ask the user
     // (needs-input) rather than guessing.
     let mut steps: Vec<String> = Vec::new();
-    let instructions = match discover_landing(&main_dir, &worktree) {
+    let project_settings = fetch_project_settings(&state.pool, &project_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let instructions = match discover_landing(&main_dir, &worktree, &project_settings) {
         LandingDiscovery::Ready(instructions) => {
             match instructions.origin {
+                LandingOrigin::ProjectConfig => steps.push(format!(
+                    "discover-landing-instructions: project landing settings ({})",
+                    instructions.describe()
+                )),
                 LandingOrigin::AgentsMd => steps.push(format!(
                     "discover-landing-instructions: AGENTS.md landing section at {} ({})",
                     instructions.source_path,
@@ -11127,26 +12090,34 @@ async fn run_landing(state: AppState, card_id: String) {
                 }
             })
             .collect();
-        fail_landing_step(
-            &state,
-            &card_id,
-            &project_id,
-            "preflight-ticket-worktree",
-            &format!(
-                "ticket worktree is dirty with uncommitted or staged changes: {}",
-                files.join(", ")
-            ),
-            "commit all work on the ticket branch in the ticket worktree and \
-             leave the worktree clean before finishing (agents must commit \
-             before review — see the AGENTS.md `## Landing` section), then \
-             approve again; landing is safely retryable and nothing was merged",
-            &steps,
-            Some(&instructions),
-        )
-        .await;
-        return;
+        if instructions.require_clean_worktree {
+            fail_landing_step(
+                &state,
+                &card_id,
+                &project_id,
+                "preflight-ticket-worktree",
+                &format!(
+                    "ticket worktree is dirty with uncommitted or staged changes: {}",
+                    files.join(", ")
+                ),
+                "commit all work on the ticket branch in the ticket worktree and \
+                 leave the worktree clean before finishing (agents must commit \
+                 before review — see the AGENTS.md `## Landing` section), then \
+                 approve again; landing is safely retryable and nothing was merged",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+        steps.push(format!(
+            "preflight-ticket-worktree: dirty worktree allowed by project landing settings \
+             (require_clean_worktree=false): {}",
+            files.join(", ")
+        ));
+    } else {
+        steps.push("preflight-ticket-worktree: ticket worktree is clean".to_owned());
     }
-    steps.push("preflight-ticket-worktree: ticket worktree is clean".to_owned());
 
     // Ticket branch: current worktree branch, or force-create
     // `board/<cardid8>` at the detached worktree HEAD.
@@ -11446,7 +12417,7 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
     let ahead: i64 = out.trim().parse().unwrap_or(0);
-    if ahead == 0 {
+    if ahead == 0 && instructions.require_commits_ahead {
         fail_landing_step(
             &state,
             &card_id,
@@ -11466,10 +12437,18 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    steps.push(format!(
-        "preflight-ticket-branch: {branch} is {ahead} commit(s) ahead of merge-base {}",
-        short_commit_hash(&merge_base)
-    ));
+    if ahead == 0 {
+        steps.push(format!(
+            "preflight-ticket-branch: {branch} has no commits ahead of merge-base {} \
+             (allowed by project landing settings require_commits_ahead=false)",
+            short_commit_hash(&merge_base)
+        ));
+    } else {
+        steps.push(format!(
+            "preflight-ticket-branch: {branch} is {ahead} commit(s) ahead of merge-base {}",
+            short_commit_hash(&merge_base)
+        ));
+    }
 
     // The test gate comes from AGENTS.md. Only a landing section
     // that lists no test-command at all falls back to the board's
@@ -12129,11 +13108,17 @@ async fn landing_choice_card(
         .map(str::to_owned);
 
     let now = Utc::now().to_rfc3339();
+    let mut project_settings = fetch_project_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or_default();
     let instr = LandingInstructions {
         source_path: local_landing_path(&main_dir).display().to_string(),
         strategy,
-        test_commands,
-        conflict_policy,
+        test_commands: test_commands.clone(),
+        conflict_policy: conflict_policy.clone(),
+        require_clean_worktree: project_settings.landing.require_clean_worktree,
+        require_commits_ahead: project_settings.landing.require_commits_ahead,
         origin: LandingOrigin::LocalConfig,
         evidence: vec![format!(
             "chosen by the user for ticket {} via landing-choice at {now}",
@@ -12146,6 +13131,15 @@ async fn landing_choice_card(
     );
     let written = persist_local_landing(&main_dir, &instr, &provenance)
         .map_err(|err| internal_error(&err))?;
+    // Also persist the chosen plan as per-project board settings so the
+    // choice is durable in board storage (local file remains for
+    // backwards compatibility and file-based tooling).
+    project_settings.landing.strategy = Some(strategy);
+    project_settings.landing.test_commands = test_commands;
+    project_settings.landing.conflict_policy = conflict_policy;
+    save_project_settings(&state.pool, &project_id, &project_settings)
+        .await
+        .map_err(internal_error)?;
     post_landing_outcome_comment(
         &state.pool,
         &card_id,
@@ -14600,6 +15594,44 @@ async fn apply_update_landing_status_action(
     .await
 }
 
+/// `update_project_settings` board action: edit the project's persisted
+/// ticket-start and/or landing configuration. Accepts a full/nested
+/// `{"ticket_start": {...}, "landing": {...}}` payload (or `"settings"`),
+/// partial updates, and top-level flat field aliases. Explicit nulls
+/// reset a section/field to the permissive defaults.
+async fn apply_project_settings_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+    scope: Option<&str>,
+) -> Result<Value, String> {
+    let existing = fetch_project_settings(&state.pool, project_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "project not found".to_owned())?;
+    let mut payload = action.as_object().cloned().unwrap_or_default();
+    payload.remove("op");
+    payload.remove("project_id");
+    let patch = match scope {
+        Some(section) => json!({ section: Value::Object(payload) }),
+        None => Value::Object(payload),
+    };
+    let updated = apply_project_settings_patch(&existing, &patch)?;
+    save_project_settings(&state.pool, project_id, &updated)
+        .await
+        .map_err(|err| err.to_string())?;
+    publish_board_changed(state, project_id, None);
+    let api = updated.to_api_json();
+    Ok(json!({
+        "op": action_op(action),
+        "status": "ok",
+        "project_id": project_id,
+        "settings": api,
+        "ticket_start": api.get("ticket_start").cloned().unwrap_or(Value::Null),
+        "landing": api.get("landing").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// `create_agent` board action: removed. Agent definitions live in
 /// `.opencode/agents/*.md` files; the coordinator must tell the user to
 /// create/edit that file instead of the board inventing one.
@@ -14653,6 +15685,25 @@ async fn apply_chat_action(
             apply_update_landing_status_action(state, project_id, action)
                 .await
                 .unwrap_or_else(|err| action_error("update_landing_status", err))
+        }
+        "update_project_settings"
+        | "set_project_settings"
+        | "update_project_config"
+        | "set_project_config"
+        | "configure_project"
+        | "update_settings" => apply_project_settings_action(state, project_id, action, None)
+            .await
+            .unwrap_or_else(|err| action_error(&op, err)),
+        "update_landing_settings" | "set_landing_settings" | "configure_landing" => {
+            apply_project_settings_action(state, project_id, action, Some("landing"))
+                .await
+                .unwrap_or_else(|err| action_error(&op, err))
+        }
+        "update_ticket_start" | "set_ticket_start" | "update_ticket_start_settings"
+        | "configure_ticket_start" => {
+            apply_project_settings_action(state, project_id, action, Some("ticket_start"))
+                .await
+                .unwrap_or_else(|err| action_error(&op, err))
         }
         _ => {
             let message = if op == "unknown" {
@@ -16201,6 +17252,9 @@ struct CoordinatorBoardSnapshot {
     /// snapshot. Done cards stay addressable by id via the board CLI.
     done_count: usize,
     agents: Vec<String>,
+    /// Current per-project ticket-start/landing settings, so coordinator
+    /// turns see and can edit them via `update_project_settings`.
+    settings: ProjectSettings,
 }
 
 impl CoordinatorBoardSnapshot {
@@ -16229,6 +17283,7 @@ impl CoordinatorBoardSnapshot {
             "cards": cards,
             "agents": self.agents,
             "done_count": self.effective_done_count(),
+            "settings": self.settings.to_storage_json(),
         })
         .to_string()
     }
@@ -16293,10 +17348,17 @@ impl CoordinatorBoardSnapshot {
         let done_count = stored_done_count
             .map(|count| count.max(legacy_done_count))
             .unwrap_or(legacy_done_count);
+        let settings = value
+            .get("settings")
+            .and_then(|raw| {
+                apply_project_settings_patch(&ProjectSettings::default(), raw).ok()
+            })
+            .unwrap_or_default();
         Some(Self {
             cards,
             done_count,
             agents,
+            settings,
         })
     }
 }
@@ -16342,6 +17404,10 @@ fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> Str
     let mut out = String::from("Lists/cards:\n");
     out.push_str(&coordinator_snapshot_card_lines(snapshot));
     out.push_str(&format!("Agents: {}\n", snapshot.agents.join(", ")));
+    out.push_str(&format!(
+        "Project settings: {}\n",
+        snapshot.settings.to_storage_json()
+    ));
     out
 }
 
@@ -16421,6 +17487,12 @@ fn coordinator_board_delta_lines(
             ));
         }
     }
+    if previous.settings != current.settings {
+        lines.push(format!(
+            "Project settings changed: {}",
+            current.settings.to_storage_json()
+        ));
+    }
     let added_agents: Vec<&str> = current
         .agents
         .iter()
@@ -16492,10 +17564,15 @@ async fn fetch_coordinator_board_snapshot(
         .map(|row| row.get::<String, _>("slug"))
         .collect();
     let done_count = cards.iter().filter(|c| c.kind == "done").count();
+    let settings = fetch_project_settings(&state.pool, project_id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or_default();
     Ok(CoordinatorBoardSnapshot {
         cards,
         done_count,
         agents,
+        settings,
     })
 }
 
@@ -17075,7 +18152,8 @@ async fn post_coordinator_chat(
              add_comment{card_id,body}, \
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
-             update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
+             update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool}} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; partial updates preserve other fields). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -17785,6 +18863,20 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/api/all-projects/board", get(get_all_projects_board))
         .route("/api/projects/board", get(get_all_projects_board))
         .route("/api/projects/{id}/board", get(get_board))
+        .route(
+            "/api/projects/{id}/settings",
+            get(get_project_settings)
+                .put(put_project_settings)
+                .patch(patch_project_settings)
+                .post(put_project_settings),
+        )
+        .route(
+            "/api/projects/{id}/config",
+            get(get_project_settings)
+                .put(put_project_settings)
+                .patch(patch_project_settings)
+                .post(put_project_settings),
+        )
         .route("/api/lists/{id}", patch(patch_list))
         .route(
             "/api/projects/{id}/opencode/agents",
@@ -18248,6 +19340,8 @@ mod landing_instructions_tests {
             strategy: LandingStrategy::RebaseFastForward,
             test_commands: vec!["make engine-test".to_owned()],
             conflict_policy: None,
+            require_clean_worktree: true,
+            require_commits_ahead: true,
             origin: LandingOrigin::Inferred,
             evidence: vec!["AGENTS.md: Land by rebase and fast-forward".to_owned()],
         };
@@ -18256,6 +19350,90 @@ mod landing_instructions_tests {
             .expect("rendered local file parses");
         assert_eq!(parsed.strategy, LandingStrategy::RebaseFastForward);
         assert_eq!(parsed.test_commands, ["make engine-test"]);
+    }
+
+    #[test]
+    fn project_settings_default_permissive_and_patch_aliases() {
+        let defaults = ProjectSettings::default();
+        assert_eq!(defaults.ticket_start.worktree, "opencode");
+        assert_eq!(defaults.ticket_start.branch, "none");
+        assert_eq!(defaults.ticket_start.prompt, "none");
+        assert_eq!(defaults.ticket_start.auto_finalize, "none");
+        assert!(defaults.landing.strategy.is_none());
+        assert!(defaults.landing.require_clean_worktree);
+        assert!(defaults.landing.require_commits_ahead);
+        assert!(!defaults.landing.is_plan_configured());
+
+        let updated = apply_project_settings_patch(
+            &defaults,
+            &json!({
+                "ticket_start": {
+                    "worktree_mode": "git-worktree",
+                    "create_branch": true,
+                    "branch_name": "feature/{card_id8}",
+                    "prompt_commit": true,
+                    "auto_commit": true,
+                    "commit_message": "custom {card_id8}"
+                },
+                "landing": {
+                    "landing_strategy": "squash",
+                    "test_command": "make test",
+                    "conflict_policy": "union",
+                    "allow_dirty": true,
+                    "allow_no_commits": true
+                }
+            }),
+        )
+        .expect("aliases normalize");
+        assert_eq!(updated.ticket_start.worktree, "opencode");
+        assert_eq!(updated.ticket_start.branch, "ticket");
+        assert_eq!(
+            updated.ticket_start.resolve_branch("abcd1234-rest"),
+            "feature/abcd1234"
+        );
+        assert!(updated.ticket_start.prompt_commit());
+        assert!(updated.ticket_start.auto_finalize_commit());
+        assert_eq!(
+            updated.ticket_start.resolve_commit_message("abcd1234-rest"),
+            "custom abcd1234"
+        );
+        assert_eq!(updated.landing.strategy, Some(LandingStrategy::Squash));
+        assert_eq!(updated.landing.test_commands, ["make test"]);
+        assert_eq!(updated.landing.conflict_policy.as_deref(), Some("union"));
+        assert!(updated.landing.is_plan_configured());
+        assert!(!updated.landing.require_clean_worktree);
+        assert!(!updated.landing.require_commits_ahead);
+
+        let merged = apply_project_settings_patch(
+            &updated,
+            &json!({"landing": {"test_commands": ["cargo test", "cargo test"]}}),
+        )
+        .expect("partial patch preserves other fields");
+        assert_eq!(merged.landing.strategy, Some(LandingStrategy::Squash));
+        assert_eq!(merged.landing.test_commands, ["cargo test"]);
+        assert_eq!(merged.ticket_start.branch, "ticket");
+
+        let reset = apply_project_settings_patch(&updated, &json!({"landing": null}))
+            .expect("null resets landing section");
+        assert!(reset.landing.strategy.is_none());
+        assert_eq!(reset.ticket_start.branch, "ticket");
+    }
+
+    #[test]
+    fn invalid_project_settings_values_are_rejected() {
+        let defaults = ProjectSettings::default();
+        let bad_strategy = apply_project_settings_patch(
+            &defaults,
+            &json!({"landing": {"strategy": "bogus"}}),
+        )
+        .expect_err("unknown strategy");
+        assert!(bad_strategy.contains("landing strategy"), "{bad_strategy}");
+        let bad_branch = apply_project_settings_patch(
+            &defaults,
+            &json!({"ticket_start": {"branch": "weird"}}),
+        )
+        .expect_err("unknown branch");
+        assert!(bad_branch.contains("branch"), "{bad_branch}");
     }
 
     #[test]
