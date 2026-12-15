@@ -148,7 +148,33 @@
     <main id="board-area">
       <div class="board-toolbar">
         <h2 id="board-title">Board</h2>
+        <button id="project-landing-settings-btn" type="button">Landing settings</button>
         <button id="toggle-agents-btn" type="button">Agents</button>
+      </div>
+      <div id="landing-setup-modal" class="landing-setup-modal" hidden>
+        <div class="landing-setup-dialog" role="dialog" aria-modal="true" aria-labelledby="landing-setup-title">
+          <h3 id="landing-setup-title">Project landing settings</h3>
+          <p id="landing-setup-prompt-text" class="muted"></p>
+          <label>Strategy
+            <select id="landing-setup-strategy">
+              <option value="">Use discovered/inferred plan</option>
+              <option value="merge">Merge commit</option>
+              <option value="squash">Squash</option>
+              <option value="rebase-ff">Rebase + fast-forward</option>
+              <option value="mark-done-only">Mark done only (no merge, no tests)</option>
+            </select>
+          </label>
+          <label>Test command(s) <input id="landing-setup-test-commands" type="text" placeholder="e.g. cargo test (comma-separated)"></label>
+          <label>Conflict policy <input id="landing-setup-conflict-policy" type="text" placeholder="e.g. additive changes resolve as a union"></label>
+          <label><input id="landing-setup-require-clean" type="checkbox" checked> Require a clean ticket worktree before landing</label>
+          <label><input id="landing-setup-require-commits" type="checkbox" checked> Require at least one commit ahead of main</label>
+          <p id="landing-setup-discovered" class="muted"></p>
+          <div class="landing-setup-actions">
+            <button id="landing-setup-save-btn" type="button">Save settings</button>
+            <button id="landing-setup-defaults-btn" type="button">Use discovered defaults</button>
+            <button id="landing-setup-cancel-btn" type="button">Cancel</button>
+          </div>
+        </div>
       </div>
       <section id="coordinator-chat-section" class="chat-shell">
         <div class="chat-shell-header coordinator-chat-header">

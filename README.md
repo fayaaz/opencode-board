@@ -147,7 +147,7 @@ OpenCode on port 49374) — override them on any other host.
 | `COORDINATOR_INTERVAL_SECS` | `30` | Coordinator poll interval in seconds (minimum 1). |
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (agent definitions, worktrees) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); there is no per-project board-side landing configuration. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
 | `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
 
@@ -458,6 +458,20 @@ field aliases, for example:
 {"op":"update_project_settings","ticket_start":{"branch":"ticket","prompt":"commit","auto_finalize":"commit"},"landing":{"strategy":"squash","test_commands":["cargo test"]}}
 ```
 
+**First-run landing setup:** the first approval in a project that has no
+saved settings, no local `.opencode/landing.md`, no valid structured
+AGENTS.md `## Landing` section and no recorded acknowledgement posts a
+landing setup prompt once (as a landing outcome comment, never sent to the
+agent) showing the discovered defaults/options and proceeding with them so
+approval is not stuck. The project settings API also exposes
+`GET /api/projects/{id}/landing-setup` (prompt state, acknowledgement and
+discovered defaults) and `POST /api/projects/{id}/landing-setup` with
+`{"use_defaults":true}` to record "use discovered defaults" directly. The
+board UI shows the same prompt before the first Approve and offers
+**Save settings & approve** or **Use discovered defaults & approve**.
+Acknowledgement persists once per project; later approvals do not
+re-prompt, and settings stay editable from project settings.
+
 ### Landing follows the project's settings and AGENTS.md
 
 Approving a card with a worktree does not run a hardcoded board recipe.
@@ -497,6 +511,19 @@ order:
    file) and landing starts with it; cancel clears the pill. Genuinely
    conflicting instructions are surfaced and asked, never silently
    guessed.
+
+**First-run landing setup:** the first approval in a project that has no
+saved settings, no local `.opencode/landing.md`, no valid structured
+AGENTS.md `## Landing` section and no recorded acknowledgement posts a
+landing setup prompt once (not sent to the agent) showing the discovered
+defaults/options and proceeding with them so approval is not stuck. The
+board UI shows the same prompt before the first Approve and offers
+"Save settings & approve" or "Use discovered defaults & approve";
+`POST /api/projects/{id}/landing-setup` with `{"use_defaults":true}`
+records the acknowledgement directly. The acknowledgement persists once
+per project, later approvals do not re-prompt, and settings stay editable
+from project settings. The main checkout remains authoritative and a
+ticket cannot rewrite its own landing gate.
 
 The structured keys (this repository's own `AGENTS.md` §11 is the
 canonical AGENTS.md example):

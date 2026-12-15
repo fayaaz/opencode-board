@@ -3052,3 +3052,369 @@ async fn landing_choice_cancel_clears_needs_input_and_choice_requires_needs_inpu
         "cancel must not persist a local landing file"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 10. First-run landing setup prompt (OPENCO-94)
+// ---------------------------------------------------------------------------
+
+const INFERRED_AGENTS_MD: &str = "# Test project\n\n\
+Run `make test` before landing. Land with a squash merge.\n";
+
+/// Unconfigured project whose landing plan is only inferable from prose
+/// guidance (no structured AGENTS.md ## Landing section and no saved
+/// settings/local landing file), with a real passing `make test` gate.
+async fn setup_git_inferred() -> GitEnv {
+    let env = setup_git_with_agents(None, Some(INFERRED_AGENTS_MD)).await;
+    std::fs::write(env.main_dir.join("Makefile"), "test:\n\t@true\n")
+        .expect("write Makefile");
+    git_commit_with_identity(&env.main_dir, &["add", "Makefile"]);
+    git_commit_with_identity(&env.main_dir, &["commit", "-m", "add test target"]);
+    env
+}
+
+async fn get_landing_setup(s: &Setup, project_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/landing-setup"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET landing-setup should succeed, got status {status} body: {body}"
+    );
+    body
+}
+
+fn landing_setup_prompt_comments(comments: &[Value]) -> Vec<&Value> {
+    coordinator_comments(comments)
+        .into_iter()
+        .filter(|c| {
+            c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Landing setup for this project (first approval)")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn first_approval_unconfigured_prompts_once_and_persists_acknowledgement() {
+    let env = setup_git_inferred().await;
+    let s = &env.s;
+
+    // Unconfigured project (no saved settings, no local landing file,
+    // no structured AGENTS.md ## Landing section) with inferred
+    // discovered defaults.
+    let setup = get_landing_setup(s, &env.project_id).await;
+    assert_eq!(
+        setup["landing_setup"]["prompt_required"],
+        json!(true),
+        "first approval should need the landing setup prompt: {setup}"
+    );
+    assert_eq!(
+        setup["landing_setup"]["configured"],
+        json!(false),
+        "inferred plan is not explicit configuration: {setup}"
+    );
+    assert_eq!(
+        setup["landing_setup"]["discovered"]["available"],
+        json!(true),
+        "inferred defaults should be discovered: {setup}"
+    );
+    assert_eq!(
+        setup["landing_setup"]["discovered"]["strategy"],
+        json!("squash"),
+        "discovered strategy: {setup}"
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "First-run landing prompt",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(landed["landing_status"], json!("landed"), "card: {landed}");
+
+    // The first approval surfaced the setup prompt once, with the
+    // discovered defaults and both options (configure settings or
+    // proceed with discovered defaults), never sent to the agent.
+    let comments = list_comments_ok(s, &card_id).await;
+    let prompts = landing_setup_prompt_comments(&comments);
+    assert_eq!(
+        prompts.len(),
+        1,
+        "first approval should post exactly one landing setup prompt, got: {prompts:?}"
+    );
+    let prompt = prompts[0]["body"].as_str().unwrap_or("");
+    for needle in [
+        "merge|squash|rebase-ff|mark-done-only",
+        "test_commands",
+        "conflict_policy",
+        "require_clean_worktree",
+        "squash",
+        "make test",
+        "use_defaults",
+        "/settings",
+    ] {
+        assert!(
+            prompt.contains(needle),
+            "landing setup prompt should contain {needle:?}, got:\n{prompt}"
+        );
+    }
+    assert_eq!(
+        prompts[0]["sent_to_agent"],
+        json!(false),
+        "setup prompt must not wake the ticket agent: {}",
+        prompts[0]
+    );
+
+    // The acknowledgement is persisted; later approvals do not prompt.
+    let after = get_landing_setup(s, &env.project_id).await;
+    assert_eq!(
+        after["landing_setup"]["acknowledged"],
+        json!(true),
+        "acknowledgement should persist after first approval: {after}"
+    );
+    assert_eq!(
+        after["landing_setup"]["prompt_required"],
+        json!(false),
+        "no prompt should be required after acknowledgement: {after}"
+    );
+
+    // Remove the inferred local landing file written after the first
+    // successful landing so the second approval can only rely on the
+    // persisted acknowledgement (not the file).
+    let local = local_landing_path(&env.main_dir);
+    if local.exists() {
+        std::fs::remove_file(&local).expect("remove local landing file");
+    }
+
+    let second_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Second landing after acknowledgement",
+        "Adds second.txt in the worktree",
+    )
+    .await;
+    // The test fake reuses one worktree path across cards, so reset it
+    // onto a fresh ticket branch at the current main HEAD before
+    // committing the second card's work.
+    drive_to_review_manually(s, &env.project_id, &second_id).await;
+    let second_branch = format!("board/{}", card_id8(&second_id));
+    let main_head = git_head(&env.main_dir);
+    git_ok(
+        &env.worktree,
+        &["checkout", "-B", &second_branch, &main_head],
+    );
+    write_and_commit(&env.worktree, "second.txt", "world\n", "add second");
+    let (status, body) = approve_card(s, &second_id).await;
+    assert_landing_started(status, &body, &second_id);
+    let second_landed = poll_landing_status(s, &second_id, "landed").await;
+    assert_eq!(
+        second_landed["landing_status"],
+        json!("landed"),
+        "second card should land normally: {second_landed}"
+    );
+    let second_comments = list_comments_ok(s, &second_id).await;
+    let second_prompts = landing_setup_prompt_comments(&second_comments);
+    assert!(
+        second_prompts.is_empty(),
+        "later approvals must not re-prompt, got: {second_prompts:?}"
+    );
+}
+
+#[tokio::test]
+async fn configured_project_is_not_prompted_and_uses_saved_settings() {
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let before = get_landing_setup(s, &env.project_id).await;
+    assert_eq!(
+        before["landing_setup"]["prompt_required"],
+        json!(true),
+        "unconfigured project starts needing setup: {before}"
+    );
+
+    // Save explicit landing settings via the project settings surface.
+    let (status, _h, saved) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        &json!({
+            "landing": {
+                "strategy": "squash",
+                "test_commands": ["true"],
+                "conflict_policy": "additive changes resolve as a union",
+                "require_clean_worktree": true,
+                "require_commits_ahead": true
+            }
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "saving project landing settings should succeed, got: {saved}"
+    );
+    assert_eq!(saved["landing"]["strategy"], json!("squash"), "{saved}");
+    assert_eq!(saved["landing"]["configured"], json!(true), "{saved}");
+    assert_eq!(saved["landing_setup"]["acknowledged"], json!(true), "{saved}");
+    assert_eq!(saved["landing_setup"]["prompt_required"], json!(false), "{saved}");
+
+    let after = get_landing_setup(s, &env.project_id).await;
+    assert_eq!(
+        after["landing_setup"]["prompt_required"],
+        json!(false),
+        "configured project must not be prompted: {after}"
+    );
+    assert_eq!(
+        after["landing_setup"]["configured"],
+        json!(true),
+        "configured project: {after}"
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Configured project landing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(landed["landing_status"], json!("landed"), "card: {landed}");
+    assert!(
+        landed["landing_commit"].as_str().is_some_and(|c| c.len() >= 40),
+        "landed card should record landing_commit: {landed}"
+    );
+
+    let comments = list_comments_ok(s, &card_id).await;
+    assert!(
+        landing_setup_prompt_comments(&comments).is_empty(),
+        "already-configured project must not be prompted: {:?}",
+        landing_setup_prompt_comments(&comments)
+    );
+    let bodies = coordinator_comment_bodies(&comments);
+    assert!(
+        bodies.contains("project landing settings") && bodies.contains("squash"),
+        "landing should use saved project settings, got:\n{bodies}"
+    );
+}
+
+#[tokio::test]
+async fn use_discovered_defaults_persists_and_allows_landing_without_reprompt() {
+    let env = setup_git_inferred().await;
+    let s = &env.s;
+
+    let (status, _h, acked) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/landing-setup", env.project_id),
+        &json!({ "use_defaults": true }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "use_defaults acknowledgement should succeed, got: {acked}"
+    );
+    assert_eq!(
+        acked["landing_setup"]["acknowledged"],
+        json!(true),
+        "use_defaults should persist acknowledgement: {acked}"
+    );
+    assert_eq!(
+        acked["landing_setup"]["prompt_required"],
+        json!(false),
+        "no prompt after use_defaults: {acked}"
+    );
+    assert_eq!(
+        acked["landing"]["configured"],
+        json!(false),
+        "use_defaults leaves plan discovery-driven: {acked}"
+    );
+
+    let status = get_landing_setup(s, &env.project_id).await;
+    assert_eq!(
+        status["landing_setup"]["prompt_required"],
+        json!(false),
+        "persisted use_defaults should not prompt: {status}"
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Landing with acknowledged defaults",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        landed["landing_status"],
+        json!("landed"),
+        "acknowledged project should land with discovered defaults: {landed}"
+    );
+    let comments = list_comments_ok(s, &card_id).await;
+    assert!(
+        landing_setup_prompt_comments(&comments).is_empty(),
+        "acknowledged project must not be prompted again: {:?}",
+        landing_setup_prompt_comments(&comments)
+    );
+}
+
+#[tokio::test]
+async fn explicit_structured_landing_config_is_already_configured() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let setup = get_landing_setup(s, &env.project_id).await;
+    assert_eq!(
+        setup["landing_setup"]["configured"],
+        json!(true),
+        "structured AGENTS.md ## Landing is explicit configuration: {setup}"
+    );
+    assert_eq!(
+        setup["landing_setup"]["prompt_required"],
+        json!(false),
+        "structured AGENTS.md landing plan must not be prompted: {setup}"
+    );
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Structured configured project",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(landed["landing_status"], json!("landed"), "card: {landed}");
+    let comments = list_comments_ok(s, &card_id).await;
+    assert!(
+        landing_setup_prompt_comments(&comments).is_empty(),
+        "structured configured project must not be prompted: {:?}",
+        landing_setup_prompt_comments(&comments)
+    );
+}
