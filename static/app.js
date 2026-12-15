@@ -3681,6 +3681,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
     setCoordinatorChatStatus(true);
     appendOptimisticChatMessage(message, optimisticKey);
   }
+  let turnId = "";
   let ok = false;
   // 202 pending: the turn is still running upstream (typically a
   // silent tool/command with no finalized reply text yet). The live
@@ -3706,10 +3707,15 @@ async function sendCoordinatorChatMessage(message, files, target) {
     // Durable admission id: the board turn id (always present) or the
     // upstream message id it recorded. Keying the optimistic node by it
     // lets the durable echo replace the bubble instead of duplicating it.
-    const turnId = result && result.turn_id ? String(result.turn_id) : "";
+    turnId = result && result.turn_id ? String(result.turn_id) : "";
     if (turnId) {
-      coordinatorChatPendingTurnId = "turn:" + turnId;
-      rekeyCoordinatorChatOptimistic(optimisticKey, coordinatorChatPendingTurnId);
+      // Only claim the pending-turn slot for a still-selected target:
+      // overwriting it after a switch would clobber the new project's
+      // restored pending turn id with this send's stale turn id.
+      if (isCurrentTarget()) {
+        coordinatorChatPendingTurnId = "turn:" + turnId;
+      }
+      rekeyCoordinatorChatOptimistic(optimisticKey, "turn:" + turnId);
     }
     if (chatPending && isCurrentTarget()) {
       coordinatorChatPendingTurn = true;
@@ -3736,8 +3742,12 @@ async function sendCoordinatorChatMessage(message, files, target) {
   } catch (e) {
     chatPending = false;
     // Rejection rolls the optimistic bubble back (never leave a phantom
-    // user message behind) before restoring history.
-    coordinatorChatPendingTurnId = null;
+    // user message behind) before restoring history. Only clear the
+    // pending-turn id while it is still this send's optimistic key —
+    // after a project switch it may belong to the new project's turn.
+    if (coordinatorChatPendingTurnId === optimisticKey) {
+      coordinatorChatPendingTurnId = null;
+    }
     removeCoordinatorChatOptimistic(optimisticKey);
     if (isCurrentTarget()) {
       coordinatorChatPendingTurn = false;
@@ -3755,8 +3765,17 @@ async function sendCoordinatorChatMessage(message, files, target) {
       setCoordinatorChatStatus(true);
       updateCoordinatorComposerState();
     } else {
-      coordinatorChatSendInFlight = false;
-      coordinatorChatPendingTurnId = null;
+      // Settle the busy flags only while this send still owns them:
+      // if the user switched projects and the new project's surface
+      // restored its own pending turn in the meantime, this stale
+      // finally must not clear that project's in-flight state.
+      const ownsBusyState =
+        coordinatorChatPendingTurnId === optimisticKey ||
+        (!!turnId && coordinatorChatPendingTurnId === "turn:" + turnId);
+      if (isCurrentTarget() || ownsBusyState) {
+        coordinatorChatSendInFlight = false;
+        coordinatorChatPendingTurnId = null;
+      }
       if (isCurrentTarget()) {
         setCoordinatorChatInterruptVisible(false);
         if (!coordinatorChatQueue.length && !coordinatorChatPendingTurn) {
@@ -4132,6 +4151,10 @@ async function refreshCoordinatorChatInbox(projectId) {
     coordinatorChatInboxCoordinatorSessionId = capturedCoordinatorSessionId;
     coordinatorChatInboxSessionId = (data && data.session_id) || null;
   } catch (e) {
+    // A failed fetch for a project that is no longer selected must not
+    // overwrite the new project's inbox globals (same staleness rule as
+    // the success path above).
+    if (String(pid) !== String(currentProjectId || "") || isAllProjectsView) return;
     // An older upstream (or a transient proxy failure) must not break the
     // chat: keep the local queue authoritative when the inbox is unknown.
     coordinatorChatInboxItems = [];
