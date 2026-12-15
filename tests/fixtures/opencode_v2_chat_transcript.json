@@ -1,0 +1,351 @@
+{
+  "source": "OpenCode v2.4.5 GET /api/session/{id}/message shapes captured by tests/real_api_shapes.rs, tests/session_viewer.rs, tests/chat_real_shapes.rs, tests/session_part_types.rs, tests/chat_notice_rendering.rs and tests/transcript_pagination.rs",
+  "session_id": "ses_parity",
+  "cursor": {
+    "next": "cursor_older_page",
+    "previous": null
+  },
+  "data": [
+    {
+      "id": "msg_a_final",
+      "type": "assistant",
+      "sessionID": "ses_parity",
+      "agent": "build",
+      "model": {
+        "id": "muse-ember-1.1-free",
+        "providerID": "opencode-go",
+        "variant": "high"
+      },
+      "time": {
+        "created": 1700000007000,
+        "completed": 1700000009500
+      },
+      "finish": "stop",
+      "cost": 0.0123,
+      "tokens": {
+        "input": 1200,
+        "output": 300,
+        "reasoning": 50,
+        "cache": {
+          "read": 10,
+          "write": 5
+        }
+      },
+      "content": [
+        {
+          "type": "step-start",
+          "id": "prt_step_start",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_final",
+          "snapshot": "snap_start_0001",
+          "time": {
+            "start": 1700000007000
+          }
+        },
+        {
+          "type": "reasoning",
+          "id": "prt_reasoning",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_final",
+          "text": "I checked the parser and the **risky** branch.",
+          "time": {
+            "start": 1700000007000,
+            "end": 1700000007800
+          }
+        },
+        {
+          "type": "text",
+          "id": "prt_text",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_final",
+          "text": "## Summary\n\nFixed **parser** and `foo`.\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n| File | Change |\n| --- | ---: |\n| `src/lib.rs` | +2 |\n\n- [x] tests\n- [ ] docs\n\n[link](https://example.com/docs)\n<script>alert(1)</script>"
+        },
+        {
+          "type": "tool",
+          "id": "tool_bash_1",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_final",
+          "tool": "bash",
+          "name": "bash",
+          "callID": "call_bash_1",
+          "state": {
+            "status": "completed",
+            "input": {
+              "command": "cargo test --test board"
+            },
+            "output": "test result: ok. 12 passed",
+            "title": "Run board tests",
+            "metadata": {
+              "files": [
+                {
+                  "path": "src/lib.rs",
+                  "patch": "@@ -1 +1 @@\n-old\n+new"
+                }
+              ]
+            },
+            "time": {
+              "start": 1700000008000,
+              "end": 1700000009000
+            }
+          }
+        },
+        {
+          "type": "file",
+          "id": "prt_file_report",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_final",
+          "name": "report.txt",
+          "mime": "text/plain"
+        },
+        {
+          "type": "step-finish",
+          "id": "prt_step_finish",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_final",
+          "reason": "stop",
+          "cost": 0.0123,
+          "tokens": {
+            "input": 1200,
+            "output": 300,
+            "reasoning": 50,
+            "cache": {
+              "read": 10,
+              "write": 5
+            }
+          },
+          "time": {
+            "start": 1700000009000,
+            "end": 1700000009500
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_u_2",
+      "type": "user",
+      "sessionID": "ses_parity",
+      "time": {
+        "created": 1700000006000
+      },
+      "text": "Please inspect the attached screenshot.",
+      "files": [
+        {
+          "name": "screenshot.png",
+          "mime": "image/png",
+          "data": "aGVsbG8="
+        }
+      ]
+    },
+    {
+      "id": "msg_a_retry",
+      "type": "assistant",
+      "sessionID": "ses_parity",
+      "agent": "build",
+      "model": {
+        "id": "muse-ember-1.1-free",
+        "providerID": "opencode-go",
+        "variant": "high"
+      },
+      "time": {
+        "created": 1700000004000,
+        "completed": 1700000005000
+      },
+      "finish": "stop",
+      "retry": {
+        "attempt": 2,
+        "at": 1700000004500,
+        "error": {
+          "type": "rate_limit",
+          "message": "too many requests",
+          "status": 429,
+          "retryAfterMs": 2000
+        }
+      },
+      "content": [
+        {
+          "type": "text",
+          "id": "prt_text_retry",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_retry",
+          "text": "Retrying after the rate limit."
+        }
+      ]
+    },
+    {
+      "id": "msg_a_tools",
+      "type": "assistant",
+      "sessionID": "ses_parity",
+      "agent": "build",
+      "model": {
+        "id": "muse-ember-1.1-free",
+        "providerID": "opencode-go",
+        "variant": "high"
+      },
+      "time": {
+        "created": 1700000003000,
+        "completed": 1700000003800
+      },
+      "finish": "tool-calls",
+      "content": [
+        {
+          "type": "subtask",
+          "id": "prt_subtask_1",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_tools",
+          "prompt": "Inspect the parser thoroughly",
+          "description": "Inspect parser",
+          "agent": "explore",
+          "model": {
+            "providerID": "opencode-go",
+            "modelID": "muse-ember-1.1-free"
+          },
+          "metadata": {
+            "sessionId": "ses_child_parity"
+          }
+        },
+        {
+          "type": "todo",
+          "id": "prt_todo_1",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_tools",
+          "todos": [
+            {
+              "content": "Write the RED test",
+              "status": "completed",
+              "priority": "high"
+            },
+            {
+              "content": "Implement renderer",
+              "status": "in_progress",
+              "priority": "high"
+            },
+            {
+              "content": "Ship it",
+              "status": "pending",
+              "priority": "low"
+            }
+          ]
+        },
+        {
+          "type": "tool",
+          "id": "tool_edit_error",
+          "sessionID": "ses_parity",
+          "messageID": "msg_a_tools",
+          "tool": "edit",
+          "name": "edit",
+          "callID": "call_edit_1",
+          "state": {
+            "status": "error",
+            "input": {
+              "path": "src/lib.rs"
+            },
+            "error": "permission denied",
+            "content": [
+              {
+                "type": "text",
+                "text": "permission denied"
+              }
+            ],
+            "time": {
+              "start": 1700000003100,
+              "end": 1700000003500
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_synthetic",
+      "type": "synthetic",
+      "sessionID": "ses_parity",
+      "time": {
+        "created": 1700000002500
+      },
+      "text": "<background-result kind=\"shell\" id=\"bg_1\" state=\"completed\" command=\"cargo test\">\nexit code 0\n</background-result>"
+    },
+    {
+      "id": "msg_shell",
+      "type": "shell",
+      "sessionID": "ses_parity",
+      "time": {
+        "created": 1700000002300
+      },
+      "command": "git status --short",
+      "output": " M static/app.js"
+    },
+    {
+      "id": "msg_system",
+      "type": "system",
+      "sessionID": "ses_parity",
+      "time": {
+        "created": 1700000002200
+      },
+      "text": "System instructions updated"
+    },
+    {
+      "id": "msg_skill",
+      "type": "skill",
+      "sessionID": "ses_parity",
+      "time": {
+        "created": 1700000002100
+      },
+      "name": "browser-harness",
+      "text": "Loaded skill: browser-harness"
+    },
+    {
+      "id": "msg_loc",
+      "type": "location-switched",
+      "sessionID": "ses_parity",
+      "time": {
+        "created": 1700000002000
+      },
+      "directory": "/tmp/other-worktree"
+    },
+    {
+      "id": "msg_compaction",
+      "type": "compaction",
+      "sessionID": "ses_parity",
+      "status": "completed",
+      "reason": "auto",
+      "summary": "Compacted history",
+      "time": {
+        "created": 1700000001500
+      }
+    },
+    {
+      "id": "msg_agent_switch",
+      "type": "agent-switched",
+      "sessionID": "ses_parity",
+      "agent": "plan",
+      "previous": "build",
+      "time": {
+        "created": 1700000001400
+      }
+    },
+    {
+      "id": "msg_model_switch",
+      "type": "model-switched",
+      "sessionID": "ses_parity",
+      "model": {
+        "id": "gpt-5",
+        "providerID": "openai"
+      },
+      "previous": {
+        "id": "m1",
+        "providerID": "p1"
+      },
+      "time": {
+        "created": 1700000001300
+      }
+    },
+    {
+      "id": "msg_u_1",
+      "type": "user",
+      "sessionID": "ses_parity",
+      "time": {
+        "created": 1700000000000
+      },
+      "text": "Start the audit."
+    }
+  ]
+}

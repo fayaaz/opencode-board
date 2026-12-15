@@ -333,6 +333,14 @@ command** copies `opencode --session <session-id> [directory]` for a terminal
 directory when known), and **Copy session ID** copies the bare id for the
 Desktop command palette or TUI session lookup.
 
+Chat parity with the OpenCode v2 desktop/WebUI chat is audited in
+[`docs/coordinator-chat-parity.md`](docs/coordinator-chat-parity.md):
+the prioritized checklist maps every gap to an automated test or follow-up
+ticket, and the shared OpenCode v2 transcript/event-stream fixtures are
+replayed automatically by `tests/chat_parity_audit.rs` (see
+`tests/fixtures/opencode_v2_chat_transcript.json` and
+`tests/fixtures/opencode_v2_event_stream.json`).
+
 ### Coordinator chat sessions
 
 Each board (project) can have several coordinator chat sessions. The
