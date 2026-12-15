@@ -7027,8 +7027,8 @@ function sessionToolIcon(status) {
 function sessionToolInputHtml(input) {
   let inputText = "";
   try { inputText = JSON.stringify(input, null, 2); } catch (e) { inputText = String(input); }
-  return '<details class="sv-tool-input sv-tool-section"><summary>Input</summary><pre>' +
-    escapeHtml(inputText) + "</pre></details>";
+  return '<div class="sv-tool-input sv-tool-section"><div class="sv-tool-section-label">Input</div><pre>' +
+    escapeHtml(inputText) + "</pre></div>";
 }
 
 function sessionToolDiffHtml(part, state, summary) {
@@ -7048,6 +7048,29 @@ function sessionToolDiffHtml(part, state, summary) {
   return candidate ? sessionDiffHtml(candidate, summary) : "";
 }
 
+// Reasoning/thinking parts render behind a collapsed disclosure (like
+// the OpenCode 2 CLI): the summary line names the block and, while the
+// part is still streaming (explicit status, or a start time with no end
+// time), shows a "thinking" status so live reasoning stays visible in
+// collapsed form. Expanding reveals the full reasoning text.
+function sessionReasoningHtml(part) {
+  const p = part && typeof part === "object" ? part : {};
+  const text = typeof p.text === "string" ? p.text
+    : typeof p.content === "string" ? p.content : "";
+  const explicitStatus = String(p.status || (p.state && p.state.status) || "").trim();
+  const time = p.time && typeof p.time === "object" ? p.time : {};
+  const started = time.start !== undefined || time.created !== undefined;
+  const finished = time.end !== undefined || time.completed !== undefined ||
+    time.finishedAt !== undefined;
+  const status = explicitStatus || (started && !finished ? "thinking" : "");
+  let html = '<details class="sv-reasoning"><summary><span class="sv-reasoning-label">Reasoning</span>';
+  if (status) {
+    html += ' <span class="sv-reasoning-status">' + escapeHtml(status) + "</span>";
+  }
+  html += '</summary><div class="sv-reasoning-body">' + markdownLite(text) + "</div></details>";
+  return html;
+}
+
 function sessionToolHtml(part) {
   const state = (part && typeof part.state === "object" && part.state) || {};
   const status = String(state.status || part.status || "").trim();
@@ -7059,15 +7082,21 @@ function sessionToolHtml(part) {
   const toolClass = "sv-tool" +
     (statusLower === "error" ? " sv-tool-error" : "") +
     (statusLower ? " sv-tool-" + statusLower.replace(/[^a-z0-9-]/g, "") : "");
-  let html = '<div class="' + escapeHtml(toolClass) + '" data-status="' + escapeHtml(status) + '">';
-  html += '<div class="sv-tool-header"><span class="sv-tool-icon">' + escapeHtml(icon) + "</span> " +
+  // Collapsed by default (like the OpenCode 2 CLI): the tool header is
+  // the disclosure summary, so the collapsed line still shows the tool
+  // name plus its status icon/status (running, completed, error);
+  // expanding reveals the full body (diff, input, output, todos,
+  // child-session link, error text). capture/restoreOpenDetails keeps
+  // an expanded block open across refetches/streaming re-renders.
+  let html = '<details class="' + escapeHtml(toolClass) + '" data-status="' + escapeHtml(status) + '">';
+  html += '<summary class="sv-tool-header"><span class="sv-tool-icon">' + escapeHtml(icon) + "</span> " +
     '<span class="sv-tool-name">' + escapeHtml(toolName) + "</span>" +
     (status ? ' <span class="sv-tool-status">' + escapeHtml(status) + "</span>" : "");
   if (title) html += ' <span class="sv-tool-title">' + escapeHtml(title) + "</span>";
   const input = state.input !== undefined ? state.input : part.input;
   const summary = sessionToolSummary(input);
   if (summary && !title) html += ' <span class="sv-tool-summary">' + escapeHtml(summary) + "</span>";
-  html += "</div>";
+  html += "</summary>";
   html += '<div class="sv-tool-body">';
   // todowrite/todoread tools render as a legible todo list instead of
   // a raw input JSON dump; task (and other delegating) tools carry
@@ -7113,13 +7142,12 @@ function sessionToolHtml(part) {
   );
   if (outputText && !renderedDiff && !outputIsTodoJson) {
     const largeOutput = toolOutputIsLarge(outputText);
-    const openAttr = statusLower === "error" && !largeOutput ? " open" : "";
-    html += '<details class="sv-tool-output' + (largeOutput ? " sv-tool-output-large" : "") + '"' + openAttr + ">" +
-      "<summary>Output" +
+    html += '<div class="sv-tool-output sv-tool-section' + (largeOutput ? " sv-tool-output-large" : "") + '">' +
+      '<div class="sv-tool-section-label">Output' +
       (largeOutput
-        ? ' <span class="sv-tool-output-size">' + escapeHtml(toolOutputSizeLabel(outputText)) + "</span> · expand"
+        ? ' <span class="sv-tool-output-size">' + escapeHtml(toolOutputSizeLabel(outputText)) + "</span>"
         : "") +
-      "</summary><pre>" + escapeHtml(outputText) + "</pre></details>";
+      "</div><pre>" + escapeHtml(outputText) + "</pre></div>";
   }
   if (state.error) {
     const errorText = typeof state.error === "string" ? state.error : (() => { try { return JSON.stringify(state.error, null, 2); } catch (e) { return String(state.error); } })();
@@ -7127,7 +7155,7 @@ function sessionToolHtml(part) {
   } else if (statusLower === "error" && outputText && !renderedDiff) {
     html += '<pre class="sv-tool-error-text">' + escapeHtml(outputText) + "</pre>";
   }
-  html += "</div></div>";
+  html += "</div></details>";
   return html;
 }
 
@@ -7836,8 +7864,7 @@ function sessionMessageElement(msg, effectiveCard) {
         if (partType === "text") {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text || part.content || "")) + "</div>";
         } else if (partType === "reasoning") {
-          html += '<details class="sv-reasoning"><summary>Reasoning</summary><div class="sv-reasoning-body">' +
-            markdownLite(part.text || part.content || "") + "</div></details>";
+          html += sessionReasoningHtml(part);
         } else if (partType === "tool") {
           html += sessionToolHtml(part);
         } else if (partType === "diff") {
