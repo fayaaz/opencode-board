@@ -275,8 +275,14 @@ card to Ready.
 The session viewer and Coordinator Chat transcript render the OpenCode
 transcript rather than raw JSON: tool calls show their name, running/done/error
 status, structured inputs/outputs and file diffs (`+`/`-` lines); reasoning is
-collapsible; fenced code keeps its language; Markdown links open safely in a
-new tab; and user attachments render inline as thumbnails or filenames.
+collapsible; fenced code keeps its language with one copy button per block;
+Markdown links, bare URLs and images render safely: only http(s)/mailto and
+relative `#`/`/` URLs become anchors (bare autolinks are http(s)-only), images
+additionally reject `mailto:`, and every attribute is escaped; links open in a
+new tab; and user attachments render inline as thumbnails or filenames. When
+the upstream transcript cannot be fetched, Coordinator Chat falls back to the
+stored conversation, including the metadata (name/mime, never bytes) of files
+the user attached.
 While a turn is in flight, both chats show a live activity indicator (step
 label such as “Thinking…”, “Running <tool>…”, “Waiting for model…”,
 “Refreshing transcript…” or “Reconnecting…”, with elapsed time and a

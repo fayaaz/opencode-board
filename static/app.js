@@ -425,30 +425,13 @@ function bindTranscriptKeyboard(el, jumpButtonId) {
   });
 }
 
-// Clipboard helper for code-block copy buttons (navigator.clipboard with a
-// hidden-textarea fallback for insecure LAN HTTP contexts).
+// Clipboard helper for code-block copy buttons: shares the chat copy helper
+// (navigator.clipboard with a hidden-textarea fallback for insecure LAN HTTP
+// contexts) but keeps the reject-on-failure contract its caller expects.
 function copyTextToClipboard(text) {
-  const value = String(text == null ? "" : text);
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    return navigator.clipboard.writeText(value);
-  }
-  return new Promise((resolve, reject) => {
-    const area = document.createElement("textarea");
-    area.value = value;
-    area.setAttribute("readonly", "readonly");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    try {
-      const ok = document.execCommand("copy");
-      area.remove();
-      if (ok) resolve();
-      else reject(new Error("copy command failed"));
-    } catch (e) {
-      area.remove();
-      reject(e);
-    }
+  return copyChatText(text).then((ok) => {
+    if (!ok) throw new Error("copy command failed");
+    return true;
   });
 }
 
@@ -910,7 +893,11 @@ function chatCopyButton(text) {
 function decorateCodeBlocks(root) {
   if (!root || typeof root.querySelectorAll !== "function") return;
   for (const pre of Array.from(root.querySelectorAll("pre.sv-code"))) {
-    if (pre.querySelector(".sv-code-copy-btn")) continue;
+    // markdownCodeBlockHtml already puts a copy button in the block header,
+    // which is a SIBLING of <pre>; guard on the whole block (not just inside
+    // <pre>) or every fenced block ends up with two copy buttons.
+    const block = (typeof pre.closest === "function" && pre.closest(".sv-code-block")) || pre;
+    if (block.querySelector(".sv-code-copy, .sv-code-copy-btn")) continue;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "sv-code-copy-btn";
@@ -3718,6 +3705,11 @@ function renderCoordinatorChatMessage(message) {
     body.innerHTML = rendered ? rendered.innerHTML : chatMessageHtml(message.body || "");
   } else {
     body.innerHTML = chatMessageHtml(message.body || "");
+    // Stored user turns keep metadata-only file parts: render them so the
+    // fallback history still shows attachments when the upstream
+    // transcript fetch is unavailable.
+    const files = sessionFileParts(message);
+    if (files.length) body.insertAdjacentHTML("beforeend", sessionFilesHtml(files));
   }
   el.appendChild(body);
   if (message.role === "user") {
@@ -7635,23 +7627,68 @@ function highlightCode(code, lang) {
   return out;
 }
 
-// Inline formatting for already-escaped text. Code spans are pulled out
-// first so emphasis/link rules never rewrite their contents.
+// Trailing punctuation belongs to the sentence, not to a bare autolinked URL.
+function markdownAutolinkUrl(raw) {
+  let url = String(raw == null ? "" : raw);
+  while (/[.,;:!?]$/.test(url)) url = url.slice(0, -1);
+  while (
+    url.endsWith(")") &&
+    (url.match(/\)/g) || []).length > (url.match(/\(/g) || []).length
+  ) {
+    url = url.slice(0, -1);
+  }
+  return url;
+}
+
+// Inline formatting for already-escaped text. Code spans, links, images and
+// autolinks are pulled out first as placeholders so later rules never rewrite
+// their contents. URLs go through markdownLiteSafeUrl: only http(s)/mailto and
+// relative #/ links become anchors; images additionally reject mailto. Bare
+// http(s) URLs autolink, while anything else (javascript:, data:, …) stays
+// literal text. Every attribute value is escaped.
 function markdownInline(html) {
   const codeSpans = [];
+  const protectedHtml = [];
+  const protect = (markup) => {
+    protectedHtml.push(markup);
+    return "\u0002" + (protectedHtml.length - 1) + "\u0002";
+  };
   let out = String(html == null ? "" : html).replace(/`([^`\n]+)`/g, (match, code) => {
     codeSpans.push(code);
     return "\u0001" + (codeSpans.length - 1) + "\u0001";
   });
+  // Images before links: ![alt](url) contains [alt](url).
+  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (match, alt, url) => {
+    const safe = markdownLiteSafeUrl(url);
+    if (!safe || /^mailto:/i.test(safe)) return match;
+    return protect(
+      '<img class="sv-md-image" src="' + escapeHtml(safe) + '" alt="' +
+      escapeHtml(alt) + '" loading="lazy" referrerpolicy="no-referrer">'
+    );
+  });
   out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
     const safe = markdownLiteSafeUrl(url);
     if (!safe) return match;
-    return '<a class="sv-link" href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
+    return protect(
+      '<a class="sv-link" href="' + escapeHtml(safe) +
+      '" target="_blank" rel="noopener noreferrer">' + label + "</a>"
+    );
+  });
+  out = out.replace(/\bhttps?:\/\/[^\s<>"'\u0001\u0002]+/g, (match) => {
+    const url = markdownAutolinkUrl(match);
+    const safe = markdownLiteSafeUrl(url);
+    if (!safe) return match;
+    const trailing = match.slice(url.length);
+    return protect(
+      '<a class="sv-link sv-autolink" href="' + escapeHtml(safe) +
+      '" target="_blank" rel="noopener noreferrer">' + escapeHtml(safe) + "</a>"
+    ) + trailing;
   });
   out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
   out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   out = out.replace(/\u0001(\d+)\u0001/g, (match, index) => "<code>" + (codeSpans[Number(index)] || "") + "</code>");
+  out = out.replace(/\u0002(\d+)\u0002/g, (match, index) => protectedHtml[Number(index)] || "");
   return out;
 }
 
@@ -8174,6 +8211,7 @@ function sessionDiffCandidate(part, state, input) {
   return null;
 }
 
+// chat-pure:files:start
 function sessionFileHtml(file) {
   if (typeof file === "string") {
     return '<span class="badge sv-file-chip">' + escapeHtml(file) + "</span>";
@@ -8206,8 +8244,11 @@ function sessionFileParts(msg) {
   if (!msg || typeof msg !== "object") return parts;
   for (const f of Array.isArray(msg.files) ? msg.files
     : Array.isArray(msg.attachments) ? msg.attachments : []) parts.push(f);
-  if (Array.isArray(msg.content)) {
-    for (const part of msg.content) {
+  // v1 messages carry `content`, v2 (and stored fallback rows) carry
+  // `parts`; file parts may arrive in either.
+  for (const list of [msg.content, msg.parts]) {
+    if (!Array.isArray(list)) continue;
+    for (const part of list) {
       if (part && typeof part === "object" && String(part.type || "").toLowerCase() === "file") {
         parts.push(part);
       }
@@ -8220,6 +8261,7 @@ function sessionFilesHtml(files) {
   if (!Array.isArray(files) || files.length === 0) return "";
   return '<div class="sv-files">' + files.map(sessionAttachmentHtml).join("") + "</div>";
 }
+// chat-pure:files:end
 
 function sessionToolIcon(status) {
   const icons = { completed: "✓", done: "✓", error: "✗", running: "▶", streaming: "…", pending: "…" };
@@ -11594,14 +11636,17 @@ function wireEvents() {
     if (!btn) return;
     const block = btn.closest(".sv-code-block");
     const codeEl = block ? block.querySelector("pre.sv-code code") : null;
-    const original = btn.textContent || "Copy";
     try {
       await copyTextToClipboard(codeEl ? codeEl.textContent : "");
       btn.textContent = "Copied";
+      btn.classList.add("is-copied");
     } catch (e) {
       btn.textContent = "Copy failed";
     }
-    setTimeout(() => { btn.textContent = original; }, 1200);
+    setTimeout(() => {
+      btn.textContent = "Copy";
+      btn.classList.remove("is-copied");
+    }, 1200);
   });
 
   const coordinatorChatSessionSelect = $("coordinator-chat-session-select");

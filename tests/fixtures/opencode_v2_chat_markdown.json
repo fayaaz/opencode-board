@@ -1,0 +1,82 @@
+{
+  "session_id": "ses_fixture_v2",
+  "messages": [
+    {
+      "id": "msg_user_1",
+      "type": "user",
+      "time": { "created": 1760000000000 },
+      "content": [
+        {
+          "type": "text",
+          "text": "Please look at the screenshot and the failing parser test.\n\n![diagram](https://example.com/diagram.png)\n\nSee https://opencode.ai/docs for context."
+        },
+        {
+          "type": "file",
+          "filename": "screenshot.png",
+          "mime": "image/png",
+          "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+          "source": { "type": "inline" }
+        }
+      ]
+    },
+    {
+      "id": "msg_assistant_1",
+      "type": "assistant",
+      "agent": "build",
+      "model": { "id": "muse-ember-1.1-free", "providerID": "opencode", "variant": "high" },
+      "time": { "created": 1760000001000, "completed": 1760000004000 },
+      "content": [
+        { "type": "step-start" },
+        { "type": "reasoning", "text": "The parser drops inline code before links." },
+        {
+          "type": "text",
+          "text": "Here is the fix:\n\n```rust\nfn parse(input: &str) -> String {\n    input.replace('<', \"&lt;\") // escape first\n}\n```\n\nThen re-run the suite."
+        },
+        {
+          "type": "tool",
+          "name": "edit",
+          "state": {
+            "status": "completed",
+            "input": { "path": "src/lib.rs" },
+            "metadata": {
+              "files": [
+                { "path": "src/lib.rs", "patch": "@@ -1 +1 @@\n-old\n+new" }
+              ]
+            }
+          }
+        },
+        {
+          "type": "file",
+          "filename": "test-report.txt",
+          "mime": "text/plain",
+          "url": "data:text/plain;base64,aGVsbG8="
+        },
+        { "type": "step-finish", "reason": "stop", "cost": 0.01, "tokens": { "input": 100, "output": 50 } }
+      ]
+    },
+    {
+      "id": "msg_user_2",
+      "type": "user",
+      "time": { "created": 1760000005000 },
+      "content": [
+        {
+          "type": "text",
+          "text": "Also check `https://example.com` stays code and [docs](https://example.com/docs) is not double-linked.\n\n```js\nconst url = \"https://example.com\";\n```"
+        }
+      ]
+    },
+    {
+      "id": "msg_assistant_2",
+      "type": "assistant",
+      "agent": "build",
+      "time": { "created": 1760000006000, "completed": 1760000007000 },
+      "content": [
+        {
+          "type": "text",
+          "text": "Done: https://example.com/changelog now autolinks, while ![bad](javascript:alert(1)) stays literal."
+        },
+        { "type": "step-finish", "reason": "stop" }
+      ]
+    }
+  ]
+}
