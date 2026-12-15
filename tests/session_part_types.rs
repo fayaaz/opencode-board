@@ -255,6 +255,15 @@ __try("UNKNOWN", () => sessionMessageHtml({
   ],
 }, null));
 
+__try("UNKNOWN_WITH_TEXT", () => sessionMessageHtml({
+  id: "msg_a_unk_text", type: "assistant", agent: "build",
+  model: { id: "m1", providerID: "p1" }, time: { created: 1700000000000 },
+  content: [
+    { type: "mystery-text-part", id: "prt_12",
+      text: "future text payload", description: "future text thing" },
+  ],
+}, null));
+
 __try("MSG_V1_ALL", () => sessionMessageHtml({
   id: "msg_a_all", type: "assistant", agent: "build", sessionID: "ses_parent",
   model: { id: "m1", providerID: "p1" },
@@ -645,6 +654,26 @@ fn unknown_part_degrades_to_labelled_collapsed_block_without_raw_dump() {
         &segment,
         "unknown part",
         &["&quot;", "12345", "weird", "sv-unknown\" open"],
+    );
+}
+
+#[test]
+fn unknown_part_with_text_degrades_to_labelled_collapsed_block() {
+    let Some(segment) = harness_section("UNKNOWN_WITH_TEXT") else {
+        return;
+    };
+    // An unknown/future part that happens to carry `text` is still
+    // unknown: it must be labelled and collapsed, not silently
+    // promoted to an unlabelled assistant text block.
+    assert_segment_contains(
+        &segment,
+        "unknown part with text",
+        &["sv-unknown", "mystery-text-part", "future text payload"],
+    );
+    assert_segment_lacks(
+        &segment,
+        "unknown part with text",
+        &["sv-text", "&quot;", "sv-unknown\" open"],
     );
 }
 

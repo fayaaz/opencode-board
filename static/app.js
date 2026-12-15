@@ -8505,9 +8505,11 @@ function sessionMessageElement(msg, effectiveCard) {
           html += sessionAgentSwitchHtml(part);
         } else if (partType === "model-switched") {
           html += sessionModelSwitchHtml(part);
-        } else if (typeof part.text === "string" && part.text) {
+        } else if (!partType && typeof part.text === "string" && part.text) {
+          // Only untyped legacy content parts fall back to text; a part
+          // with an unknown/future type stays labelled and collapsed.
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.text)) + "</div>";
-        } else if (typeof part.content === "string" && part.content) {
+        } else if (!partType && typeof part.content === "string" && part.content) {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part.content)) + "</div>";
         } else {
           // Genuinely unknown/future part types degrade to a
