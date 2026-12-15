@@ -1415,6 +1415,7 @@ async fn missing_agent_source_file_blocks() {
         "Assigned agent source file is missing at dispatch",
     )
     .await;
+    pin_card_ok(s.app.clone(), &s.cookie, &card_id, &id_of(&agent, "agent")).await;
 
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["failed"], json!(1), "tick body: {body}");
@@ -2472,5 +2473,551 @@ async fn running_task_part_corroborated_by_active_child_stays_in_progress() {
         card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
         "review",
         "card should move to Review once the corroborating child goes idle"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-project default agent settings (slice 1: settings API + validation)
+// ---------------------------------------------------------------------------
+
+async fn get_project_settings_ok(s: &Setup, project_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET project settings should succeed, got: {body}"
+    );
+    body
+}
+
+#[tokio::test]
+async fn project_default_agent_settings_defaults_to_build_and_persists_and_resets() {
+    let s = setup().await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
+
+    // Default/unset resolves to the built-in `build` agent.
+    let defaults = get_project_settings_ok(&s, &project_id).await;
+    assert_eq!(
+        defaults["ticket_start"]["default_agent"],
+        json!("build"),
+        "unset default_agent should resolve to built-in build, got: {defaults}"
+    );
+
+    // GET /api/projects exposes the same default under settings.
+    let projects = list_projects_ok(&s).await;
+    let project = find_project_by_directory(&projects, &s.root.join("repo"));
+    assert_eq!(
+        project["settings"]["ticket_start"]["default_agent"],
+        json!("build"),
+        "projects list should expose settings.ticket_start.default_agent=build by default, got: {project}"
+    );
+
+    let agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let agent_id = agent["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("agent should have a string id, got: {agent}"))
+        .to_owned();
+    assert_eq!(agent["slug"], json!("fast-coder"), "agent: {agent}");
+
+    // Persist by slug.
+    let updated = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"default_agent": "fast-coder"}}),
+    )
+    .await;
+    assert_eq!(
+        updated["ticket_start"]["default_agent"],
+        json!("fast-coder"),
+        "PUT response should return the persisted default_agent slug, got: {updated}"
+    );
+    let persisted = get_project_settings_ok(&s, &project_id).await;
+    assert_eq!(
+        persisted["ticket_start"]["default_agent"],
+        json!("fast-coder"),
+        "GET should return the persisted default_agent slug, got: {persisted}"
+    );
+    let projects = list_projects_ok(&s).await;
+    let project = find_project_by_directory(&projects, &s.root.join("repo"));
+    assert_eq!(
+        project["settings"]["ticket_start"]["default_agent"],
+        json!("fast-coder"),
+        "projects list should expose the persisted default_agent, got: {project}"
+    );
+
+    // A partial update of other fields must preserve default_agent.
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"ticket_start": {"branch": "ticket"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH other field: {patched}");
+    assert_eq!(
+        patched["ticket_start"]["default_agent"],
+        json!("fast-coder"),
+        "partial PATCH must preserve default_agent, got: {patched}"
+    );
+    assert_eq!(patched["ticket_start"]["branch"], json!("ticket"));
+
+    // Accept the agent id as well as the slug. The stored/returned
+    // value may be normalized to the slug or kept as the supplied id.
+    let by_id = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"default_agent": agent_id}}),
+    )
+    .await;
+    let returned_by_id = by_id["ticket_start"]["default_agent"].clone();
+    assert!(
+        returned_by_id == json!("fast-coder") || returned_by_id == json!(agent_id),
+        "PUT by agent id should persist the slug or the id, got: {by_id}"
+    );
+    let persisted = get_project_settings_ok(&s, &project_id).await;
+    let persisted_by_id = persisted["ticket_start"]["default_agent"].clone();
+    assert!(
+        persisted_by_id == json!("fast-coder") || persisted_by_id == json!(agent_id),
+        "GET after PUT by agent id should return the slug or the id, got: {persisted}"
+    );
+
+    // Flat top-level alias; the built-in `build` is always accepted.
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"default_agent": "build"}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PATCH flat default_agent=build should be accepted, got: {patched}"
+    );
+    assert_eq!(
+        patched["ticket_start"]["default_agent"],
+        json!("build"),
+        "flat alias should set ticket_start.default_agent=build, got: {patched}"
+    );
+
+    // Flat alias with a custom slug.
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"default_agent": "fast-coder"}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH flat alias slug: {patched}");
+    assert_eq!(
+        get_project_settings_ok(&s, &project_id).await["ticket_start"]["default_agent"],
+        json!("fast-coder"),
+        "flat alias slug should persist"
+    );
+
+    // null resets to build.
+    let nulled = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"default_agent": null}}),
+    )
+    .await;
+    assert_eq!(
+        nulled["ticket_start"]["default_agent"],
+        json!("build"),
+        "null default_agent should reset to build, got: {nulled}"
+    );
+
+    // Empty string resets to build.
+    let _ = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"default_agent": "fast-coder"}}),
+    )
+    .await;
+    let emptied = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"default_agent": ""}}),
+    )
+    .await;
+    assert_eq!(
+        emptied["ticket_start"]["default_agent"],
+        json!("build"),
+        "empty default_agent should reset to build, got: {emptied}"
+    );
+
+    // {"reset":["ticket_start"]} resets to build.
+    let _ = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"default_agent": "fast-coder"}}),
+    )
+    .await;
+    let (status, _h, reset) = patch_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({"reset": ["ticket_start"]}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH reset ticket_start: {reset}");
+    assert_eq!(
+        reset["ticket_start"]["default_agent"],
+        json!("build"),
+        "reset of ticket_start should reset default_agent to build, got: {reset}"
+    );
+    assert_eq!(
+        get_project_settings_ok(&s, &project_id).await["ticket_start"]["default_agent"],
+        json!("build"),
+        "reset default_agent=build should persist"
+    );
+}
+
+#[tokio::test]
+async fn project_default_agent_settings_rejects_unknown_slug_and_id() {
+    let s = setup().await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
+    let _agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+
+    for payload in [
+        json!({"ticket_start": {"default_agent": "no-such-agent"}}),
+        json!({"ticket_start": {"default_agent": "00000000-0000-0000-0000-000000000000"}}),
+        json!({"default_agent": "no-such-agent"}),
+    ] {
+        let (status, _h, body) = put_json(
+            s.app.clone(),
+            &format!("/api/projects/{project_id}/settings"),
+            &payload,
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "unknown default_agent should be rejected with 400, payload {payload} got status {status} body: {body}"
+        );
+        let lower = body.to_string().to_ascii_lowercase();
+        assert!(
+            lower.contains("unknown"),
+            "error for unknown default_agent should mention unknown, payload {payload} body: {body}"
+        );
+        assert!(
+            lower.contains("agent"),
+            "error for unknown default_agent should mention the agent, payload {payload} body: {body}"
+        );
+    }
+
+    // Rejected values must not persist; the default remains build.
+    let settings = get_project_settings_ok(&s, &project_id).await;
+    assert_eq!(
+        settings["ticket_start"]["default_agent"],
+        json!("build"),
+        "rejected unknown default_agent must not persist, got: {settings}"
+    );
+}
+
+#[tokio::test]
+async fn project_default_agent_settings_rejects_disabled_agent() {
+    let s = setup().await;
+    let (main_dir, project_id) = setup_real_git_project(&s).await;
+    let agent = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("sleepy-coder", 2),
+    )
+    .await;
+    let agent_id = agent["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("agent should have a string id, got: {agent}"))
+        .to_owned();
+
+    // Disable via the agent file (agents are file-defined), then
+    // resync through the agents list — mirroring
+    // `pinning_disabled_agent_is_rejected` in tests/coordinator.rs.
+    let agent_path = main_dir
+        .join(".opencode")
+        .join("agents")
+        .join("sleepy-coder.md");
+    let content = std::fs::read_to_string(&agent_path).expect("agent file should be readable");
+    let edited = content.replace(
+        "description: sleepy-coder description",
+        "description: sleepy-coder description\ndisable: true",
+    );
+    assert_ne!(
+        edited, content,
+        "agent file should contain the description line: {content}"
+    );
+    std::fs::write(&agent_path, edited).expect("agent file should be writable");
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing agents should succeed, got: {body}"
+    );
+    let disabled = body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["id"].as_str() == Some(agent_id.as_str()))
+        .cloned()
+        .expect("agent listed after resync");
+    assert_eq!(
+        disabled["enabled"],
+        json!(false),
+        "precondition: agent should be disabled via file, got: {body}"
+    );
+
+    for payload in [
+        json!({"ticket_start": {"default_agent": "sleepy-coder"}}),
+        json!({"ticket_start": {"default_agent": agent_id}}),
+    ] {
+        let (status, _h, body) = put_json(
+            s.app.clone(),
+            &format!("/api/projects/{project_id}/settings"),
+            &payload,
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "disabled default_agent should be rejected with 400, payload {payload} got status {status} body: {body}"
+        );
+        let lower = body.to_string().to_ascii_lowercase();
+        assert!(
+            lower.contains("disabled"),
+            "error for disabled default_agent should mention disabled, payload {payload} body: {body}"
+        );
+    }
+
+    let settings = get_project_settings_ok(&s, &project_id).await;
+    assert_eq!(
+        settings["ticket_start"]["default_agent"],
+        json!("build"),
+        "rejected disabled default_agent must not persist, got: {settings}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-project default agent on card creation (slice 2: POST /api/cards)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_card_applies_project_default_agent_and_respects_explicit_pin() {
+    let s = setup().await;
+    let (_main_dir, project_id) = setup_real_git_project(&s).await;
+    let fast = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let fast_id = fast["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("fast-coder should have a string id, got: {fast}"))
+        .to_owned();
+    let other = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        &agent_payload("other-coder", 2),
+    )
+    .await;
+    let other_id = other["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("other-coder should have a string id, got: {other}"))
+        .to_owned();
+
+    // No project default override and no pinned agent supplied: the
+    // built-in `build` sentinel is stored as the pinned agent.
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Default build card",
+        "created without a pinned agent and without a project default",
+    )
+    .await;
+    assert_eq!(
+        card["pinned_agent_id"],
+        json!("build"),
+        "card created with no pinned agent and no project default should pin built-in build, got: {card}"
+    );
+    let fetched = fetch_card_ok(s.app.clone(), &s.cookie, &id_of(&card, "card")).await;
+    assert_eq!(
+        fetched["pinned_agent_id"],
+        json!("build"),
+        "fetched default card should pin built-in build, got: {fetched}"
+    );
+
+    // With a project default (by slug), an unpinned creation resolves it
+    // to that custom agent's DB id.
+    let _ = put_project_settings(
+        &s,
+        &project_id,
+        &json!({"ticket_start": {"default_agent": "fast-coder"}}),
+    )
+    .await;
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Project default card",
+        "created without a pinned agent with fast-coder configured as default",
+    )
+    .await;
+    assert_eq!(
+        card["pinned_agent_id"],
+        json!(fast_id),
+        "card created without a pinned agent should pin the project default agent id, got: {card}"
+    );
+
+    // An explicit pinned custom agent overrides the project default.
+    let (status, _h, card) = post_json(
+        s.app.clone(),
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": "Explicit other card",
+            "description": "explicitly pinned to other-coder",
+            "pinned_agent_id": other_id,
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "explicit pin create: {card}");
+    assert_eq!(
+        card["pinned_agent_id"],
+        json!(other_id),
+        "explicit pinned_agent_id should override the project default, got: {card}"
+    );
+
+    // An explicit built-in `build` pin overrides the project default.
+    let (status, _h, card) = post_json(
+        s.app.clone(),
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": "Explicit build card",
+            "description": "explicitly pinned to the built-in build agent",
+            "pinned_agent_id": "build",
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "explicit build create: {card}");
+    assert_eq!(
+        card["pinned_agent_id"],
+        json!("build"),
+        "explicit pinned_agent_id=build should be stored as the build sentinel, got: {card}"
+    );
+
+    // Explicit null and explicit empty string are deliberate unassigned
+    // overrides: they must not fall back to the project default.
+    for (title, pinned) in [
+        ("Explicit null card", json!(null)),
+        ("Explicit empty card", json!("")),
+    ] {
+        let (status, _h, card) = post_json(
+            s.app.clone(),
+            "/api/cards",
+            &json!({
+                "project_id": project_id,
+                "title": title,
+                "description": "explicitly unassigned",
+                "pinned_agent_id": pinned,
+            }),
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "explicit unassigned create: {card}");
+        assert!(
+            card["pinned_agent_id"].is_null(),
+            "explicit pinned_agent_id {pinned} should leave the card unassigned (null), got: {card}"
+        );
+        let fetched =
+            fetch_card_ok(s.app.clone(), &s.cookie, &id_of(&card, "card")).await;
+        assert!(
+            fetched["pinned_agent_id"].is_null(),
+            "fetched card with explicit pinned_agent_id {pinned} should stay unassigned, got: {fetched}"
+        );
+    }
+
+    // Unknown explicit pinned agents are still rejected.
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": "Unknown agent card",
+            "description": "pinned to a nonexistent agent",
+            "pinned_agent_id": "00000000-0000-0000-0000-000000000000",
+        }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "unknown explicit pinned agent should be rejected with 400, got status {status} body: {body}"
+    );
+
+    // PATCH accepts the built-in `build` sentinel as a pin.
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Patch to build card",
+        "will be pinned to build via PATCH",
+    )
+    .await;
+    let card_id = id_of(&card, "card");
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": "build" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PATCH pinned_agent_id=build should succeed, got status {status} body: {body}"
+    );
+    assert_eq!(
+        body["pinned_agent_id"],
+        json!("build"),
+        "PATCH response should store the build sentinel, got: {body}"
+    );
+    let fetched = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        fetched["pinned_agent_id"],
+        json!("build"),
+        "fetched card after PATCH to build should pin build, got: {fetched}"
     );
 }

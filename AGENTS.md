@@ -59,8 +59,11 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
 
 1. **Backlog → Ready** (human, drag or `board move`).
 2. **Dispatch** (coordinator tick): pick an agent (the card's pinned agent,
-   else the enabled custom agent with the fewest In Progress cards under its
-   `max_concurrent` cap, else the built-in `build` agent), then
+   else the project's configured `ticket_start.default_agent`, which
+   defaults to the built-in `build` agent rather than an arbitrary custom
+   agent; enabled custom candidates exclude `mode: subagent` agents, and a
+   missing/disabled/subagent-only configured default falls back to built-in
+   `build`), then
    `POST /api/worktree` (`task-<cardid8>`), `POST /api/session`,
    `POST /api/session/{id}/agent` (+ `/model` for custom agents), and
    `POST /api/session/{id}/prompt` with the card text, board-CLI instructions
@@ -72,10 +75,20 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
    the coordinator `update_project_settings` action) control worktree
    preparation (`opencode`/default vs `none`), whether dispatch creates/
    checks out a configured ticket branch template, whether the dispatch
-   prompt asks the agent to commit/leave clean, and whether reconcile
-   auto-finalizes detached/dirty work. Defaults are permissive and
-   workflow-agnostic: OpenCode's detached worktree stays untouched, no
-   branch/commit prompt is emitted, and no git mutations happen.
+   prompt asks the agent to commit/leave clean, whether reconcile
+   auto-finalizes detached/dirty work, and the per-project default agent
+   (`ticket_start.default_agent`, a slug or agent id, default built-in
+   `build`, validated as an existing enabled project agent or `build`).
+   Newly created cards without an explicit agent (API, create-from-session,
+   coordinator `create_card`) adopt that default as their pinned agent;
+   an explicit pinned agent or explicit null overrides it. Defaults are
+   permissive and workflow-agnostic: OpenCode's detached worktree stays
+   untouched, no branch/commit prompt is emitted, no git mutations happen,
+   and unpinned dispatch resolves to the configured default agent
+   (built-in `build` unless overridden). The Project settings UI edits
+   `default_agent` (`build (built-in default)` plus project agents), and the
+   new-card drawer preselects and clearly displays the project default pinned
+   agent (default built-in `build`).
 3. **Reconcile** (each tick): a session seen active in this In Progress
    residency and now gone finishes the card → **Review** — but only after
    stage-0 liveness, corroborated against live session state: no
@@ -414,11 +427,17 @@ plan keeps the local-file -> AGENTS.md -> inference -> ask-the-user fallback
 above, and ambiguous/missing configuration still asks (`needs-input`)
 rather than guessing. Separate per-project ticket-start settings
 (`ticket_start`: `worktree`, `branch`, `branch_template`, `prompt`,
-`auto_finalize`, `commit_message`) control dispatch/reconcile behavior; the
-defaults (`worktree: opencode`, `branch: none`, `prompt: none`,
-`auto_finalize: none`) are permissive and perform no forced branch/commit
-workflow or automatic git mutations. Other projects need not configure
-either section.
+`auto_finalize`, `commit_message`, `default_agent`) control dispatch/reconcile
+behavior; the defaults (`worktree: opencode`, `branch: none`, `prompt: none`,
+`auto_finalize: none`, `default_agent: build`) are permissive and perform no
+forced branch/commit workflow or automatic git mutations.
+`ticket_start.default_agent` (also accepted as the flat `default_agent`
+alias) names the slug or id of the agent applied to newly created cards
+without an explicit agent and preferred at dispatch for unpinned cards;
+unset/null/empty resolves to the built-in `build` agent, which is always
+valid, while any other value must be an existing enabled agent in the
+project (unknown or disabled agents are rejected). Other projects need not
+configure either section.
 
 The strategy key accepts `merge` (a `--no-ff` merge commit, this
 project's choice), `squash` (one squashed commit), `rebase-ff` (ticket

@@ -407,6 +407,62 @@ async fn patch_json(
     request_json(app, "PATCH", uri, cookie, Some(payload)).await
 }
 
+async fn put_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "PUT", uri, cookie, Some(payload)).await
+}
+
+async fn put_project_settings_ok(s: &Setup, payload: &Value) -> Value {
+    let (status, _h, body) = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        payload,
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PUT project settings should succeed, got status {status} body: {body}"
+    );
+    body
+}
+
+/// Force a card Ready and explicitly unassigned (`pinned_agent_id: null`),
+/// simulating a legacy card that predates creation-time defaults.
+async fn create_ready_unpinned_card(s: &Setup, title: &str, description: &str) -> String {
+    let card_id = create_ready_card(s.app.clone(), &s.cookie, &s.project_id, title, description).await;
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": null }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clearing pin should succeed, got: {body}");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        card["pinned_agent_id"].is_null(),
+        "precondition: card should be explicitly unpinned before dispatch, got: {card}"
+    );
+    card_id
+}
+
+async fn pin_card_to(s: &Setup, card_id: &str, agent_id: &str) {
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": agent_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pinning card should succeed, got: {body}");
+}
+
 struct Setup {
     app: Router,
     cookie: String,
@@ -881,6 +937,11 @@ async fn dispatch_happy_path() {
     )
     .await;
     let agent_id = agent_id_of(&agent);
+    put_project_settings_ok(
+        &s,
+        &json!({"ticket_start": {"default_agent": "fast-coder"}}),
+    )
+    .await;
 
     let card_id = create_ready_card(
         s.app.clone(),
@@ -1358,6 +1419,11 @@ async fn concurrency_cap() {
         &agent_payload("solo-coder", 1),
     )
     .await;
+    put_project_settings_ok(
+        &s,
+        &json!({"ticket_start": {"default_agent": "solo-coder"}}),
+    )
+    .await;
 
     let mut card_ids = Vec::new();
     for title in ["Cap one", "Cap two", "Cap three"] {
@@ -1667,6 +1733,11 @@ async fn pending_acceptance_dead_session_blocks_after_grace_with_named_error() {
         &s.cookie,
         &s.project_id,
         &agent_payload("fast-coder", 2),
+    )
+    .await;
+    put_project_settings_ok(
+        &s,
+        &json!({"ticket_start": {"default_agent": "fast-coder"}}),
     )
     .await;
     let card_id = create_ready_card(
@@ -2035,6 +2106,19 @@ async fn pinning_disabled_agent_is_rejected() {
         "The pin cannot be honoured",
     )
     .await;
+    // Clear the creation-time default pin so the card starts unassigned.
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": null }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "clearing the pin should succeed, got: {body}"
+    );
 
     let (status, _h, body) = patch_json(
         s.app.clone(),
@@ -2058,4 +2142,258 @@ async fn pinning_disabled_agent_is_rejected() {
         card["pinned_agent_id"].is_null(),
         "a rejected disabled pin must not be stored, got: {card}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 18. Per-project default agent at dispatch (slice 2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dispatch_unpinned_uses_build_when_no_default_override() {
+    let s = setup().await;
+    let _fast = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+    let _other = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("other-coder", 2),
+    )
+    .await;
+
+    // Legacy/unpinned card with enabled custom agents present and no
+    // project default override: dispatch must use built-in build, not a
+    // least-busy custom agent.
+    let card_id = create_ready_unpinned_card(&s, "Legacy unpinned work", "predates project defaults").await;
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "tick: {body}");
+
+    assert_any_call_contains(&s.fake, &["/agent", "\"build\""], "builtin build agent for unpinned card");
+    let calls = fake_calls(&s.fake);
+    assert!(
+        !calls.iter().any(|c| c.contains("fast-coder") || c.contains("other-coder")),
+        "unpinned dispatch with no default override must not pick a custom agent, calls: {calls:?}"
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(card["agent_id"].is_null(), "builtin-dispatched card agent_id should be null: {card}");
+    assert_eq!(card["agent_slug"], json!("build"), "builtin-dispatched card agent_slug should be build: {card}");
+}
+
+#[tokio::test]
+async fn dispatch_prefers_configured_default_over_least_busy_and_explicit_pin_wins() {
+    let s = setup().await;
+    let a = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("default-coder", 3),
+    )
+    .await;
+    let a_id = agent_id_of(&a);
+    let b = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("other-coder", 3),
+    )
+    .await;
+    let b_id = agent_id_of(&b);
+
+    put_project_settings_ok(
+        &s,
+        &json!({"ticket_start": {"default_agent": "default-coder"}}),
+    )
+    .await;
+
+    // Make the default agent busy with an explicitly pinned card.
+    let busy_card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Busy default work",
+        "occupies the default agent",
+    )
+    .await;
+    pin_card_to(&s, &busy_card_id, &a_id).await;
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "busy-pin tick: {body}");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &busy_card_id).await;
+    assert_eq!(card["agent_id"], json!(a_id), "busy card should dispatch to pinned default-coder: {card}");
+
+    // An unpinned card still prefers the configured default (busy with
+    // 1) over the least-busy other agent (0), under its cap.
+    let unpinned_id = create_ready_unpinned_card(&s, "Unpinned prefers default", "should use the project default").await;
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "unpinned tick: {body}");
+    assert_any_call_contains(&s.fake, &["/agent", "default-coder"], "configured default agent assignment");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &unpinned_id).await;
+    assert_eq!(
+        card["agent_id"],
+        json!(a_id),
+        "unpinned card should dispatch to the configured project default agent, not least-busy other-coder: {card}"
+    );
+    assert_eq!(card["agent_slug"], json!("default-coder"), "unpinned card slug: {card}");
+
+    // An explicit pin overrides the project default.
+    let pinned_b_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Explicitly pinned work",
+        "should use the pinned agent over the project default",
+    )
+    .await;
+    pin_card_to(&s, &pinned_b_id, &b_id).await;
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "explicit-pin tick: {body}");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &pinned_b_id).await;
+    assert_eq!(
+        card["agent_id"],
+        json!(b_id),
+        "explicitly pinned card should dispatch to its pin over the project default: {card}"
+    );
+    assert_eq!(card["agent_slug"], json!("other-coder"), "explicitly pinned card slug: {card}");
+}
+
+#[tokio::test]
+async fn dispatch_excludes_subagent_agents_when_unpinned() {
+    let s = setup().await;
+    let sub = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &json!({
+            "slug": "tdd-go-implementer",
+            "description": "tdd-go-implementer description",
+            "mode": "subagent",
+            "provider_id": "opencode-go",
+            "model_id": "deepseek-v4.1-flash",
+            "variant": "high",
+            "max_concurrent": 2,
+        }),
+    )
+    .await;
+    assert_eq!(
+        sub["mode"],
+        json!("subagent"),
+        "precondition: agent should be a subagent-mode agent, got: {sub}"
+    );
+    let _fast = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("fast-coder", 2),
+    )
+    .await;
+
+    // No default override: an unpinned card must not auto-dispatch to
+    // the subagent-mode agent (nor to least-busy fast-coder); it uses
+    // the built-in build agent.
+    let card_id = create_ready_unpinned_card(&s, "Unpinned subagent guard", "must not use a subagent").await;
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "tick: {body}");
+
+    assert_any_call_contains(&s.fake, &["/agent", "\"build\""], "builtin build agent instead of a subagent");
+    let calls = fake_calls(&s.fake);
+    assert!(
+        !calls.iter().any(|c| c.contains("tdd-go-implementer")),
+        "unpinned dispatch must never assign a subagent-mode agent, calls: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains("fast-coder")),
+        "unpinned dispatch with no default override must not pick least-busy fast-coder, calls: {calls:?}"
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(card["agent_id"].is_null(), "builtin-dispatched card agent_id should be null: {card}");
+    assert_eq!(card["agent_slug"], json!("build"), "builtin-dispatched card agent_slug should be build: {card}");
+
+    // A pinned normal agent still dispatches normally afterwards.
+    let fast_id = {
+        let (status, _h, body) = get_json(
+            s.app.clone(),
+            &format!("/api/projects/{}/agents", s.project_id),
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "list agents: {body}");
+        body["agents"].as_array().unwrap().iter().find(|a| a["slug"].as_str() == Some("fast-coder")).unwrap()["id"].as_str().unwrap().to_owned()
+    };
+    let pinned_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Pinned normal work",
+        "a pinned normal agent still works",
+    )
+    .await;
+    pin_card_to(&s, &pinned_id, &fast_id).await;
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "pinned tick: {body}");
+    assert_any_call_contains(&s.fake, &["/agent", "fast-coder"], "pinned normal agent assignment");
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &pinned_id).await;
+    assert_eq!(card["agent_id"], json!(fast_id), "pinned normal card: {card}");
+}
+
+#[tokio::test]
+async fn dispatch_unpinned_falls_back_to_build_when_configured_default_disabled() {
+    let s = setup().await;
+    let a = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("default-coder", 2),
+    )
+    .await;
+    let a_id = agent_id_of(&a);
+    let _b = create_agent_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &agent_payload("other-coder", 2),
+    )
+    .await;
+
+    put_project_settings_ok(
+        &s,
+        &json!({"ticket_start": {"default_agent": "default-coder"}}),
+    )
+    .await;
+
+    // Disable the configured default via its agent file, then resync
+    // through the agents list (mirrors pinning_disabled_agent_is_rejected).
+    let agent_path = s.dir.join(".opencode").join("agents").join("default-coder.md");
+    let content = std::fs::read_to_string(&agent_path).expect("agent file");
+    let edited = content.replace("description: default-coder description", "description: default-coder description\ndisable: true");
+    assert_ne!(edited, content, "agent file should contain the description line: {content}");
+    std::fs::write(&agent_path, edited).expect("rewrite agent file");
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/agents", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "listing agents should succeed, got: {body}");
+    let disabled = body["agents"].as_array().expect("agents array").iter().find(|x| x["id"].as_str() == Some(a_id.as_str())).cloned().expect("agent listed after resync");
+    assert_eq!(disabled["enabled"], json!(false), "precondition: default agent should be disabled via file, got: {body}");
+
+    // The unpinned card falls back to built-in build instead of
+    // failing or picking an arbitrary other custom agent.
+    let card_id = create_ready_unpinned_card(&s, "Disabled default fallback", "default agent was disabled").await;
+    let body = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(body["dispatched"], json!(1), "fallback tick: {body}");
+
+    assert_any_call_contains(&s.fake, &["/agent", "\"build\""], "builtin build fallback when the configured default is disabled");
+    let calls = fake_calls(&s.fake);
+    assert!(
+        !calls.iter().any(|c| c.contains("other-coder") || c.contains("default-coder")),
+        "disabled-default fallback must not pick an arbitrary custom agent, calls: {calls:?}"
+    );
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(card["agent_id"].is_null(), "builtin fallback card agent_id should be null: {card}");
+    assert_eq!(card["agent_slug"], json!("build"), "builtin fallback card agent_slug should be build: {card}");
 }

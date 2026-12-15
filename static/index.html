@@ -87,6 +87,11 @@
               <option value="commit">Attach ticket branch + commit dirty work</option>
             </select>
           </label>
+          <label>Default agent (new cards / unpinned dispatch)
+            <select id="project-ticket-default-agent">
+              <option value="build">build (built-in default)</option>
+            </select>
+          </label>
           <label>Auto-commit message
             <input id="project-ticket-commit-message" type="text" placeholder="optional template">
           </label>
@@ -390,6 +395,7 @@
     <label>Pinned agent
       <select id="drawer-pinned-agent"></select>
     </label>
+    <p id="drawer-pinned-agent-hint" class="muted">New cards use the project's default agent (default: build (built-in default)); configure it in Project settings.</p>
     <label>Model provider
       <select id="drawer-provider-select" class="drawer-model-provider card-model-provider-select pinned-model-provider-select"></select>
       <input id="drawer-model-provider" class="drawer-pinned-provider" type="text" placeholder="provider id (manual)" aria-label="Ticket model provider (manual)">

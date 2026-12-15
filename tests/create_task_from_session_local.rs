@@ -218,3 +218,31 @@ async fn create_card_links_source_session_in_backlog() {
     assert_eq!(created["source_session_id"],json!(sid),"{created}");
     assert_eq!(created["title"],json!("Direct created"),"{created}");
 }
+
+#[tokio::test]
+async fn create_task_from_session_applies_default_agent_and_forwards_explicit_pin() {
+    let s=setup().await; let (cid,_sid)=dispatch_card(&s).await;
+
+    // No pinned_agent_id and no project default override: the new card
+    // pins the built-in build sentinel.
+    let (st,_h,created)=postj(s.app.clone(),&format!("/api/cards/{cid}/create-task-from-session"),&json!({"title":"Default agent task","description":"body"}),Some(&s.cookie)).await;
+    assert_eq!(st,StatusCode::CREATED,"{created}");
+    assert_eq!(created["pinned_agent_id"],json!("build"),"create-task-from-session without pinned_agent_id should pin built-in build by default: {created}");
+    let (st,_h,fetched)=getj(s.app.clone(),&format!("/api/cards/{}",created["id"].as_str().unwrap()),Some(&s.cookie)).await;
+    assert_eq!(st,StatusCode::OK,"{fetched}");
+    assert_eq!(fetched["pinned_agent_id"],json!("build"),"fetched create-task-from-session card should pin build: {fetched}");
+
+    // Explicit null must be forwarded through create-from-session, not
+    // dropped and replaced by the default.
+    let (st,_h,created)=postj(s.app.clone(),&format!("/api/cards/{cid}/create-task-from-session"),&json!({"title":"Explicit unassigned task","description":"body","pinned_agent_id":null}),Some(&s.cookie)).await;
+    assert_eq!(st,StatusCode::CREATED,"{created}");
+    assert!(created["pinned_agent_id"].is_null(),"explicit pinned_agent_id null via create-task-from-session should leave the card unassigned: {created}");
+    let (st,_h,fetched)=getj(s.app.clone(),&format!("/api/cards/{}",created["id"].as_str().unwrap()),Some(&s.cookie)).await;
+    assert_eq!(st,StatusCode::OK,"{fetched}");
+    assert!(fetched["pinned_agent_id"].is_null(),"fetched card with explicit null pin should stay unassigned: {fetched}");
+
+    // Explicit build stays build.
+    let (st,_h,created)=postj(s.app.clone(),&format!("/api/cards/{cid}/create-task-from-session"),&json!({"title":"Explicit build task","description":"body","pinned_agent_id":"build"}),Some(&s.cookie)).await;
+    assert_eq!(st,StatusCode::CREATED,"{created}");
+    assert_eq!(created["pinned_agent_id"],json!("build"),"explicit pinned_agent_id build via create-task-from-session should pin build: {created}");
+}
