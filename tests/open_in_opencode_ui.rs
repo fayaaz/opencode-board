@@ -167,6 +167,7 @@ async fn shared_chat_shell_headers_offer_open_in_opencode_actions() {
             r#"data-open-in-opencode-action="desktop""#,
             r#"data-open-in-opencode-action="cli""#,
             r#"data-open-in-opencode-action="session-id""#,
+            r#"data-open-in-opencode-status"#,
             r#"data-surface="coordinator""#,
             r#"data-surface="session""#,
         ],
@@ -176,6 +177,10 @@ async fn shared_chat_shell_headers_offer_open_in_opencode_actions() {
     assert!(
         body.matches("data-open-in-opencode").count() >= 3,
         "index.html should render the control in the shared template and both live headers"
+    );
+    assert!(
+        body.matches("data-open-in-opencode-status").count() >= 3,
+        "every Open in OpenCode menu should include a visible status/feedback line"
     );
 }
 
@@ -192,6 +197,9 @@ async fn app_js_wires_session_ids_directories_and_clipboard() {
             "openInOpenCodeCliCommand",
             "openInOpenCodeSessionId",
             "openInOpenCodeDirectory",
+            "openInOpenCodeDesktopLaunch",
+            "openInOpenCodeDesktopStatus",
+            "data-open-in-opencode-status",
             "opencode://session/",
             "opencode --session",
             "coordinatorUpstreamSessionId",
@@ -199,7 +207,13 @@ async fn app_js_wires_session_ids_directories_and_clipboard() {
             "worktree_dir",
             "projectDirectoryById",
             "copyChatText",
+            "openInOpenCodeDesktopLaunch(sessionId)",
+            "watchOpenInOpenCodeDesktopLaunch(menu, sessionId)",
         ],
+    );
+    assert!(
+        !body.contains("window.location.href = openInOpenCodeDeepLink(sessionId)"),
+        "Open in Desktop must not silently assign the custom scheme to window.location"
     );
 }
 
@@ -215,6 +229,7 @@ async fn style_css_styles_the_open_in_opencode_menu() {
             ".chat-shell-open-menu-panel",
             ".chat-shell-open-menu-item",
             ".chat-shell-open-menu-hint",
+            ".chat-shell-open-menu-status",
         ],
     );
 }
@@ -242,6 +257,74 @@ const HARNESS_JS: &str = r#"
   assertEq(openInOpenCodeCliCommand("ses_abc", "/home/u/it's here"), "opencode --session ses_abc '/home/u/it'\\''s here'", "cli escapes single quotes");
   assertEq(openInOpenCodeCliCommand("", "/home/u/project"), "", "cli needs a session id");
   assertEq(openInOpenCodeCliCommand("ses_abc", "  "), "opencode --session ses_abc", "blank directory is omitted");
+
+  // Desktop launch: activate a temporary anchor (a user gesture) instead of
+  // assigning window.location to the custom scheme, and report failures.
+  var clicked = [];
+  var fakeAnchor = {
+    href: "",
+    attrs: {},
+    style: {},
+    parentNode: null,
+    setAttribute: function (name, value) { this.attrs[name] = value; },
+    click: function () { clicked.push(this.href); },
+    remove: function () { this.parentNode = null; }
+  };
+  var fakeBody = {
+    children: [],
+    appendChild: function (el) { el.parentNode = this; this.children.push(el); },
+    removeChild: function (el) { el.parentNode = null; this.children = this.children.filter(function (c) { return c !== el; }); }
+  };
+  var fakeDoc = {
+    body: fakeBody,
+    createElement: function (tag) {
+      if (tag !== "a") throw new Error("expected an anchor, got " + tag);
+      return fakeAnchor;
+    }
+  };
+  var launch = openInOpenCodeDesktopLaunch("ses_abc", { document: fakeDoc, window: null });
+  assertEq(launch.ok, true, "desktop launch succeeds via anchor");
+  assertEq(launch.via, "anchor", "desktop launch uses anchor activation");
+  assertEq(clicked, ["opencode://session/ses_abc"], "anchor click carries the deep link");
+  assertEq(fakeAnchor.href, "opencode://session/ses_abc", "anchor href is the deep link");
+  assertEq(fakeAnchor.attrs.href, "opencode://session/ses_abc", "anchor href set as an attribute");
+  assertEq(fakeBody.children.length, 0, "temporary anchor is removed");
+
+  var missing = openInOpenCodeDesktopLaunch("", { document: fakeDoc, window: null });
+  assertEq(missing.ok, false, "no session id cannot launch");
+
+  var opened = [];
+  var fallback = openInOpenCodeDesktopLaunch("ses abc/1", {
+    document: {
+      body: fakeBody,
+      createElement: function () {
+        return {
+          style: {},
+          setAttribute: function () {},
+          click: function () { throw new Error("blocked"); },
+          remove: function () { this.parentNode = null; }
+        };
+      }
+    },
+    window: { open: function (href, target) { opened.push([href, target]); } }
+  });
+  assertEq(fallback.ok, true, "blocked anchor falls back to window.open");
+  assertEq(fallback.via, "window.open", "fallback reports window.open");
+  assertEq(opened, [["opencode://session/ses%20abc%2F1", "_self"]], "window.open carries the deep link");
+
+  var none = openInOpenCodeDesktopLaunch("ses_abc", { document: null, window: null });
+  assertEq(none.ok, false, "no launcher reports failure");
+
+  assertEq(openInOpenCodeDesktopStatus("", "missing"), "No OpenCode session id yet for this chat.", "missing session status");
+  assertEq(openInOpenCodeDesktopStatus("ses_abc", "opening"), "Opening OpenCode Desktop…", "opening status");
+  assertEq(openInOpenCodeDesktopStatus("ses_abc", "opened"), "Opened in OpenCode Desktop.", "opened status");
+  var failedStatus = openInOpenCodeDesktopStatus("ses_abc", "failed");
+  if (failedStatus.indexOf("No response from OpenCode Desktop") === -1) {
+    throw new Error("failed desktop status should explain that Desktop did not respond: " + failedStatus);
+  }
+  if (failedStatus.indexOf("Copy CLI command") === -1) {
+    throw new Error("failed desktop status should point to Copy CLI command: " + failedStatus);
+  }
 
   if (typeof print === "function") {
     print("OPEN_IN_OPENCODE_OK");

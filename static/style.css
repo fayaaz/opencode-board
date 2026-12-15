@@ -283,6 +283,8 @@ input[type="checkbox"] { width: auto; }
 .chat-shell-open-menu-item { text-align: left; background: transparent; border: none; border-radius: 6px; padding: 6px 8px; font-size: 12px; color: var(--text-body); cursor: pointer; }
 .chat-shell-open-menu-item:hover, .chat-shell-open-menu-item:focus-visible { background: var(--panel); color: var(--text); }
 .chat-shell-open-menu-hint { margin: 2px 4px 0; padding-top: 5px; border-top: 1px solid var(--border); color: var(--faint); font-size: 11px; line-height: 1.4; }
+.chat-shell-open-menu-status { margin: 2px 4px 0; padding-top: 5px; border-top: 1px solid var(--border); color: var(--warn); font-size: 11px; line-height: 1.4; }
+.chat-shell-open-menu-status[hidden] { display: none; }
 /* The shared shell clips its rounded corners; let the header menu escape
    while it is open (the transcript is untouched). */
 .chat-shell:has(.chat-shell-open-menu[open]) { overflow: visible; }
