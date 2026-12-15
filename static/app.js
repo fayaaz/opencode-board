@@ -2725,6 +2725,24 @@ function mergeChatLiveArrivals(fetched, liveMessages, watermark, state) {
       fetchedById.set(String(message.id), message);
     }
   });
+  // New live-only arrivals (which carry no `time.created` from the stream
+  // reducer) belong right after the last baseline message present in the
+  // fetched snapshot, not appended after newer fetched messages that would
+  // reorder the transcript. With no baseline message in the snapshot keep
+  // the historical append behaviour.
+  let liveInsertAt = fetched.length;
+  for (let index = fetched.length - 1; index >= 0; index -= 1) {
+    const message = fetched[index];
+    if (
+      message &&
+      message.id !== undefined &&
+      message.id !== null &&
+      baselineIds.has(String(message.id))
+    ) {
+      liveInsertAt = index + 1;
+      break;
+    }
+  }
   for (const liveMessage of liveMessages) {
     if (!liveMessage || liveMessage.id === undefined || liveMessage.id === null) continue;
     const messageId = String(liveMessage.id);
@@ -2739,7 +2757,8 @@ function mergeChatLiveArrivals(fetched, liveMessages, watermark, state) {
       // already carries the message, in which case upsert its parts.
       if (!fetchedMessage) {
         const copy = cloneTranscriptRow(liveMessage);
-        fetched.push(copy);
+        fetched.splice(liveInsertAt, 0, copy);
+        liveInsertAt += 1;
         fetchedById.set(messageId, copy);
       } else {
         upsertChangedTranscriptParts(
@@ -3577,10 +3596,11 @@ async function sendCoordinatorChatMessage(message, files, target) {
       clearChatDraft(coordinatorDraftKey(pid, captured.coordinatorSessionId));
     }
     if (!chatPending && isCurrentTarget()) {
-      // Both messages are persisted server-side now; drop the
-      // optimistic/provisional nodes and reload history to reconcile
-      // without duplicates.
-      clearCoordinatorChatProvisional();
+      // Both messages are persisted server-side now; reload history to
+      // reconcile without duplicates. Keep the optimistic/provisional
+      // nodes on screen until the reload render supersedes them (clearing
+      // them before the fetch resolves flashes the sent message away and
+      // leaves a gap until the persisted echo renders).
       await loadCoordinatorChat(pid).catch(() => {});
       if (isCurrentTarget()) {
         await loadBoard(pid);
@@ -3897,10 +3917,12 @@ function handleCoordinatorChatMessageEvent(data) {
     if (coordinatorChatSendInFlight && !coordinatorChatPendingTurn) return;
     const wasPending = coordinatorChatPendingTurn;
     if (wasPending) {
+      // Clear the busy flags but keep the provisional/optimistic/live UI:
+      // the reload below renders the persisted turn and supersedes them in
+      // one frame, so there is no blank/flash gap mid-fetch.
       coordinatorChatPendingTurn = false;
       coordinatorChatSendInFlight = false;
       coordinatorChatPendingTurnId = null;
-      clearCoordinatorChatProvisional();
     }
     await loadCoordinatorChat(pid).catch(() => {});
     if (wasPending) {
@@ -4213,8 +4235,10 @@ async function loadCoordinatorChat(projectId) {
   if (!listEl) return;
   // Watermark at load start: live events arriving during the awaits
   // below merge into coordinatorTranscriptMessages and must survive
-  // the fetched snapshot (see mergeChatLiveArrivals).
-  const streamWatermark = captureChatStreamWatermark(
+  // the fetched snapshot (see mergeChatLiveArrivals). Recaptured when
+  // `/messages` detects a new upstream session below, so the new
+  // session's during-fetch arrivals are not dropped as a stale epoch.
+  let streamWatermark = captureChatStreamWatermark(
     coordinatorTranscriptMessages,
     coordinatorStreamState
   );
@@ -4233,6 +4257,13 @@ async function loadCoordinatorChat(projectId) {
       );
       coordinatorTranscriptMessages = [];
       clearCoordinatorChatProvisional();
+      // The old watermark/baseline describe the previous session; recapture
+      // for the reset session so live events for the NEW session arriving
+      // during the transcript fetch survive the session-switch reload.
+      streamWatermark = captureChatStreamWatermark(
+        coordinatorTranscriptMessages,
+        coordinatorStreamState
+      );
     }
     coordinatorUpstreamSessionId = chatSessionId;
     storedMessages = asArray(data, ["messages"]);
@@ -4260,11 +4291,10 @@ async function loadCoordinatorChat(projectId) {
   // chips are appended to that one conversation; when no transcript is
   // available yet (no coordinator session), fall back to stored messages.
   let renderedTranscript = false;
-  // A live holder from streamed partials must not duplicate the full
-  // transcript/fallback render below.
-  listEl
-    .querySelectorAll(":scope > .coordinator-chat-live-transcript")
-    .forEach((el) => el.remove());
+  // Keep any live holder from streamed partials on screen while the
+  // transcript fetch is in flight; the full render below (and the
+  // stored-message fallback) supersede it synchronously in one frame, so
+  // streamed messages never blank out during the reload.
   try {
     const transcript = await fetchJson(`/api/projects/${pid}/coordinator-chat/transcript`);
     if (!isCurrent()) return;
