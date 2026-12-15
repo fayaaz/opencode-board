@@ -343,3 +343,26 @@ async fn load_coordinator_chat_uses_coordinator_transcript_cache() {
         &["coordinatorTranscriptMessages", "coordinatorUpstreamSessionId"],
     );
 }
+
+// ---------------------------------------------------------------------------
+// 14. The session surface scopes its reducer state to the session on screen
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn session_surface_scopes_stream_state_to_viewed_session() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/app.js").await;
+    let region = function_region(&body, "handleSessionStreamEvent");
+    assert_contains_all(
+        region,
+        "handleSessionStreamEvent",
+        &[
+            // A new session restarts its seq space at 1; an unscoped state
+            // would drop it as a stale duplicate.
+            "sessionStreamState = chatStreamStateForSession",
+            // Child/subagent views must stream the child session, not the
+            // card's parent session.
+            "viewedSessionId",
+        ],
+    );
+}

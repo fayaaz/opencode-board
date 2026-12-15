@@ -3184,10 +3184,25 @@ function handleSessionStreamEvent(data) {
     return;
   }
   // Card session surface: only the modal, and only for the exact
-  // session id it is showing.
+  // session it is showing. A child/subagent view streams the child
+  // session; the card's own session streams otherwise.
   const viewer = $("session-viewer");
-  const currentSessionId = currentCard ? currentCard.session_id : "";
+  const viewingChildId =
+    viewedSessionCardId && currentCard &&
+    String(viewedSessionCardId) === String(currentCard.id)
+      ? viewedSessionId
+      : null;
+  const currentSessionId = viewingChildId
+    ? String(viewingChildId)
+    : currentCard ? currentCard.session_id : "";
   if (viewer && !viewer.hidden && chatStreamMatchesSession(data, currentSessionId)) {
+    // Scope the seq/epoch state to the session on screen: seq is per
+    // upstream session, so switching sessions restarts it at 1 and an
+    // unscoped state would drop the new session's events as duplicates.
+    sessionStreamState = chatStreamStateForSession(
+      sessionStreamState,
+      currentSessionId
+    );
     const observed = chatStreamStateObserve(sessionStreamState, data);
     sessionStreamState = observed.state;
     if (observed.kind === "apply") {

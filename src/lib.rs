@@ -720,6 +720,10 @@ async fn relay_opencode_events(state: AppState) {
     // reconnected (matching OpenCode's own client default).
     let idle_timeout = std::time::Duration::from_secs(45);
     let mut backoff = initial_backoff;
+    // Whether a previous upstream connection succeeded: a reconnect starts a
+    // new epoch/seq space, so clients must resync instead of waiting for the
+    // next event (or the slow fallback poll).
+    let mut had_connection = false;
     loop {
         let mut request = state.oc_event_client.get(&url);
         if let Some(password) = &state.opencode_password {
@@ -728,11 +732,19 @@ async fn relay_opencode_events(state: AppState) {
         let sent = tokio::time::timeout(header_timeout, request.send()).await;
         match sent {
             Ok(Ok(response)) if response.status().is_success() => {
+                if had_connection {
+                    publish_json(&state, json!({ "type": "stream_reset" }));
+                }
+                had_connection = true;
                 // A successful connection resets the reconnect backoff so a
                 // later drop retries at the initial delay, not the cap.
                 backoff = initial_backoff;
                 let mut stream = response.bytes_stream();
-                let mut buffer = String::new();
+                // Raw bytes until a full line is available: an HTTP chunk may
+                // end in the middle of a multibyte UTF-8 character, which
+                // decoding per chunk would corrupt. `\n` never occurs inside
+                // a UTF-8 sequence, so splitting on it is safe.
+                let mut buffer: Vec<u8> = Vec::new();
                 // A fresh epoch (and seq/version state) per upstream
                 // connection, so clients can detect a relay reconnect.
                 let mut normalizer = StreamEventNormalizer::new();
@@ -742,10 +754,14 @@ async fn relay_opencode_events(state: AppState) {
                         Ok(Some(Ok(bytes))) => bytes,
                         Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
                     };
-                    buffer.push_str(&String::from_utf8_lossy(&chunk));
-                    while let Some(pos) = buffer.find('\n') {
-                        let line: String = buffer[..pos].trim_end_matches('\r').to_owned();
-                        buffer.drain(..=pos);
+                    buffer.extend_from_slice(&chunk);
+                    while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
+                        let mut line: Vec<u8> = buffer.drain(..=pos).collect();
+                        line.pop();
+                        if line.last() == Some(&b'\r') {
+                            line.pop();
+                        }
+                        let line = String::from_utf8_lossy(&line);
                         if let Some(payload) = sse_event_value(&line) {
                             // Legacy message first, so existing WS consumers
                             // see the same update before the normalized one.
