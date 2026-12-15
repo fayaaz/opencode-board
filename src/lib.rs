@@ -12619,6 +12619,85 @@ async fn delete_card_attachment(
     Ok(Json(json!({ "status": "ok" })))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardTokenStatus {
+    Valid,
+    ExpiredOrRevoked,
+    Missing,
+}
+
+/// Validity of a card's newest `board` CLI token. Mirroring the
+/// coordinator token check, a token expiring within five minutes counts
+/// as expired so the follow-up does not hand out a credential that dies
+/// mid-turn.
+async fn card_cli_token_status(state: &AppState, card_id: &str) -> CardTokenStatus {
+    let row = sqlx::query(
+        "SELECT expires_at, revoked_at FROM api_tokens \
+         WHERE card_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(card_id)
+    .fetch_optional(&state.pool)
+    .await;
+    match row {
+        Ok(Some(row)) => {
+            if row.get::<Option<String>, _>("revoked_at").is_some() {
+                return CardTokenStatus::ExpiredOrRevoked;
+            }
+            let expires_at: String = row.get("expires_at");
+            let threshold = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+            if expires_at <= threshold {
+                CardTokenStatus::ExpiredOrRevoked
+            } else {
+                CardTokenStatus::Valid
+            }
+        }
+        Ok(None) => CardTokenStatus::Missing,
+        Err(err) => {
+            tracing::warn!("failed to check card CLI token status: {err}");
+            CardTokenStatus::Missing
+        }
+    }
+}
+
+/// Credential section for a follow-up prompt (send-to-agent and
+/// request-changes), plus the attachment ids it mentions. When the card
+/// already holds a valid token and nothing is attached, the session
+/// keeps the credentials it was dispatched with: no token rotation, no
+/// CLI help block, no board-context JSON. Otherwise (no valid token, or
+/// pending attachments whose `board download` command needs the
+/// plaintext token) a fresh token is minted and the full section is
+/// delivered.
+async fn follow_up_prompt_sections(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    session_id: &str,
+    agent_slug: Option<&str>,
+) -> Result<(String, Vec<String>), (StatusCode, Json<Value>)> {
+    let pending = unsent_attachments(&state.pool, card_id).await?;
+    let pending_ids: Vec<String> = pending.iter().map(|a| a.id.clone()).collect();
+    if pending.is_empty() && card_cli_token_status(state, card_id).await == CardTokenStatus::Valid {
+        return Ok((String::new(), pending_ids));
+    }
+    let fresh_token = mint_api_token(
+        &state.pool,
+        project_id,
+        Some(card_id),
+        Some(session_id),
+        agent_slug,
+    )
+    .await
+    .map_err(internal_error)?;
+    let attachments_section = attachments_prompt_section(state, &fresh_token, card_id, &pending);
+    Ok((
+        format!(
+            "{attachments_section}{}",
+            board_cli_section(state, &fresh_token, card_id, project_id)
+        ),
+        pending_ids,
+    ))
+}
+
 async fn send_card_comment_to_agent(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -12653,23 +12732,17 @@ async fn send_card_comment_to_agent(
         return Err(bad_request("card is not in progress or review"));
     }
     let agent_slug: Option<String> = card_row.get("agent_slug");
-    let fresh_token = mint_api_token(
-        &state.pool,
+    let (credentials_section, unsent_attachment_ids) = follow_up_prompt_sections(
+        &state,
+        &card_id,
         &project_id,
-        Some(&card_id),
-        Some(&session_id),
+        &session_id,
         agent_slug.as_deref(),
     )
-    .await
-    .map_err(internal_error)?;
-    let (attachments_section, unsent_attachment_ids) =
-        pending_attachments_prompt(&state, &fresh_token, &card_id).await?;
+    .await?;
     let prompt_text = format!(
-        "Card comment from {}:\n{}\n\nPlease take this into account.{}{}",
-        comment.author_name,
-        comment.body,
-        attachments_section,
-        board_cli_section(&state, &fresh_token, &card_id, &project_id)
+        "Card comment from {}:\n{}\n\nPlease take this into account.{}",
+        comment.author_name, comment.body, credentials_section
     );
     state
         .oc_post(
@@ -12751,25 +12824,20 @@ async fn request_changes_card(
     } else {
         format!("{}{}", feedback, comments_prompt_section(&unsent))
     };
-    // Follow-up: rotate the card's `board` CLI token and deliver the fresh
-    // one in the prompt (the previous token for this card is revoked).
+    // Follow-up: keep the card's existing `board` CLI token when it is
+    // still valid, so a comment/feedback prompt does not repeat the CLI
+    // help block or rotate credentials mid-session.
     let agent_slug: Option<String> = row.get("agent_slug");
-    let fresh_token = mint_api_token(
-        &state.pool,
+    let (credentials_section, unsent_attachment_ids) = follow_up_prompt_sections(
+        &state,
+        &card_id,
         &project_id,
-        Some(&card_id),
-        Some(&session_id),
+        &session_id,
         agent_slug.as_deref(),
     )
-    .await
-    .map_err(internal_error)?;
+    .await?;
     // Images attached since the last prompt travel with the feedback.
-    let (attachments_section, unsent_attachment_ids) =
-        pending_attachments_prompt(&state, &fresh_token, &card_id).await?;
-    let prompt_text = format!(
-        "{prompt_text}{attachments_section}{}",
-        board_cli_section(&state, &fresh_token, &card_id, &project_id)
-    );
+    let prompt_text = format!("{prompt_text}{credentials_section}");
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),

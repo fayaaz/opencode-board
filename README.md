@@ -709,12 +709,13 @@ Properties of these tokens:
   token (`card_id NULL`) and is `403` for card-scoped dispatch tokens.
 - **Ephemeral**: expires after 24 hours, is **revoked as soon as its card
   reaches Done or Blocked** (and when its session is interrupted), and is
-  **rotated on (non-manual) follow-ups** — request-changes and a sent
-  card comment re-issue a fresh token in the new prompt and revoke the
-  previous one. Manual session-chat prompts are sent verbatim with no
-  board context appended and do not rotate the token (the agent keeps
-  using the token from dispatch until it expires or a non-manual
-  follow-up rotates it). Expired/revoked/unknown tokens get `401`.
+  **reused by non-manual follow-ups** — request-changes and a sent card
+  comment keep the still-valid token and do not repeat the CLI/board-context
+  block. A fresh token (revoking the old one) is minted only when the token
+  expired/was revoked or pending attachments need `board download`
+  commands. Manual session-chat prompts are sent verbatim with no
+  board context appended (the agent keeps using its current token).
+  Expired/revoked/unknown tokens get `401`.
 
 Because the token is project-scoped, the CLI needs only `BOARD_TOKEN` and
 `BOARD_URL` — it discovers its project from the server. (`--project <id>` /
@@ -842,11 +843,13 @@ maintainer release process, and scope are specified in
   project access remains limited by the `BOARD_PROJECT_ROOTS` allowlist.
 - **Agent API tokens are short-lived and single-project.** Tokens minted
   at dispatch for the `board` CLI are stored hashed, expire after 24h,
-  rotate on follow-up prompts, are revoked on Done/Blocked/interrupt, and
-  are hard-scoped to one project (`403` cross-project, `401`
-  expired/revoked). They appear in plaintext only in the dispatch/follow-up
-  prompt to their own session — treat session transcripts accordingly, and
-  do not hand a token to a less-trusted agent than you would the board.
+  are reused by follow-ups while still valid (re-minted only when expired,
+  revoked, or an attachment needs a `board download` command), are revoked
+  on Done/Blocked/interrupt, and are hard-scoped to one project (`403`
+  cross-project, `401` expired/revoked). They appear in plaintext only in
+  the dispatch/follow-up prompt to their own session — treat session
+  transcripts accordingly, and do not hand a token to a less-trusted agent
+  than you would the board.
 - **Non-root container user.** The image runs the board as `appuser`
   (uid/gid from `APP_UID`/`APP_GID`, default 1002) via a `gosu` entrypoint —
   root is used only briefly to `chown /data`. This keeps host files created

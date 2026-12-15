@@ -474,6 +474,7 @@ struct Setup {
     dir: PathBuf,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
+    db_url: String,
 }
 
 async fn setup() -> Setup {
@@ -481,7 +482,8 @@ async fn setup() -> Setup {
     let dir = project_dir(&root, "alpha");
     let (fake_url, fake) = spawn_fake_opencode().await;
 
-    let mut config = Config::for_test(&temp_database_url());
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
@@ -525,6 +527,7 @@ async fn setup() -> Setup {
         dir,
         project_id,
         fake,
+        db_url,
     }
 }
 
@@ -858,6 +861,26 @@ fn last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("prompt body should have text, got: {parsed}"))
         .to_owned()
+}
+
+fn extract_board_token(prompt: &str) -> Option<String> {
+    prompt.split("BOARD_TOKEN=").nth(1).map(|rest| {
+        rest.chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+    })
+}
+
+async fn get_card_with_bearer(app: Router, card_id: &str, token: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/api/cards/{card_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .expect("request should build");
+    let (status, _headers, bytes) = send(app, request).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,4 +1598,220 @@ async fn frontend_drawer_hooks() {
     );
 
     let _ = (&s.root, &s.dir);
+}
+
+// ---------------------------------------------------------------------------
+// RED: send-to-agent / request-changes must reuse a valid card token and must
+// NOT repeat the full board CLI/token block on every forwarded comment.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn send_to_agent_reuses_valid_token_without_cli_block() {
+    let s = setup().await;
+    let _agent_id = create_fast_coder(&s).await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Token reuse on send",
+        "Comment forwarding should be short when token is valid",
+    )
+    .await;
+    dispatch_ok(&s, &card_id).await;
+
+    let dispatch_prompt = last_prompt_text(&s.fake);
+    let old_token =
+        extract_board_token(&dispatch_prompt).expect("dispatch prompt should contain BOARD_TOKEN");
+
+    // The minted dispatch token is valid before the send.
+    let (status, _body) = get_card_with_bearer(s.app.clone(), &card_id, &old_token).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "dispatch token should authorize GET /api/cards/{{id}} before send"
+    );
+
+    let comment = create_comment_ok_setup(&s, &card_id, "please also handle edge case Z").await;
+    let comment_id = id_of(&comment, "comment");
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/comments/{comment_id}/send-to-agent"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "send-to-agent should succeed, got body: {body}"
+    );
+
+    let prompt = last_prompt_text(&s.fake);
+    assert!(
+        prompt.contains("Card comment from"),
+        "prompt should identify the comment author, got: {prompt}"
+    );
+    assert!(
+        prompt.contains("please also handle edge case Z"),
+        "prompt should contain the comment text, got: {prompt}"
+    );
+    assert!(
+        prompt.contains("Please take this into account."),
+        "prompt should keep the short follow-up instruction, got: {prompt}"
+    );
+    assert!(
+        !prompt.contains("You can also manage this board yourself"),
+        "valid-token send must NOT repeat the board CLI help block, got: {prompt}"
+    );
+    assert!(
+        !prompt.contains("```board-context"),
+        "valid-token send must NOT repeat the board-context JSON block, got: {prompt}"
+    );
+    assert!(
+        !prompt.contains("BOARD_TOKEN="),
+        "valid-token send must NOT mint/emit a fresh token, got: {prompt}"
+    );
+
+    // The previously issued token must remain valid (no rotation).
+    let (status, body) = get_card_with_bearer(s.app.clone(), &card_id, &old_token).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "old dispatch token must still authorize GET /api/cards/{{id}} after send-to-agent (no rotation), got status {status} body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn request_changes_reuses_valid_token_without_cli_block() {
+    let s = setup().await;
+    let _agent_id = create_fast_coder(&s).await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Token reuse on request-changes",
+        "Review feedback should be short when token is valid",
+    )
+    .await;
+    dispatch_ok(&s, &card_id).await;
+
+    let dispatch_prompt = last_prompt_text(&s.fake);
+    let old_token =
+        extract_board_token(&dispatch_prompt).expect("dispatch prompt should contain BOARD_TOKEN");
+
+    drive_to_review(&s, &card_id).await;
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/request-changes"),
+        &json!({ "feedback": "Please tighten the error handling." }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "request-changes should succeed, got body: {body}"
+    );
+
+    let prompt = last_prompt_text(&s.fake);
+    assert!(
+        prompt.contains("Please tighten the error handling."),
+        "prompt should contain the feedback, got: {prompt}"
+    );
+    assert!(
+        !prompt.contains("You can also manage this board yourself"),
+        "valid-token request-changes must NOT repeat the board CLI help block, got: {prompt}"
+    );
+    assert!(
+        !prompt.contains("```board-context"),
+        "valid-token request-changes must NOT repeat the board-context JSON block, got: {prompt}"
+    );
+    assert!(
+        !prompt.contains("BOARD_TOKEN="),
+        "valid-token request-changes must NOT mint/emit a fresh token, got: {prompt}"
+    );
+
+    // The previously issued token must remain valid (no rotation).
+    let (status, body) = get_card_with_bearer(s.app.clone(), &card_id, &old_token).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "old dispatch token must still authorize GET /api/cards/{{id}} after request-changes (no rotation), got status {status} body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn send_to_agent_expired_token_reprimes_credentials() {
+    let s = setup().await;
+    let _agent_id = create_fast_coder(&s).await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Expired token reprime",
+        "Missing/expired token must be re-minted",
+    )
+    .await;
+    dispatch_ok(&s, &card_id).await;
+
+    let dispatch_prompt = last_prompt_text(&s.fake);
+    let old_token =
+        extract_board_token(&dispatch_prompt).expect("dispatch prompt should contain BOARD_TOKEN");
+
+    // Expire every token so the card has no valid token.
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test should connect to sqlite");
+    sqlx::query("UPDATE api_tokens SET expires_at = '2000-01-01T00:00:00+00:00'")
+        .execute(&pool)
+        .await
+        .expect("expiring tokens should succeed");
+    pool.close().await;
+
+    let comment = create_comment_ok_setup(&s, &card_id, "note after expiry").await;
+    let comment_id = id_of(&comment, "comment");
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/comments/{comment_id}/send-to-agent"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "send-to-agent should succeed even when token was expired, got body: {body}"
+    );
+
+    let prompt = last_prompt_text(&s.fake);
+    let new_token = extract_board_token(&prompt)
+        .expect("expired-token send must mint and include a fresh BOARD_TOKEN");
+    assert_ne!(
+        new_token, old_token,
+        "expired-token send must mint a different token than the old one"
+    );
+    assert!(
+        prompt.contains("note after expiry"),
+        "prompt should still contain the comment text, got: {prompt}"
+    );
+
+    let (status, body) = get_card_with_bearer(s.app.clone(), &card_id, &new_token).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "newly minted token should authorize GET /api/cards/{{id}}, got status {status} body: {body}"
+    );
+
+    let (status, body) = get_card_with_bearer(s.app.clone(), &card_id, &old_token).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "expired old token must NOT authorize after reprime, got status {status} body: {body}"
+    );
 }
