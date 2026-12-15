@@ -15,7 +15,7 @@
       <span id="health-dot" class="health-dot unknown"></span>
       <span id="health-text">opencode: unknown</span>
     </div>
-    <span id="live-indicator">Reconnecting…</span>
+    <span id="live-indicator" role="status" aria-live="polite">Reconnecting…</span>
     <span id="current-user"></span>
     <button id="logout-btn" type="button" hidden>Logout</button>
   </header>
@@ -291,6 +291,8 @@
               <button id="coordinator-chat-send-btn" type="submit">Send</button>
               <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
             </div>
+            <p id="coordinator-chat-error" class="chat-shell-error" role="alert" hidden></p>
+            <button id="coordinator-chat-retry" class="chat-shell-retry chat-failed-retry" type="button" hidden>Retry</button>
           </form>
         </div>
         <div id="coordinator-chat-resize-handle" class="chat-resize-handle coordinator-chat-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Resize coordinator chat" aria-valuemin="200" aria-valuemax="900" aria-valuenow="360" tabindex="0" title="Drag to resize coordinator chat (double-click to reset)"></div>
@@ -389,6 +391,7 @@
                 </div>
               </div>
               <p id="coordinator-chat-error" class="chat-shell-error" role="alert" hidden></p>
+              <button id="coordinator-chat-retry" class="chat-shell-retry chat-failed-retry" type="button" hidden>Retry</button>
             </form>
           </div>
         </div>
@@ -588,6 +591,8 @@
         <button id="session-chat-stop-btn" type="button" hidden>Stop</button>
         <button id="session-chat-send-btn" type="submit">Send</button>
       </div>
+      <p id="session-chat-error" class="chat-shell-error" role="alert" hidden></p>
+      <button id="session-chat-retry" class="chat-shell-retry chat-failed-retry" type="button" hidden>Retry</button>
     </form>
   </section>
   </div>

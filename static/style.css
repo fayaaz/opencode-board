@@ -309,6 +309,9 @@ input[type="checkbox"] { width: auto; }
 .chat-shell-stop { border-color: var(--danger); color: var(--danger); }
 .chat-shell-composer[data-busy="true"] .chat-shell-input { opacity: .7; }
 .chat-shell-error { margin: 0; color: var(--danger); font-size: 12.5px; }
+.chat-shell-retry { align-self: flex-start; font-size: 12px; padding: 4px 10px; }
+.chat-failed-retry { border-color: var(--danger); color: var(--danger); background: transparent; }
+.chat-failed-retry:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-color: var(--danger); color: var(--danger); }
 /* Composer slash/@-mention menus, queued-message lists and the
    drag-and-drop affordance (WebUI parity, both surfaces). */
 .chat-composer-menu { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow-y: auto; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 4px; }
