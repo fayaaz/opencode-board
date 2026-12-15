@@ -6448,11 +6448,60 @@ async function openDrawer(card) {
   const createTaskBtn = $("session-viewer-create-task-btn");
   if (createTaskBtn) createTaskBtn.hidden = !card.session_id;
 
+  // Pending-acceptance surfacing: a Ready card dispatched with a session
+  // that was never seen active. Show agent/model/attempt/since-when, warn
+  // past the acceptance grace (default ACCEPTANCE_GRACE_SECS=60), and offer
+  // Restart (retry) + Interrupt so it is recoverable from the drawer.
+  const pendingAcceptance =
+    card.pending_acceptance === true ||
+    (currentCardKind === "ready" &&
+      !!card.session_id &&
+      !card.session_seen_active &&
+      card.dispatched_at);
+  const pendingEl = $("drawer-pending-acceptance");
+  if (pendingEl) {
+    pendingEl.hidden = !pendingAcceptance;
+    pendingEl.classList.remove("is-overdue");
+    if (pendingAcceptance) {
+      const sinceMs = card.dispatched_at
+        ? Date.parse(card.dispatched_at)
+        : NaN;
+      const overdue =
+        !Number.isNaN(sinceMs) && Date.now() - sinceMs > 60 * 1000;
+      if (overdue) pendingEl.classList.add("is-overdue");
+      const bits = [
+        "Pending acceptance: dispatched but the session has not started yet.",
+        "Agent: " + (slug || card.agent_id || card.pinned_agent_id || "—"),
+        "Model: " + modelText,
+        "Attempt: " +
+          (card.attempts !== null && card.attempts !== undefined
+            ? card.attempts
+            : "—"),
+        "Session: " + (card.session_id || "—"),
+        "Since: " + (card.dispatched_at || "—"),
+      ];
+      if (overdue) {
+        bits.push(
+          "Warning: this exceeds the acceptance grace period — the session may be dead. Use Restart or Interrupt to recover."
+        );
+      }
+      pendingEl.textContent = bits.join(" ");
+    } else {
+      pendingEl.textContent = "";
+    }
+  }
+
   // Conditional action buttons based on the card's list kind.
   $("drawer-approve-btn").hidden = currentCardKind !== "review";
   $("drawer-request-changes-btn").hidden = currentCardKind !== "review";
-  $("drawer-retry-btn").hidden = currentCardKind !== "blocked";
-  $("drawer-interrupt-btn").hidden = currentCardKind !== "in_progress";
+  const retryBtnEl = $("drawer-retry-btn");
+  retryBtnEl.hidden = !(
+    currentCardKind === "blocked" || pendingAcceptance
+  );
+  retryBtnEl.textContent = pendingAcceptance ? "Restart" : "Retry";
+  $("drawer-interrupt-btn").hidden = !(
+    currentCardKind === "in_progress" || pendingAcceptance
+  );
 
   stopSessionViewerAutoRefresh();
   lastSessionCardId = null;
@@ -9736,7 +9785,14 @@ function openNewCardForm(prefill) {
   $("drawer-approve-btn").hidden = true;
   $("drawer-request-changes-btn").hidden = true;
   $("drawer-retry-btn").hidden = true;
+  $("drawer-retry-btn").textContent = "Retry";
   $("drawer-interrupt-btn").hidden = true;
+  const pendingResetEl = $("drawer-pending-acceptance");
+  if (pendingResetEl) {
+    pendingResetEl.hidden = true;
+    pendingResetEl.textContent = "";
+    pendingResetEl.classList.remove("is-overdue");
+  }
   const viewSessionBtnEl = $("drawer-view-session-btn");
   if (viewSessionBtnEl) viewSessionBtnEl.hidden = true;
   const viewDiffBtnEl = $("drawer-view-diff-btn");
