@@ -39,6 +39,12 @@ let coordinatorChatPendingTurnId = null;
 // Server-backed queue: upstream inbox items for the visible session,
 // proxied through the board and rendered alongside the local queue.
 let coordinatorChatInboxItems = [];
+// Provenance of the inbox items above (the project / coordinator session /
+// upstream session they were fetched for), so inbox chips stay scoped to
+// that target and never render in another project's or session's composer.
+let coordinatorChatInboxProjectId = null;
+let coordinatorChatInboxCoordinatorSessionId = null;
+let coordinatorChatInboxSessionId = null;
 // Bumped on every coordinator-chat project switch and at the start of
 // every loadCoordinatorChat: a load whose captured generation is no
 // longer current must drop its late results instead of rendering one
@@ -211,6 +217,68 @@ function restoreCoordinatorChatQueue() {
     added = true;
   });
   if (added) renderCoordinatorChatQueue();
+}
+
+// The card-session queue is the same kind of durable outbox, keyed by card
+// id: each entry flushes only to the card it was queued for, and persisting
+// it means a reload mid-turn does not lose follow-ups typed while the agent
+// was busy.
+const SESSION_QUEUE_STORAGE_KEY = "opencode-board-session-queues";
+
+function loadSessionQueuesFromStorage() {
+  try {
+    const raw = localStorage.getItem(SESSION_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveSessionChatQueue() {
+  try {
+    localStorage.setItem(
+      SESSION_QUEUE_STORAGE_KEY,
+      JSON.stringify(sessionChatQueue)
+    );
+  } catch (e) { /* storage unavailable: in-memory queue only */ }
+}
+
+function sessionQueueEntrySignature(entry) {
+  const files = (entry && entry.files) || [];
+  return [
+    entry && entry.cardId ? String(entry.cardId) : "",
+    entry && entry.text ? String(entry.text) : "",
+    files.map((f) => (f && f.name) || "").join(","),
+  ].join("\n");
+}
+
+function restoreSessionChatQueue() {
+  const stored = loadSessionQueuesFromStorage();
+  if (!stored.length) return;
+  const knownIds = new Set(
+    sessionChatQueue.map((entry) => entry && entry.id).filter(Boolean)
+  );
+  const knownSignatures = new Set(sessionChatQueue.map(sessionQueueEntrySignature));
+  let added = false;
+  stored.forEach((entry) => {
+    if (!entry || !entry.cardId) return;
+    if (!entry.text && !(entry.files && entry.files.length)) return;
+    if (entry.id && knownIds.has(entry.id)) return;
+    const signature = sessionQueueEntrySignature(entry);
+    if (!entry.id && knownSignatures.has(signature)) return;
+    if (entry.id) knownIds.add(entry.id);
+    knownSignatures.add(signature);
+    if (!entry.id) entry.id = newCoordinatorQueueEntryId();
+    if (!Array.isArray(entry.files)) entry.files = [];
+    sessionChatQueue.push(entry);
+    added = true;
+  });
+  if (added) {
+    saveSessionChatQueue();
+    renderSessionChatQueue();
+  }
 }
 
 loadChatDraftsFromStorage();
@@ -1320,20 +1388,71 @@ function queuedEntryLabel(text, files) {
   return n ? `${base} (+${n} file${n === 1 ? "" : "s"})` : base;
 }
 
+// A local outbox entry is visible only in the project (and coordinator
+// session, when both sides know it) it was captured for. Scoping is
+// render-only: entries for other targets stay queued, untouched.
+function coordinatorQueueEntryMatchesCurrent(entry) {
+  if (!entry || !currentProjectId || isAllProjectsView) return false;
+  if (!entry.projectId || String(entry.projectId) !== String(currentProjectId)) return false;
+  if (
+    entry.coordinatorSessionId &&
+    activeCoordinatorSessionId &&
+    String(entry.coordinatorSessionId) !== String(activeCoordinatorSessionId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+// Inbox items belong to the project/session they were fetched for; after a
+// project or session switch they must not render until a refresh for the
+// newly selected target replaces them.
+function coordinatorInboxMatchesCurrent() {
+  if (!currentProjectId || isAllProjectsView) return false;
+  if (
+    coordinatorChatInboxProjectId &&
+    String(coordinatorChatInboxProjectId) !== String(currentProjectId)
+  ) {
+    return false;
+  }
+  if (
+    coordinatorChatInboxCoordinatorSessionId &&
+    activeCoordinatorSessionId &&
+    String(coordinatorChatInboxCoordinatorSessionId) !== String(activeCoordinatorSessionId)
+  ) {
+    return false;
+  }
+  if (
+    coordinatorChatInboxSessionId &&
+    coordinatorUpstreamSessionId &&
+    String(coordinatorChatInboxSessionId) !== String(coordinatorUpstreamSessionId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function renderCoordinatorChatQueue() {
   // Local outbox entries first, then the upstream inbox items (the
-  // server-backed queue). Removing an inbox chip cancels it upstream.
-  const entries = coordinatorChatQueue.map((q) => ({
+  // server-backed queue). Only entries captured for the currently selected
+  // project/session render; removing an inbox chip cancels it upstream.
+  const visibleLocal = coordinatorChatQueue
+    .map((q, index) => ({ q, index }))
+    .filter(({ q }) => coordinatorQueueEntryMatchesCurrent(q));
+  const entries = visibleLocal.map(({ q, index }) => ({
     label: queuedEntryLabel(q.message, q.files),
     kind: "local",
+    index: index,
   }));
-  coordinatorChatInboxItems.forEach((item) => {
-    entries.push({
-      label: queuedEntryLabel(item.message, []),
-      kind: "inbox",
-      itemId: item.id,
+  if (coordinatorInboxMatchesCurrent()) {
+    coordinatorChatInboxItems.forEach((item) => {
+      entries.push({
+        label: queuedEntryLabel(item.message, []),
+        kind: "inbox",
+        itemId: item.id,
+      });
     });
-  });
+  }
   renderChatQueuedList("coordinator-chat-queue", entries, (i) => {
     const entry = entries[i];
     if (!entry) return;
@@ -1341,7 +1460,7 @@ function renderCoordinatorChatQueue() {
       cancelCoordinatorInboxItem(entry.itemId);
       return;
     }
-    coordinatorChatQueue.splice(i, 1);
+    coordinatorChatQueue.splice(entry.index, 1);
     saveCoordinatorChatQueue();
     renderCoordinatorChatQueue();
   });
@@ -1350,13 +1469,17 @@ function renderCoordinatorChatQueue() {
 function renderSessionChatQueue() {
   const visible = sessionChatQueue
     .map((q, i) => ({ q, i }))
-    .filter(({ q }) => !currentCard || !q.cardId || String(q.cardId) === String(currentCard.id));
+    .filter(
+      ({ q }) =>
+        !!currentCard && !!q.cardId && String(q.cardId) === String(currentCard.id)
+    );
   renderChatQueuedList(
     "session-chat-queue",
     visible.map(({ q }) => ({ label: queuedEntryLabel(q.text, q.files) })),
     (vi) => {
       const entry = visible[vi];
       if (entry) sessionChatQueue.splice(entry.i, 1);
+      saveSessionChatQueue();
       renderSessionChatQueue();
     }
   );
@@ -1364,6 +1487,7 @@ function renderSessionChatQueue() {
 
 function removeQueuedSessionMessage(index) {
   sessionChatQueue.splice(index, 1);
+  saveSessionChatQueue();
   renderSessionChatQueue();
 }
 
@@ -3997,14 +4121,23 @@ async function refreshCoordinatorChatInbox(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid || isAllProjectsView) return;
   if (String(pid) !== String(currentProjectId || "")) return;
+  // Capture the target this fetch belongs to: the returned items are tagged
+  // with it so they only ever render in that project/session's composer.
+  const capturedCoordinatorSessionId = activeCoordinatorSessionId || null;
   try {
     const data = await fetchJson(`/api/projects/${pid}/coordinator-chat/inbox`);
     if (String(pid) !== String(currentProjectId || "") || isAllProjectsView) return;
     coordinatorChatInboxItems = Array.isArray(data && data.items) ? data.items : [];
+    coordinatorChatInboxProjectId = pid;
+    coordinatorChatInboxCoordinatorSessionId = capturedCoordinatorSessionId;
+    coordinatorChatInboxSessionId = (data && data.session_id) || null;
   } catch (e) {
     // An older upstream (or a transient proxy failure) must not break the
     // chat: keep the local queue authoritative when the inbox is unknown.
     coordinatorChatInboxItems = [];
+    coordinatorChatInboxProjectId = pid;
+    coordinatorChatInboxCoordinatorSessionId = capturedCoordinatorSessionId;
+    coordinatorChatInboxSessionId = null;
   }
   renderCoordinatorChatQueue();
   const hasInbox = coordinatorInboxActiveItems().length > 0;
@@ -4125,6 +4258,9 @@ function beginCoordinatorChatProjectSwitch() {
   coordinatorChatPendingTurn = false;
   coordinatorChatPendingTurnId = null;
   coordinatorChatInboxItems = [];
+  coordinatorChatInboxProjectId = null;
+  coordinatorChatInboxCoordinatorSessionId = null;
+  coordinatorChatInboxSessionId = null;
   if (abandoningPendingTurn) {
     coordinatorChatSendInFlight = false;
   }
@@ -4149,6 +4285,10 @@ function beginCoordinatorChatProjectSwitch() {
   if (listEl) listEl.innerHTML = "";
   setCoordinatorChatInterruptVisible(false);
   setCoordinatorChatStatus(false);
+  // Re-scope the queued chips immediately: the old project's entries and
+  // inbox items must not stay visible in the new project's composer while
+  // its chat loads (they remain queued for their own targets).
+  renderCoordinatorChatQueue();
 }
 
 async function activateCoordinatorChatSession(localId) {
@@ -4166,6 +4306,13 @@ async function activateCoordinatorChatSession(localId) {
   stashCoordinatorDraftAndClearComposer();
   resetChatStreamCaches("coordinator");
   clearCoordinatorChatProvisional();
+  // The old session's inbox items must not render in the new session; the
+  // load below refreshes the inbox for the newly active session.
+  coordinatorChatInboxItems = [];
+  coordinatorChatInboxProjectId = null;
+  coordinatorChatInboxCoordinatorSessionId = null;
+  coordinatorChatInboxSessionId = null;
+  renderCoordinatorChatQueue();
   try {
     await fetchJson(
       `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(localId)}/activate`,
@@ -4385,6 +4532,8 @@ async function loadCoordinatorChat(projectId) {
     .map((message) => message.body || message.text || "");
   restoreCoordinatorChatTurnState(storedTurns, userTexts);
   restoreCoordinatorChatQueue();
+  // Active session is known now: re-render so only this target's chips show.
+  renderCoordinatorChatQueue();
   refreshCoordinatorChatInbox(pid).catch(() => {});
   await loadCoordinatorChatSettings(pid, generation);
   if (!isCurrent()) return;
@@ -8990,10 +9139,12 @@ function appendOptimisticSessionMessage(text, files) {
 
 function queueSessionChatMessage(text, files, cardId) {
   sessionChatQueue.push({
+    id: newCoordinatorQueueEntryId(),
     text: String(text || ""),
     files: (files || []).slice(),
     cardId: cardId || (currentCard ? currentCard.id : null),
   });
+  saveSessionChatQueue();
   renderSessionChatQueue();
 }
 
@@ -9002,11 +9153,17 @@ async function flushSessionChatQueue() {
   // flush (that send's finally would clobber the flushed send's flag);
   // the send itself flushes from its finally once depth reaches zero.
   if (sessionChatSendDepth > 0 || sessionChatSendInFlight || sessionChatRunning || sessionChatQueue.length === 0) return;
-  const next = sessionChatQueue[0];
-  // Only flush the queue of the card currently open; another card's
-  // queued follow-ups wait until its session is opened again.
-  if (!currentCard || !next.cardId || String(next.cardId) !== String(currentCard.id)) return;
-  sessionChatQueue.shift();
+  // Only flush an entry belonging to the card currently open; another
+  // card's queued follow-ups wait (intact) until its session is opened
+  // again — they are neither sent to this card nor dropped behind it.
+  if (!currentCard) return;
+  const index = sessionChatQueue.findIndex(
+    (q) => q && q.cardId && String(q.cardId) === String(currentCard.id)
+  );
+  if (index < 0) return;
+  const next = sessionChatQueue[index];
+  sessionChatQueue.splice(index, 1);
+  saveSessionChatQueue();
   renderSessionChatQueue();
   await sendSessionChatWith(next.text, next.files, next.cardId);
 }
@@ -9200,6 +9357,10 @@ async function loadSessionMessages(cardId, options) {
   if (!id) return;
   const cardChanged = lastSessionCardId && String(lastSessionCardId) !== String(id);
   lastSessionCardId = id;
+  // Restore any persisted follow-ups for this card (survives a reload) and
+  // scope the visible chips to the card being loaded.
+  restoreSessionChatQueue();
+  renderSessionChatQueue();
   // Child-session view (subtask navigation): switching cards drops
   // the child view; auto-refresh for the same card keeps it, so a
   // poll never yanks the user back to the parent transcript.
