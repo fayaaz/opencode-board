@@ -204,6 +204,26 @@ const HARNESS_JS: &str = r#"
   assertEq(convMessages[0].content.length, 1, "out-of-order delivery creates no duplicate part");
   assertEq(convMessages[0].content[0].text, "abcd", "out-of-order delivery converges to the full text exactly once");
 
+  // -- per-session scoping keeps a new session's seq space fresh ---------
+  // The normalizer numbers seq per upstream session, so a new session on
+  // the same relay epoch restarts at 1. An unscoped reducer state would
+  // classify it as a stale duplicate; scoping by session id applies it.
+  var stale = chatStreamStateInit("e1");
+  stale = observe(stale, { epoch: "e1", session_id: "s1", seq: 1 }).state;
+  stale = observe(stale, { epoch: "e1", session_id: "s1", seq: 2 }).state;
+  assertEq(
+    observe(stale, { epoch: "e1", session_id: "s2", seq: 1 }).kind,
+    "duplicate",
+    "an unscoped reducer state treats a new session's seq 1 as a stale duplicate"
+  );
+  var fresh = chatStreamStateForSession(stale, "s2");
+  assertEq(fresh.sessionId, "s2", "the reducer state is scoped to the new session");
+  assertEq(
+    observe(fresh, { epoch: "e1", session_id: "s2", seq: 1 }).kind,
+    "apply",
+    "a session-scoped state applies the new session's seq 1"
+  );
+
   // Events without a usable seq are ignored without touching the state.
   var before = JSON.stringify(state);
   r = observe(state, { epoch: "e1" });
