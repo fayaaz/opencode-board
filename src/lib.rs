@@ -22006,7 +22006,6 @@ fn coordinator_transcript_divergence(
             .map(|(_, body)| body.as_str())
             .collect();
         if !probe.is_empty()
-            && !stored_bodies.is_empty()
             && !stored_bodies.iter().any(|body| {
                 body.contains(&probe) || first_line_excerpt(body, 80) == probe
             })
