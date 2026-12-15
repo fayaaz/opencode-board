@@ -148,6 +148,7 @@ OpenCode on port 49374) — override them on any other host.
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (agent definitions, worktrees) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
 | `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). |
+| `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session timeout and poll interval (per-project review workflows; mode `human` never starts a reviewer). |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
 | `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
 
@@ -396,15 +397,17 @@ agent's own model remains under `pinned_agent_*`. Changing a ticket's model
 after dispatch takes effect on the next dispatch (Retry / re-dispatch), just
 like re-pinning its agent.
 
-### Project settings (ticket start + review + landing)
+### Project settings (ticket start + landing + review)
 
-Ticket start-of-work behavior, review behavior, and landing behavior are
+Ticket start-of-work behavior, landing behavior and review workflow are
 per-project configuration stored in the board's `projects.settings_json`
-(migration `0027_project_settings.sql`). They are editable by humans through
-the project settings API and UI, and by the coordinator through the
-`update_project_settings` board action (aliases `update_landing_settings`,
-`update_ticket_start`, `update_review_settings`). Updating one section or
-field preserves the others; explicit `null` resets a section/field.
+(migrations `0027_project_settings.sql` and `0028_review_workflow.sql`).
+They are editable by humans through the project settings API and UI, and
+by the coordinator through the `update_project_settings` board action
+(aliases `update_landing_settings`, `update_ticket_start`,
+`update_review_settings`). Updating one section or field preserves the
+others; explicit `null` resets a section/field (and `reset: ["review"]`
+or `reset: ["all"]` resets sections).
 
 `GET /api/projects/{id}/settings` returns (and `PUT`/`PATCH
 /api/projects/{id}/settings` updates) JSON shaped like:
@@ -429,11 +432,16 @@ field preserves the others; explicit `null` resets a section/field.
   },
   "review": {
     "mode": "human",
-    "reviewer_agent_slug": null,
+    "reviewer_agent": null,
+    "reviewer_provider_id": null,
     "reviewer_model": null,
-    "request_changes": "human",
-    "auto_approve": false,
-    "human_final_gate": true
+    "reviewer_variant": null,
+    "prompt": null,
+    "context": "transcript",
+    "on_request_changes": "auto",
+    "max_rounds": 3,
+    "auto_approve": true,
+    "trigger": "review"
   }
 }
 ```
@@ -488,7 +496,69 @@ API tokens. The same coordinator action accepts partial updates and common
 field aliases, for example:
 
 ```json
-{"op":"update_project_settings","ticket_start":{"branch":"ticket","prompt":"commit","auto_finalize":"commit"},"landing":{"strategy":"squash","test_commands":["cargo test"]}}
+{"op":"update_project_settings","ticket_start":{"branch":"ticket","prompt":"commit","auto_finalize":"commit"},"landing":{"strategy":"squash","test_commands":["cargo test"]},"review":{"mode":"hybrid","reviewer_agent":"reviewer","max_rounds":2}}
+```
+
+`review` configures the per-project review workflow. The default `human`
+mode keeps the existing human gate unchanged (no AI review runs). The
+other modes run an AI reviewer when a card reaches **Review** (via the
+coordinator tick; the card is claimed once so overlapping ticks do not
+double-review):
+
+- `human` (default): humans approve, request changes and interrupt; no
+  reviewer session is created.
+- `ai`: AI review replaces the human approval gate according to policy.
+  An `approve` verdict starts the **normal serialized landing job**
+  immediately when `auto_approve` is `true` (it still runs landing
+  discovery/preflight/conflict policy/test gate — the reviewer never merges
+  directly or rewrites the landing gate); with `auto_approve: false` the
+  card stays in Review with the AI approval verdict for final human
+  approval. A `request_changes` verdict auto-sends the feedback through the
+  existing feedback-to-session path and returns the card to **In Progress**
+  when `on_request_changes` is `auto` (bounded by `max_rounds` reviews —
+  once the limit is reached the card stays in Review for a human). With
+  `on_request_changes: "human"` it stays in Review for a human. A
+  `needs_human` verdict leaves the card in Review with the verdict visible.
+- `hybrid`: AI reviews first, but approval is **advisory**: an AI `approve`
+  never starts landing; the card stays in human Review for final approval
+  (human Approve/Request changes/Interrupt always remain available).
+  `request_changes` follows `on_request_changes`/`max_rounds` exactly like
+  `ai` mode.
+
+Reviewer fields: `reviewer_agent` is the agent slug used for a fresh
+reviewer session (defaults to the built-in `build` agent when unset), with
+optional `reviewer_provider_id` + `reviewer_model` (+ `reviewer_variant`)
+overriding the agent's model. `prompt` is an optional review prompt
+template supporting `{{card_id}}`, `{{title}}`, `{{description}}`,
+`{{transcript}}`, `{{diff}}`, `{{files}}`, `{{test_context}}`,
+`{{context}}` and `{{verdict_instructions}}`; a plain template without
+placeholders gets the card context and verdict instructions appended.
+`context` is `transcript` (default: the reviewer prompt includes card
+title/description, the card session transcript summary, changed files/diff
+and test context) or `fresh` (fresh reviewer session with only card
+title/description and the review prompt). `trigger` is `review` (default:
+run automatically on entering Review).
+
+The reviewer is asked for a structured verdict (`REVIEW_VERDICT:
+approve|request_changes|needs_human` plus `REVIEW_FEEDBACK: ...`; a JSON
+object `{"verdict": ..., "feedback": ...}` is also accepted). The verdict
+is posted as a Coordinator comment and audit fields are recorded on the
+card (`review_status`, `review_verdict`, `review_feedback`, `review_agent`,
+`review_provider_id`, `review_model`, `review_variant`,
+`review_session_id`, `review_rounds`, `review_error`, `review_updated_at`,
+plus a nested `review` object and `reviewer_*` aliases) and shown in the
+card UI. Reviewer sessions never receive board API tokens, and card-scoped
+API tokens still cannot call human-only approve/landing-choice endpoints
+or merge directly. Reviewer failure, timeout (`REVIEW_TIMEOUT_SECS`,
+default 300) or an unparseable verdict marks the review failed with
+`review_verdict: "needs_human"`, leaves the card in Review and posts a
+failure comment so a human can take over.
+
+The coordinator can update review settings with the nested section or the
+`update_review_settings` alias, for example:
+
+```json
+{"op":"update_review_settings","mode":"ai","reviewer_agent":"reviewer","auto_approve":false,"on_request_changes":"human","max_rounds":2}
 ```
 
 **First-run landing setup:** the first approval in a project that has no
@@ -631,9 +701,10 @@ canonical AGENTS.md example):
 - `conflict-policy:` is free text quoted on the card when a merge
   conflict aborts landing, alongside the conflicted file list.
 
-The scheduler/coordinator surfaces the saved `ticket_start` and `landing`
-settings in its context and can update them with the
-`update_project_settings` action; no hand-editing of files is required.
+The scheduler/coordinator surfaces the saved `ticket_start`, `landing` and
+`review` settings in its context and onboarding prompt, and can update them
+with the `update_project_settings` action (or `update_review_settings` for
+review only); no hand-editing of files is required.
 Landing preflight itself still runs in the isolated landing worktree with
 the discovered/configured test-command(s), and failures are surfaced there.
 

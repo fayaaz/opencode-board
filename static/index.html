@@ -111,29 +111,46 @@
           </label>
           <label><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
           <label><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
-          <h3>Review</h3>
+          <h3>Review workflow</h3>
+          <p class="muted">Default is the human review gate. AI modes run a reviewer when a card reaches Review; human approval, Request changes and Interrupt always remain available.</p>
           <label>Review mode
             <select id="project-review-mode">
               <option value="human">Human review (default)</option>
-              <option value="ai">AI review</option>
-              <option value="hybrid">Hybrid review</option>
+              <option value="ai">AI review (AI verdict can replace human approval per policy)</option>
+              <option value="hybrid">Hybrid (AI reviews first; final human approval required)</option>
             </select>
           </label>
           <label>Reviewer agent slug
-            <input id="project-review-agent" type="text" placeholder="optional reviewer agent">
+            <input id="project-review-agent" type="text" placeholder="e.g. reviewer (default: build)">
+          </label>
+          <label>Reviewer provider id
+            <input id="project-review-provider" type="text" placeholder="optional, e.g. anthropic">
           </label>
           <label>Reviewer model
-            <input id="project-review-model" type="text" placeholder="optional provider/model">
+            <input id="project-review-model" type="text" placeholder="optional, e.g. claude-sonnet-5 (or provider/model#variant)">
           </label>
-          <label>Request-changes behavior
-            <select id="project-review-request-changes">
-              <option value="human">Human requests changes (default)</option>
-              <option value="agent">Reviewer sends changes back to the agent</option>
-              <option value="comment">Reviewer comments only</option>
+          <label>Reviewer variant
+            <input id="project-review-variant" type="text" placeholder="optional">
+          </label>
+          <label>Reviewer context
+            <select id="project-review-context">
+              <option value="transcript">Read card transcript + diff + test context</option>
+              <option value="fresh">Fresh session with title/description + prompt only</option>
             </select>
           </label>
-          <label><input id="project-review-auto-approve" type="checkbox"> Allow reviewer to auto-approve</label>
-          <label><input id="project-review-human-final-gate" type="checkbox" checked> Keep a human final gate before landing</label>
+          <label>Review prompt template (optional)
+            <textarea id="project-review-prompt" rows="2" placeholder="Use {{title}}, {{description}}, {{transcript}}, {{diff}}, {{files}}, {{test_context}}, {{verdict_instructions}}"></textarea>
+          </label>
+          <label>On request changes
+            <select id="project-review-on-request-changes">
+              <option value="auto">Auto-send feedback to card session and return to In Progress</option>
+              <option value="human">Leave in Review for a human</option>
+            </select>
+          </label>
+          <label>Max review rounds
+            <input id="project-review-max-rounds" type="number" min="0" max="100" step="1" value="3">
+          </label>
+          <label><input id="project-review-auto-approve" type="checkbox" checked> AI approve starts landing automatically (AI mode; hybrid always waits for human)</label>
           <button type="submit">Save project settings</button>
           <button id="project-settings-defaults-btn" type="button">Use defaults</button>
         </form>
@@ -445,6 +462,7 @@
       <div id="drawer-warning-row" hidden><dt>Warning</dt><dd id="drawer-warning"></dd></div>
       <div id="drawer-permission-row" hidden><dt>Permission</dt><dd id="drawer-permission"></dd></div>
       <div id="drawer-landing-row" hidden><dt>Landing</dt><dd><span id="drawer-landing-text"></span></dd></div>
+      <div id="drawer-review-row" hidden><dt>Review</dt><dd><span id="drawer-review-text"></span></dd></div>
     </dl>
 
     <div id="drawer-landing-choice" hidden>
