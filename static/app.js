@@ -3623,6 +3623,12 @@ function attachCoordinatorChatOptimisticSystemContext(context) {
   else optimistic.appendChild(noteEl);
 }
 
+// Whitespace-normalized text used to match an optimistic chat bubble
+// against its durable transcript echo on either chat surface.
+function normalizeChatMatchText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
 // Drop the optimistic user bubble only once a rendered user node already
 // carries its text — before the server echo arrives it stays (the
 // keep-optimistic pending-turn behaviour), after it goes so the same
@@ -3632,11 +3638,12 @@ function dropCoordinatorChatOptimisticIfRepresented(listEl, userTexts) {
   if (!el) return;
   const optimistic = el.querySelector(":scope > .coordinator-chat-optimistic");
   if (!optimistic) return;
-  const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim();
   const body = optimistic.querySelector(".coordinator-chat-body");
-  const optimisticText = normalize(body ? body.textContent : optimistic.textContent);
+  const optimisticText = normalizeChatMatchText(body ? body.textContent : optimistic.textContent);
   if (!optimisticText) return;
-  const represented = (userTexts || []).some((text) => normalize(text).includes(optimisticText));
+  const represented = (userTexts || []).some((text) =>
+    normalizeChatMatchText(text).includes(optimisticText)
+  );
   if (represented) optimistic.remove();
 }
 
@@ -6792,6 +6799,14 @@ function renderIntoPre(preId, data) {
 
 // ---------------------------------------------------------------- session viewer
 
+// Conversation kind shared by rendering and optimistic reconciliation.
+// Stored coordinator messages (role "coordinator", body + parts) count as
+// assistant items; terminal "idle" markers are session plumbing.
+function sessionMessageKind(msg) {
+  const rawKind = String((msg && (msg.type || msg.role)) || "").toLowerCase();
+  return rawKind === "coordinator" ? "assistant" : rawKind;
+}
+
 function sessionTextOf(msg) {
   if (!msg) return "";
   if (typeof msg === "string") return msg;
@@ -8405,10 +8420,7 @@ function sessionMessageKey(msg) {
 
 function sessionMessageElement(msg, effectiveCard) {
   if (!msg) return null;
-  const rawKind = String(msg.type || msg.role || "").toLowerCase();
-  // Stored coordinator messages (role "coordinator", body + parts)
-  // render exactly like upstream assistant items.
-  const kind = rawKind === "coordinator" ? "assistant" : rawKind;
+  const kind = sessionMessageKind(msg);
   // Terminal "idle" markers are session plumbing, not conversation.
   if (kind === "idle") return null;
   const key = sessionMessageKey(msg);
@@ -8836,6 +8848,41 @@ function rememberChatState(state, nodes) {
   }
 }
 
+// Drop card-session optimistic user bubbles once the durable transcript
+// represents them (by message id/key or normalized user text), so a reload
+// while a send is in flight reconciles to the server echo instead of
+// rendering the same user message twice. Optimistic bubbles the transcript
+// does not yet represent stay until the echo arrives.
+function dropSessionChatOptimisticIfRepresented(container, messages) {
+  const el = container || $("session-viewer-body");
+  if (!el) return;
+  const durableKeys = new Set();
+  const durableUserTexts = [];
+  for (const msg of messages || []) {
+    if (!msg || sessionMessageKind(msg) !== "user") continue;
+    durableKeys.add(sessionMessageKey(msg));
+    durableUserTexts.push(
+      normalizeChatMatchText(parseCoordinatorUserPrompt(sessionTextOf(msg)).userText)
+    );
+  }
+  for (const node of Array.from(el.querySelectorAll("[data-chat-optimistic]"))) {
+    // A failed-send node carries its own retry state; leave it until the
+    // user retries or the transcript re-renders.
+    if (node.hasAttribute("data-chat-failed")) continue;
+    const key = (node.dataset && node.dataset.chatKey) || "";
+    const optimisticText = normalizeChatMatchText(
+      (node.dataset && node.dataset.optimisticText) || node.textContent || ""
+    );
+    if (!key && !optimisticText) continue;
+    // Durable keys come from sessionMessageKey ("s:<id>..."), while the
+    // optimistic node's own key has no such prefix: accept either form.
+    const keyMatches = !!key && (durableKeys.has(key) || durableKeys.has("s:" + key));
+    const textMatches =
+      !!optimisticText && durableUserTexts.some((text) => text.includes(optimisticText));
+    if (keyMatches || textMatches) node.remove();
+  }
+}
+
 function renderSessionTranscript(messages, container, card) {
   let el = null;
   if (typeof container === "string") el = $(container);
@@ -8902,6 +8949,9 @@ function renderSessionTranscript(messages, container, card) {
         .filter((node) => node.classList && node.classList.contains("sv-user"))
         .map((node) => node.textContent || "")
     );
+  }
+  if (!isCoordinator && nodes.length > 0) {
+    dropSessionChatOptimisticIfRepresented(el, list);
   }
   const openDetails = captureOpenDetails(el);
   rememberChatState(isCoordinator ? coordinatorChatState : sessionTranscriptState, nodes);
@@ -9145,19 +9195,57 @@ function updateSessionChatStatus(state) {
 function appendOptimisticSessionMessage(text, files) {
   const bodyEl = $("session-viewer-body");
   if (!bodyEl) return null;
+  const key = "optimistic-" + Date.now();
   const msg = {
     type: "user",
-    id: "optimistic-" + Date.now(),
+    id: key,
     text: text || "",
     files: (files || []).map((f) => ({ name: f.name, mime: f.mime })),
   };
   const el = sessionMessageElement(msg, currentCard);
   if (!el) return null;
   el.setAttribute("data-chat-optimistic", "true");
-  el.dataset.chatKey = "optimistic-" + Date.now();
+  el.dataset.chatKey = key;
+  el.dataset.optimisticText = String(text || "");
   bodyEl.appendChild(el);
   chatShellScrollToBottom(bodyEl);
   return el;
+}
+
+// A rejected card-session send must never leave a phantom successful
+// user bubble: remove the optimistic node and render an inline failed-send
+// row with the error and a Retry button that resends the same text/files.
+function markSessionChatSendFailed(optimisticEl, text, files, cardId, errorMessage) {
+  if (optimisticEl && typeof optimisticEl.remove === "function") optimisticEl.remove();
+  const bodyEl = $("session-viewer-body");
+  if (!bodyEl) return null;
+  // The row belongs to the card whose send failed: never inject it into
+  // another card's transcript after the user switched away mid-send.
+  if (String(cardId || "") !== String(currentCard ? currentCard.id : "")) return null;
+  const row = document.createElement("div");
+  row.className = "sv-send-error";
+  row.setAttribute("data-chat-failed", "true");
+  row.setAttribute("role", "alert");
+  row.dataset.chatKey = "failed:" + newCoordinatorQueueEntryId();
+  const textEl = document.createElement("div");
+  textEl.className = "sv-send-error-text";
+  textEl.textContent = "Failed to send: " + String(errorMessage || "unknown error");
+  row.appendChild(textEl);
+  const retryBtn = document.createElement("button");
+  retryBtn.type = "button";
+  retryBtn.className = "chat-send-retry-btn";
+  retryBtn.textContent = "Retry";
+  retryBtn.addEventListener("click", async () => {
+    // Keep the row if another send is running: sendSessionChatWith would
+    // refuse it and the retry would otherwise vanish silently.
+    if (sessionChatSendInFlight || sessionChatSendDepth > 0) return;
+    if (row.parentNode) row.remove();
+    await sendSessionChatWith(text, files || [], cardId, false);
+  });
+  row.appendChild(retryBtn);
+  bodyEl.appendChild(row);
+  chatShellScrollToBottom(bodyEl);
+  return row;
 }
 
 function queueSessionChatMessage(text, files, cardId) {
@@ -9240,7 +9328,7 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
   sessionChatRunning = true;
   updateChatActivity("session", { running: true, label: "Waiting for model…", kind: "waiting-model" });
   updateSessionComposerState();
-  appendOptimisticSessionMessage(text, files);
+  const optimisticEl = appendOptimisticSessionMessage(text, files);
   let ok = false;
   try {
     const payload = { text };
@@ -9257,7 +9345,10 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
     const bodyEl = $("session-viewer-body");
     if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
   } catch (e) {
-    // Failed sends restore the draft (text + attachments) and show the error.
+    // Failed sends restore the draft (text + attachments), replace the
+    // optimistic bubble with an inline failed-send row + Retry, and show
+    // the error.
+    markSessionChatSendFailed(optimisticEl, text, files, cardId, e?.message || e);
     if (inputEl && !inputEl.value && String(cardId) === String(currentCard ? currentCard.id : "")) {
       inputEl.value = text;
     }
