@@ -204,7 +204,7 @@ async fn collect_fixture_events(fixture: &Value) -> Vec<Value> {
     let _ = fake_state.ws_ready.send(true);
 
     // One duplicate full text snapshot is suppressed by the relay; the
-    // remaining normalized events are 21 for ses_parity + 2 for the other.
+    // remaining normalized events are 22 for ses_parity + 2 for the other.
     let expected_events = frame_count - 1;
     let mut events: Vec<Value> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -581,7 +581,7 @@ async fn fixture_event_stream_drives_child_and_standalone_views_and_seq_reset() 
         .iter()
         .filter(|event| event["session_id"] == other_session_id.as_str())
         .collect();
-    assert_eq!(parity.len(), 21, "fixture parity events");
+    assert_eq!(parity.len(), 22, "fixture parity events");
     assert_eq!(other.len(), 2, "fixture other-session events");
     let parity_seqs: Vec<u64> = parity
         .iter()
@@ -589,7 +589,7 @@ async fn fixture_event_stream_drives_child_and_standalone_views_and_seq_reset() 
         .collect();
     assert_eq!(
         parity_seqs,
-        (1..=21).collect::<Vec<u64>>(),
+        (1..=22).collect::<Vec<u64>>(),
         "fixture parity events are sequential per session"
     );
     let other_seqs: Vec<u64> = other

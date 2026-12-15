@@ -265,6 +265,18 @@
       }
     },
     {
+      "id": "evt_020_failed",
+      "type": "session.step.failed",
+      "created": 1700000007450,
+      "data": {
+        "sessionID": "ses_parity",
+        "assistantMessageID": "msg_a_final",
+        "error": {
+          "message": "step failed"
+        }
+      }
+    },
+    {
       "id": "evt_021",
       "type": "session.execution.succeeded",
       "created": 1700000007500,

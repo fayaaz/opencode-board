@@ -828,9 +828,9 @@ async fn shared_v2_event_stream_relays_and_replays_to_expected_transcript() {
     let (mut ws, _response) = connect_async(request).await.expect("WS connect");
     let _ = fake_state.ws_ready.send(true);
 
-    // 23 normalized events are expected: 21 for ses_parity (one duplicate
+    // 24 normalized events are expected: 22 for ses_parity (one duplicate
     // full text snapshot is suppressed) + 2 for the other session.
-    const EXPECTED_EVENTS: usize = 23;
+    const EXPECTED_EVENTS: usize = 24;
     let mut events: Vec<Value> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while events.len() < EXPECTED_EVENTS && Instant::now() < deadline {
@@ -888,7 +888,7 @@ async fn shared_v2_event_stream_relays_and_replays_to_expected_transcript() {
         .iter()
         .filter(|event| event["session_id"] == "ses_parity_other")
         .collect();
-    assert_eq!(parity.len(), 21, "ses_parity event count");
+    assert_eq!(parity.len(), 22, "ses_parity event count");
     assert_eq!(other.len(), 2, "other session event count");
     let parity_seqs: Vec<u64> = parity
         .iter()
@@ -896,8 +896,8 @@ async fn shared_v2_event_stream_relays_and_replays_to_expected_transcript() {
         .collect();
     assert_eq!(
         parity_seqs,
-        (1..=21).collect::<Vec<u64>>(),
-        "parity sequences should be 1..=21"
+        (1..=22).collect::<Vec<u64>>(),
+        "parity sequences should be 1..=22"
     );
     let other_seqs: Vec<u64> = other
         .iter()
