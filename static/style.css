@@ -770,3 +770,44 @@ summary:focus-visible, .chat-shell-transcript:focus-visible { outline: 1px solid
 .sv-code-block .sv-code code { background: transparent; border: 0; padding: 0; color: inherit; font-size: inherit; }
 .sv-code-details > summary { cursor: pointer; padding: 4px 8px; font-family: var(--font-mono); font-size: 11px; color: var(--warn); border-bottom: 1px solid var(--border); }
 .sv-code-details > summary:hover { color: var(--text); }
+
+/* First-run landing setup / project landing settings modal */
+.landing-setup-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.landing-setup-modal[hidden] {
+  display: none;
+}
+
+.landing-setup-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1rem;
+  border: 1px solid var(--border, #333);
+  border-radius: 10px;
+  background: var(--panel, #181818);
+  color: inherit;
+}
+
+.landing-setup-dialog label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.landing-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}

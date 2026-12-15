@@ -9513,6 +9513,206 @@ async function loadUsers() {
   }
 }
 
+// ---------------------------------------------------------------- first-run landing setup / project settings
+
+let landingSetupModalMode = "settings";
+let landingSetupProjectId = null;
+let landingSetupPendingCardId = null;
+
+function activeLandingProjectId() {
+  if (currentCard && currentCard.project_id) return currentCard.project_id;
+  return currentProjectId;
+}
+
+function landingSetupPayload() {
+  const strategyEl = $("landing-setup-strategy");
+  const testsEl = $("landing-setup-test-commands");
+  const policyEl = $("landing-setup-conflict-policy");
+  const cleanEl = $("landing-setup-require-clean");
+  const commitsEl = $("landing-setup-require-commits");
+  const strategy = strategyEl ? strategyEl.value : "";
+  const testCommands = (testsEl ? testsEl.value : "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+  const conflictPolicy = policyEl ? policyEl.value.trim() : "";
+  return {
+    strategy: strategy || null,
+    test_commands: testCommands,
+    conflict_policy: conflictPolicy || null,
+    require_clean_worktree: cleanEl ? cleanEl.checked : true,
+    require_commits_ahead: commitsEl ? commitsEl.checked : true,
+  };
+}
+
+function closeLandingSetupModal() {
+  const modal = $("landing-setup-modal");
+  if (modal) modal.hidden = true;
+  landingSetupProjectId = null;
+  landingSetupPendingCardId = null;
+  if (landingSetupModalMode === "approve") {
+    const approveBtn = $("drawer-approve-btn");
+    if (approveBtn) {
+      approveBtn.disabled = false;
+      approveBtn.textContent = "Approve";
+    }
+  }
+  landingSetupModalMode = "settings";
+}
+
+async function openLandingSetupModal(mode, preset) {
+  const pid = activeLandingProjectId();
+  if (!pid) {
+    setMessage("Select a project first.");
+    return;
+  }
+  landingSetupModalMode = mode;
+  landingSetupProjectId = pid;
+  landingSetupPendingCardId = mode === "approve" && currentCard ? currentCard.id : null;
+  $("landing-setup-modal").hidden = false;
+  $("landing-setup-title").textContent =
+    mode === "approve" ? "First approval: confirm landing setup" : "Project landing settings";
+  let data = preset;
+  if (!data) {
+    try {
+      data = await fetchJson(`/api/projects/${pid}/landing-setup`);
+    } catch (e) {
+      setMessage("Failed to load landing settings: " + e.message);
+      closeLandingSetupModal();
+      return;
+    }
+  }
+  const landing = (data && data.landing) || {};
+  const setup = (data && data.landing_setup) || {};
+  const discovered = (setup && setup.discovered) || {};
+  const strategyEl = $("landing-setup-strategy");
+  if (strategyEl) {
+    strategyEl.value =
+      landing.strategy ||
+      (discovered.available && discovered.strategy ? discovered.strategy : "");
+  }
+  const tests = Array.isArray(landing.test_commands) && landing.test_commands.length
+    ? landing.test_commands
+    : (discovered.available && Array.isArray(discovered.test_commands) ? discovered.test_commands : []);
+  $("landing-setup-test-commands").value = tests.join(", ");
+  $("landing-setup-conflict-policy").value =
+    landing.conflict_policy ||
+    (discovered.available && discovered.conflict_policy ? discovered.conflict_policy : "");
+  $("landing-setup-require-clean").checked =
+    landing.require_clean_worktree !== undefined ? !!landing.require_clean_worktree : true;
+  $("landing-setup-require-commits").checked =
+    landing.require_commits_ahead !== undefined ? !!landing.require_commits_ahead : true;
+  const promptText = $("landing-setup-prompt-text");
+  if (mode === "approve") {
+    promptText.textContent =
+      "This is the first approval in this project and no landing configuration or acknowledgement was saved yet. " +
+      "Confirm how tickets land here, or proceed with the discovered defaults. Your choice is recorded once per project.";
+  } else {
+    promptText.textContent =
+      "Configure how this project lands approved tickets. Saved settings take precedence over .opencode/landing.md and AGENTS.md; leave strategy empty to keep using discovered guidance.";
+  }
+  const discoveredEl = $("landing-setup-discovered");
+  if (discovered.available) {
+    discoveredEl.textContent =
+      "Discovered defaults: strategy=" + discovered.strategy +
+      "; test-command(s)=" + ((discovered.test_commands || []).join(", ") || "none listed") +
+      "; conflict-policy=" + (discovered.conflict_policy || "none listed") +
+      " (source: " + discovered.origin + ").";
+  } else {
+    discoveredEl.textContent =
+      "Discovered defaults: none confident yet — " + (discovered.reason || "no plan discovered") +
+      ". You can still configure settings here; otherwise landing will ask for a choice when needed.";
+  }
+  const saveBtn = $("landing-setup-save-btn");
+  if (saveBtn) saveBtn.textContent = mode === "approve" ? "Save settings & approve" : "Save settings";
+  const defaultsBtn = $("landing-setup-defaults-btn");
+  if (defaultsBtn) {
+    defaultsBtn.textContent =
+      mode === "approve" ? "Use discovered defaults & approve" : "Use discovered defaults";
+  }
+}
+
+async function submitLandingSetup(useDefaults) {
+  if (!landingSetupProjectId) return;
+  const pid = landingSetupProjectId;
+  const mode = landingSetupModalMode;
+  const cardId = landingSetupPendingCardId;
+  try {
+    if (useDefaults) {
+      await fetchJson(`/api/projects/${pid}/landing-setup`, jsonOptions("POST", { use_defaults: true }));
+      setMessage("Using discovered landing defaults for this project — acknowledgement saved.");
+    } else {
+      await fetchJson(`/api/projects/${pid}/settings`, jsonOptions("PUT", { landing: landingSetupPayload() }));
+      setMessage("Project landing settings saved.");
+    }
+  } catch (e) {
+    setMessage("Failed to save landing settings: " + e.message);
+    return;
+  }
+  closeLandingSetupModal();
+  if (mode === "approve" && cardId) {
+    await startCardApproval(cardId);
+  }
+}
+
+async function startCardApproval(cardId) {
+  const approveBtn = $("drawer-approve-btn");
+  if (approveBtn) {
+    approveBtn.disabled = true;
+    approveBtn.textContent = "Landing…";
+  }
+  let res;
+  let data = null;
+  try {
+    res = await fetch(`/api/cards/${cardId}/approve`, { method: "POST" });
+    const text = await res.text();
+    if (text) {
+      try { data = JSON.parse(text); } catch (e) { data = text; }
+    }
+  } catch (e) {
+    setMessage("Action failed: " + e.message);
+    if (approveBtn) {
+      approveBtn.disabled = false;
+      approveBtn.textContent = "Approve";
+    }
+    return;
+  }
+  if (res.status === 202 || (data && data.status === "landing")) {
+    setMessage("Landing started — merging branch and running tests…");
+    if (currentCard && String(currentCard.id) === String(cardId)) {
+      currentCard = {
+        ...currentCard,
+        landing_status: "landing",
+        landing_branch: (data && data.landing_branch) || currentCard.landing_branch,
+      };
+      updateDrawerLandingRow(currentCard);
+    }
+    pollLanding(cardId);
+    return;
+  }
+  if (res.status === 409) {
+    if (currentCard && String(currentCard.id) === String(cardId)) {
+      currentCard = { ...currentCard, landing_status: "landing" };
+      updateDrawerLandingRow(currentCard);
+    }
+    setMessage("Landing in progress — merging ticket branch and running tests…");
+    pollLanding(cardId);
+    return;
+  }
+  if (!res.ok) {
+    const msg = (data && data.error) || res.statusText || ("HTTP " + res.status);
+    setMessage("Action failed: " + msg);
+    if (approveBtn) {
+      approveBtn.disabled = false;
+      approveBtn.textContent = "Approve";
+    }
+    return;
+  }
+  // Immediate Done (no-worktree path): existing behaviour.
+  closeDrawer();
+  await loadBoard(currentProjectId);
+}
+
 // ---------------------------------------------------------------- wiring
 
 function wireEvents() {
@@ -10155,55 +10355,33 @@ function wireEvents() {
   $("drawer-approve-btn").addEventListener("click", async () => {
     if (!currentCard) return;
     const cardId = currentCard.id;
-    const approveBtn = $("drawer-approve-btn");
-    approveBtn.disabled = true;
-    approveBtn.textContent = "Landing…";
-    let res;
-    let data = null;
-    try {
-      res = await fetch(`/api/cards/${cardId}/approve`, { method: "POST" });
-      const text = await res.text();
-      if (text) {
-        try { data = JSON.parse(text); } catch (e) { data = text; }
+    const pid = activeLandingProjectId();
+    if (pid) {
+      try {
+        const setup = await fetchJson(`/api/projects/${pid}/landing-setup`);
+        if (setup && setup.landing_setup && setup.landing_setup.prompt_required) {
+          await openLandingSetupModal("approve", setup);
+          return;
+        }
+      } catch (e) {
+        // Fall through to approval; the backend still records the
+        // first-run prompt/acknowledgement when settings are unavailable.
       }
-    } catch (e) {
-      setMessage("Action failed: " + e.message);
-      approveBtn.disabled = false;
-      approveBtn.textContent = "Approve";
-      return;
     }
-    if (res.status === 202 || (data && data.status === "landing")) {
-      setMessage("Landing started — merging branch and running tests…");
-      if (currentCard && String(currentCard.id) === String(cardId)) {
-        currentCard = {
-          ...currentCard,
-          landing_status: "landing",
-          landing_branch: (data && data.landing_branch) || currentCard.landing_branch,
-        };
-        updateDrawerLandingRow(currentCard);
-      }
-      pollLanding(cardId);
-      return;
-    }
-    if (res.status === 409) {
-      if (currentCard && String(currentCard.id) === String(cardId)) {
-        currentCard = { ...currentCard, landing_status: "landing" };
-        updateDrawerLandingRow(currentCard);
-      }
-      setMessage("Landing in progress — merging ticket branch and running tests…");
-      pollLanding(cardId);
-      return;
-    }
-    if (!res.ok) {
-      const msg = (data && data.error) || res.statusText || ("HTTP " + res.status);
-      setMessage("Action failed: " + msg);
-      approveBtn.disabled = false;
-      approveBtn.textContent = "Approve";
-      return;
-    }
-    // Immediate Done (no-worktree path): existing behaviour.
-    closeDrawer();
-    await loadBoard(currentProjectId);
+    await startCardApproval(cardId);
+  });
+
+  $("project-landing-settings-btn").addEventListener("click", () => {
+    openLandingSetupModal("settings");
+  });
+  $("landing-setup-save-btn").addEventListener("click", () => {
+    submitLandingSetup(false);
+  });
+  $("landing-setup-defaults-btn").addEventListener("click", () => {
+    submitLandingSetup(true);
+  });
+  $("landing-setup-cancel-btn").addEventListener("click", () => {
+    closeLandingSetupModal();
   });
 
   async function submitLandingChoice(payload) {

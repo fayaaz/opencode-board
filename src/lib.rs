@@ -3251,6 +3251,146 @@ async fn create_project(
     ))
 }
 
+async fn project_directory_for_settings(
+    state: &AppState,
+    project_id: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let directory: Option<String> =
+        sqlx::query_scalar("SELECT directory FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    directory.ok_or_else(not_found)
+}
+
+async fn get_project_settings(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if user.is_api_token() {
+        return Err(forbidden());
+    }
+    user.require_project_scope(&project_id)?;
+    let main_dir = project_directory_for_settings(&state, &project_id).await?;
+    let settings = load_project_landing_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(landing_setup_api_json(
+        &project_id, &main_dir, None, &settings,
+    )))
+}
+
+async fn put_project_settings(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if user.is_api_token() {
+        return Err(forbidden());
+    }
+    user.require_project_scope(&project_id)?;
+    let main_dir = project_directory_for_settings(&state, &project_id).await?;
+    let existing = load_project_landing_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?;
+    let mut updated = apply_project_landing_patch(&existing, &payload)
+        .map_err(|err| bad_request(&err))?;
+    updated.acknowledged = true;
+    save_project_landing_settings(&state.pool, &project_id, &updated)
+        .await
+        .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(landing_setup_api_json(
+        &project_id, &main_dir, None, &updated,
+    )))
+}
+
+async fn patch_project_settings(
+    state: State<AppState>,
+    user: AuthUser,
+    project_id: AxumPath<String>,
+    payload: Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    put_project_settings(state, user, project_id, payload).await
+}
+
+async fn post_project_landing_setup(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if user.is_api_token() {
+        return Err(forbidden());
+    }
+    user.require_project_scope(&project_id)?;
+    let main_dir = project_directory_for_settings(&state, &project_id).await?;
+    let Some(obj) = payload.as_object() else {
+        return Err(bad_request("landing setup payload must be a JSON object"));
+    };
+    let use_defaults = obj
+        .get("use_defaults")
+        .and_then(landing_setting_bool)
+        .unwrap_or(false);
+    let has_settings_fields = [
+        "landing",
+        "landing_settings",
+        "landingSettings",
+        "landing_config",
+        "settings",
+        "strategy",
+        "landing_strategy",
+        "mode",
+        "test_commands",
+        "test-commands",
+        "tests",
+        "test_command",
+        "test-command",
+        "test",
+        "conflict_policy",
+        "conflict-policy",
+        "conflicts",
+        "require_clean_worktree",
+        "require-clean-worktree",
+        "clean_worktree",
+        "require_clean",
+        "require_commits_ahead",
+        "require-commits-ahead",
+        "require_commit_ahead",
+        "require_commits",
+        "commits_ahead",
+        "allow_dirty_worktree",
+        "allow_dirty",
+        "allow_uncommitted",
+        "allow_no_commits",
+        "allow_empty_branch",
+        "allow_zero_commits",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key));
+    if !use_defaults && !has_settings_fields {
+        return Err(bad_request(
+            "use_defaults:true or landing settings fields are required",
+        ));
+    }
+    let existing = load_project_landing_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?;
+    let mut updated = apply_project_landing_patch(&existing, &payload)
+        .map_err(|err| bad_request(&err))?;
+    updated.acknowledged = true;
+    save_project_landing_settings(&state.pool, &project_id, &updated)
+        .await
+        .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(landing_setup_api_json(
+        &project_id, &main_dir, None, &updated,
+    )))
+}
+
 /// Canonical board column kinds, in display order. The All-projects board
 /// groups cards from every project by these kinds.
 const CANONICAL_LIST_KINDS: [(&str, &str); 6] = [
@@ -9876,6 +10016,10 @@ fn landing_strategy_from_name(norm: &str) -> Option<LandingStrategy> {
 /// Where a landing plan came from (discovery precedence order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LandingOrigin {
+    /// Per-project landing settings saved in the board database
+    /// (edited via project settings API/UI or coordinator actions).
+    /// Highest precedence and never editable from a ticket worktree.
+    ProjectConfig,
     /// `<main>/.opencode/landing.md` — local board workflow state in
     /// the main checkout, authoritative, never read from a ticket
     /// worktree.
@@ -9892,6 +10036,7 @@ enum LandingOrigin {
 impl LandingOrigin {
     fn describe(self) -> &'static str {
         match self {
+            LandingOrigin::ProjectConfig => "project landing settings",
             LandingOrigin::LocalConfig => "local .opencode/landing.md",
             LandingOrigin::AgentsMd => "AGENTS.md landing section",
             LandingOrigin::Inferred => "inferred landing plan",
@@ -9931,6 +10076,487 @@ impl LandingInstructions {
             self.conflict_policy.as_deref().unwrap_or("none listed")
         )
     }
+}
+
+/// Per-project landing configuration persisted in the board database
+/// (`project_landing_setup`). Empty plan fields fall back to the
+/// existing file-based discovery; configured fields take precedence.
+/// `acknowledged` records the first-run landing setup prompt decision
+/// ("use discovered defaults" or an explicit save) so the prompt is
+/// shown once per project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectLandingSettings {
+    strategy: Option<LandingStrategy>,
+    test_commands: Vec<String>,
+    conflict_policy: Option<String>,
+    require_clean_worktree: bool,
+    require_commits_ahead: bool,
+    acknowledged: bool,
+}
+
+impl Default for ProjectLandingSettings {
+    fn default() -> Self {
+        Self {
+            strategy: None,
+            test_commands: Vec::new(),
+            conflict_policy: None,
+            require_clean_worktree: true,
+            require_commits_ahead: true,
+            acknowledged: false,
+        }
+    }
+}
+
+impl ProjectLandingSettings {
+    fn is_plan_configured(&self) -> bool {
+        self.strategy.is_some()
+            || !self.test_commands.is_empty()
+            || self
+                .conflict_policy
+                .as_deref()
+                .is_some_and(|policy| !policy.trim().is_empty())
+    }
+
+    fn to_api_json(&self) -> Value {
+        let strategy = self.strategy.map(|strategy| strategy.as_str());
+        json!({
+            "strategy": strategy,
+            "landing_strategy": strategy,
+            "test_commands": self.test_commands,
+            "test_command": self.test_commands.first(),
+            "conflict_policy": self.conflict_policy,
+            "require_clean_worktree": self.require_clean_worktree,
+            "require_commits_ahead": self.require_commits_ahead,
+            "configured": self.is_plan_configured(),
+            "acknowledged": self.acknowledged,
+        })
+    }
+}
+
+fn landing_setting_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number.as_i64().map(|n| n != 0),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" | "enabled" | "enable" => Some(true),
+            "false" | "no" | "off" | "0" | "disabled" | "disable" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_landing_strategy_value(value: &Value) -> Result<Option<LandingStrategy>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err("landing strategy must be a string or null".to_owned());
+    };
+    let norm = text
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .trim_end_matches(['.', ','])
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-");
+    if norm.is_empty() || matches!(norm.as_str(), "auto" | "discover" | "none" | "default") {
+        return Ok(None);
+    }
+    landing_strategy_from_name(&norm)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "unknown landing strategy `{norm}` (allowed: merge, squash, rebase-ff, mark-done-only)"
+            )
+        })
+}
+
+fn parse_landing_test_commands_value(value: &Value) -> Result<Vec<String>, String> {
+    let mut commands: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let command = strip_wrapping_backticks(raw);
+        if !command.is_empty() && !commands.contains(&command) {
+            commands.push(command);
+        }
+    };
+    match value {
+        Value::Null => {}
+        Value::String(text) => push(text),
+        Value::Array(items) => {
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err("test_commands entries must be strings".to_owned());
+                };
+                push(text);
+            }
+        }
+        _ => return Err("test_commands must be a string or array of strings".to_owned()),
+    }
+    Ok(commands)
+}
+
+fn normalize_landing_settings_patch(
+    base: &ProjectLandingSettings,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<ProjectLandingSettings, String> {
+    let mut next = base.clone();
+    let get = |keys: &[&str]| -> Option<&Value> { keys.iter().find_map(|key| obj.get(*key)) };
+
+    if let Some(raw) = get(&["strategy", "landing_strategy", "mode"]) {
+        next.strategy = parse_landing_strategy_value(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "test_commands",
+        "test-commands",
+        "tests",
+        "test_command",
+        "test-command",
+        "test",
+    ]) {
+        next.test_commands = parse_landing_test_commands_value(raw)?;
+    }
+    if let Some(raw) = get(&["conflict_policy", "conflict-policy", "conflicts"]) {
+        if raw.is_null() {
+            next.conflict_policy = None;
+        } else if let Some(text) = raw.as_str() {
+            let trimmed = text.trim();
+            next.conflict_policy = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        } else {
+            return Err("conflict_policy must be a string or null".to_owned());
+        }
+    }
+    if let Some(raw) = get(&[
+        "require_clean_worktree",
+        "require-clean-worktree",
+        "clean_worktree",
+        "require_clean",
+    ]) {
+        if raw.is_null() {
+            next.require_clean_worktree = true;
+        } else {
+            next.require_clean_worktree = landing_setting_bool(raw)
+                .ok_or_else(|| "require_clean_worktree must be a boolean".to_owned())?;
+        }
+    }
+    if let Some(raw) = get(&["allow_dirty_worktree", "allow_dirty", "allow_uncommitted"]) {
+        if raw.is_null() {
+            next.require_clean_worktree = true;
+        } else {
+            next.require_clean_worktree = !landing_setting_bool(raw)
+                .ok_or_else(|| "allow_dirty_worktree must be a boolean".to_owned())?;
+        }
+    }
+    if let Some(raw) = get(&[
+        "require_commits_ahead",
+        "require-commits-ahead",
+        "require_commit_ahead",
+        "require_commits",
+        "commits_ahead",
+    ]) {
+        if raw.is_null() {
+            next.require_commits_ahead = true;
+        } else {
+            next.require_commits_ahead = landing_setting_bool(raw)
+                .ok_or_else(|| "require_commits_ahead must be a boolean".to_owned())?;
+        }
+    }
+    if let Some(raw) = get(&["allow_no_commits", "allow_empty_branch", "allow_zero_commits"]) {
+        if raw.is_null() {
+            next.require_commits_ahead = true;
+        } else {
+            next.require_commits_ahead = !landing_setting_bool(raw)
+                .ok_or_else(|| "allow_no_commits must be a boolean".to_owned())?;
+        }
+    }
+    if let Some(raw) = obj.get("acknowledged") {
+        if raw.is_null() {
+            next.acknowledged = true;
+        } else {
+            next.acknowledged = landing_setting_bool(raw)
+                .ok_or_else(|| "acknowledged must be a boolean".to_owned())?;
+        }
+    }
+    Ok(next)
+}
+
+fn apply_project_landing_patch(
+    existing: &ProjectLandingSettings,
+    payload: &Value,
+) -> Result<ProjectLandingSettings, String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("landing settings payload must be a JSON object".to_owned());
+    };
+    let mut next = existing.clone();
+    if let Some(inner) = obj.get("settings").filter(|value| value.is_object()) {
+        next = apply_project_landing_patch(&next, inner)?;
+    }
+    if let Some(section) = obj
+        .get("landing")
+        .or_else(|| obj.get("landing_settings"))
+        .or_else(|| obj.get("landingSettings"))
+        .or_else(|| obj.get("landing_config"))
+    {
+        if section.is_null() {
+            let acknowledged = next.acknowledged;
+            next = ProjectLandingSettings {
+                acknowledged,
+                ..ProjectLandingSettings::default()
+            };
+        } else if let Some(section_obj) = section.as_object() {
+            next = normalize_landing_settings_patch(&next, section_obj)?;
+        } else {
+            return Err("landing settings must be a JSON object".to_owned());
+        }
+    } else {
+        next = normalize_landing_settings_patch(&next, obj)?;
+    }
+    if obj
+        .get("use_defaults")
+        .and_then(landing_setting_bool)
+        .unwrap_or(false)
+    {
+        next.acknowledged = true;
+    }
+    Ok(next)
+}
+
+fn project_landing_settings_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> ProjectLandingSettings {
+    let strategy: Option<String> = row
+        .try_get::<Option<String>, _>("strategy")
+        .ok()
+        .flatten();
+    let strategy = strategy.as_deref().and_then(|raw| {
+        let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        landing_strategy_from_name(&norm)
+    });
+    let test_commands_json: Option<String> = row
+        .try_get::<Option<String>, _>("test_commands_json")
+        .ok()
+        .flatten();
+    let test_commands = test_commands_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default();
+    let conflict_policy: Option<String> = row
+        .try_get::<Option<String>, _>("conflict_policy")
+        .ok()
+        .flatten()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    ProjectLandingSettings {
+        strategy,
+        test_commands,
+        conflict_policy,
+        require_clean_worktree: row
+            .try_get::<i64, _>("require_clean_worktree")
+            .map(|value| value != 0)
+            .unwrap_or(true),
+        require_commits_ahead: row
+            .try_get::<i64, _>("require_commits_ahead")
+            .map(|value| value != 0)
+            .unwrap_or(true),
+        acknowledged: row
+            .try_get::<i64, _>("acknowledged")
+            .map(|value| value != 0)
+            .unwrap_or(false),
+    }
+}
+
+async fn load_project_landing_settings(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<ProjectLandingSettings, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT strategy, test_commands_json, conflict_policy, \
+         require_clean_worktree, require_commits_ahead, acknowledged \
+         FROM project_landing_setup WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row
+        .as_ref()
+        .map(project_landing_settings_from_row)
+        .unwrap_or_default())
+}
+
+async fn save_project_landing_settings(
+    pool: &SqlitePool,
+    project_id: &str,
+    settings: &ProjectLandingSettings,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    let strategy = settings.strategy.map(|strategy| strategy.as_str());
+    let test_commands =
+        serde_json::to_string(&settings.test_commands).unwrap_or_else(|_| "[]".to_owned());
+    sqlx::query(
+        "INSERT INTO project_landing_setup \
+         (project_id, strategy, test_commands_json, conflict_policy, \
+          require_clean_worktree, require_commits_ahead, acknowledged, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(project_id) DO UPDATE SET \
+          strategy = excluded.strategy, \
+          test_commands_json = excluded.test_commands_json, \
+          conflict_policy = excluded.conflict_policy, \
+          require_clean_worktree = excluded.require_clean_worktree, \
+          require_commits_ahead = excluded.require_commits_ahead, \
+          acknowledged = excluded.acknowledged, \
+          updated_at = excluded.updated_at",
+    )
+    .bind(project_id)
+    .bind(strategy)
+    .bind(&test_commands)
+    .bind(settings.conflict_policy.as_deref())
+    .bind(if settings.require_clean_worktree { 1_i64 } else { 0_i64 })
+    .bind(if settings.require_commits_ahead { 1_i64 } else { 0_i64 })
+    .bind(if settings.acknowledged { 1_i64 } else { 0_i64 })
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Is a landing plan explicitly present in project files (local
+/// `.opencode/landing.md` in the main checkout, or a valid structured
+/// `## Landing` section in AGENTS.md)? These projects are already
+/// configured, so they are never asked the first-run setup prompt.
+/// Inference alone is *not* explicit configuration.
+fn explicit_landing_plan_present(main_dir: &str, worktree: Option<&str>) -> bool {
+    if local_landing_path(main_dir).is_file() {
+        return true;
+    }
+    let mut candidates = vec![Path::new(main_dir).join("AGENTS.md")];
+    if let Some(worktree) = worktree.map(str::trim).filter(|w| !w.is_empty()) {
+        candidates.push(Path::new(worktree).join("AGENTS.md"));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            let source = candidate.display().to_string();
+            if let Ok(content) = std::fs::read_to_string(&candidate) {
+                if parse_landing_instructions(&content, &source).is_ok() {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+fn landing_setup_discovered_json(
+    main_dir: &str,
+    worktree: Option<&str>,
+    settings: &ProjectLandingSettings,
+) -> Value {
+    let worktree = worktree.unwrap_or("");
+    match discover_landing(main_dir, worktree, settings) {
+        LandingDiscovery::Ready(instr) => json!({
+            "available": true,
+            "source": instr.source_path,
+            "origin": instr.origin.describe(),
+            "strategy": instr.strategy.as_str(),
+            "test_commands": instr.test_commands,
+            "conflict_policy": instr.conflict_policy,
+            "require_clean_worktree": settings.require_clean_worktree,
+            "require_commits_ahead": settings.require_commits_ahead,
+        }),
+        LandingDiscovery::NeedsInput {
+            reason,
+            evidence,
+            source_path,
+        } => json!({
+            "available": false,
+            "reason": reason,
+            "evidence": evidence,
+            "source_path": source_path,
+            "require_clean_worktree": settings.require_clean_worktree,
+            "require_commits_ahead": settings.require_commits_ahead,
+        }),
+    }
+}
+
+fn landing_setup_api_json(
+    project_id: &str,
+    main_dir: &str,
+    worktree: Option<&str>,
+    settings: &ProjectLandingSettings,
+) -> Value {
+    let explicitly_configured =
+        settings.is_plan_configured() || explicit_landing_plan_present(main_dir, worktree);
+    let prompt_required = !settings.acknowledged && !explicitly_configured;
+    let landing = settings.to_api_json();
+    let discovered = landing_setup_discovered_json(main_dir, worktree, settings);
+    json!({
+        "project_id": project_id,
+        "landing": landing,
+        "landing_settings": landing,
+        "settings": { "landing": landing },
+        "landing_setup": {
+            "acknowledged": settings.acknowledged,
+            "configured": explicitly_configured,
+            "plan_configured": settings.is_plan_configured(),
+            "prompt_required": prompt_required,
+            "discovered": discovered,
+        },
+    })
+}
+
+fn landing_setup_prompt_body(
+    project_id: &str,
+    discovery: &LandingDiscovery,
+    settings: &ProjectLandingSettings,
+) -> String {
+    let discovered = match discovery {
+        LandingDiscovery::Ready(instr) => format!(
+            "Discovered defaults: {} (source: {}, {}).",
+            instr.describe(),
+            instr.origin.describe(),
+            instr.source_path
+        ),
+        LandingDiscovery::NeedsInput { reason, .. } => format!(
+            "No confident landing plan was discovered yet: {reason}"
+        ),
+    };
+    let clean = if settings.require_clean_worktree {
+        "required"
+    } else {
+        "not required"
+    };
+    let commits = if settings.require_commits_ahead {
+        "required"
+    } else {
+        "not required"
+    };
+    format!(
+        "Landing setup for this project (first approval): no landing configuration or \
+         acknowledgement has been recorded yet.\n\n\
+         {discovered}\n\
+         Worktree requirements: clean ticket worktree {clean}; at least one commit ahead \
+         of main {commits}.\n\n\
+         This approval proceeds with the discovered defaults so it is not blocked. \
+         Choose how this project lands tickets (strategy merge/squash/rebase-ff/\
+         mark-done-only, test command(s), conflict policy, worktree requirements):\n\
+         - Configure project landing settings: PUT /api/projects/{project_id}/settings \
+         with {{\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|mark-done-only\",\
+         \"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\",\
+         \"require_clean_worktree\":true,\"require_commits_ahead\":true}}}} or use the \
+         project landing settings UI;\n\
+         - Or explicitly proceed with the discovered defaults: \
+         POST /api/projects/{project_id}/landing-setup with {{\"use_defaults\":true}} \
+         (also offered by the first-approval prompt in the board UI).\n\
+         The acknowledgement is recorded once per project; subsequent approvals will \
+         not prompt again. Settings remain editable later from project settings, the \
+         main checkout remains authoritative (a ticket cannot rewrite its own landing \
+         gate), and existing needs-input handling still applies when no plan is confident."
+    )
 }
 
 fn short_commit_hash(full: &str) -> String {
@@ -10213,7 +10839,25 @@ fn inference_sources(main_dir: &str, worktree: &str) -> Vec<(PathBuf, String)> {
 /// 4. Otherwise `NeedsInput` — approval asks the user instead of
 ///    guessing (conflicting instructions are surfaced, not resolved
 ///    silently).
-fn discover_landing(main_dir: &str, worktree: &str) -> LandingDiscovery {
+fn discover_landing(
+    main_dir: &str,
+    worktree: &str,
+    settings: &ProjectLandingSettings,
+) -> LandingDiscovery {
+    // 0. Per-project landing settings saved in the board (main
+    // checkout authoritative: stored server-side, never read from a
+    // ticket worktree).
+    if settings.is_plan_configured() {
+        return LandingDiscovery::Ready(LandingInstructions {
+            source_path: "project settings".to_owned(),
+            strategy: settings.strategy.unwrap_or(LandingStrategy::Merge),
+            test_commands: settings.test_commands.clone(),
+            conflict_policy: settings.conflict_policy.clone(),
+            origin: LandingOrigin::ProjectConfig,
+            evidence: Vec::new(),
+        });
+    }
+
     // 1. Local config in the main checkout.
     let local = local_landing_path(main_dir);
     if local.is_file() {
@@ -11039,17 +11683,58 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
+    // First-run landing setup: the first approval in a project with
+    // no explicitly configured landing plan/settings and no recorded
+    // acknowledgement surfaces a clear setup prompt (as a landing
+    // outcome comment, never sent to the agent) and persists the
+    // acknowledgement while proceeding with the discovered defaults,
+    // so approval is never silently stuck and later approvals do not
+    // re-prompt. Settings themselves remain editable via the project
+    // settings API/UI and coordinator actions.
+    let mut landing_settings = load_project_landing_settings(&state.pool, &project_id)
+        .await
+        .unwrap_or_default();
+    let explicitly_configured = landing_settings.is_plan_configured()
+        || explicit_landing_plan_present(&main_dir, Some(&worktree));
+    if !landing_settings.acknowledged && !explicitly_configured {
+        let discovery_preview =
+            discover_landing(&main_dir, &worktree, &landing_settings);
+        let body = landing_setup_prompt_body(
+            &project_id,
+            &discovery_preview,
+            &landing_settings,
+        );
+        post_landing_outcome_comment(&state.pool, &card_id, &body).await;
+        let acknowledged_settings = ProjectLandingSettings {
+            acknowledged: true,
+            ..landing_settings.clone()
+        };
+        if let Err(err) =
+            save_project_landing_settings(&state.pool, &project_id, &acknowledged_settings).await
+        {
+            tracing::error!(
+                "landing: failed to persist landing setup acknowledgement for project {project_id}: {err}"
+            );
+        } else {
+            landing_settings = acknowledged_settings;
+        }
+    }
+
     // Landing follows the discovered plan (see `discover_landing`
-    // for the precedence: local `.opencode/landing.md` in main, then
-    // the structured AGENTS.md section, then an inferred plan). The
-    // human Approve click and the serialized `landing_lock` above
-    // still gate everything; the plan only decides *how* an approved
-    // card lands. When nothing is confident, ask the user
-    // (needs-input) rather than guessing.
+    // for the precedence: saved project landing settings, then local
+    // `.opencode/landing.md` in main, then the structured AGENTS.md
+    // section, then an inferred plan). The human Approve click and the
+    // serialized `landing_lock` above still gate everything; the plan
+    // only decides *how* an approved card lands. When nothing is
+    // confident, ask the user (needs-input) rather than guessing.
     let mut steps: Vec<String> = Vec::new();
-    let instructions = match discover_landing(&main_dir, &worktree) {
+    let instructions = match discover_landing(&main_dir, &worktree, &landing_settings) {
         LandingDiscovery::Ready(instructions) => {
             match instructions.origin {
+                LandingOrigin::ProjectConfig => steps.push(format!(
+                    "discover-landing-instructions: project landing settings ({})",
+                    instructions.describe()
+                )),
                 LandingOrigin::AgentsMd => steps.push(format!(
                     "discover-landing-instructions: AGENTS.md landing section at {} ({})",
                     instructions.source_path,
@@ -11127,26 +11812,34 @@ async fn run_landing(state: AppState, card_id: String) {
                 }
             })
             .collect();
-        fail_landing_step(
-            &state,
-            &card_id,
-            &project_id,
-            "preflight-ticket-worktree",
-            &format!(
-                "ticket worktree is dirty with uncommitted or staged changes: {}",
-                files.join(", ")
-            ),
-            "commit all work on the ticket branch in the ticket worktree and \
-             leave the worktree clean before finishing (agents must commit \
-             before review — see the AGENTS.md `## Landing` section), then \
-             approve again; landing is safely retryable and nothing was merged",
-            &steps,
-            Some(&instructions),
-        )
-        .await;
-        return;
+        if landing_settings.require_clean_worktree {
+            fail_landing_step(
+                &state,
+                &card_id,
+                &project_id,
+                "preflight-ticket-worktree",
+                &format!(
+                    "ticket worktree is dirty with uncommitted or staged changes: {}",
+                    files.join(", ")
+                ),
+                "commit all work on the ticket branch in the ticket worktree and \
+                 leave the worktree clean before finishing (agents must commit \
+                 before review — see the AGENTS.md `## Landing` section), then \
+                 approve again; landing is safely retryable and nothing was merged",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+        steps.push(format!(
+            "preflight-ticket-worktree: dirty worktree allowed by project landing settings \
+             (require_clean_worktree=false): {}",
+            files.join(", ")
+        ));
+    } else {
+        steps.push("preflight-ticket-worktree: ticket worktree is clean".to_owned());
     }
-    steps.push("preflight-ticket-worktree: ticket worktree is clean".to_owned());
 
     // Ticket branch: current worktree branch, or force-create
     // `board/<cardid8>` at the detached worktree HEAD.
@@ -11446,7 +12139,7 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
     let ahead: i64 = out.trim().parse().unwrap_or(0);
-    if ahead == 0 {
+    if ahead == 0 && landing_settings.require_commits_ahead {
         fail_landing_step(
             &state,
             &card_id,
@@ -11466,10 +12159,18 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    steps.push(format!(
-        "preflight-ticket-branch: {branch} is {ahead} commit(s) ahead of merge-base {}",
-        short_commit_hash(&merge_base)
-    ));
+    if ahead == 0 {
+        steps.push(format!(
+            "preflight-ticket-branch: {branch} has no commits ahead of merge-base {} \
+             (allowed by project landing settings require_commits_ahead=false)",
+            short_commit_hash(&merge_base)
+        ));
+    } else {
+        steps.push(format!(
+            "preflight-ticket-branch: {branch} is {ahead} commit(s) ahead of merge-base {}",
+            short_commit_hash(&merge_base)
+        ));
+    }
 
     // The test gate comes from AGENTS.md. Only a landing section
     // that lists no test-command at all falls back to the board's
@@ -12132,8 +12833,8 @@ async fn landing_choice_card(
     let instr = LandingInstructions {
         source_path: local_landing_path(&main_dir).display().to_string(),
         strategy,
-        test_commands,
-        conflict_policy,
+        test_commands: test_commands.clone(),
+        conflict_policy: conflict_policy.clone(),
         origin: LandingOrigin::LocalConfig,
         evidence: vec![format!(
             "chosen by the user for ticket {} via landing-choice at {now}",
@@ -12146,6 +12847,16 @@ async fn landing_choice_card(
     );
     let written = persist_local_landing(&main_dir, &instr, &provenance)
         .map_err(|err| internal_error(&err))?;
+    let mut saved_settings = load_project_landing_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?;
+    saved_settings.strategy = Some(strategy);
+    saved_settings.test_commands = test_commands;
+    saved_settings.conflict_policy = conflict_policy;
+    saved_settings.acknowledged = true;
+    save_project_landing_settings(&state.pool, &project_id, &saved_settings)
+        .await
+        .map_err(internal_error)?;
     post_landing_outcome_comment(
         &state.pool,
         &card_id,
@@ -14709,6 +15420,45 @@ async fn apply_update_landing_status_action(
     .await
 }
 
+/// `update_project_settings` / `update_landing_settings` coordinator
+/// action: edit the project's persisted landing configuration (and
+/// persist the landing setup acknowledgement). Accepts nested
+/// `{"landing": {...}}`, `{"settings": {"landing": {...}}}` or flat
+/// landing fields; partial updates preserve other fields.
+async fn apply_project_landing_settings_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let main_dir: Option<String> =
+        sqlx::query_scalar("SELECT directory FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| err.to_string())?;
+    let Some(main_dir) = main_dir else {
+        return Err("project not found".to_owned());
+    };
+    let existing = load_project_landing_settings(&state.pool, project_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut updated = apply_project_landing_patch(&existing, action)?;
+    updated.acknowledged = true;
+    save_project_landing_settings(&state.pool, project_id, &updated)
+        .await
+        .map_err(|err| err.to_string())?;
+    publish_board_changed(state, project_id, None);
+    let api = landing_setup_api_json(project_id, &main_dir, None, &updated);
+    Ok(json!({
+        "op": action_op(action),
+        "status": "ok",
+        "project_id": project_id,
+        "landing": api.get("landing").cloned().unwrap_or(Value::Null),
+        "landing_setup": api.get("landing_setup").cloned().unwrap_or(Value::Null),
+        "settings": api.get("settings").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// `create_agent` board action: removed. Agent definitions live in
 /// `.opencode/agents/*.md` files; the coordinator must tell the user to
 /// create/edit that file instead of the board inventing one.
@@ -14762,6 +15512,15 @@ async fn apply_chat_action(
             apply_update_landing_status_action(state, project_id, action)
                 .await
                 .unwrap_or_else(|err| action_error("update_landing_status", err))
+        }
+        "update_project_settings"
+        | "set_project_settings"
+        | "update_landing_settings"
+        | "set_landing_settings"
+        | "configure_landing" => {
+            apply_project_landing_settings_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error(&op, err))
         }
         _ => {
             let message = if op == "unknown" {
@@ -17184,7 +17943,8 @@ async fn post_coordinator_chat(
              add_comment{card_id,body,send_to_agent?} (delivers to the card's active session and marks the comment sent — automatically when the card is in_progress with a session; set send_to_agent:true to also deliver from review/ready-with-session, or send_to_agent:false for an explicitly human-facing comment that stays unsent for the \"Send to agent\" button), \
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
-             update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
+             update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
+             update_project_settings{landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},use_defaults?:true} (project-wide persisted landing settings; saved settings take precedence over .opencode/landing.md and AGENTS.md on future approvals; use_defaults/acknowledges the first-run landing setup prompt; partial updates preserve other fields). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -17927,6 +18687,24 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/coordinator-chat/settings",
             get(get_coordinator_chat_settings).put(put_coordinator_chat_settings),
+        )
+        .route(
+            "/api/projects/{id}/settings",
+            get(get_project_settings)
+                .put(put_project_settings)
+                .patch(patch_project_settings)
+                .post(put_project_settings),
+        )
+        .route(
+            "/api/projects/{id}/config",
+            get(get_project_settings)
+                .put(put_project_settings)
+                .patch(patch_project_settings)
+                .post(put_project_settings),
+        )
+        .route(
+            "/api/projects/{id}/landing-setup",
+            get(get_project_settings).post(post_project_landing_setup),
         )
         .route(
             "/api/projects/{id}/coordinator-chat/interrupt",
