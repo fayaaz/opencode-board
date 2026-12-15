@@ -3418,3 +3418,213 @@ async fn explicit_structured_landing_config_is_already_configured() {
         landing_setup_prompt_comments(&comments)
     );
 }
+
+// ---------------------------------------------------------------------------
+// 11. First-run workflow setup prompt when the first ticket goes Ready (OPENCO-93)
+// ---------------------------------------------------------------------------
+
+async fn get_workflow_setup(s: &Setup, project_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/workflow-setup"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET workflow-setup should succeed, got status {status} body: {body}"
+    );
+    body
+}
+
+fn workflow_setup_prompt_comments(comments: &[Value]) -> Vec<&Value> {
+    coordinator_comments(comments)
+        .into_iter()
+        .filter(|c| {
+            c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ticket workflow isn't configured yet")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn first_ready_unconfigured_prompts_once_and_use_defaults_persists() {
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let setup = get_workflow_setup(s, &env.project_id).await;
+    assert_eq!(
+        setup["workflow_setup"]["prompt_required"],
+        json!(true),
+        "unconfigured project should need the workflow setup prompt: {setup}"
+    );
+    assert_eq!(
+        setup["workflow_setup"]["configured"],
+        json!(false),
+        "unconfigured project must not be configured: {setup}"
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "First workflow prompt",
+        "First ready card in an unconfigured project",
+    )
+    .await;
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let prompts = workflow_setup_prompt_comments(&comments);
+    assert_eq!(
+        prompts.len(),
+        1,
+        "first Ready card should post exactly one workflow setup prompt, got: {prompts:?}"
+    );
+    let body = prompts[0]["body"].as_str().unwrap_or("");
+    for needle in [
+        "ticket workflow isn't configured yet",
+        "worktree",
+        "branch",
+        "commit",
+        "landing",
+        "strategy",
+        "test command",
+        "conflict policy",
+        "use_defaults",
+        "/settings",
+    ] {
+        assert!(
+            body.contains(needle),
+            "workflow setup prompt should contain {needle:?}, got:\n{body}"
+        );
+    }
+    assert_eq!(
+        prompts[0]["sent_to_agent"],
+        json!(false),
+        "workflow setup prompt must be human-facing: {}",
+        prompts[0]
+    );
+
+    // Explicit "Use defaults" persists the acknowledgement and clears the prompt.
+    let (status, _h, acked) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/workflow-setup", env.project_id),
+        &json!({ "use_defaults": true }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "use_defaults acknowledgement should succeed, got: {acked}"
+    );
+    assert_eq!(
+        acked["workflow_setup"]["acknowledged"],
+        json!(true),
+        "use_defaults should persist workflow acknowledgement: {acked}"
+    );
+    assert_eq!(
+        acked["workflow_setup"]["prompt_required"],
+        json!(false),
+        "no prompt after use_defaults: {acked}"
+    );
+
+    // Dispatch proceeds normally after acknowledging defaults, and the
+    // human-facing setup prompt is not folded into the agent prompt.
+    let session_id = dispatch_pending(s, &env.project_id, &card_id).await;
+    accept_pending(s, &env.project_id, &card_id).await;
+    assert!(!session_id.is_empty());
+    for body in prompt_bodies(&s.fake) {
+        assert!(
+            !body.contains("ticket workflow isn't configured yet"),
+            "workflow setup prompt must not be sent to the ticket agent: {body}"
+        );
+    }
+
+    // A subsequent Ready ticket in the same project does not re-prompt.
+    let second_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Second workflow card",
+        "Must not re-prompt",
+    )
+    .await;
+    let second_comments = list_comments_ok(s, &second_id).await;
+    assert!(
+        workflow_setup_prompt_comments(&second_comments).is_empty(),
+        "subsequent Ready cards must not re-prompt, got: {:?}",
+        workflow_setup_prompt_comments(&second_comments)
+    );
+}
+
+#[tokio::test]
+async fn workflow_setup_configured_or_default_acknowledged_projects_not_prompted() {
+    // Explicitly configured via project settings.
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "ticket_start": {
+                "worktree": "opencode",
+                "branch": "ticket",
+                "branch_template": "feature/{card_id8}",
+                "prompt": "commit",
+                "auto_finalize": "none"
+            },
+            "landing": {
+                "strategy": "squash",
+                "test_commands": ["true"],
+                "conflict_policy": "additive changes resolve as a union"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        saved["workflow_setup"]["prompt_required"],
+        json!(false),
+        "configured project must not need workflow setup: {saved}"
+    );
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Configured workflow card",
+        "Settings already saved",
+    )
+    .await;
+    assert!(
+        workflow_setup_prompt_comments(&list_comments_ok(s, &card_id).await).is_empty(),
+        "configured project must not be prompted"
+    );
+
+    // Explicitly default-acknowledged via the existing landing-setup surface.
+    let ack_env = setup_git_with_agents(None, None).await;
+    let (status, _h, body) = post_json(
+        ack_env.s.app.clone(),
+        &format!("/api/projects/{}/landing-setup", ack_env.project_id),
+        &json!({ "use_defaults": true }),
+        Some(&ack_env.s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "landing-setup defaults: {body}");
+    let ack_card = create_ready_card(
+        ack_env.s.app.clone(),
+        &ack_env.s.cookie,
+        &ack_env.project_id,
+        "Acknowledged workflow card",
+        "Defaults already acknowledged",
+    )
+    .await;
+    let ack_comments = list_comments_ok(&ack_env.s, &ack_card).await;
+    assert!(
+        workflow_setup_prompt_comments(&ack_comments).is_empty(),
+        "default-acknowledged project must not be prompted, got: {:?}",
+        workflow_setup_prompt_comments(&ack_comments)
+    );
+}

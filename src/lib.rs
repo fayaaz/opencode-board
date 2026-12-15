@@ -1663,7 +1663,14 @@ impl LandingSettingsConfig {
 struct ProjectSettings {
     ticket_start: TicketStartSettings,
     landing: LandingSettingsConfig,
+    /// Landing setup acknowledgement (and, for older projects, the shared
+    /// "use defaults" acknowledgement from the first-approval prompt).
     acknowledged: bool,
+    /// First-run workflow setup prompt state: the project has surfaced
+    /// the first-Ready workflow prompt once, and/or the user explicitly
+    /// acknowledged using defaults for the combined start+landing setup.
+    workflow_prompted: bool,
+    workflow_acknowledged: bool,
 }
 
 impl ProjectSettings {
@@ -1672,6 +1679,8 @@ impl ProjectSettings {
             "ticket_start": self.ticket_start.to_storage_json(),
             "landing": self.landing.to_storage_json(),
             "acknowledged": self.acknowledged,
+            "workflow_prompted": self.workflow_prompted,
+            "workflow_acknowledged": self.workflow_acknowledged,
         })
     }
 
@@ -2234,12 +2243,29 @@ fn apply_project_settings_patch(
     }
 
     if let Some(raw) = obj.get("acknowledged") {
-        if raw.is_null() {
-            next.acknowledged = true;
+        let flag = if raw.is_null() {
+            true
         } else {
-            next.acknowledged = setting_bool(raw)
-                .ok_or_else(|| "acknowledged must be a boolean".to_owned())?;
-        }
+            setting_bool(raw).ok_or_else(|| "acknowledged must be a boolean".to_owned())?
+        };
+        next.acknowledged = flag;
+        next.workflow_acknowledged = flag;
+    }
+    if let Some(raw) = obj.get("workflow_acknowledged") {
+        next.workflow_acknowledged = if raw.is_null() {
+            true
+        } else {
+            setting_bool(raw)
+                .ok_or_else(|| "workflow_acknowledged must be a boolean".to_owned())?
+        };
+    }
+    if let Some(raw) = obj.get("workflow_prompted") {
+        next.workflow_prompted = if raw.is_null() {
+            true
+        } else {
+            setting_bool(raw)
+                .ok_or_else(|| "workflow_prompted must be a boolean".to_owned())?
+        };
     }
     if obj
         .get("use_defaults")
@@ -2247,6 +2273,8 @@ fn apply_project_settings_patch(
         .unwrap_or(false)
     {
         next.acknowledged = true;
+        next.workflow_acknowledged = true;
+        next.workflow_prompted = true;
     }
 
     if let Some(raw) = first_present_setting(obj, &LANDING_SECTION_KEYS) {
@@ -2342,6 +2370,117 @@ fn landing_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) -
     })
 }
 
+fn ticket_start_is_configured(ticket_start: &TicketStartSettings) -> bool {
+    *ticket_start != TicketStartSettings::default()
+}
+
+/// Has this project configured its ticket workflow (start-of-work policy
+/// and/or an explicit landing plan)? A structured/local landing plan counts
+/// as explicit configuration, just like stored settings; inferred plans do
+/// not. Projects deliberately kept on defaults are covered by the explicit
+/// `acknowledged` / `workflow_acknowledged` flags instead.
+fn workflow_setup_configured(main_dir: Option<&str>, settings: &ProjectSettings) -> bool {
+    let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
+    let landing_plan_configured = settings.landing.is_plan_configured();
+    let landing_file_configured = main_dir
+        .map(|dir| explicit_landing_plan_present(dir, None))
+        .unwrap_or(false);
+    ticket_start_configured || landing_plan_configured || landing_file_configured
+}
+
+fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) -> Value {
+    let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
+    let landing_plan_configured = settings.landing.is_plan_configured();
+    let landing_file_configured = main_dir
+        .map(|dir| explicit_landing_plan_present(dir, None))
+        .unwrap_or(false);
+    let landing_configured = landing_plan_configured || landing_file_configured;
+    let configured = workflow_setup_configured(main_dir, settings);
+    let acknowledged = settings.workflow_acknowledged || settings.acknowledged;
+    let needs_setup = !configured && !acknowledged;
+    let prompted = settings.workflow_prompted;
+    let prompt_required = needs_setup && !prompted;
+    let discovered = match main_dir {
+        Some(dir) => landing_setup_discovered_json(dir, None, settings),
+        None => json!({
+            "available": false,
+            "reason": "project directory unavailable",
+        }),
+    };
+    json!({
+        "configured": configured,
+        "ticket_start_configured": ticket_start_configured,
+        "landing_configured": landing_configured,
+        "acknowledged": acknowledged,
+        "prompted": prompted,
+        "needs_setup": needs_setup,
+        "prompt_required": prompt_required,
+        "ticket_start": settings.ticket_start.to_api_json(),
+        "landing": settings.landing.to_api_json(),
+        "discovered": discovered,
+    })
+}
+
+fn workflow_setup_prompt_body(
+    project_id: &str,
+    main_dir: Option<&str>,
+    settings: &ProjectSettings,
+) -> String {
+    let ticket_start = &settings.ticket_start;
+    let landing_defaults = match main_dir.map(|dir| discover_landing(dir, "", settings)) {
+        Some(LandingDiscovery::Ready(instr)) => format!(
+            "{} (source: {}, {})",
+            instr.describe(),
+            instr.origin.describe(),
+            instr.source_path
+        ),
+        Some(LandingDiscovery::NeedsInput { reason, .. }) => {
+            format!("no confident landing plan discovered yet: {reason}")
+        }
+        None => "project directory unavailable; landing discovery has not run yet".to_owned(),
+    };
+    let clean = if settings.landing.require_clean_worktree {
+        "required"
+    } else {
+        "not required"
+    };
+    let commits = if settings.landing.require_commits_ahead {
+        "required"
+    } else {
+        "not required"
+    };
+    format!(
+        "This project's ticket workflow isn't configured yet — choose how tickets should \
+         start (worktree/branch/commit behavior) and how they should land (strategy, test \
+         command(s), conflict policy).\n\n\
+         Workflow setup for this project (first Ready ticket): no ticket-start policy or \
+         landing plan has been stored, and no \"use defaults\" acknowledgement has been \
+         recorded yet.\n\n\
+         Current start defaults: worktree={worktree}; branch={branch} \
+         (template {template}); dispatch prompt={prompt}; auto-finalize={auto_finalize}.\n\
+         Discovered landing defaults: {landing_defaults}; clean ticket worktree {clean}; \
+         at least one commit ahead of main {commits}.\n\n\
+         This first ticket proceeds with the defaults so it is not blocked. Choose how \
+         tickets should start and land here:\n\
+         - Configure the project's workflow in Project settings in the board UI (or the \
+         coordinator via the update_project_settings action): PUT /api/projects/{project_id}/settings \
+         with {{\"ticket_start\":{{\"worktree\":\"opencode|none\",\"branch\":\"none|ticket\",\
+         \"branch_template\":\"board/{{card_id8}}\",\"prompt\":\"none|commit\",\
+         \"auto_finalize\":\"none|commit\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
+         mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}}}};\n\
+         - Or explicitly proceed with the current defaults: Use defaults / \
+         POST /api/projects/{project_id}/workflow-setup with {{\"use_defaults\":true}} \
+         (also accepted by POST /api/projects/{project_id}/landing-setup).\n\
+         The prompt/acknowledgement is recorded once per project; subsequent tickets will \
+         not re-prompt, and settings remain editable later from Project settings.",
+        worktree = ticket_start.worktree,
+        branch = ticket_start.branch,
+        template = ticket_start.branch_template,
+        prompt = ticket_start.prompt,
+        auto_finalize = ticket_start.auto_finalize,
+    )
+}
+
 fn project_settings_api_json(
     project_id: Option<&str>,
     main_dir: Option<&str>,
@@ -2357,6 +2496,14 @@ fn project_settings_api_json(
         obj.insert(
             "landing_setup".to_owned(),
             landing_setup_info_json(main_dir, settings),
+        );
+        obj.insert(
+            "workflow_setup".to_owned(),
+            workflow_setup_info_json(main_dir, settings),
+        );
+        obj.insert(
+            "acknowledged".to_owned(),
+            json!(settings.workflow_acknowledged || settings.acknowledged),
         );
     }
     value
@@ -2381,7 +2528,14 @@ fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let is_git = is_git_dir(&directory);
     let name: String = row.get::<String, _>("name");
     let settings = project_settings_from_row(row);
-    let settings_json = settings.to_api_json();
+    let mut settings_json = settings.to_api_json();
+    let workflow_setup = workflow_setup_info_json(Some(&directory), &settings);
+    if let Some(obj) = settings_json.as_object_mut() {
+        obj.insert(
+            "workflow_setup".to_owned(),
+            workflow_setup.clone(),
+        );
+    }
     json!({
         "id": row.get::<String, _>("id"),
         "name": name.clone(),
@@ -2390,6 +2544,7 @@ fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "is_git": is_git,
         "opencode_project_id": row.get::<Option<String>, _>("opencode_project_id"),
         "settings": settings_json.clone(),
+        "workflow_setup": workflow_setup,
         "ticket_start": settings_json.get("ticket_start").cloned().unwrap_or(Value::Null),
         "landing_settings": settings_json.get("landing").cloned().unwrap_or(Value::Null),
         "created_at": row.get::<String, _>("created_at"),
@@ -3252,8 +3407,13 @@ async fn unsent_comments(
     pool: &SqlitePool,
     card_id: &str,
 ) -> Result<Vec<CardComment>, (StatusCode, Json<Value>)> {
+    // The first-run workflow setup prompt is a human-facing board prompt,
+    // never an instruction for the ticket agent, so it must not be folded
+    // into the dispatch/follow-up prompt as an unsent board-team comment.
     let rows = sqlx::query(
         "SELECT * FROM card_comments WHERE card_id = ? AND sent_to_agent = 0 \
+         AND NOT (author_id IS NULL AND author_name = 'Coordinator' \
+         AND body LIKE 'This project''s ticket workflow%') \
          ORDER BY created_at ASC, rowid ASC",
     )
     .bind(card_id)
@@ -3548,6 +3708,52 @@ async fn post_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
 /// "Send to agent" deliberately; that remains a human-directed action.
 async fn post_landing_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
     post_outcome_comment_with_sent(pool, card_id, body, false).await;
+}
+
+/// Post a human-facing first-run workflow setup prompt on a Ready card.
+/// Kept out of dispatch comments (see `unsent_comments`) and never waking
+/// the ticket agent.
+async fn post_workflow_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
+    post_outcome_comment_with_sent(pool, card_id, body, false).await;
+}
+
+/// Surface the first-run workflow setup prompt once per project when the
+/// first ticket goes Ready (before dispatch/agent start). The prompt is
+/// posted on that Ready card and the project is marked prompted so later
+/// tickets never re-prompt; dispatch still proceeds with defaults so the
+/// first ticket is never blocked indefinitely (the user can configure
+/// settings or explicitly choose "Use defaults" at any time).
+async fn maybe_surface_workflow_setup_prompt(
+    state: &AppState,
+    project_id: &str,
+    card_id: &str,
+) -> bool {
+    let Ok(Some(main_dir)) = state.project_directory(project_id).await else {
+        return false;
+    };
+    // Worktree/branch/commit/landing workflow only applies to git projects;
+    // non-git projects dispatch in place with a warning and have no landing.
+    if !is_git_dir(&main_dir) {
+        return false;
+    }
+    let Ok(Some(settings)) = fetch_project_settings(&state.pool, project_id).await else {
+        return false;
+    };
+    let info = workflow_setup_info_json(Some(&main_dir), &settings);
+    if !info["prompt_required"].as_bool().unwrap_or(false) {
+        return false;
+    }
+    let body = workflow_setup_prompt_body(project_id, Some(&main_dir), &settings);
+    post_workflow_outcome_comment(&state.pool, card_id, &body).await;
+    let mut updated = settings;
+    updated.workflow_prompted = true;
+    if let Err(err) = save_project_settings(&state.pool, project_id, &updated).await {
+        tracing::error!(
+            "failed to persist workflow setup prompt state for project {project_id}: {err}"
+        );
+    }
+    publish_board_changed(state, project_id, Some(card_id));
+    true
 }
 
 async fn post_outcome_comment_with_sent(
@@ -4226,6 +4432,8 @@ async fn put_project_settings(
     let mut updated = apply_project_settings_patch(&existing, &payload)
         .map_err(|err| bad_request(&err))?;
     updated.acknowledged = true;
+    updated.workflow_acknowledged = true;
+    updated.workflow_prompted = true;
     save_project_settings(&state.pool, &project_id, &updated)
         .await
         .map_err(internal_error)?;
@@ -4282,6 +4490,66 @@ async fn post_project_landing_setup(
         existing
     };
     updated.acknowledged = true;
+    updated.workflow_acknowledged = true;
+    updated.workflow_prompted = true;
+    save_project_settings(&state.pool, &project_id, &updated)
+        .await
+        .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(project_settings_api_json(
+        Some(&project_id),
+        Some(&main_dir),
+        &updated,
+    )))
+}
+
+/// First-run workflow setup answer surface: accepts `{"use_defaults":true}`
+/// or ticket_start/landing settings fields. Persists the answer once per
+/// project; saving settings or choosing defaults clears the workflow prompt
+/// and acknowledges both start and landing defaults.
+async fn post_project_workflow_setup(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if user.is_api_token() {
+        return Err(forbidden());
+    }
+    user.require_project_scope(&project_id)?;
+    let main_dir = project_directory_for_settings(&state, &project_id).await?;
+    let Some(obj) = payload.as_object() else {
+        return Err(bad_request("workflow setup payload must be a JSON object"));
+    };
+    let use_defaults = obj
+        .get("use_defaults")
+        .and_then(setting_bool)
+        .unwrap_or(false);
+    let has_settings_fields = obj.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "use_defaults" | "workflow_prompted" | "workflow_acknowledged" | "acknowledged"
+        )
+    });
+    if !use_defaults && !has_settings_fields && obj.get("acknowledged").is_none() {
+        return Err(bad_request(
+            "use_defaults:true or workflow settings fields are required",
+        ));
+    }
+    let Some(existing) = fetch_project_settings(&state.pool, &project_id)
+        .await
+        .map_err(internal_error)?
+    else {
+        return Err(not_found());
+    };
+    let mut updated = if has_settings_fields {
+        apply_project_settings_patch(&existing, &payload).map_err(|err| bad_request(&err))?
+    } else {
+        existing
+    };
+    updated.acknowledged = true;
+    updated.workflow_acknowledged = true;
+    updated.workflow_prompted = true;
     save_project_settings(&state.pool, &project_id, &updated)
         .await
         .map_err(internal_error)?;
@@ -5007,6 +5275,9 @@ async fn create_card(
     .await
     .map_err(internal_error)?;
 
+    if card_list_kind(&state.pool, &list_id).await?.as_deref() == Some("ready") {
+        maybe_surface_workflow_setup_prompt(&state, &project_id, &id).await;
+    }
     let row = fetch_card_row(&state.pool, &id)
         .await
         .map_err(internal_error)?;
@@ -5512,6 +5783,10 @@ async fn patch_card(
         if matches!(kind.as_str(), "done" | "blocked") {
             revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
         }
+    }
+
+    if new_list_kind.as_deref() == Some("ready") {
+        maybe_surface_workflow_setup_prompt(&state, &project_id, &card_id).await;
     }
 
     let updated = fetch_card_row(&state.pool, &card_id)
@@ -8612,6 +8887,11 @@ async fn coordinator_tick_inner(
         let labels_text: String = card_row.get("labels");
         let pinned_agent_id: Option<String> = card_row.get("pinned_agent_id");
         let ticket_model = card_model_from_row(&card_row);
+
+        // First Ready ticket in an unconfigured project: surface the
+        // workflow setup prompt before dispatch (once per project; the
+        // ticket continues with defaults so it is never stuck).
+        maybe_surface_workflow_setup_prompt(state, &project_id, card_id).await;
 
         let project_row =
             sqlx::query("SELECT directory, opencode_project_id FROM projects WHERE id = ?")
@@ -12249,6 +12529,8 @@ async fn run_landing(state: AppState, card_id: String) {
         post_landing_outcome_comment(&state.pool, &card_id, &body).await;
         let mut acknowledged_settings = project_settings.clone();
         acknowledged_settings.acknowledged = true;
+        acknowledged_settings.workflow_acknowledged = true;
+        acknowledged_settings.workflow_prompted = true;
         match save_project_settings(&state.pool, &project_id, &acknowledged_settings).await {
             Ok(()) => project_settings = acknowledged_settings,
             Err(err) => {
@@ -16056,6 +16338,8 @@ async fn apply_project_settings_action(
     };
     let mut updated = apply_project_settings_patch(&existing, &patch)?;
     updated.acknowledged = true;
+    updated.workflow_acknowledged = true;
+    updated.workflow_prompted = true;
     save_project_settings(&state.pool, project_id, &updated)
         .await
         .map_err(|err| err.to_string())?;
@@ -18599,7 +18883,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; saving settings acknowledges the first-run landing setup prompt and use_defaults:true records use of discovered defaults; partial updates preserve other fields). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery; saving settings acknowledges the first-run landing/workflow setup prompts and use_defaults:true records use of discovered defaults; partial updates preserve other fields). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -19360,6 +19644,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/landing-setup",
             get(get_project_settings).post(post_project_landing_setup),
+        )
+        .route(
+            "/api/projects/{id}/workflow-setup",
+            get(get_project_settings).post(post_project_workflow_setup),
         )
         .route(
             "/api/projects/{id}/coordinator-chat/interrupt",

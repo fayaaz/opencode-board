@@ -109,6 +109,7 @@
           <label><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
           <label><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
           <button type="submit">Save project settings</button>
+          <button id="project-settings-defaults-btn" type="button">Use defaults</button>
         </form>
         <p id="project-settings-status" class="muted" role="status"></p>
       </section>
@@ -150,6 +151,13 @@
         <h2 id="board-title">Board</h2>
         <button id="project-landing-settings-btn" type="button">Landing settings</button>
         <button id="toggle-agents-btn" type="button">Agents</button>
+      </div>
+      <div id="workflow-setup-banner" class="workflow-setup-banner" role="status" hidden>
+        <p id="workflow-setup-banner-text">This project's ticket workflow isn't configured yet — choose how tickets should start (worktree/branch/commit behavior) and how they should land (strategy, test command(s), conflict policy).</p>
+        <div class="workflow-setup-banner-actions">
+          <button id="workflow-setup-configure-btn" type="button">Configure workflow</button>
+          <button id="workflow-setup-defaults-btn" type="button">Use defaults</button>
+        </div>
       </div>
       <div id="landing-setup-modal" class="landing-setup-modal" hidden>
         <div class="landing-setup-dialog" role="dialog" aria-modal="true" aria-labelledby="landing-setup-title">
