@@ -25,8 +25,9 @@ services:
       - "${OPENCODE_SERVICE_JSON:-/home/fayaaz/.config/opencode/service.json}:/run/opencode/service.json:ro"
       # Host project trees. Identity mount (same path inside and outside the
       # container) is required: BOARD_PROJECT_ROOTS and the OpenCode project
-      # directories are host absolute paths, and creating an agent writes
-      # <project>/.opencode/agents/<slug>.md on the host.
+      # directories are host absolute paths. Agent definitions are read from
+      # <project>/.opencode/agents/<slug>.md on the host (the board never
+      # writes agent files) and copied into ticket worktrees at dispatch.
       - "${PROJECTS_DIR:-/home/fayaaz/Documents}:${PROJECTS_DIR:-/home/fayaaz/Documents}:rw"
       # OpenCode worktrees live outside the project trees on the host. Mount
       # them identity-rw so the container can copy project agent files into

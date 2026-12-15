@@ -8,6 +8,12 @@ session for each one, assigns an agent, and sends it the task as a prompt.
 When the session finishes, the card moves to **Review** and waits for a human
 to approve it (→ **Done**) or request changes.
 
+![Example board with sample cards across Backlog, Ready, In Progress, Review, Done and Blocked, showing labels, priorities, a pinned agent and a per-ticket model](docs/screenshot.png)
+
+*An example board at desktop width, populated with sample cards (no real
+projects, users or tokens). The same layout serves every project: columns
+left to right, project settings in the sidebar, filters above the board.*
+
 ## Architecture
 
 ```
@@ -35,7 +41,7 @@ to approve it (→ **Done**) or request changes.
 |                  | creates worktrees/sessions in project dirs             |
 |                  v                                                        |
 |  bind mount (rw, identity path):  ~/Documents  == container ~/Documents  |
-|    <project>/.opencode/agents/<slug>.md   (written by the board)         |
+|    <project>/.opencode/agents/<slug>.md   (read-only; never written)    |
 +--------------------------------------------------------------------------+
 ```
 
@@ -145,7 +151,12 @@ OpenCode on port 49374) — override them on any other host.
 | `OPENCODE_WORKTREE_DIR` | `/home/fayaaz/.local/share/opencode/worktree` | Host directory where OpenCode creates git worktrees, bind-mounted identity read-write (`"${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw"`) so the container can copy project agent files (`.opencode/agents/*.md`) into host-created worktrees at dispatch. |
 | `COORDINATOR_ENABLED` | `true` | Enables the background coordinator loop that dispatches Ready cards and reconciles In Progress ones. Set `false` to disable (cards can still be triggered manually with "Tick now"). |
 | `COORDINATOR_INTERVAL_SECS` | `30` | Coordinator poll interval in seconds (minimum 1). |
-| `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (agent definitions, worktrees) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
+| `ACCEPTANCE_TIMEOUT_SECS` | `900` | How long a dispatched session may take to become active before the coordinator treats the dispatch as not accepted (see the acceptance probe in [How the coordinator works](#how-the-coordinator-works)). |
+| `ACCEPTANCE_GRACE_SECS` | `60` | Shorter grace period for a *provably dead* dispatch (session never active and no assistant output): surface it as **Blocked** after this many seconds instead of waiting out the full acceptance timeout. |
+| `CHAT_REPLY_TIMEOUT_SECS` | `60` | Coordinator-chat reply capture *idle* timeout: it resets whenever the upstream turn makes progress (new steps, completed tool calls, streamed parts), up to an overall cap of 10×, so long tool-using turns are captured whole. |
+| `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. Set `true` when serving over HTTPS. Not set by the default compose file. |
+| `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — | Binary-only alternatives to the compose password mount: a JSON `{"password": …}` file path (wins) or a raw password value, used for HTTP Basic auth to OpenCode when running via `cargo run`. |
+| `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (ticket/landing worktrees and the agent files copied into them) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
 | `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). |
 | `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session timeout and poll interval (per-project review workflows; mode `human` never starts a reviewer). |
@@ -198,10 +209,28 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
    attempt worktree is named in a card comment (files + path) so its
    uncommitted work can be rescued instead of silently orphaned.
 2. **Dispatch Ready cards**, in creation order. For each card it picks an
-   agent: the card's pinned agent first, otherwise the enabled custom agent
-   with the fewest In Progress cards that is under its `max_concurrent` cap.
-   If a project has custom agents but all are at cap, the card stays in Ready.
-   If a project has no custom agents, the built-in `build` agent is used.
+   agent by the default-agent rules below.
+
+**Default agent selection.** There is no per-project default-agent setting;
+the choice is made per card, in this order:
+
+1. **Pinned agent** — the agent pinned on the card (drawer **Pinned agent**
+   picker, or `board assign <card-id> <agent-slug>`) is tried first, when it
+   is still enabled and under its `max_concurrent` cap.
+2. **Least-busy custom agent** — otherwise the enabled file-defined custom
+   agent with the fewest In Progress cards (plus Ready cards that already
+   have a session) that is still under its `max_concurrent` cap
+   (`max_concurrent` in the agent file, default 3). Project authors
+   influence this default by which custom agents they define and the caps
+   they set; a project that wants one specific agent to take the work pins
+   it per card (rule 1), so the pick is explicit and visible on the card.
+3. **Built-in `build` agent** — if the project has no enabled custom
+   agents, the built-in `build` agent is used (with OpenCode's default
+   model, unless the ticket picks its own model — see
+   [Picking a model for a ticket](#picking-a-model-for-a-ticket)).
+
+If a project has custom agents but all are at cap (and none is pinned and
+under cap), the card stays in Ready until capacity frees up.
 
 Dispatch (`dispatch_to_opencode`) then:
 
@@ -468,6 +497,19 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   attach detached HEAD to the ticket branch and commit remaining dirty
   work on the board's own worktree, posting a card comment with the
   auto-commit and session id; this never blocks Review).
+- `commit_message`: optional template for that auto-finalize commit
+  (supports the same `{card_id8}`/`{id8}`/`{card_id}`/`{id}` placeholders
+  as the branch template; `null`/empty uses an auto-generated message).
+
+**Pre-dispatch preparation (no freeform shell hook).** At dispatch the
+board performs the structured `ticket_start` preparation above — creating
+the OpenCode worktree (unless `worktree` is `none`), optionally checking
+out the ticket branch, and copying the project's agent files into the
+worktree — before it creates the session and sends the prompt. There is
+no freeform pre-dispatch shell-command setting. The only freeform shell
+hooks are `landing.pre_landing_command` (below, run on approval in the
+main checkout) and the landing/test commands themselves, which run as
+trusted local content via `sh -c`.
 
 `review` settings hold the review-workflow policy: `mode` is `human`
 (default — a human reviews every finished ticket in Review), `ai`, or
@@ -933,6 +975,48 @@ file-defined agents. Assigning a global agent to a card by slug
 materialises only the board's read-model row for it — no file is created
 in the project.
 
+### Example: configuring TDD agents
+
+TDD agents are ordinary file-defined agents — the board has no special
+TDD mode. A common setup is a small trio of subagent files, one per phase
+of the red → green → refactor loop (see this repo's `AGENTS.md` §7 for the
+workflow the prompts can point at):
+
+- `.opencode/agents/tdd-tester.md` — RED phase: writes exactly one failing
+  test that encodes the requested behaviour, runs it, and reports the
+  failure. It must not change implementation code.
+- `.opencode/agents/tdd-implementer.md` — GREEN phase: writes the minimum
+  implementation that turns the failing test (and only it) green.
+- `.opencode/agents/tdd-reviewer.md` — REFACTOR phase: cleans up code and
+  tests with the suite staying green, and re-runs the full suite.
+
+Each file is just front matter plus a system prompt, e.g.:
+
+```markdown
+---
+description: RED phase - writes a failing test first and reports the exact failure
+mode: subagent
+model: provider/model
+max_concurrent: 1
+---
+
+You are the RED phase of a strict TDD loop. You write tests only.
+Add exactly one failing integration test following the project's
+harness conventions, run the narrowest test command, confirm it fails
+for the right reason (an assertion failure showing the missing
+behaviour), and report the test path, command and failure verbatim.
+Never weaken, skip, or "fix" a test to make it pass.
+```
+
+Create the files in the project (the board never writes them), click
+**Sync agents**, and the trio appears in the Agents panel and the card
+assignment pickers like any other agent: pin `tdd-tester` (or an
+orchestrator agent whose prompt delegates tester → implementer →
+reviewer) on a card, or let the coordinator dispatch pick among your
+custom agents under the [default-agent rules](#how-the-coordinator-works).
+Permissions belong in the file front matter (`permission:`), so a RED
+agent can be given a read/test-only profile there.
+
 ## Agent `board` CLI
 
 Agents working on a card can manage the board themselves with a small,
@@ -1096,8 +1180,8 @@ maintainer release process, and scope are specified in
 - **Project roots allowlist.** Sync and manual project creation are limited
   to canonical directories under `BOARD_PROJECT_ROOTS`; keep this as narrow
   as practical. Note the trade-off: the container has **read-write** access
-  to the whole `PROJECTS_DIR` tree, because agent files and worktrees are
-  written there.
+  to the whole `PROJECTS_DIR` tree, because worktrees (with copies of the
+  project's agent files) are created there.
 - **Host networking trade-off.** The container uses `network_mode: host`, so
   it shares the host network namespace (required to reach the loopback-bound
   OpenCode service at `127.0.0.1`): there is no network isolation between
@@ -1129,21 +1213,32 @@ and `cargo test` are interchangeable, as are `make build` and
 Compose; there is no installable-package build.
 
 ```sh
+make help             # list every target (the default goal)
 make test             # full test suite (unit + integration)
 make test ARGS="--test landing"   # narrow it (any cargo test args)
 cargo test            # same thing, without make
 make run              # local run with the docker-free defaults below
+make dev              # alias for `make run`
 # …or by hand, overriding the docker-oriented defaults:
 DATABASE_URL='sqlite:board.db?mode=rwc' \
 OPENCODE_URL='http://127.0.0.1:49374' \
 BOARD_PROJECT_ROOTS="$HOME/Documents" \
 cargo run
+make build            # cargo build --release
+make check            # cargo check (type-check without building tests)
+make lint             # clippy -D warnings on lib/bin (see Makefile NOTE)
+make fmt              # cargo fmt --all (formatting is not gated yet)
+make docker-build     # docker compose build (image only)
 make up               # docker compose up --build -d
 make down             # docker compose down (keeps the board-data volume)
-make build            # cargo build --release
-make lint             # clippy -D warnings on lib/bin (see Makefile NOTE)
+make logs             # docker compose logs -f board
+make ps               # docker compose ps
 make clean            # cargo clean
 ```
+
+The optional OpenCode plugin has its own checks, run from the repository
+root: `bun test plugin`, and `cd plugin && bun install && bun run
+typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
 
 `static/` and `migrations/` are embedded at compile time (`rust-embed` /
 `sqlx::migrate!`), which is why the Dockerfile copies them before
