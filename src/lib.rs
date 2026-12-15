@@ -17816,11 +17816,19 @@ fn assistant_items_since(value: &Value, baseline: &ReplyBaseline) -> Vec<Value> 
 /// with no `content`/`parts` array) synthesize a single text part so
 /// persisted history is never emptier than the captured reply text.
 fn assistant_parts_since(value: &Value, baseline: &ReplyBaseline) -> Vec<Value> {
+    flattened_assistant_parts(assistant_items_since(value, baseline).iter())
+}
+
+/// Every upstream part of the given assistant items, in order: item parts are
+/// preserved verbatim, and items carrying only a top-level text (legacy
+/// shapes with no `content`/`parts` array) synthesize a single text part so
+/// persisted history is never emptier than the captured reply text.
+fn flattened_assistant_parts<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
     let mut parts = Vec::new();
-    for item in assistant_items_since(value, baseline) {
-        let item_parts = assistant_item_parts(&item);
+    for item in items {
+        let item_parts = assistant_item_parts(item);
         if item_parts.is_empty() {
-            if let Some(text) = assistant_text_from_item(&item) {
+            if let Some(text) = assistant_text_from_item(item) {
                 if !text.trim().is_empty() {
                     parts.push(json!({ "type": "text", "text": text }));
                 }
@@ -19634,11 +19642,515 @@ fn coordinator_transcript_terminal(
         || matches!(active, Some(set) if !set.contains(session_id))
 }
 
+const DIRECT_SYNC_TURN_PREFIX: &str = "direct-sync:";
+
+fn is_direct_sync_turn_id(id: &str) -> bool {
+    id.starts_with(DIRECT_SYNC_TURN_PREFIX)
+}
+
+/// Deterministic turn id for a user message sent directly to the
+/// coordinator's upstream session (Desktop/TUI/another client): the same
+/// upstream user item always maps to the same durable turn, so polling or
+/// ticking replays cannot duplicate stored messages or board-actions.
+fn direct_sync_turn_id(
+    upstream_session_id: &str,
+    user_id: Option<&str>,
+    created: Option<f64>,
+    text: &str,
+) -> String {
+    let mut seed = String::new();
+    seed.push_str("direct-sync-turn\0");
+    seed.push_str(upstream_session_id);
+    seed.push('\0');
+    if let Some(id) = user_id.map(str::trim).filter(|id| !id.is_empty()) {
+        seed.push_str("id\0");
+        seed.push_str(id);
+    } else {
+        seed.push_str("content\0");
+        if let Some(created) = created {
+            seed.push_str(&created.to_bits().to_string());
+        }
+        seed.push('\0');
+        seed.push_str(text);
+    }
+    format!("{DIRECT_SYNC_TURN_PREFIX}{}", sha256_hex(seed.as_bytes()))
+}
+
+fn upstream_user_text_matches_board_message(user_text: &str, body: &str) -> bool {
+    let body = body.trim();
+    if body.is_empty() {
+        return false;
+    }
+    if user_text.trim() == body {
+        return true;
+    }
+    let user_trim = user_text.trim_end();
+    if let Some(prefix) = user_trim.strip_suffix(body) {
+        if prefix.trim_end().ends_with("User message:") {
+            return true;
+        }
+    }
+    false
+}
+
+struct UpstreamExchange<'a> {
+    user: &'a Value,
+    user_id: Option<String>,
+    user_text: String,
+    items: Vec<&'a Value>,
+    assistant_items: Vec<&'a Value>,
+    assistant_texts: Vec<String>,
+    baseline: ReplyBaseline,
+}
+
+impl UpstreamExchange<'_> {
+    fn joined_reply(&self) -> String {
+        self.assistant_texts.join("\n")
+    }
+}
+
+fn is_user_message_item(item: &Value) -> bool {
+    item.get("role").and_then(Value::as_str) == Some("user")
+        || item.get("type").and_then(Value::as_str) == Some("user")
+}
+
+/// Split an upstream transcript (oldest-first) into user-started exchanges.
+/// Each exchange's baseline marks every item before its user message, so the
+/// existing assistant-since/terminal helpers only see that exchange's reply.
+fn upstream_exchanges(value: &Value) -> Vec<UpstreamExchange<'_>> {
+    let ordered = sorted_message_items(value);
+    let mut exchanges: Vec<UpstreamExchange<'_>> = Vec::new();
+    let mut current: Option<UpstreamExchange<'_>> = None;
+    for (index, item) in ordered.iter().copied().enumerate() {
+        if is_user_message_item(item) {
+            if let Some(exchange) = current.take() {
+                exchanges.push(exchange);
+            }
+            let prefix_items: Vec<Value> = ordered[..index]
+                .iter()
+                .map(|prefix_item| (*prefix_item).clone())
+                .collect();
+            let baseline = ReplyBaseline::from_value(&Value::Array(prefix_items));
+            let user_text = assistant_text_from_item(item).unwrap_or_default();
+            let user_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            current = Some(UpstreamExchange {
+                user: item,
+                user_id,
+                user_text,
+                items: vec![item],
+                assistant_items: Vec::new(),
+                assistant_texts: Vec::new(),
+                baseline,
+            });
+            continue;
+        }
+        let Some(exchange) = current.as_mut() else {
+            continue;
+        };
+        if is_assistant_item(item) {
+            exchange.items.push(item);
+            exchange.assistant_items.push(item);
+            if let Some(text) = assistant_text_from_item(item) {
+                if !text.trim().is_empty() {
+                    exchange.assistant_texts.push(text);
+                }
+            }
+        } else if item.get("type").and_then(Value::as_str) == Some("idle") {
+            exchange.items.push(item);
+        }
+    }
+    if let Some(exchange) = current {
+        exchanges.push(exchange);
+    }
+    exchanges
+}
+
+fn exchange_parts(exchange: &UpstreamExchange<'_>) -> Vec<Value> {
+    flattened_assistant_parts(exchange.assistant_items.iter().copied())
+}
+
+fn exchange_terminal(
+    exchange: &UpstreamExchange<'_>,
+    active: Option<&HashSet<String>>,
+    session_id: &str,
+) -> bool {
+    let newest_step = exchange.assistant_items.last().copied();
+    if newest_step.is_some_and(assistant_step_in_flight) {
+        return false;
+    }
+    let has_idle = exchange
+        .items
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("idle"));
+    let finish_stop = newest_step
+        .and_then(|item| item.get("finish"))
+        .and_then(Value::as_str)
+        == Some("stop");
+    has_idle || finish_stop || matches!(active, Some(set) if !set.contains(session_id))
+}
+
+struct SyncTurnInfo {
+    id: String,
+    upstream_message_id: Option<String>,
+    user_body: Option<String>,
+    reply_bodies: Vec<String>,
+    baseline: ReplyBaseline,
+    status: String,
+    direct: bool,
+}
+
+async fn load_sync_turns(
+    state: &AppState,
+    project_id: &str,
+    local_session_id: &str,
+    upstream_session_id: &str,
+) -> Result<Vec<SyncTurnInfo>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT t.id AS id, t.upstream_message_id AS upstream_message_id, \
+                t.baseline_json AS baseline_json, t.reply_text AS reply_text, \
+                t.status AS status, \
+                cm.body AS user_body, cc.body AS coordinator_body \
+         FROM coordinator_turns t \
+         LEFT JOIN chat_messages cm ON cm.id = t.user_message_id \
+         LEFT JOIN chat_messages cc ON cc.turn_id = t.id \
+         WHERE t.project_id = ? AND t.coordinator_session_id = ? \
+           AND t.upstream_session_id = ? \
+         ORDER BY t.created_at ASC, t.rowid ASC",
+    )
+    .bind(project_id)
+    .bind(local_session_id)
+    .bind(upstream_session_id)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let id: String = row.get("id");
+            let baseline_json: String = row.get("baseline_json");
+            let baseline = ReplyBaseline::from_json(
+                &serde_json::from_str::<Value>(&baseline_json).unwrap_or(Value::Null),
+            );
+            let reply_text: String = row.get("reply_text");
+            let coordinator_body: Option<String> = row
+                .try_get::<Option<String>, _>("coordinator_body")
+                .ok()
+                .flatten();
+            let mut reply_bodies = Vec::new();
+            if !reply_text.trim().is_empty() {
+                reply_bodies.push(reply_text);
+            }
+            if let Some(body) = coordinator_body.filter(|body| !body.trim().is_empty()) {
+                if !reply_bodies
+                    .iter()
+                    .any(|existing| existing.trim() == body.trim())
+                {
+                    reply_bodies.push(body);
+                }
+            }
+            SyncTurnInfo {
+                direct: is_direct_sync_turn_id(&id),
+                id,
+                upstream_message_id: row
+                    .try_get::<Option<String>, _>("upstream_message_id")
+                    .ok()
+                    .flatten()
+                    .filter(|id| !id.trim().is_empty()),
+                user_body: row
+                    .try_get::<Option<String>, _>("user_body")
+                    .ok()
+                    .flatten()
+                    .filter(|body| !body.trim().is_empty()),
+                reply_bodies,
+                baseline,
+                status: row.get("status"),
+            }
+        })
+        .collect())
+}
+
+fn exchange_matches_board_turn(exchange: &UpstreamExchange<'_>, turn: &SyncTurnInfo) -> bool {
+    if let (Some(group_id), Some(turn_id)) = (
+        exchange.user_id.as_deref(),
+        turn.upstream_message_id.as_deref(),
+    ) {
+        if group_id == turn_id {
+            return true;
+        }
+    }
+    if let Some(body) = turn.user_body.as_deref() {
+        if upstream_user_text_matches_board_message(&exchange.user_text, body) {
+            return true;
+        }
+    }
+    let raw_reply = exchange.joined_reply();
+    if !raw_reply.trim().is_empty() {
+        let raw_trim = raw_reply.trim();
+        if turn.reply_bodies.iter().any(|body| body.trim() == raw_trim) {
+            return true;
+        }
+        let (stripped, _) = parse_reply_actions(&raw_reply);
+        let stripped = stripped.trim();
+        if !stripped.is_empty() && turn.reply_bodies.iter().any(|body| body.trim() == stripped) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Best-effort active-session set (short timeout): `None` when the upstream
+/// is unreachable or slow, so callers fall back to transcript terminal
+/// markers instead of blocking.
+async fn fetch_active_set(state: &AppState) -> Option<HashSet<String>> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.oc_get_value("/api/session/active"),
+    )
+    .await
+    {
+        Ok(Ok(value)) => parse_active_sessions(&value),
+        _ => None,
+    }
+}
+
+/// Best-effort sync of direct user exchanges (sent from Desktop/TUI/another
+/// client) in one coordinator session's upstream transcript into durable
+/// board turns + chat messages. Board-chat-initiated turns are matched and
+/// skipped so they are never duplicated or re-applied.
+async fn sync_direct_coordinator_session(
+    state: &AppState,
+    project_id: &str,
+    local_session_id: &str,
+    upstream_session_id: &str,
+) {
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.oc_get_value(&format!("/api/session/{upstream_session_id}/message")),
+    )
+    .await;
+    let value = match fetched {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            tracing::debug!(
+                session_id = %upstream_session_id,
+                "direct coordinator sync transcript fetch failed: {err:?}"
+            );
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(
+                session_id = %upstream_session_id,
+                "direct coordinator sync transcript fetch timed out"
+            );
+            return;
+        }
+    };
+    let exchanges = upstream_exchanges(&value);
+    if exchanges.is_empty() {
+        return;
+    }
+    let existing_turns =
+        match load_sync_turns(state, project_id, local_session_id, upstream_session_id).await {
+            Ok(turns) => turns,
+            Err(err) => {
+                tracing::warn!("direct coordinator sync turn lookup failed: {err}");
+                return;
+            }
+        };
+    let board_turns: Vec<&SyncTurnInfo> =
+        existing_turns.iter().filter(|turn| !turn.direct).collect();
+    let mut exchange_consumed = vec![false; exchanges.len()];
+    let mut turn_matched = vec![false; board_turns.len()];
+
+    // High-confidence matching: same upstream message id, the board prompt's
+    // "User message: ..." echo of the stored body, or the same assistant
+    // reply (stripped of any board-actions block).
+    for (turn_index, turn) in board_turns.iter().enumerate() {
+        for (exchange_index, exchange) in exchanges.iter().enumerate() {
+            if exchange_consumed[exchange_index] {
+                continue;
+            }
+            if exchange_matches_board_turn(exchange, turn) {
+                exchange_consumed[exchange_index] = true;
+                turn_matched[turn_index] = true;
+                break;
+            }
+        }
+    }
+    // Fallback pairing for synthetic/legacy transcripts whose user item does
+    // not echo the board prompt verbatim: pair an unmatched turn with the
+    // earliest still-unmatched exchange whose user item is new relative to
+    // that turn's pre-prompt baseline.
+    for (turn_index, turn) in board_turns.iter().enumerate() {
+        if turn_matched[turn_index] {
+            continue;
+        }
+        for (exchange_index, exchange) in exchanges.iter().enumerate() {
+            if exchange_consumed[exchange_index] {
+                continue;
+            }
+            if item_is_new(exchange.user, &turn.baseline) {
+                exchange_consumed[exchange_index] = true;
+                turn_matched[turn_index] = true;
+                break;
+            }
+        }
+    }
+
+    let existing_status: HashMap<&str, &str> = existing_turns
+        .iter()
+        .map(|turn| (turn.id.as_str(), turn.status.as_str()))
+        .collect();
+    let mut active_loaded = false;
+    let mut active: Option<HashSet<String>> = None;
+    for (exchange_index, exchange) in exchanges.iter().enumerate() {
+        if exchange_consumed[exchange_index] {
+            continue;
+        }
+        let user_text = exchange.user_text.trim();
+        if user_text.is_empty() {
+            continue;
+        }
+        let created = item_created(exchange.user);
+        let turn_id = direct_sync_turn_id(
+            upstream_session_id,
+            exchange.user_id.as_deref(),
+            created,
+            &exchange.user_text,
+        );
+        if let Some(status) = existing_status.get(turn_id.as_str()) {
+            if matches!(*status, "completed" | "finalizing" | "failed") {
+                continue;
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        if !existing_status.contains_key(turn_id.as_str()) {
+            let baseline_json = serde_json::to_string(&exchange.baseline.to_json())
+                .unwrap_or_else(|_| "{}".to_owned());
+            if let Err(err) = sqlx::query(
+                "INSERT OR IGNORE INTO coordinator_turns \
+                 (id, project_id, coordinator_session_id, upstream_session_id, \
+                  user_message_id, upstream_message_id, baseline_json, status, \
+                  reply_text, actions_json, error, attempts, unchanged_polls, \
+                  last_snapshot, lease_until, created_at, updated_at, completed_at) \
+                 VALUES (?, ?, ?, ?, NULL, ?, ?, 'pending', '', '[]', NULL, 0, 0, \
+                         NULL, NULL, ?, ?, NULL)",
+            )
+            .bind(&turn_id)
+            .bind(project_id)
+            .bind(local_session_id)
+            .bind(upstream_session_id)
+            .bind(exchange.user_id.as_deref())
+            .bind(&baseline_json)
+            .bind(&now)
+            .bind(&now)
+            .execute(&state.pool)
+            .await
+            {
+                tracing::warn!("direct coordinator sync turn insert failed: {err}");
+                continue;
+            }
+        }
+        let user_message_id = format!("{turn_id}-user");
+        if let Err(err) = sqlx::query(
+            "INSERT OR IGNORE INTO chat_messages \
+             (id, project_id, coordinator_session_id, role, author_id, author_name, \
+              body, actions_json, created_at) \
+             VALUES (?, ?, ?, 'user', NULL, 'User', ?, '[]', ?)",
+        )
+        .bind(&user_message_id)
+        .bind(project_id)
+        .bind(local_session_id)
+        .bind(&exchange.user_text)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::warn!("direct coordinator sync user message insert failed: {err}");
+            continue;
+        }
+        if let Err(err) = sqlx::query(
+            "UPDATE coordinator_turns SET \
+               user_message_id = COALESCE(user_message_id, ?), \
+               upstream_message_id = COALESCE(upstream_message_id, ?), \
+               updated_at = ? WHERE id = ?",
+        )
+        .bind(&user_message_id)
+        .bind(exchange.user_id.as_deref())
+        .bind(&now)
+        .bind(&turn_id)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::warn!("direct coordinator sync turn link update failed: {err}");
+        }
+        let title_seed = truncate_session_label(user_text, 60);
+        let _ = sqlx::query(
+            "UPDATE coordinator_chat_sessions \
+             SET title = CASE WHEN title IS NULL OR trim(title) = '' THEN ? ELSE title END, \
+                 updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&title_seed)
+        .bind(&now)
+        .bind(local_session_id)
+        .execute(&state.pool)
+        .await;
+        let raw_reply = exchange.joined_reply();
+        if raw_reply.trim().is_empty() {
+            continue;
+        }
+        if !active_loaded {
+            active = fetch_active_set(state).await;
+            active_loaded = true;
+        }
+        if !exchange_terminal(exchange, active.as_ref(), upstream_session_id) {
+            continue;
+        }
+        let parts = exchange_parts(exchange);
+        if let Err(err) = finalize_coordinator_turn(state, &turn_id, &raw_reply, true, &parts).await
+        {
+            tracing::warn!("direct coordinator sync finalize failed: {err:?}");
+        }
+    }
+}
+
+async fn sync_all_direct_coordinator_sessions(state: &AppState) {
+    let rows = match sqlx::query(
+        "SELECT id, project_id, session_id FROM coordinator_chat_sessions \
+         WHERE session_id IS NOT NULL AND trim(session_id) <> '' \
+         ORDER BY created_at ASC, rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!("direct coordinator sync session query failed: {err}");
+            return;
+        }
+    };
+    for row in &rows {
+        let local_session_id: String = row.get("id");
+        let project_id: String = row.get("project_id");
+        let session_id: String = row.get("session_id");
+        sync_direct_coordinator_session(state, &project_id, &local_session_id, &session_id).await;
+    }
+}
+
 /// Complete timed-out/disconnected/orphaned turns in the background. Driven
 /// by the coordinator tick so a late upstream turn is never orphaned: late
 /// text, tool parts and board-actions are persisted and applied exactly
 /// once. Errors are logged and skipped, never fatal.
 async fn reconcile_coordinator_turns(state: &AppState) -> u64 {
+    // First sync any direct exchanges (Desktop/TUI/another client) into
+    // durable turns so their board-actions are applied exactly once by the
+    // same finalize path as board-chat turns.
+    sync_all_direct_coordinator_sessions(state).await;
     let rows = match sqlx::query(&format!(
         "SELECT {COORDINATOR_TURN_COLUMNS} FROM coordinator_turns \
          WHERE status IN ('pending', 'partial') \
@@ -19677,15 +20189,7 @@ async fn reconcile_coordinator_turns(state: &AppState) -> u64 {
         if joined.trim().is_empty() {
             continue;
         }
-        let active: Option<HashSet<String>> = match tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            state.oc_get_value("/api/session/active"),
-        )
-        .await
-        {
-            Ok(Ok(active_value)) => parse_active_sessions(&active_value),
-            _ => None,
-        };
+        let active = fetch_active_set(state).await;
         let terminal = coordinator_transcript_terminal(
             &value,
             &turn.baseline,
@@ -20247,6 +20751,9 @@ async fn get_coordinator_chat_messages(
             .ok_or_else(not_found)?,
         None => active.clone(),
     };
+    if let Some(upstream_session_id) = target.session_id.as_deref() {
+        sync_direct_coordinator_session(&state, &project_id, &target.id, upstream_session_id).await;
+    }
     let rows = sqlx::query(
         "SELECT id, role, author_name, body, actions_json, parts_json, created_at, turn_id \
          FROM chat_messages WHERE project_id = ? AND coordinator_session_id = ? \
@@ -20361,6 +20868,9 @@ async fn get_coordinator_chat_transcript(
             .ok_or_else(not_found)?,
         None => ensure_active_coordinator_session(&state, &project_id).await?,
     };
+    if let Some(upstream_session_id) = target.session_id.as_deref() {
+        sync_direct_coordinator_session(&state, &project_id, &target.id, upstream_session_id).await;
+    }
     let Some(session_id) = target.session_id else {
         return Err(bad_request(
             "no session for this project's coordinator chat",
