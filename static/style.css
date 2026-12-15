@@ -212,6 +212,8 @@ input[type="checkbox"] { width: auto; }
 .drawer-meta dd { margin: 0; font-family: var(--font-mono); font-size: 12px; color: var(--text-body); word-break: break-all; }
 .drawer-meta div { display: flex; gap: 10px; }
 .drawer-agent-info { background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.drawer-pending-acceptance { background: var(--panel-2); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 10px 12px; font-size: 12px; color: var(--text-body); line-height: 1.5; }
+.drawer-pending-acceptance.is-overdue { border-color: var(--danger, #c0392b); color: var(--danger, #c0392b); }
 .output { background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; color: var(--text-body); margin: 0; }
 .output:empty { display: none; }
 

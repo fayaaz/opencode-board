@@ -3947,6 +3947,16 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "model_id": ticket_model_id.clone(),
         "model_variant": ticket_model_variant.clone(),
         "session_id": row.get::<Option<String>, _>("session_id"),
+        "dispatched_at": row
+            .try_get::<Option<String>, _>("dispatched_at")
+            .ok()
+            .flatten(),
+        "session_seen_active": row
+            .try_get::<Option<i64>, _>("session_seen_active")
+            .ok()
+            .flatten()
+            .map(|v| v != 0)
+            .unwrap_or(false),
         "permission_pending": row
             .try_get::<Option<i64>, _>("permission_pending")
             .ok()
@@ -4165,6 +4175,27 @@ async fn card_json_with_agent(
             .unwrap_or(false);
     if let Some(obj) = value.as_object_mut() {
         obj.insert("session_running".to_owned(), json!(session_running));
+    }
+    // Pending acceptance: dispatched (session assigned) into Ready but the
+    // session was never seen active. Surfaced so the drawer/API can show
+    // agent/model/attempt/since-when and a Restart/Interrupt action instead
+    // of a silently stuck card.
+    let pending_acceptance = list_kind_row.as_deref() == Some("ready")
+        && row
+            .get::<Option<String>, _>("session_id")
+            .map(|session_id| !session_id.trim().is_empty())
+            .unwrap_or(false)
+        && row
+            .try_get::<Option<i64>, _>("session_seen_active")
+            .ok()
+            .flatten()
+            .map(|v| v == 0)
+            .unwrap_or(true);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "pending_acceptance".to_owned(),
+            json!(pending_acceptance),
+        );
     }
     // Attachment metadata (no bytes) so the board face can badge counts and
     // the drawer can render thumbnails without a second fetch.
@@ -17254,6 +17285,57 @@ async fn request_changes_card(
     Ok(Json(updated))
 }
 
+/// Abandon a card's current session the way `retry_card` does: cancel any
+/// pending form best-effort, interrupt the session tree best-effort (an
+/// upstream failure must not block recovery), revoke the card's tokens,
+/// clear every dispatch field so the next tick redispatches, and post an
+/// outcome comment naming the reason. The caller owns the list/pin/model
+/// UPDATE; this only clears session state.
+async fn abandon_card_session(
+    state: &AppState,
+    card_id: &str,
+    old_session_id: &str,
+    reason: &str,
+) {
+    cancel_pending_forms_best_effort(state, old_session_id).await;
+    if let Err(err) = interrupt_session_tree(state, old_session_id).await {
+        tracing::warn!("upstream interrupt failed for abandoned session {old_session_id}: {err}");
+    }
+    revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
+    let now = Utc::now().to_rfc3339();
+    let _ = sqlx::query(
+        "UPDATE cards SET session_id = NULL, dispatched_at = NULL, \
+         session_seen_active = 0, last_error = NULL, dispatch_warning = NULL, \
+         permission_pending = 0, permission_request_id = NULL, \
+         live_child_sessions = '[]', updated_at = ? WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(&state.pool)
+    .await;
+    post_outcome_comment(
+        &state.pool,
+        card_id,
+        &format!(
+            "Abandoned session {old_session_id} ({reason}); the card will be redispatched on the next coordinator tick."
+        ),
+    )
+    .await;
+}
+
+/// Whether a card row is in Ready-pending-acceptance (session assigned,
+/// never seen active) or Blocked — the states where changing the pin/model
+/// or moving back to Ready must abandon the old session.
+fn card_is_pending_or_blocked(kind: Option<&str>, session_id: Option<&str>, seen_active: i64) -> bool {
+    match kind {
+        Some("blocked") => true,
+        Some("ready") => {
+            session_id.map(|s| !s.trim().is_empty()).unwrap_or(false) && seen_active == 0
+        }
+        _ => false,
+    }
+}
+
 async fn retry_card(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -17268,7 +17350,20 @@ async fn retry_card(
     let card_id: String = row.get("id");
     let project_id: String = row.get("project_id");
     let list_id: String = row.get("list_id");
-    if card_list_kind(&state.pool, &list_id).await?.as_deref() != Some("blocked") {
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    let old_session_id_pre: Option<String> = row
+        .get::<Option<String>, _>("session_id")
+        .filter(|s| !s.trim().is_empty());
+    let seen_active_pre: i64 = row
+        .try_get::<Option<i64>, _>("session_seen_active")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    // Blocked cards retry as before; a Ready card stuck in pending
+    // acceptance (session assigned, never seen active) can also be
+    // restarted from the drawer — it abandons the dead session and the
+    // next tick redispatches. A plain Ready card (no session) still 400s.
+    if !card_is_pending_or_blocked(kind.as_deref(), old_session_id_pre.as_deref(), seen_active_pre) {
         return Err(bad_request("card is not blocked"));
     }
     // Retrying abandons the old session. When it was paused on an agent
@@ -18543,7 +18638,8 @@ async fn apply_update_card_action(
         }
     }
     let _ = position_dirty;
-    let card_model = resolve_card_model(action, card_model_from_row(&row))?;
+    let old_card_model = card_model_from_row(&row);
+    let card_model = resolve_card_model(action, old_card_model.clone())?;
 
     // Landing-pill fields ride along on update_card too (the
     // orchestrator naturally emits
@@ -18692,6 +18788,33 @@ async fn apply_update_card_action(
     )
     .await
     .map_err(|err| err.to_string())?;
+    // Model change on a pending/blocked card, or a Blocked -> Ready move
+    // via update_card, abandons the old session (mirrors patch_card).
+    {
+        let old_session: Option<String> = row
+            .try_get::<Option<String>, _>("session_id")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let blocked_to_ready =
+            old_kind.as_deref() == Some("blocked") && new_kind.as_deref() == Some("ready");
+        let model_abandon = card_model != old_card_model
+            && card_is_pending_or_blocked(
+                old_kind.as_deref(),
+                old_session.as_deref(),
+                old_session_seen_active,
+            );
+        if (blocked_to_ready || model_abandon) && landing_status.as_deref() != Some("landed") {
+            if let Some(old_session) = old_session.as_deref() {
+                let reason = if blocked_to_ready {
+                    "moved from Blocked back to Ready"
+                } else {
+                    "ticket model changed while pending acceptance or Blocked"
+                };
+                abandon_card_session(state, &card_id, old_session, reason).await;
+            }
+        }
+    }
     if landing_present && landing_status.as_deref() == Some("landed") {
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
     }
@@ -18777,11 +18900,30 @@ async fn apply_move_card_action(
     )
     .await
     .map_err(|err| err.to_string())?;
+    // Drag-retry via coordinator: Blocked -> Ready abandons the dead
+    // session so the next tick redispatches instead of bouncing back.
+    let abandoned_session = if old_kind.as_deref() == Some("blocked") && kind == "ready" {
+        let old_session: Option<String> = _row
+            .try_get::<Option<String>, _>("session_id")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        if let Some(old_session) = old_session.as_deref() {
+            abandon_card_session(state, &card_id, old_session, "moved from Blocked back to Ready")
+                .await;
+            Some(old_session.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(json!({
         "op": "move_card",
         "status": "ok",
         "card_id": card_id,
         "to": kind,
+        "abandoned_session_id": abandoned_session,
     }))
 }
 
@@ -18798,6 +18940,26 @@ async fn apply_assign_agent_action(
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
     let card_id: String = _row.get("id");
+    let old_pinned_agent_id: Option<String> = _row
+        .try_get::<Option<String>, _>("pinned_agent_id")
+        .ok()
+        .flatten();
+    let old_session_id: Option<String> = _row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let old_seen_active: i64 = _row
+        .try_get::<Option<i64>, _>("session_seen_active")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let old_kind: Option<String> = card_list_kind(
+        &state.pool,
+        &_row.get::<String, _>("list_id"),
+    )
+    .await
+    .map_err(|err| format!("{err:?}"))?;
     let slug_or_id = action_str_first(action, &["agent_slug", "slug", "agent", "agent_id"])
         .ok_or_else(|| "agent not found".to_owned())?
         .trim()
@@ -18830,6 +18992,16 @@ async fn apply_assign_agent_action(
             }
         }
     };
+    // A disabled pin would be silently ignored at dispatch; reject it the
+    // same way PATCH /api/cards/{id} does.
+    let enabled: Option<i64> = sqlx::query_scalar("SELECT enabled FROM agents WHERE id = ?")
+        .bind(&agent_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+    if enabled == Some(0) {
+        return Err("agent is disabled".to_owned());
+    }
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET pinned_agent_id = ?, updated_at = ? WHERE id = ? AND project_id = ?",
@@ -18841,12 +19013,34 @@ async fn apply_assign_agent_action(
     .execute(&state.pool)
     .await
     .map_err(|err| err.to_string())?;
+    // Re-pinning a pending-acceptance / Blocked card abandons the old
+    // session so the next tick redispatches with the new pin (mirrors
+    // patch_card).
+    let abandoned_session = if old_pinned_agent_id.as_deref() != Some(agent_id.as_str())
+        && card_is_pending_or_blocked(old_kind.as_deref(), old_session_id.as_deref(), old_seen_active)
+    {
+        if let Some(old_session) = old_session_id.as_deref() {
+            abandon_card_session(
+                state,
+                &card_id,
+                old_session,
+                "agent pin changed while pending acceptance or Blocked",
+            )
+            .await;
+            Some(old_session.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(json!({
         "op": "assign_agent",
         "status": "ok",
         "card_id": card_id,
         "agent_id": agent_id,
         "agent_slug": slug_or_id,
+        "abandoned_session_id": abandoned_session,
     }))
 }
 
@@ -18866,7 +19060,21 @@ async fn apply_assign_model_action(
     let row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
-    let card_model = resolve_card_model(action, card_model_from_row(&row))?;
+    let old_model = card_model_from_row(&row);
+    let old_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let old_seen_active: i64 = row
+        .try_get::<Option<i64>, _>("session_seen_active")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let old_kind: Option<String> = card_list_kind(&state.pool, &row.get::<String, _>("list_id"))
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    let card_model = resolve_card_model(action, old_model.clone())?;
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET model_provider_id = ?, model_id = ?, model_variant = ?, \
@@ -18881,6 +19089,24 @@ async fn apply_assign_model_action(
     .execute(&state.pool)
     .await
     .map_err(|err| err.to_string())?;
+    let abandoned_session = if card_model != old_model
+        && card_is_pending_or_blocked(old_kind.as_deref(), old_session_id.as_deref(), old_seen_active)
+    {
+        if let Some(old_session) = old_session_id.as_deref() {
+            abandon_card_session(
+                state,
+                &card_id,
+                old_session,
+                "ticket model changed while pending acceptance or Blocked",
+            )
+            .await;
+            Some(old_session.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(json!({
         "op": "assign_model",
         "status": "ok",
@@ -18890,6 +19116,135 @@ async fn apply_assign_model_action(
         "model_id": card_model.model_id,
         "variant": card_model.variant,
         "model_variant": card_model.variant,
+        "abandoned_session_id": abandoned_session,
+    }))
+}
+
+/// `restart_card{card_id, reason?, force?}`: coordinator judgement
+/// fallback for a provably stuck card (Ready-pending-acceptance with a
+/// session that never started, or Blocked with a dead session). Clears
+/// the pin and ticket model back to the default build agent's model,
+/// abandons the old session, moves the card to Ready and posts an
+/// explanation comment, so the next tick redispatches without the user
+/// hunting for hidden actions. Repeated failures (attempts >= 3) require
+/// an explicit `force:true` (the coordinator should ask the user first
+/// when the cause is ambiguous or repeats).
+async fn apply_restart_card_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_id = action_str_first(action, &["card_id", "id", "ticket_key"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let row = fetch_card_in_project(&state.pool, project_id, &card_id)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = row.get("id");
+    let old_kind: Option<String> =
+        card_list_kind(&state.pool, &row.get::<String, _>("list_id"))
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+    let old_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let old_seen_active: i64 = row
+        .try_get::<Option<i64>, _>("session_seen_active")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let attempts: i64 = row.try_get::<Option<i64>, _>("attempts").ok().flatten().unwrap_or(0);
+    if !card_is_pending_or_blocked(old_kind.as_deref(), old_session_id.as_deref(), old_seen_active) {
+        return Err(
+            "card is not stuck in pending acceptance or Blocked; restart_card only recovers a dispatched-but-never-started (pending acceptance) or Blocked card"
+                .to_owned(),
+        );
+    }
+    let force = action.get("force").and_then(Value::as_bool).unwrap_or(false);
+    if attempts >= 3 && !force {
+        return Err(format!(
+            "card has already been attempted {attempts} times; ask the user before restarting again, or pass force:true"
+        ));
+    }
+    let reason = action_str_first(action, &["reason", "explanation"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "coordinator recovery: dispatched session never started / produced no output"
+                .to_owned()
+        });
+    // Clear pin + ticket model to the default build agent and move to
+    // Ready (appended), then abandon the old session.
+    let ready_id = list_id_for_kind(&state.pool, project_id, "ready")
+        .await
+        .map_err(|err| format!("{err:?}"))?
+        .ok_or_else(|| "ready list not found".to_owned())?;
+    let position = chat_max_position(&state.pool, &ready_id).await?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET list_id = ?, position = ?, pinned_agent_id = NULL, \
+         model_provider_id = NULL, model_id = NULL, model_variant = NULL, \
+         agent_id = NULL, agent_slug = NULL, updated_at = ? \
+         WHERE id = ? AND project_id = ?",
+    )
+    .bind(&ready_id)
+    .bind(position)
+    .bind(&now)
+    .bind(&card_id)
+    .bind(project_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    reset_card_review_generation(
+        &state.pool,
+        &card_id,
+        false,
+        old_kind.as_deref() == Some("review"),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    let abandoned_session = old_session_id.clone();
+    if let Some(old_session) = old_session_id.as_deref() {
+        abandon_card_session(
+            state,
+            &card_id,
+            old_session,
+            &format!(
+                "coordinator restart: cleared pin/model to the default build agent and abandoned the stuck session ({reason})"
+            ),
+        )
+        .await;
+    } else {
+        // Blocked with no session: still clear the error so it dispatches.
+        let _ = sqlx::query(
+            "UPDATE cards SET last_error = NULL, session_seen_active = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await;
+        post_outcome_comment(
+            &state.pool,
+            &card_id,
+            &format!(
+                "Coordinator restart: cleared pin/model to the default build agent ({reason}); the card will be redispatched on the next coordinator tick."
+            ),
+        )
+        .await;
+    }
+    publish_board_changed(state, project_id, Some(&card_id));
+    Ok(json!({
+        "op": "restart_card",
+        "status": "ok",
+        "card_id": card_id,
+        "to": "ready",
+        "abandoned_session_id": abandoned_session,
+        "cleared_pin": true,
+        "cleared_model": true,
+        "reason": reason,
     }))
 }
 
@@ -19285,6 +19640,11 @@ async fn apply_chat_action(
         "assign_model" => apply_assign_model_action(state, project_id, action)
             .await
             .unwrap_or_else(|err| action_error("assign_model", err)),
+        "restart_card" | "recover_stuck_card" | "retry_card" => {
+            apply_restart_card_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error("restart_card", err))
+        }
         "add_comment" => apply_add_comment_action(state, project_id, action)
             .await
             .unwrap_or_else(|err| action_error("add_comment", err)),
@@ -21360,6 +21720,16 @@ struct CoordinatorCardSnap {
     kind: String,
     landing_status: Option<String>,
     landing_commit: Option<String>,
+    // Pending-acceptance / stuck-card cues for coordinator judgement:
+    // a Ready card with a session that was never seen active may be
+    // provably dead (never started), and its dispatched_at/attempts let
+    // the coordinator recover it via restart_card.
+    session_id: Option<String>,
+    dispatched_at: Option<String>,
+    session_seen_active: bool,
+    attempts: i64,
+    agent_slug: Option<String>,
+    last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21399,6 +21769,14 @@ impl CoordinatorBoardSnapshot {
                     "kind": card.kind,
                     "landing_status": card.landing_status,
                     "landing_commit": card.landing_commit,
+                    "pending_acceptance": card.kind == "ready"
+                        && card.session_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                        && !card.session_seen_active,
+                    "session_id": card.session_id,
+                    "dispatched_at": card.dispatched_at,
+                    "attempts": card.attempts,
+                    "agent_slug": card.agent_slug,
+                    "last_error": card.last_error,
                 })
             })
             .collect();
@@ -21439,6 +21817,31 @@ impl CoordinatorBoardSnapshot {
                     .filter(|s| !s.trim().is_empty()),
                 landing_commit: card
                     .get("landing_commit")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty()),
+                session_id: card
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty()),
+                dispatched_at: card
+                    .get("dispatched_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty()),
+                session_seen_active: card
+                    .get("session_seen_active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                attempts: card.get("attempts").and_then(Value::as_i64).unwrap_or(0),
+                agent_slug: card
+                    .get("agent_slug")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty()),
+                last_error: card
+                    .get("last_error")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .filter(|s| !s.trim().is_empty()),
@@ -21498,6 +21901,34 @@ fn coordinator_card_line(card: &CoordinatorCardSnap, note: Option<&str>) -> Stri
         line.push_str(&format!(" landing_status={status}"));
         if let Some(commit) = &card.landing_commit {
             line.push_str(&format!(" landing_commit={commit}"));
+        }
+    }
+    if card.kind == "ready"
+        && card
+            .session_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        && !card.session_seen_active
+    {
+        line.push_str(&format!(
+            " pending_acceptance session={} attempts={}",
+            card.session_id.as_deref().unwrap_or_default(),
+            card.attempts
+        ));
+        if let Some(since) = &card.dispatched_at {
+            line.push_str(&format!(" since={since}"));
+        }
+        if let Some(slug) = &card.agent_slug {
+            line.push_str(&format!(" agent={slug}"));
+        }
+        line.push_str(
+            " (dispatched but never seen active — if this session is dead/no-output past the acceptance grace, recover it with restart_card)",
+        );
+    }
+    if card.kind == "blocked" {
+        if let Some(err) = &card.last_error {
+            line.push_str(&format!(" last_error={err}"));
         }
     }
     if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
@@ -21562,6 +21993,20 @@ fn coordinator_card_changes(old: &CoordinatorCardSnap, card: &CoordinatorCardSna
             "landing_commit={}",
             card.landing_commit.as_deref().unwrap_or("none")
         ));
+    }
+    let was_pending = old.kind == "ready"
+        && old.session_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        && !old.session_seen_active;
+    let is_pending = card.kind == "ready"
+        && card.session_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        && !card.session_seen_active;
+    if is_pending && !was_pending {
+        changes.push("now pending acceptance (dispatched, never seen active)".to_owned());
+    }
+    if old.last_error != card.last_error {
+        if let Some(err) = &card.last_error {
+            changes.push(format!("last_error={err}"));
+        }
     }
     changes
 }
@@ -21648,6 +22093,9 @@ async fn fetch_coordinator_board_snapshot(
     let card_rows = sqlx::query(
         "SELECT c.id AS id, c.title AS title, c.ticket_key AS ticket_key, \
          c.landing_status AS landing_status, c.landing_commit AS landing_commit, \
+         c.session_id AS session_id, c.dispatched_at AS dispatched_at, \
+         c.session_seen_active AS session_seen_active, c.attempts AS attempts, \
+         c.agent_slug AS agent_slug, c.last_error AS last_error, \
          l.kind AS kind FROM cards c \
          JOIN lists l ON l.id = c.list_id WHERE c.project_id = ? \
          ORDER BY l.position ASC, c.position ASC, c.created_at ASC, c.rowid ASC",
@@ -21673,6 +22121,37 @@ async fn fetch_coordinator_board_snapshot(
                 .filter(|s| !s.trim().is_empty()),
             landing_commit: row
                 .try_get::<Option<String>, _>("landing_commit")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+            session_id: row
+                .try_get::<Option<String>, _>("session_id")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+            dispatched_at: row
+                .try_get::<Option<String>, _>("dispatched_at")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+            session_seen_active: row
+                .try_get::<Option<i64>, _>("session_seen_active")
+                .ok()
+                .flatten()
+                .map(|v| v != 0)
+                .unwrap_or(false),
+            attempts: row
+                .try_get::<Option<i64>, _>("attempts")
+                .ok()
+                .flatten()
+                .unwrap_or(0),
+            agent_slug: row
+                .try_get::<Option<String>, _>("agent_slug")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+            last_error: row
+                .try_get::<Option<String>, _>("last_error")
                 .ok()
                 .flatten()
                 .filter(|s| !s.trim().is_empty()),
@@ -22276,6 +22755,7 @@ async fn post_coordinator_chat(
              update_card{card_id,...}, move_card{card_id,to}, \
              assign_agent{card_id,agent_slug}, \
              assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
+             restart_card{card_id,reason?,force?} (coordinator recovery for a provably stuck card — Ready-pending-acceptance whose session never started, or Blocked with a dead session: clears the pin/model to the default build agent, abandons the old session, posts an explanation comment and moves the card to Ready for redispatch; use it yourself without asking the user when the session is provably dead, but ask the user first when the cause is ambiguous or the card keeps failing — attempts>=3 requires force:true), \
              add_comment{card_id,body,send_to_agent?} (delivers to the card's active session and marks the comment sent — automatically when the card is in_progress with a session; set send_to_agent:true to also deliver from review/ready-with-session, or send_to_agent:false for an explicitly human-facing comment that stays unsent for the \"Send to agent\" button), \
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
