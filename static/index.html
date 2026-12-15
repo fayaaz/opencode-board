@@ -541,7 +541,7 @@
       <h3 id="session-viewer-title">Session</h3>
       <span id="session-viewer-session-id" class="sv-session-id"></span>
       <span id="session-viewer-agent-model" class="sv-agent-model"></span>
-      <span id="session-viewer-status" class="chat-shell-status sv-status"></span>
+      <span id="session-viewer-status" class="chat-shell-status sv-status" role="status" aria-live="polite"></span>
       <span class="chat-shell-header-spacer"></span>
       <details class="chat-shell-open-menu" data-open-in-opencode data-surface="session">
         <summary class="chat-shell-action" title="Open this OpenCode session elsewhere">Open in OpenCode</summary>
@@ -567,7 +567,6 @@
         <div id="session-inline-questions" class="chat-inline-slot sv-inline-questions" data-chat-preserve="true"></div>
       </div>
       <span id="session-jump-latest"><button id="session-viewer-jump-latest" class="chat-jump-latest" type="button" aria-label="Jump to latest message" aria-keyshortcuts="End" hidden>Jump to latest</button></span>
-      <span id="session-jump-latest"><button id="session-viewer-jump-latest" class="chat-jump-latest" type="button" hidden>Jump to latest</button></span>
       <div class="chat-find-bar" role="search">
         <input id="session-viewer-find-input" class="chat-find-input" type="search" placeholder="Find in transcript…" aria-label="Find in session transcript">
         <button id="session-viewer-find-prev" class="chat-find-prev" type="button" title="Previous match" aria-label="Previous match">↑</button>
