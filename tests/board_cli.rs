@@ -795,7 +795,7 @@ async fn token_has_no_delete_or_privileged_surfaces() {
 }
 
 #[tokio::test]
-async fn follow_up_reissues_token() {
+async fn follow_up_reuses_valid_token() {
     let s = setup().await;
     let (card_id, old_token) = dispatch_one(&s, "Follow-up card").await;
     drive_to_review(&s, &card_id).await;
@@ -813,19 +813,26 @@ async fn follow_up_reissues_token() {
     let prompts = prompt_texts(&s.fake);
     assert!(prompts.len() > prompts_before, "a follow-up prompt should have been sent");
     let follow_prompt = prompts.last().expect("follow-up prompt").clone();
-    assert!(follow_prompt.contains("please fix the edge case"), "follow-up prompt should carry feedback: {follow_prompt}");
-    let new_token = extract_token(&follow_prompt);
-    assert_ne!(new_token, old_token, "follow-up should rotate the token");
-    // The follow-up's board-context block carries the rotated token too.
-    let context = extract_board_context(&follow_prompt);
-    assert_eq!(context["token"], json!(new_token), "follow-up board-context token: {context}");
-    assert_eq!(context["card_id"], json!(card_id), "follow-up board-context card_id: {context}");
-    assert_eq!(context["project_id"], json!(s.project_id), "follow-up board-context project_id: {context}");
+    assert!(
+        follow_prompt.contains("please fix the edge case"),
+        "follow-up prompt should carry feedback: {follow_prompt}"
+    );
+    assert!(
+        !follow_prompt.contains("BOARD_TOKEN="),
+        "follow-up prompt must not re-issue BOARD_TOKEN when a valid token exists: {follow_prompt}"
+    );
+    assert!(
+        !follow_prompt.contains("```board-context"),
+        "follow-up prompt must not include board-context block when a valid token exists: {follow_prompt}"
+    );
 
-    let (status, _body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &old_token).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "rotated-out token should be 401");
-    let (status, body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &new_token).await;
-    assert_eq!(status, StatusCode::OK, "fresh token should work: {body}");
+    let (status, body) =
+        get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &old_token).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "existing valid token should still authorize the card: {body}"
+    );
 }
 
 // ---------------------------------------------------------------------------

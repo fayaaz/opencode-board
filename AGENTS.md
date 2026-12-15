@@ -163,9 +163,10 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
   (a) `Authorization: Bearer <api-token>` for the `board` CLI — SHA-256-hashed
   lookup in `api_tokens`, hard-scoped to one project, restricted to an
   explicit route allowlist (`api_token_route_allowed`), 24 h TTL, revoked on
-  Done/Blocked/interrupt and rotated on non-manual follow-up prompts
-  (manual session-chat prompts are sent verbatim with no board context and
-  do not rotate it); (b) session-cookie
+  Done/Blocked/interrupt; non-manual follow-ups reuse a still-valid token and
+  re-mint only if it expired/was revoked or attachments need a
+  `board download` command (manual session-chat prompts are sent verbatim
+  with no board context and do not rotate it); (b) session-cookie
   auth for humans — hashed token in the `sessions` table, `HttpOnly;
   SameSite=Lax` cookie, passwords hashed with Argon2.
 - Data helpers follow a per-area layout (checklists, comments, agents,

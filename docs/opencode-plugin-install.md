@@ -211,13 +211,14 @@ server message are never swallowed. `board_status` reports
 
 A `401` (`board token expired or revoked (HTTP 401)`) means the session's
 cached per-card token was rejected — it expired (24 h TTL), was rotated
-away by a follow-up prompt, or was revoked when its card reached
-Done/Blocked or its session was interrupted. On a 401 the plugin's session
+when an attachment needed a `board download` command, or was revoked when
+its card reached Done/Blocked or its session was interrupted. Normal
+follow-ups (Request changes, a sent card comment) keep a still-valid token,
+so they are not a way to recover from a 401. On a 401 the plugin's session
 cache is cleared and the error is reported; it never retries with another
-credential. Remedy: get a **fresh dispatch** — a follow-up prompt
-(Request changes, a sent card comment) issues a rotated token in a new
-dispatch prompt, or send the card back (Retry → Ready) to redispatch. In a
-dispatched session `board_status` shows this as `tokenValid: false`.
+credential. Remedy: get a **fresh dispatch** — send the card back
+(Retry → Ready) to redispatch. In a dispatched session `board_status`
+shows this as `tokenValid: false`.
 
 **Never ask the user for a token** (and never paste one into plugin config
 or options): tokens only ever arrive via a board dispatch prompt. If you
