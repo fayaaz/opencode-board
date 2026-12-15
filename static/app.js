@@ -71,6 +71,10 @@ let sessionChatNextCursor = null;
 // The transcript URL the session cursor belongs to (card, child session or
 // standalone session) so a cursor is never applied to a different view.
 let sessionChatCursorUrl = null;
+// Bumped for every session-viewer transcript load (and when the modal
+// closes): a late response from a card/session the viewer has left must
+// never overwrite the transcript/stream state of the new view.
+let sessionLoadGeneration = 0;
 let coordinatorChatLoadingOlder = false;
 let sessionChatLoadingOlder = false;
 let liveHasConnected = false;
@@ -1593,13 +1597,25 @@ function handleSessionUpdate(data) {
   const currentSessionId = currentCard ? String(currentCard.session_id || "") : "";
   const viewerSessionEl = $("session-viewer-session-id");
   const viewerSessionId =
-    viewerSessionEl ? String(viewerSessionEl.textContent || "").trim() : "";
+    String(currentSessionViewId() || "").trim() ||
+    (viewerSessionEl ? String(viewerSessionEl.textContent || "").trim() : "");
   const matchesCurrent = !!currentSessionId && currentSessionId === sid;
-  const matchesLast =
-    !!lastSessionCardId && !!viewerSessionId && viewerSessionId === sid;
-  if (!matchesCurrent && !matchesLast) return;
-  const targetCardId =
-    currentCard && currentCard.id ? currentCard.id : lastSessionCardId;
+  const matchesViewed = !!viewerSessionId && viewerSessionId === sid;
+  if (!matchesViewed && !(matchesCurrent && !viewedSessionId)) return;
+  const viewingStandalone = !viewedSessionCardId && !!viewedSessionId;
+  const targetCardId = viewingStandalone
+    ? null
+    : (currentCard && currentCard.id) || lastSessionCardId;
+  if (viewingStandalone) {
+    if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+    sessionUpdateReloadTimer = setTimeout(async () => {
+      sessionUpdateReloadTimer = null;
+      if (viewedSessionId && !viewedSessionCardId && viewedSessionId === sid) {
+        await openSessionById(sid).catch(() => {});
+      }
+    }, chatStreamFallbackDelayMs());
+    return;
+  }
   if (!targetCardId) return;
   if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
   sessionUpdateReloadTimer = setTimeout(async () => {
@@ -2561,6 +2577,7 @@ function transcriptPageMessages(payload) {
 function resetChatStreamCaches(surface) {
   const scope = surface || "all";
   if (scope === "session" || scope === "all") {
+    sessionLoadGeneration += 1;
     sessionTranscriptMessages = [];
     sessionStreamState = chatStreamStateInit("");
     sessionChatNextCursor = null;
@@ -2583,8 +2600,12 @@ function resetChatStreamCaches(surface) {
 // open. The first connect is unchanged (nothing to resync yet).
 function resyncOpenChatSurfaces() {
   const viewer = $("session-viewer");
-  if (viewer && !viewer.hidden && lastSessionCardId) {
-    loadSessionMessages(lastSessionCardId).catch(() => {});
+  if (viewer && !viewer.hidden) {
+    if (viewedSessionId && !viewedSessionCardId) {
+      openSessionById(viewedSessionId).catch(() => {});
+    } else if (lastSessionCardId) {
+      loadSessionMessages(lastSessionCardId).catch(() => {});
+    }
   }
   if (currentProjectId && !isAllProjectsView) {
     loadCoordinatorChat(currentProjectId).catch(() => {});
@@ -2968,19 +2989,40 @@ function handleSessionStreamEvent(data) {
   if (!data || data.type !== "session_event") return;
   // Inbox events have no transcript part: they only change the
   // server-backed queue, so refresh the coordinator inbox and never feed
-  // them to the part reducer.
-  if (String(data.event_type || "").indexOf("session.inbox.") === 0) {
-    handleCoordinatorInboxEvent(data);
-    return;
-  }
+  // them to the part reducer. They still consume a per-session seq, so
+  // the reducer observes/drains them when they match a viewed session
+  // (otherwise the next real part event would look like a gap).
+  const isInboxEvent =
+    String(data.event_type || "").indexOf("session.inbox.") === 0;
+  if (isInboxEvent) handleCoordinatorInboxEvent(data);
   // Card session surface: only the modal, and only for the exact
-  // session id it is showing.
+  // session id it is showing — the card's parent session, a child
+  // session opened via "Jump into session", or a standalone subagent
+  // session opened by bare id (coordinator chat).
   const viewer = $("session-viewer");
-  const currentSessionId = currentCard ? currentCard.session_id : "";
-  if (viewer && !viewer.hidden && chatStreamMatchesSession(data, currentSessionId)) {
+  const sessionIdEl = $("session-viewer-session-id");
+  const headerSessionId = sessionIdEl
+    ? String(sessionIdEl.textContent || "").trim()
+    : "";
+  const currentSessionId =
+    String(currentSessionViewId() || "").trim() || headerSessionId;
+  const viewingStandalone = !viewedSessionCardId && !!viewedSessionId;
+  const sessionCardId = viewingStandalone
+    ? null
+    : viewedSessionCardId || (currentCard && currentCard.id) || lastSessionCardId;
+  if (
+    viewer &&
+    !viewer.hidden &&
+    currentSessionId &&
+    chatStreamMatchesSession(data, currentSessionId)
+  ) {
+    sessionStreamState = chatStreamStateForSession(
+      sessionStreamState,
+      currentSessionId
+    );
     const observed = chatStreamStateObserve(sessionStreamState, data);
     sessionStreamState = observed.state;
-    if (observed.kind === "apply") {
+    if (observed.kind === "apply" && !isInboxEvent) {
       // A live part makes a pending full refetch redundant (and would
       // clobber the incremental merge), so cancel it.
       if (sessionUpdateReloadTimer) {
@@ -3004,17 +3046,25 @@ function handleSessionStreamEvent(data) {
         data.status === "waiting-permission" ||
         data.status === "waiting-answer"
       ) {
-        scheduleSessionGatesRefresh(currentCard && currentCard.id);
+        scheduleSessionGatesRefresh(sessionCardId);
       }
     }
     if (chatStreamResyncKind(observed.kind)) {
       updateChatActivity("session", { running: true, label: "Refreshing transcript…", kind: "refreshing", touch: false });
-      const cardId = (currentCard && currentCard.id) || lastSessionCardId;
-      if (cardId) {
+      if (sessionCardId) {
         if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
         sessionUpdateReloadTimer = setTimeout(async () => {
           sessionUpdateReloadTimer = null;
-          await loadSessionMessages(cardId).catch(() => {});
+          await loadSessionMessages(sessionCardId).catch(() => {});
+        }, 300);
+      } else if (viewedSessionId) {
+        const standaloneId = viewedSessionId;
+        if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+        sessionUpdateReloadTimer = setTimeout(async () => {
+          sessionUpdateReloadTimer = null;
+          if (viewedSessionId && !viewedSessionCardId && viewedSessionId === standaloneId) {
+            await openSessionById(standaloneId).catch(() => {});
+          }
         }, 300);
       }
     }
@@ -3031,7 +3081,7 @@ function handleSessionStreamEvent(data) {
     );
     const observed = chatStreamStateObserve(coordinatorStreamState, data);
     coordinatorStreamState = observed.state;
-    if (observed.kind === "apply") {
+    if (observed.kind === "apply" && !isInboxEvent) {
       chatStreamMergePart(
         coordinatorTranscriptMessages,
         data,
@@ -8524,16 +8574,21 @@ async function openSessionById(sessionId) {
   if (!target) return;
   const viewer = $("session-viewer");
   if (!viewer) return;
+  const from = currentSessionViewId();
   sessionModalReturnFocusEl = document.activeElement;
   viewer.hidden = false;
   showSessionChatBackdrop();
   document.body.classList.add("chat-modal-open");
   stopSessionViewerAutoRefresh();
   resetChatStreamCaches("session");
-  const from = currentSessionViewId();
+  const loadGeneration = ++sessionLoadGeneration;
   if (from && from !== target) sessionViewStack.push(from);
   viewedSessionId = target;
   viewedSessionCardId = null;
+  // Re-key the live-stream reducer to the standalone session so its
+  // per-session seq starts fresh (no stale lastSeq/versions from the
+  // previous session drops seq 1 as duplicate).
+  sessionStreamState = chatStreamStateForSession(sessionStreamState, target);
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) sessionIdEl.textContent = target;
   const titleEl = $("session-viewer-title");
@@ -8542,14 +8597,31 @@ async function openSessionById(sessionId) {
   const bodyEl = $("session-viewer-body") || viewer;
   bindLoadOlderOnScroll(bodyEl, loadOlderSessionTranscript);
   const sessionMessagesUrl = `/api/session/${encodeURIComponent(target)}/messages`;
+  const streamWatermark = captureChatStreamWatermark(
+    sessionTranscriptMessages,
+    sessionStreamState
+  );
   try {
     const data = await fetchJson(sessionMessagesUrl);
+    if (loadGeneration !== sessionLoadGeneration) return;
     const messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
+    const arrivals = mergeChatLiveArrivals(
+      messages,
+      sessionTranscriptMessages,
+      streamWatermark,
+      sessionStreamState
+    );
     sessionTranscriptMessages = messages;
     sessionChatNextCursor = chatPageNextCursor(data);
     sessionChatCursorUrl = sessionMessagesUrl;
-    renderSessionTranscript(messages, bodyEl, null);
+    renderSessionTranscript(sessionTranscriptMessages, bodyEl, null);
+    sessionStreamState = resyncChatStreamAfterLoad(
+      sessionStreamState,
+      streamWatermark,
+      arrivals
+    );
   } catch (e) {
+    if (loadGeneration !== sessionLoadGeneration) return;
     renderSessionMessagesError(bodyEl, e.message);
     setMessage("Failed to load session messages: " + e.message);
   }
@@ -9166,6 +9238,7 @@ async function loadSessionMessages(cardId, options) {
   const opts = options || {};
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
   if (!id) return;
+  const loadGeneration = ++sessionLoadGeneration;
   const cardChanged = lastSessionCardId && String(lastSessionCardId) !== String(id);
   lastSessionCardId = id;
   // Child-session view (subtask navigation): switching cards drops
@@ -9194,10 +9267,42 @@ async function loadSessionMessages(cardId, options) {
   }
   const cardForHeader = (currentCard && String(currentCard.id) === String(id)) ? currentCard : null;
   const sessionIdEl = $("session-viewer-session-id");
+  const targetSessionId = viewingChildId
+    ? String(viewingChildId)
+    : cardForHeader && cardForHeader.session_id
+      ? String(cardForHeader.session_id)
+      : "";
   if (sessionIdEl) {
     sessionIdEl.textContent = viewingChildId
       ? String(viewingChildId)
       : cardForHeader && cardForHeader.session_id ? String(cardForHeader.session_id) : "";
+  }
+  // Re-key/reset the live-stream reducer + transcript cache whenever the
+  // viewed card/session changes, so per-session seq restarting at 1 for the
+  // new session applies instead of being dropped as a duplicate of the old
+  // session's lastSeq/versions.
+  const previousStateSessionId = String(
+    (sessionStreamState && sessionStreamState.sessionId) || ""
+  );
+  const sessionChanged =
+    !!cardChanged || targetSessionId !== previousStateSessionId;
+  if (sessionChanged) {
+    const resetState = cardChanged
+      ? chatStreamStateInit("", "")
+      : sessionStreamState;
+    sessionStreamState = chatStreamStateForSession(
+      resetState,
+      targetSessionId
+    );
+    sessionTranscriptMessages = [];
+    sessionChatNextCursor = null;
+    sessionChatCursorUrl = null;
+    sessionChatLoadingOlder = false;
+  } else {
+    sessionStreamState = chatStreamStateForSession(
+      sessionStreamState,
+      targetSessionId
+    );
   }
   const agentModelEl = $("session-viewer-agent-model");
   if (agentModelEl && cardForHeader) {
@@ -9228,6 +9333,7 @@ async function loadSessionMessages(cardId, options) {
       ? `/api/cards/${id}/sessions/${encodeURIComponent(viewingChildId)}/messages`
       : `/api/cards/${id}/messages`;
     const data = await fetchJson(messagesUrl);
+    if (loadGeneration !== sessionLoadGeneration) return;
     messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
     const arrivals = mergeChatLiveArrivals(
       messages,
@@ -9248,13 +9354,16 @@ async function loadSessionMessages(cardId, options) {
       arrivals
     );
   } catch (e) {
+    if (loadGeneration !== sessionLoadGeneration) return;
     renderSessionMessagesError(bodyEl, e.message);
     setMessage("Failed to load session messages: " + e.message);
   }
+  if (loadGeneration !== sessionLoadGeneration) return;
   updateSessionViewNav();
   // Gates load even when the transcript fetch failed: a pending
   // permission/question is exactly what the user needs to see.
   const gates = await loadSessionGates(id, cardForHeader);
+  if (loadGeneration !== sessionLoadGeneration) return;
   const sessionPermissions = gates.sessionPermissions || [];
   const sessionQuestions = gates.sessionQuestions || [];
   updateSessionChatStatus({
