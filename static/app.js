@@ -96,6 +96,7 @@ let sessionChatActivityState = { active: false, kind: "", label: "", startedAt: 
 let sessionChatQueue = [];
 let sessionChatSendDepth = 0;
 let sessionModalReturnFocusEl = null;
+let sessionModalInertEntries = null;
 let lastSessionDraftCardId = null;
 
 function loadChatDraftsFromStorage() {
@@ -1048,6 +1049,35 @@ function parseChatSlashCommand(text) {
   return { name: m[1], text: (m[2] || "").trim() };
 }
 
+// BEGIN chat-composer-aria-pure
+// DOM-free combobox/listbox ARIA helpers shared by the coordinator and
+// session composer slash/@ menus; extracted and executed by
+// tests/chat_parity_audit.rs.
+function chatComposerOptionId(menuId, index) {
+  return String(menuId) + "-option-" + String(index);
+}
+
+function chatComposerAriaState(menuId, itemCount, activeIndex, open) {
+  var count = Number(itemCount);
+  if (!isFinite(count) || count < 0) count = 0;
+  count = Math.floor(count);
+  var optionIds = [];
+  for (var i = 0; i < count; i += 1) {
+    optionIds.push(chatComposerOptionId(menuId, i));
+  }
+  var expanded = !!open && count > 0;
+  var activeDescendant = "";
+  if (expanded) {
+    var raw = Number(activeIndex);
+    if (!isFinite(raw)) raw = 0;
+    raw = raw < 0 ? Math.ceil(raw) : Math.floor(raw);
+    var wrapped = ((raw % count) + count) % count;
+    activeDescendant = chatComposerOptionId(menuId, wrapped);
+  }
+  return { expanded: expanded, activeDescendant: activeDescendant, optionIds: optionIds };
+}
+// END chat-composer-aria-pure
+
 const chatComposerMenus = {
   coordinator: { items: [], index: 0, kind: null },
   session: { items: [], index: 0, kind: null },
@@ -1063,9 +1093,20 @@ function chatComposerMenuEl(surface) {
     : $("coordinator-chat-composer-menu");
 }
 
+// Single place that keeps the combobox's expanded/active-option state in
+// sync with the listbox, shared by the render and hide paths.
+function setChatComposerInputAria(input, expanded, activeDescendant) {
+  if (!input) return;
+  input.setAttribute("aria-expanded", expanded ? "true" : "false");
+  if (activeDescendant) input.setAttribute("aria-activedescendant", activeDescendant);
+  else input.removeAttribute("aria-activedescendant");
+}
+
 function hideChatComposerMenu(surface) {
   const menu = chatComposerMenus[surface];
   if (menu) { menu.items = []; menu.index = 0; menu.kind = null; }
+  // Drop the combobox references before the options they point at.
+  setChatComposerInputAria(chatComposerInputEl(surface), false, "");
   const el = chatComposerMenuEl(surface);
   if (el) { el.hidden = true; el.innerHTML = ""; }
 }
@@ -1076,11 +1117,16 @@ function renderChatComposerMenu(surface) {
   if (!el || !menu || menu.items.length === 0) { hideChatComposerMenu(surface); return; }
   el.innerHTML = "";
   el.hidden = false;
+  el.setAttribute("role", "listbox");
+  el.setAttribute("aria-label", "Composer suggestions");
+  const ariaState = chatComposerAriaState(el.id, menu.items.length, menu.index, true);
   menu.items.forEach((item, i) => {
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.id = ariaState.optionIds[i];
     btn.className = "chat-composer-menu-item" + (i === menu.index ? " is-active" : "");
     btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", i === menu.index ? "true" : "false");
     const label = document.createElement("span");
     label.className = "chat-composer-menu-label";
     label.textContent = item.label;
@@ -1095,6 +1141,14 @@ function renderChatComposerMenu(surface) {
     btn.addEventListener("click", () => selectChatComposerMenuItem(surface, i));
     el.appendChild(btn);
   });
+  const input = chatComposerInputEl(surface);
+  if (input) {
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-haspopup", "listbox");
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-controls", el.id);
+  }
+  setChatComposerInputAria(input, ariaState.expanded, ariaState.activeDescendant);
 }
 
 function selectChatComposerMenuItem(surface, index) {
@@ -8556,6 +8610,7 @@ async function openSessionById(sessionId) {
   if (!viewer) return;
   sessionModalReturnFocusEl = document.activeElement;
   viewer.hidden = false;
+  setSessionModalBackgroundInert(true);
   showSessionChatBackdrop();
   document.body.classList.add("chat-modal-open");
   stopSessionViewerAutoRefresh();
@@ -8949,6 +9004,8 @@ function updateSessionChatStatus(state) {
       "chat-shell-status sv-status" +
       (waiting ? " is-waiting" : opts.running ? " is-running" : "");
   }
+  const bodyEl = $("session-viewer-body");
+  if (bodyEl) bodyEl.setAttribute("aria-busy", (opts.running || waiting) ? "true" : "false");
   updateSessionWaitingState(opts);
   if (typingEl) {
     typingEl.hidden = !(opts.running && !waiting);
@@ -9319,6 +9376,37 @@ function showSessionChatBackdrop() {
   if (backdrop) backdrop.hidden = false;
 }
 
+// While the session viewer modal is open, everything under #app except
+// the modal container is inert and hidden from assistive technology;
+// closing restores each element's previous inert/aria-hidden state.
+function setSessionModalBackgroundInert(inert) {
+  const appEl = $("app");
+  if (!appEl) return;
+  if (inert) {
+    if (sessionModalInertEntries) return;
+    const entries = [];
+    for (const child of Array.from(appEl.children)) {
+      if (child.id === "session-chat-modal") continue;
+      entries.push({
+        el: child,
+        inert: !!child.inert,
+        ariaHidden: child.getAttribute("aria-hidden"),
+      });
+      child.inert = true;
+      child.setAttribute("aria-hidden", "true");
+    }
+    sessionModalInertEntries = entries;
+    return;
+  }
+  if (!sessionModalInertEntries) return;
+  for (const entry of sessionModalInertEntries) {
+    entry.el.inert = entry.inert;
+    if (entry.ariaHidden === null) entry.el.removeAttribute("aria-hidden");
+    else entry.el.setAttribute("aria-hidden", entry.ariaHidden);
+  }
+  sessionModalInertEntries = null;
+}
+
 function closeSessionViewer() {
   const viewer = $("session-viewer");
   resetSessionViewNavigation();
@@ -9338,6 +9426,7 @@ function closeSessionViewer() {
   }
   // Nothing from this card's live stream may leak into the next modal.
   resetChatStreamCaches("session");
+  setSessionModalBackgroundInert(false);
   if (sessionModalReturnFocusEl && document.contains(sessionModalReturnFocusEl)) {
     try { sessionModalReturnFocusEl.focus(); } catch (e) { /* ignore */ }
   }
@@ -9349,6 +9438,7 @@ function openSessionViewer() {
   const viewer = $("session-viewer");
   sessionModalReturnFocusEl = document.activeElement;
   if (viewer) viewer.hidden = false;
+  setSessionModalBackgroundInert(true);
   showSessionChatBackdrop();
   document.body.classList.add("chat-modal-open");
   // A fresh open always starts at the card's own session.
