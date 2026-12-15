@@ -23,6 +23,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
 use serde_json::{json, Value};
@@ -142,6 +143,9 @@ struct FakeState {
     /// idle marker) carrying `reply_text`.
     reply_ready: bool,
     reply_text: String,
+    /// In-flight assistant text served while `reply_ready` is false: the
+    /// upstream turn is still running and only a partial reply is available.
+    partial_text: String,
     active: HashSet<String>,
     session_counter: usize,
 }
@@ -274,6 +278,16 @@ async fn fake_session_messages(
             Some("stop"),
             json!([{ "type": "text", "text": st.reply_text }]),
         ));
+    } else if !st.partial_text.is_empty() {
+        // The upstream turn is still in flight: only partial text is
+        // available (exercises partial capture and durable progress).
+        data.push(assistant_item(
+            "msg_p1",
+            1_700_000_002_000,
+            None,
+            Some("tool-calls"),
+            json!([{ "type": "text", "text": st.partial_text }]),
+        ));
     }
     data.push(json!({
         "id": "msg_u1",
@@ -296,6 +310,7 @@ async fn spawn_fake_opencode(
         prompted: false,
         reply_ready: false,
         reply_text: reply_text.to_owned(),
+        partial_text: String::new(),
         active: HashSet::new(),
         session_counter: 0,
     }));
@@ -397,9 +412,13 @@ struct Setup {
     cookie: String,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
-    _root: PathBuf,
+    /// Upstream URL of the fake OpenCode, for rebuilding the board app.
+    fake_url: String,
+    /// Board SQLite URL, for rebuilding the board app and forcing
+    /// preconditions (backdated timestamps, crashed finalizing leases).
+    db_url: String,
+    root: PathBuf,
     _dir: PathBuf,
-    _db_url: String,
 }
 
 async fn setup(chat_reply_timeout_secs: u64, observe_turns: bool, reply_text: &str) -> Setup {
@@ -411,7 +430,7 @@ async fn setup(chat_reply_timeout_secs: u64, observe_turns: bool, reply_text: &s
     let (fake_url, fake) = spawn_fake_opencode(&db_url, observe_turns, reply_text).await;
 
     let mut config = Config::for_test(&db_url);
-    config.opencode_url = fake_url;
+    config.opencode_url = fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
     config.chat_reply_timeout_secs = chat_reply_timeout_secs;
@@ -463,10 +482,40 @@ async fn setup(chat_reply_timeout_secs: u64, observe_turns: bool, reply_text: &s
         cookie,
         project_id,
         fake,
-        _root: root,
+        fake_url,
+        db_url,
+        root,
         _dir: dir,
-        _db_url: db_url,
     }
+}
+
+/// A setup variant whose fake upstream serves in-flight partial text until
+/// the turn is marked ready (exercises partial capture).
+async fn setup_partial(
+    chat_reply_timeout_secs: u64,
+    partial_text: &str,
+    terminal_text: &str,
+) -> Setup {
+    let s = setup(chat_reply_timeout_secs, false, terminal_text).await;
+    s.fake.lock().expect("fake state lock").partial_text = partial_text.to_owned();
+    s
+}
+
+/// Rebuild the board app over the same database and fake upstream, as after
+/// a board restart mid-turn.
+async fn rebuild_app(s: &Setup) -> Router {
+    let mut config = Config::for_test(&s.db_url);
+    config.opencode_url = s.fake_url.clone();
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![s.root.clone()];
+    config.chat_reply_timeout_secs = 1;
+    build_app(config).await.expect("second build_app should succeed")
+}
+
+async fn board_pool(db_url: &str) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(db_url)
+        .await
+        .expect("test should be able to open the board database")
 }
 
 async fn post_chat(s: &Setup, message: &str) -> (StatusCode, Value) {
@@ -731,5 +780,460 @@ async fn late_reply_after_deadline_is_reconciled_exactly_once() {
         post_status,
         StatusCode::ACCEPTED,
         "the timed-out send must return 202 pending so the reconciler can finish it, got body: {post_body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Restart mid-turn: a second app over the same DB completes the turn
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn restart_mid_turn_reconciles_pending_turn() {
+    let reply_text = "Recovered after restart.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Restart reconciled card\",\"list_kind\":\"ready\"}]}\n```";
+    let mut s = setup(1, false, reply_text).await;
+
+    let (status, body) = post_chat(&s, "create it even if the board restarts").await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "the timed-out send must leave a pending turn, got: {body}"
+    );
+    let turn_id = body["turn_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| panic!("the 202 body must carry the turn id, got: {body}"))
+        .to_owned();
+
+    // The upstream turn finishes while the first app is gone.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.reply_ready = true;
+        st.active.clear();
+    }
+
+    // "Restart": a fresh board app over the same SQLite database and the
+    // same upstream service.
+    let restarted = rebuild_app(&s).await;
+    s.app = restarted;
+
+    tick_ok(&s).await;
+    tick_ok(&s).await;
+
+    let history = get_messages(&s).await;
+    let coordinator = coordinator_messages(&history);
+    assert_eq!(
+        coordinator.len(),
+        1,
+        "the restarted board must store exactly one coordinator message, got: {history}"
+    );
+    let actions = coordinator[0]["actions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("stored actions should be an array, got: {}", coordinator[0]));
+    assert_eq!(
+        actions.len(),
+        1,
+        "exactly one applied action chip is expected, got: {actions:?}"
+    );
+    assert_eq!(actions[0]["op"], json!("create_card"));
+    assert_eq!(actions[0]["status"], json!("ok"));
+
+    let titles = board_card_titles(&s).await;
+    assert_eq!(
+        titles,
+        vec!["Restart reconciled card".to_owned()],
+        "the reconciled action must create exactly one card, got: {titles:?}"
+    );
+
+    let turns = history["turns"].as_array().cloned().unwrap_or_default();
+    assert!(
+        turns.iter().all(|turn| turn["id"] != json!(turn_id)),
+        "the recovered turn {turn_id} must be completed, not still listed: {turns:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. A partial capture is reconciled with the later actions applied once
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn partial_capture_then_reconcile_applies_later_actions_once() {
+    let partial_text = "Working on it.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Shared card A\",\"list_kind\":\"ready\"}]}\n```";
+    let terminal_text = "All done.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Shared card A\",\"list_kind\":\"ready\"},{\"op\":\"create_card\",\"title\":\"Later card B\",\"list_kind\":\"ready\"}]}\n```";
+    let s = setup_partial(1, partial_text, terminal_text).await;
+
+    let (status, body) = post_chat(&s, "do it in two steps").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a partial capture must return the captured text (200), got {status}: {body}"
+    );
+
+    // Reload while the turn is partial: the captured text is visible and
+    // action A has already been applied once.
+    let before = get_messages(&s).await;
+    let turns = before["turns"].as_array().cloned().unwrap_or_default();
+    let turn = turns
+        .first()
+        .unwrap_or_else(|| panic!("the partial turn must be visible on reload, got: {before}"));
+    let turn_id = turn["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the partial turn must have an id, got: {turn}"))
+        .to_owned();
+    assert_eq!(
+        turn["status"],
+        json!("partial"),
+        "a timed-out capture with text must stay partial for the reconciler, got: {turn}"
+    );
+    let coordinator_before = coordinator_messages(&before);
+    assert_eq!(
+        coordinator_before.len(),
+        1,
+        "the partial capture stores one coordinator message, got: {before}"
+    );
+    let message_id = coordinator_before[0]["id"]
+        .as_str()
+        .expect("stored message id")
+        .to_owned();
+
+    // The upstream turn finishes with the full text: A again plus B.
+    s.fake.lock().expect("fake state lock").reply_ready = true;
+    tick_ok(&s).await;
+
+    let after = get_messages(&s).await;
+    let coordinator_after = coordinator_messages(&after);
+    assert_eq!(
+        coordinator_after.len(),
+        1,
+        "the reconcile must update the same coordinator message, not add another, got: {after}"
+    );
+    assert_eq!(
+        coordinator_after[0]["id"],
+        json!(message_id),
+        "the stored coordinator message id must not change across capture -> reconcile"
+    );
+    let body_text = coordinator_after[0]["body"].as_str().unwrap_or("");
+    assert!(
+        body_text.contains("All done"),
+        "the stored message must be updated to the final text, got: {body_text:?}"
+    );
+
+    let titles = board_card_titles(&s).await;
+    assert_eq!(
+        titles
+            .iter()
+            .filter(|t| t.as_str() == "Shared card A")
+            .count(),
+        1,
+        "action A must be applied exactly once across capture and reconcile, got: {titles:?}"
+    );
+    assert_eq!(
+        titles
+            .iter()
+            .filter(|t| t.as_str() == "Later card B")
+            .count(),
+        1,
+        "the later action B must be applied by the reconcile, got: {titles:?}"
+    );
+
+    let pool = board_pool(&s.db_url).await;
+    let action_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM coordinator_turn_actions WHERE turn_id = ?")
+            .bind(&turn_id)
+            .fetch_one(&pool)
+            .await
+            .expect("recorded actions should be readable");
+    pool.close().await;
+    assert_eq!(
+        action_rows, 2,
+        "both actions must be recorded exactly once for turn {turn_id}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. A stale turn with a dead session fails visibly, and retry recovers it
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stale_turn_with_dead_session_fails_visibly_and_retry_recovers() {
+    let reply_text = "Retried successfully.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Retried card\",\"list_kind\":\"ready\"}]}\n```";
+    let s = setup(1, false, reply_text).await;
+
+    let (status, body) = post_chat(&s, "this turn will go stale").await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "expected a pending turn, got: {body}"
+    );
+    let turn_id = body["turn_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the 202 body must carry the turn id, got: {body}"))
+        .to_owned();
+
+    // The upstream session is gone and the turn has not moved for long
+    // past the reconciler's grace window.
+    s.fake.lock().expect("fake state lock").active.clear();
+    let pool = board_pool(&s.db_url).await;
+    let stale = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+    sqlx::query("UPDATE coordinator_turns SET updated_at = ? WHERE id = ?")
+        .bind(&stale)
+        .bind(&turn_id)
+        .execute(&pool)
+        .await
+        .expect("backdating the turn should succeed");
+    pool.close().await;
+
+    tick_ok(&s).await;
+
+    let history = get_messages(&s).await;
+    let turns = history["turns"].as_array().cloned().unwrap_or_default();
+    let turn = turns
+        .iter()
+        .find(|turn| turn["id"] == json!(turn_id))
+        .unwrap_or_else(|| panic!("the stale turn must stay visible on reload, got: {history}"));
+    assert_eq!(
+        turn["status"],
+        json!("failed"),
+        "an orphaned turn with a dead session and no progress must fail visibly instead of staying pending forever, got: {turn}"
+    );
+    assert!(
+        turn["error"]
+            .as_str()
+            .is_some_and(|error| !error.trim().is_empty()),
+        "the failed turn must carry a non-empty error for the UI, got: {turn}"
+    );
+
+    // The upstream turn finishes; retry must reconcile it immediately.
+    s.fake.lock().expect("fake state lock").reply_ready = true;
+    let (status, _headers, retried) = post_json(
+        s.app.clone(),
+        &format!(
+            "/api/projects/{}/coordinator-chat/turns/{}/retry",
+            s.project_id, turn_id
+        ),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "retrying a failed turn must reconcile it immediately, got: {retried}"
+    );
+    assert_eq!(
+        retried["turn"]["status"],
+        json!("completed"),
+        "the retried turn must complete, got: {retried}"
+    );
+
+    let history = get_messages(&s).await;
+    let coordinator = coordinator_messages(&history);
+    assert_eq!(
+        coordinator.len(),
+        1,
+        "one retried turn stores one coordinator message, got: {history}"
+    );
+    let titles = board_card_titles(&s).await;
+    assert_eq!(
+        titles,
+        vec!["Retried card".to_owned()],
+        "retry must apply the action exactly once, got: {titles:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. A crashed finalizing lease is re-claimed exactly once
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn expired_finalizing_turn_is_recovered_exactly_once() {
+    let reply_text = "Recovered crashed finalize.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Crashed finalize card\",\"list_kind\":\"ready\"}]}\n```";
+    let s = setup(1, false, reply_text).await;
+
+    let (status, body) = post_chat(&s, "crash while finalizing").await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "expected a pending turn, got: {body}"
+    );
+    let turn_id = body["turn_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the 202 body must carry the turn id, got: {body}"))
+        .to_owned();
+
+    // Simulate a board process that crashed mid-finalization: the turn is
+    // claimed as `finalizing` but its lease expired long ago.
+    let pool = board_pool(&s.db_url).await;
+    let past = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+    sqlx::query(
+        "UPDATE coordinator_turns \
+         SET status = 'finalizing', lease_until = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&past)
+    .bind(&past)
+    .bind(&turn_id)
+    .execute(&pool)
+    .await
+    .expect("forcing a crashed finalizing lease should succeed");
+    pool.close().await;
+
+    // The upstream turn finished while the lease was stuck.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.reply_ready = true;
+        st.active.clear();
+    }
+
+    tick_ok(&s).await;
+    tick_ok(&s).await;
+
+    let history = get_messages(&s).await;
+    let turns = history["turns"].as_array().cloned().unwrap_or_default();
+    assert!(
+        turns.iter().all(|turn| turn["id"] != json!(turn_id)),
+        "the expired finalizing turn {turn_id} must be re-claimed and completed, got: {turns:?}"
+    );
+    let coordinator = coordinator_messages(&history);
+    assert_eq!(
+        coordinator.len(),
+        1,
+        "exactly one coordinator message across both ticks, got: {history}"
+    );
+    let actions = coordinator[0]["actions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("stored actions should be an array, got: {}", coordinator[0]));
+    assert_eq!(
+        actions.len(),
+        1,
+        "the action must be applied exactly once, got: {actions:?}"
+    );
+    assert_eq!(actions[0]["op"], json!("create_card"));
+    assert_eq!(actions[0]["status"], json!("ok"));
+
+    let titles = board_card_titles(&s).await;
+    assert_eq!(
+        titles,
+        vec!["Crashed finalize card".to_owned()],
+        "exactly one card across both ticks, got: {titles:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7b. A crashed finalize whose upstream is gone fails visibly, then retries
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn crashed_finalizing_turn_with_dead_session_fails_and_retry_recovers() {
+    let reply_text = "Recovered after crashed finalize.\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Crashed finalize retried\",\"list_kind\":\"ready\"}]}\n```";
+    let s = setup(1, false, reply_text).await;
+
+    let (status, body) = post_chat(&s, "crash before any reply").await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "expected a pending turn, got: {body}"
+    );
+    let turn_id = body["turn_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the 202 body must carry the turn id, got: {body}"))
+        .to_owned();
+
+    // Simulate a board process that crashed mid-finalization: the turn is
+    // claimed as `finalizing`, its lease expired long ago, and the upstream
+    // session is gone without ever having produced a reply.
+    s.fake.lock().expect("fake state lock").active.clear();
+    let pool = board_pool(&s.db_url).await;
+    let past = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+    sqlx::query(
+        "UPDATE coordinator_turns \
+         SET status = 'finalizing', lease_until = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&past)
+    .bind(&past)
+    .bind(&turn_id)
+    .execute(&pool)
+    .await
+    .expect("forcing a crashed finalizing lease should succeed");
+    pool.close().await;
+
+    tick_ok(&s).await;
+
+    let history = get_messages(&s).await;
+    let turns = history["turns"].as_array().cloned().unwrap_or_default();
+    let turn = turns
+        .iter()
+        .find(|turn| turn["id"] == json!(turn_id))
+        .unwrap_or_else(|| {
+            panic!("the crashed finalizing turn must stay visible on reload, got: {history}")
+        });
+    assert_eq!(
+        turn["status"],
+        json!("failed"),
+        "a crashed finalize whose upstream is gone must fail visibly instead of staying finalizing forever, got: {turn}"
+    );
+    assert!(
+        turn["error"]
+            .as_str()
+            .is_some_and(|error| !error.trim().is_empty()),
+        "the failed turn must carry a non-empty error for the UI, got: {turn}"
+    );
+
+    // The upstream turn finishes; retry must reconcile it immediately.
+    s.fake.lock().expect("fake state lock").reply_ready = true;
+    let (status, _headers, retried) = post_json(
+        s.app.clone(),
+        &format!(
+            "/api/projects/{}/coordinator-chat/turns/{}/retry",
+            s.project_id, turn_id
+        ),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "retrying a failed turn must reconcile it immediately, got: {retried}"
+    );
+    assert_eq!(
+        retried["turn"]["status"],
+        json!("completed"),
+        "the retried turn must complete, got: {retried}"
+    );
+    let titles = board_card_titles(&s).await;
+    assert_eq!(
+        titles,
+        vec!["Crashed finalize retried".to_owned()],
+        "retry must apply the action exactly once, got: {titles:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. In-flight progress survives a reload while the turn is still running
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pending_turn_progress_is_visible_after_reload() {
+    let partial_text = "Half-way through the answer";
+    let s = setup_partial(1, partial_text, "unused terminal text").await;
+
+    let (status, body) = post_chat(&s, "stream the answer").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a partial capture returns 200 with the captured text, got: {body}"
+    );
+
+    let history = get_messages(&s).await;
+    let turns = history["turns"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("messages must expose the in-progress turn, got: {history}"));
+    let turn = turns.first().unwrap_or_else(|| {
+        panic!("the in-progress turn must be visible after reload, got: {history}")
+    });
+    let reply_text = turn["reply_text"].as_str().unwrap_or("");
+    assert!(
+        reply_text.contains(partial_text),
+        "reloading after a partial capture must show the partial reply text, got: {turn}"
     );
 }
