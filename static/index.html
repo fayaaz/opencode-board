@@ -55,6 +55,64 @@
         <button type="submit">Create project</button>
       </form>
 
+      <section id="project-settings-section" hidden>
+        <h2>Project settings</h2>
+        <p class="muted">Per-project ticket start and landing behavior. Defaults are permissive: no forced branch/commit workflow or automatic git changes.</p>
+        <form id="project-settings-form">
+          <h3>Ticket start</h3>
+          <label>Worktree
+            <select id="project-ticket-worktree">
+              <option value="opencode">OpenCode worktree (default)</option>
+              <option value="none">None — run in project directory</option>
+            </select>
+          </label>
+          <label>Ticket branch
+            <select id="project-ticket-branch">
+              <option value="none">None (default)</option>
+              <option value="ticket">Create / checkout ticket branch at dispatch</option>
+            </select>
+          </label>
+          <label>Branch template
+            <input id="project-ticket-branch-template" type="text" placeholder="board/{card_id8}">
+          </label>
+          <label>Dispatch prompt instructions
+            <select id="project-ticket-prompt">
+              <option value="none">None (default)</option>
+              <option value="commit">Instruct agent to commit / leave clean</option>
+            </select>
+          </label>
+          <label>Auto-finalize at reconcile
+            <select id="project-ticket-auto-finalize">
+              <option value="none">None (default)</option>
+              <option value="commit">Attach ticket branch + commit dirty work</option>
+            </select>
+          </label>
+          <label>Auto-commit message
+            <input id="project-ticket-commit-message" type="text" placeholder="optional template">
+          </label>
+          <h3>Landing</h3>
+          <label>Strategy
+            <select id="project-landing-strategy">
+              <option value="">Discover from files (default)</option>
+              <option value="merge">Merge commit</option>
+              <option value="squash">Squash</option>
+              <option value="rebase-ff">Rebase + fast-forward</option>
+              <option value="mark-done-only">Mark done only (no merge, no tests)</option>
+            </select>
+          </label>
+          <label>Test commands (one per line)
+            <textarea id="project-landing-test-commands" rows="2" placeholder="cargo test"></textarea>
+          </label>
+          <label>Conflict policy
+            <input id="project-landing-conflict-policy" type="text" placeholder="e.g. union for additive changes">
+          </label>
+          <label><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
+          <label><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
+          <button type="submit">Save project settings</button>
+        </form>
+        <p id="project-settings-status" class="muted" role="status"></p>
+      </section>
+
       <section>
         <h2>Coordinator</h2>
         <p id="coordinator-status">Coordinator: loading…</p>

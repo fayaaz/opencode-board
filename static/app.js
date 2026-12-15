@@ -1791,8 +1791,90 @@ async function selectProject(projectId) {
   await loadBoard(projectId);
   await loadAgents(projectId);
   await loadProvidersAndModels(projectId);
+  await loadProjectSettings(projectId);
   if (!coordinatorChatIsCurrent(projectId)) return;
   await loadCoordinatorChat(projectId);
+}
+
+function setProjectSettingsStatus(text) {
+  const el = $("project-settings-status");
+  if (el) el.textContent = text || "";
+}
+
+async function loadProjectSettings(projectId) {
+  const section = $("project-settings-section");
+  if (!section) return;
+  const pid = projectId || currentProjectId;
+  if (!pid || isAllProjectsView) {
+    section.hidden = true;
+    return;
+  }
+  let settings;
+  try {
+    settings = await fetchJson(`/api/projects/${pid}/settings`);
+  } catch (e) {
+    if (String(currentProjectId || "") === String(pid)) {
+      section.hidden = false;
+      setProjectSettingsStatus("Failed to load project settings: " + e.message);
+    }
+    return;
+  }
+  if (String(currentProjectId || "") !== String(pid) || isAllProjectsView) return;
+  section.hidden = false;
+  const ticket = (settings && (settings.ticket_start || (settings.settings && settings.settings.ticket_start))) || {};
+  const landing = (settings && (settings.landing || (settings.settings && settings.settings.landing))) || {};
+  const setValue = (id, value) => {
+    const el = $(id);
+    if (el) el.value = value == null ? "" : String(value);
+  };
+  setValue("project-ticket-worktree", ticket.worktree || "opencode");
+  setValue("project-ticket-branch", ticket.branch || "none");
+  setValue("project-ticket-branch-template", ticket.branch_template || "board/{card_id8}");
+  setValue("project-ticket-prompt", ticket.prompt || "none");
+  setValue("project-ticket-auto-finalize", ticket.auto_finalize || "none");
+  setValue("project-ticket-commit-message", ticket.commit_message || "");
+  setValue("project-landing-strategy", landing.strategy || "");
+  const commands = Array.isArray(landing.test_commands) ? landing.test_commands : [];
+  setValue("project-landing-test-commands", commands.join("\n"));
+  setValue("project-landing-conflict-policy", landing.conflict_policy || "");
+  const cleanEl = $("project-landing-require-clean");
+  if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
+  const aheadEl = $("project-landing-require-ahead");
+  if (aheadEl) aheadEl.checked = landing.require_commits_ahead !== false;
+  setProjectSettingsStatus("");
+}
+
+async function saveProjectSettings(event) {
+  event.preventDefault();
+  const pid = currentProjectId;
+  if (!pid || isAllProjectsView) return;
+  const testCommands = ($("project-landing-test-commands")?.value || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const payload = {
+    ticket_start: {
+      worktree: $("project-ticket-worktree")?.value || "opencode",
+      branch: $("project-ticket-branch")?.value || "none",
+      branch_template: ($("project-ticket-branch-template")?.value || "").trim() || "board/{card_id8}",
+      prompt: $("project-ticket-prompt")?.value || "none",
+      auto_finalize: $("project-ticket-auto-finalize")?.value || "none",
+      commit_message: ($("project-ticket-commit-message")?.value || "").trim() || null,
+    },
+    landing: {
+      strategy: $("project-landing-strategy")?.value || null,
+      test_commands: testCommands,
+      conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
+      require_clean_worktree: $("project-landing-require-clean") ? $("project-landing-require-clean").checked : true,
+      require_commits_ahead: $("project-landing-require-ahead") ? $("project-landing-require-ahead").checked : true,
+    },
+  };
+  try {
+    await fetchJson(`/api/projects/${pid}/settings`, jsonOptions("PUT", payload));
+    setProjectSettingsStatus("Project settings saved.");
+  } catch (e) {
+    setProjectSettingsStatus("Failed to save project settings: " + e.message);
+  }
 }
 
 function projectNameForId(projectId) {
@@ -4641,6 +4723,8 @@ async function selectAllProjects() {
   closeDrawer();
   const agentsPanel = $("agents-panel");
   if (agentsPanel) agentsPanel.hidden = true;
+  const projectSettingsSection = $("project-settings-section");
+  if (projectSettingsSection) projectSettingsSection.hidden = true;
   await loadAllProjectsBoard();
 }
 
@@ -9580,6 +9664,11 @@ function wireEvents() {
       setMessage("Failed to create project: " + e.message);
     }
   });
+
+  const projectSettingsForm = $("project-settings-form");
+  if (projectSettingsForm) {
+    projectSettingsForm.addEventListener("submit", saveProjectSettings);
+  }
 
   $("tick-now-btn").addEventListener("click", async () => {
     try {
