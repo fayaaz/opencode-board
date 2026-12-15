@@ -418,7 +418,18 @@ rather than guessing. Separate per-project ticket-start settings
 defaults (`worktree: opencode`, `branch: none`, `prompt: none`,
 `auto_finalize: none`) are permissive and perform no forced branch/commit
 workflow or automatic git mutations. Other projects need not configure
-either section.
+either section. A third settings section, `review` (`mode` `human` by
+default, or `ai`/`hybrid` with `reviewer_agent_slug`, `reviewer_model`,
+`request_changes`, `auto_approve`, `human_final_gate`), records the
+per-project review policy alongside them in the same `settings_json`.
+First-run onboarding covers it: the first-Ready workflow setup
+(`/api/projects/{id}/workflow-setup`) includes the review choice (choosing
+defaults acknowledges human review; choosing AI/hybrid configures
+`review`), and the first card reaching Review surfaces a one-time
+human-facing review prompt (never sent to the agent) when no review policy
+is configured/acknowledged. Sections are checked independently — a
+landing file/AGENTS.md landing section alone never skips ticket-start or
+review onboarding.
 
 The strategy key accepts `merge` (a `--no-ff` merge commit, this
 project's choice), `squash` (one squashed commit), `rebase-ff` (ticket

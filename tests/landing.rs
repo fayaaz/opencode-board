@@ -3628,3 +3628,333 @@ async fn workflow_setup_configured_or_default_acknowledged_projects_not_prompted
         workflow_setup_prompt_comments(&ack_comments)
     );
 }
+
+// ---------------------------------------------------------------------------
+// 12. Review workflow in first-run onboarding
+// ---------------------------------------------------------------------------
+
+fn review_setup_prompt_comments(comments: &[Value]) -> Vec<&Value> {
+    coordinator_comments(comments)
+        .into_iter()
+        .filter(|c| {
+            c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("review policy isn't configured yet")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn workflow_setup_includes_review_mode_and_defaults_record_human_review() {
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let setup = get_workflow_setup(s, &env.project_id).await;
+    assert_eq!(
+        setup["workflow_setup"]["review"]["mode"],
+        json!("human"),
+        "default review mode should be human: {setup}"
+    );
+    assert_eq!(
+        setup["workflow_setup"]["review_configured"],
+        json!(false),
+        "review should be unconfigured by default: {setup}"
+    );
+    assert_eq!(
+        setup["workflow_setup"]["review_prompt_required"],
+        json!(true),
+        "unconfigured review should need its setup prompt: {setup}"
+    );
+    assert_eq!(
+        setup["review_setup"]["prompt_required"],
+        json!(true),
+        "review_setup should report prompt_required: {setup}"
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Review onboarding card",
+        "First ready card should also surface review choices",
+    )
+    .await;
+    let ready_comments = list_comments_ok(s, &card_id).await;
+    let prompts = workflow_setup_prompt_comments(&ready_comments);
+    assert_eq!(prompts.len(), 1, "one workflow prompt expected: {prompts:?}");
+    let body = prompts[0]["body"].as_str().unwrap_or("");
+    for needle in [
+        "review",
+        "human review",
+        "AI review",
+        "hybrid",
+        "reviewer agent",
+        "Use defaults (human review)",
+    ] {
+        assert!(
+            body.contains(needle),
+            "workflow setup prompt should contain {needle:?}, got:\n{body}"
+        );
+    }
+
+    // Choosing defaults records human review as the acknowledged default.
+    let (status, _h, acked) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/workflow-setup", env.project_id),
+        &json!({ "use_defaults": true }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "use_defaults should succeed: {acked}");
+    assert_eq!(
+        acked["workflow_setup"]["review"]["mode"],
+        json!("human"),
+        "defaults keep human review: {acked}"
+    );
+    assert_eq!(
+        acked["workflow_setup"]["review_acknowledged"],
+        json!(true),
+        "defaults should acknowledge human review: {acked}"
+    );
+    assert_eq!(
+        acked["workflow_setup"]["review_prompt_required"],
+        json!(false),
+        "no review prompt after defaults: {acked}"
+    );
+    let persisted = get_workflow_setup(s, &env.project_id).await;
+    assert_eq!(
+        persisted["workflow_setup"]["review_acknowledged"],
+        json!(true),
+        "review acknowledgement must persist: {persisted}"
+    );
+
+    // Choosing AI review via workflow-setup configures the review settings.
+    let ai_env = setup_git_with_agents(None, None).await;
+    let (status, _h, saved) = post_json(
+        ai_env.s.app.clone(),
+        &format!("/api/projects/{}/workflow-setup", ai_env.project_id),
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent_slug": "reviewer",
+                "reviewer_model": "provider/model",
+                "request_changes": "agent",
+                "auto_approve": true,
+                "human_final_gate": false
+            }
+        }),
+        Some(&ai_env.s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "AI review setup should succeed: {saved}");
+    assert_eq!(saved["review"]["mode"], json!("ai"), "AI review mode: {saved}");
+    assert_eq!(
+        saved["review"]["reviewer_agent_slug"],
+        json!("reviewer"),
+        "reviewer agent slug: {saved}"
+    );
+    assert_eq!(
+        saved["review"]["reviewer_model"],
+        json!("provider/model"),
+        "reviewer model: {saved}"
+    );
+    assert_eq!(
+        saved["review_setup"]["configured"],
+        json!(true),
+        "AI review should count as configured: {saved}"
+    );
+    let persisted_ai = get_workflow_setup(&ai_env.s, &ai_env.project_id).await;
+    assert_eq!(
+        persisted_ai["review"]["mode"],
+        json!("ai"),
+        "AI review mode must persist: {persisted_ai}"
+    );
+    assert_eq!(
+        persisted_ai["workflow_setup"]["review_prompt_required"],
+        json!(false),
+        "configured AI review must not prompt: {persisted_ai}"
+    );
+}
+
+#[tokio::test]
+async fn first_review_surfaces_review_setup_prompt_once() {
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "First review handoff",
+        "Delivers work to Review for the first time",
+    )
+    .await;
+    let session_id = dispatch_pending(s, &env.project_id, &card_id).await;
+    accept_pending(s, &env.project_id, &card_id).await;
+    finish_to_review(s, &env.project_id, &card_id, &session_id).await;
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let prompts = review_setup_prompt_comments(&comments);
+    assert_eq!(
+        prompts.len(),
+        1,
+        "first Review handoff should post exactly one review setup prompt, got: {prompts:?}"
+    );
+    assert_eq!(
+        prompts[0]["sent_to_agent"],
+        json!(false),
+        "review setup prompt must be human-facing, not sent to the agent: {}",
+        prompts[0]
+    );
+    let body = prompts[0]["body"].as_str().unwrap_or("");
+    for needle in [
+        "human review",
+        "AI review",
+        "hybrid",
+        "reviewer agent",
+        "request-changes",
+        "auto-approve",
+        "human final gate",
+        "Use defaults (human review)",
+        "use_defaults",
+    ] {
+        assert!(
+            body.contains(needle),
+            "review setup prompt should contain {needle:?}, got:\n{body}"
+        );
+    }
+    for prompt_body in prompt_bodies(&s.fake) {
+        assert!(
+            !prompt_body.contains("review policy isn't configured yet"),
+            "review setup prompt must not be sent to the ticket agent: {prompt_body}"
+        );
+    }
+
+    // A second card reaching Review in the same project never re-prompts.
+    let second_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Second review handoff",
+        "Must not re-prompt for review setup",
+    )
+    .await;
+    move_card_to_kind(s, &env.project_id, &second_id, "review").await;
+    assert!(
+        review_setup_prompt_comments(&list_comments_ok(s, &second_id).await).is_empty(),
+        "review setup must prompt only once per project"
+    );
+
+    // Explicit defaults persist the review acknowledgement.
+    let (status, _h, acked) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/workflow-setup", env.project_id),
+        &json!({ "use_defaults": true }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "review defaults should succeed: {acked}");
+    assert_eq!(
+        acked["review_setup"]["acknowledged"],
+        json!(true),
+        "use defaults should acknowledge human review: {acked}"
+    );
+    let persisted = get_workflow_setup(s, &env.project_id).await;
+    assert_eq!(
+        persisted["review_setup"]["prompt_required"],
+        json!(false),
+        "acknowledged review must not prompt again: {persisted}"
+    );
+}
+
+#[tokio::test]
+async fn landing_agents_md_alone_does_not_skip_review_or_start_onboarding() {
+    // DEFAULT_AGENTS_MD carries a structured ## Landing section, but the
+    // project has no stored ticket-start or review policy: onboarding for
+    // those sections must still prompt.
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let setup = get_workflow_setup(s, &env.project_id).await;
+    assert_eq!(
+        setup["workflow_setup"]["landing_configured"],
+        json!(true),
+        "AGENTS.md landing section should count as landing configured: {setup}"
+    );
+    assert_eq!(
+        setup["workflow_setup"]["ticket_start_configured"],
+        json!(false),
+        "ticket-start should remain unconfigured: {setup}"
+    );
+    assert_eq!(
+        setup["workflow_setup"]["review_configured"],
+        json!(false),
+        "review should remain unconfigured: {setup}"
+    );
+    assert_eq!(
+        setup["workflow_setup"]["prompt_required"],
+        json!(true),
+        "landing config alone must not skip workflow onboarding: {setup}"
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Landing-only configured card",
+        "Should still get the first-run workflow prompt",
+    )
+    .await;
+    assert_eq!(
+        workflow_setup_prompt_comments(&list_comments_ok(s, &card_id).await).len(),
+        1,
+        "first Ready card should prompt despite AGENTS.md landing config"
+    );
+}
+
+#[tokio::test]
+async fn configured_ai_review_projects_not_prompted_at_first_review() {
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "review": {
+                "mode": "hybrid",
+                "reviewer_agent_slug": "reviewer",
+                "human_final_gate": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(saved["review"]["mode"], json!("hybrid"), "hybrid review: {saved}");
+    assert_eq!(
+        saved["review_setup"]["configured"],
+        json!(true),
+        "hybrid review should count as configured: {saved}"
+    );
+    assert_eq!(
+        saved["review_setup"]["prompt_required"],
+        json!(false),
+        "configured review must not need a prompt: {saved}"
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Configured review card",
+        "Reaches Review with AI/hybrid review already configured",
+    )
+    .await;
+    let session_id = dispatch_pending(s, &env.project_id, &card_id).await;
+    accept_pending(s, &env.project_id, &card_id).await;
+    finish_to_review(s, &env.project_id, &card_id, &session_id).await;
+    assert!(
+        review_setup_prompt_comments(&list_comments_ok(s, &card_id).await).is_empty(),
+        "configured AI/hybrid review projects must not be prompted at first Review"
+    );
+}

@@ -57,7 +57,7 @@
 
       <section id="project-settings-section" hidden>
         <h2>Project settings</h2>
-        <p class="muted">Per-project ticket start and landing behavior. Defaults are permissive: no forced branch/commit workflow or automatic git changes.</p>
+        <p class="muted">Per-project ticket start, review, and landing behavior. Defaults are permissive: no forced branch/commit workflow or automatic git changes, and human review gates every finished ticket.</p>
         <form id="project-settings-form">
           <h3>Ticket start</h3>
           <label>Worktree
@@ -108,6 +108,29 @@
           </label>
           <label><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
           <label><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
+          <h3>Review</h3>
+          <label>Review mode
+            <select id="project-review-mode">
+              <option value="human">Human review (default)</option>
+              <option value="ai">AI review</option>
+              <option value="hybrid">Hybrid review</option>
+            </select>
+          </label>
+          <label>Reviewer agent slug
+            <input id="project-review-agent" type="text" placeholder="optional reviewer agent">
+          </label>
+          <label>Reviewer model
+            <input id="project-review-model" type="text" placeholder="optional provider/model">
+          </label>
+          <label>Request-changes behavior
+            <select id="project-review-request-changes">
+              <option value="human">Human requests changes (default)</option>
+              <option value="agent">Reviewer sends changes back to the agent</option>
+              <option value="comment">Reviewer comments only</option>
+            </select>
+          </label>
+          <label><input id="project-review-auto-approve" type="checkbox"> Allow reviewer to auto-approve</label>
+          <label><input id="project-review-human-final-gate" type="checkbox" checked> Keep a human final gate before landing</label>
           <button type="submit">Save project settings</button>
           <button id="project-settings-defaults-btn" type="button">Use defaults</button>
         </form>
@@ -153,7 +176,7 @@
         <button id="toggle-agents-btn" type="button">Agents</button>
       </div>
       <div id="workflow-setup-banner" class="workflow-setup-banner" role="status" hidden>
-        <p id="workflow-setup-banner-text">This project's ticket workflow isn't configured yet — choose how tickets should start (worktree/branch/commit behavior) and how they should land (strategy, test command(s), conflict policy).</p>
+        <p id="workflow-setup-banner-text">This project's ticket workflow isn't configured yet — choose how tickets should start (worktree/branch/commit behavior), how they should be reviewed (human review by default, or AI/hybrid review), and how they should land (strategy, test command(s), conflict policy).</p>
         <div class="workflow-setup-banner-actions">
           <button id="workflow-setup-configure-btn" type="button">Configure workflow</button>
           <button id="workflow-setup-defaults-btn" type="button">Use defaults</button>
