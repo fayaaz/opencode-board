@@ -14412,6 +14412,30 @@ async fn apply_assign_model_action(
     }))
 }
 
+/// Explicit `send_to_agent` flag from an `add_comment` action: `Some(true)`
+/// requests delivery to the card session, `Some(false)` is an explicitly
+/// human-facing (unsent) comment, and `None` leaves the default behaviour
+/// (auto-send only to an in-progress card with a live session) in charge.
+fn add_comment_send_flag(action: &Value) -> Result<Option<bool>, String> {
+    for key in ["send_to_agent", "deliver_to_agent"] {
+        let Some(value) = action.get(key) else {
+            continue;
+        };
+        if let Some(flag) = value.as_bool() {
+            return Ok(Some(flag));
+        }
+        if let Some(text) = value.as_str() {
+            return match text.trim().to_ascii_lowercase().as_str() {
+                "true" => Ok(Some(true)),
+                "false" => Ok(Some(false)),
+                _ => Err(format!("{key} must be a boolean")),
+            };
+        }
+        return Err(format!("{key} must be a boolean"));
+    }
+    Ok(None)
+}
+
 async fn apply_add_comment_action(
     state: &AppState,
     project_id: &str,
@@ -14422,10 +14446,13 @@ async fn apply_add_comment_action(
         .ok_or_else(|| "card_id is required".to_owned())?
         .trim()
         .to_owned();
-    let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
+    let row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
-    let card_id: String = _row.get("id");
+    let card_id: String = row.get("id");
+    let list_id: String = row.get("list_id");
+    let session_id: Option<String> = row.get("session_id");
+    let agent_slug: Option<String> = row.get("agent_slug");
     let body = action_str(action, "body")
         .unwrap_or_default()
         .trim()
@@ -14449,11 +14476,93 @@ async fn apply_add_comment_action(
     .execute(&state.pool)
     .await
     .map_err(|err| err.to_string())?;
+
+    // Delivery to the active card session, mirroring the manual
+    // `send_card_comment_to_agent` path (fresh board token, pending
+    // attachments, `Card comment from <author>:` prompt). An explicit
+    // `send_to_agent: false` is the intentional human-facing/unsent case;
+    // with no flag, only an in-progress card with a session auto-sends,
+    // while an explicit `true` may also deliver from ready-with-session
+    // or review (review moves back to in_progress, as the manual path).
+    let explicit = add_comment_send_flag(action)?;
+    let kind = card_list_kind(&state.pool, &list_id)
+        .await
+        .map_err(|(_, Json(err))| err.to_string())?;
+    let session_id = session_id.filter(|s| !s.trim().is_empty());
+    let send_eligible = session_id.is_some()
+        && matches!(
+            kind.as_deref(),
+            Some("in_progress") | Some("review") | Some("ready")
+        );
+    let want_send = match explicit {
+        Some(flag) => flag,
+        None => kind.as_deref() == Some("in_progress") && session_id.is_some(),
+    };
+    let mut sent_to_agent = false;
+    if want_send {
+        if !send_eligible {
+            return Err(
+                "send_to_agent requested but the card has no active session to deliver to"
+                    .to_owned(),
+            );
+        }
+        let session_id = session_id.expect("send_eligible implies a session");
+        let fresh_token = mint_api_token(
+            &state.pool,
+            project_id,
+            Some(&card_id),
+            Some(&session_id),
+            agent_slug.as_deref(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let (attachments_section, unsent_attachment_ids) =
+            pending_attachments_prompt(state, &fresh_token, &card_id)
+                .await
+                .map_err(|(_, Json(err))| err.to_string())?;
+        let prompt_text = format!(
+            "Card comment from {}:\n{}\n\nPlease take this into account.{}{}",
+            user.name,
+            body,
+            attachments_section,
+            board_cli_section(state, &fresh_token, &card_id, project_id)
+        );
+        state
+            .oc_post(
+                &format!("/api/session/{session_id}/prompt"),
+                &json!({ "text": prompt_text }),
+            )
+            .await?;
+        mark_comments_sent(&state.pool, std::slice::from_ref(&id))
+            .await
+            .map_err(|(_, Json(err))| err.to_string())?;
+        mark_attachments_sent(&state.pool, &unsent_attachment_ids)
+            .await
+            .map_err(|(_, Json(err))| err.to_string())?;
+        sent_to_agent = true;
+        if kind.as_deref() == Some("review") {
+            let in_progress_id = list_id_for_kind(&state.pool, project_id, "in_progress")
+                .await
+                .map_err(|(_, Json(err))| err.to_string())?
+                .ok_or_else(|| "in_progress list missing".to_owned())?;
+            sqlx::query(
+                "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+            )
+            .bind(&in_progress_id)
+            .bind(Utc::now().to_rfc3339())
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+        publish_board_changed(state, project_id, Some(&card_id));
+    }
     Ok(json!({
         "op": "add_comment",
         "status": "ok",
         "card_id": card_id,
         "comment_id": id,
+        "sent_to_agent": sent_to_agent,
     }))
 }
 
@@ -17072,7 +17181,7 @@ async fn post_coordinator_chat(
              update_card{card_id,...}, move_card{card_id,to}, \
              assign_agent{card_id,agent_slug}, \
              assign_model{card_id,provider_id,model_id,variant?} (or model:\"provider/model#variant\"; nulls clear the ticket's model pick), \
-             add_comment{card_id,body}, \
+             add_comment{card_id,body,send_to_agent?} (delivers to the card's active session and marks the comment sent — automatically when the card is in_progress with a session; set send_to_agent:true to also deliver from review/ready-with-session, or send_to_agent:false for an explicitly human-facing comment that stays unsent for the \"Send to agent\" button), \
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill). \
