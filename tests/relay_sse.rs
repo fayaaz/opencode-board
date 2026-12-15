@@ -225,6 +225,155 @@ async fn fake_event_backoff(
 }
 
 // ---------------------------------------------------------------------------
+// Fake OpenCode for the split-UTF-8 chunk test
+// ---------------------------------------------------------------------------
+
+struct SplitUtf8State {
+    ws_ready: watch::Sender<bool>,
+}
+
+type SplitUtf8Shared = Arc<SplitUtf8State>;
+
+async fn fake_event_split_utf8(
+    State(state): State<SplitUtf8Shared>,
+    headers: HeaderMap,
+) -> Response {
+    if authorization_header(&headers) != EXPECTED_AUTH {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":"unauthorized"}"#))
+            .expect("401 response should build");
+    }
+    let rx = state.ws_ready.subscribe();
+    let frame = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "session.text.ended",
+            "properties": {
+                "sessionID": "ses_relay_utf8",
+                "assistantMessageID": "msg_relay_utf8",
+                "ordinal": 0,
+                "text": "héllo 🚀",
+            }
+        })
+    );
+    let bytes = frame.into_bytes();
+    // Split in the middle of the first multibyte character: the first
+    // chunk ends with the lead byte of "é", the second starts with its
+    // continuation byte. Decoding each chunk independently corrupts it.
+    let split = bytes
+        .iter()
+        .position(|byte| *byte >= 0x80)
+        .expect("the frame contains a multibyte character")
+        + 1;
+    let chunks = vec![
+        Bytes::from(bytes[..split].to_vec()),
+        Bytes::from(bytes[split..].to_vec()),
+    ];
+    let stream =
+        futures_util::stream::unfold((0usize, rx, chunks), move |(step, mut rx, chunks)| {
+            let chunks = chunks.clone();
+            async move {
+                if step >= chunks.len() {
+                    std::future::pending::<()>().await;
+                    return None;
+                }
+                if step == 0 {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let chunk = chunks[step].clone();
+                Some((Ok::<Bytes, Infallible>(chunk), (step + 1, rx, chunks)))
+            }
+        });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .expect("SSE response should build")
+}
+
+// ---------------------------------------------------------------------------
+// Fake OpenCode for the relay-reconnect stream_reset test
+// ---------------------------------------------------------------------------
+
+struct ReconnectState {
+    attempts: AtomicUsize,
+    ws_ready: watch::Sender<bool>,
+}
+
+type ReconnectShared = Arc<ReconnectState>;
+
+async fn fake_event_reconnect(
+    State(state): State<ReconnectShared>,
+    headers: HeaderMap,
+) -> Response {
+    let attempt = state.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+    if authorization_header(&headers) != EXPECTED_AUTH {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":"unauthorized"}"#))
+            .expect("401 response should build");
+    }
+    if attempt == 1 {
+        // First connection: emit one event, then end the stream so the
+        // relay drops the connection and reconnects.
+        let rx = state.ws_ready.subscribe();
+        let event = format!(
+            "data: {}\n\n",
+            json!({
+                "type": "session.text.started",
+                "properties": {
+                    "sessionID": SES_LONG,
+                    "assistantMessageID": "msg_reconnect",
+                    "ordinal": 0,
+                }
+            })
+        );
+        let stream = futures_util::stream::unfold((0usize, rx), move |(step, mut rx)| {
+            let event = event.clone();
+            async move {
+                if step == 0 {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    return Some((
+                        Ok::<Bytes, Infallible>(Bytes::from(event)),
+                        (1usize, rx),
+                    ));
+                }
+                None
+            }
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from_stream(stream))
+            .expect("SSE response should build");
+    }
+    // Reconnected stream: healthy and quiet, kept open.
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(
+            futures_util::stream::pending::<Result<Bytes, Infallible>>(),
+        ))
+        .expect("SSE response should build")
+}
+
+// ---------------------------------------------------------------------------
 // Real-server harness
 // ---------------------------------------------------------------------------
 
@@ -492,5 +641,129 @@ async fn relay_backoff_resets_after_successful_stream_connection() {
          after three fast failures + a healthy stream, the next reconnect should \
          wait ~1s (initial backoff), not stay at the 5s cap; got \
          {reconnect_delay:?} (attempt starts: {starts:?}, attempt 4 ended: {end4:?})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Chunk boundaries must not corrupt multibyte text
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn relay_preserves_multibyte_utf8_split_across_body_chunks() {
+    let (ws_ready, _rx) = watch::channel(false);
+    let state: SplitUtf8Shared = Arc::new(SplitUtf8State { ws_ready });
+    let app = Router::new()
+        .route("/api/event", get(fake_event_split_utf8))
+        .with_state(state.clone());
+    let fake_url = spawn_fake(app).await;
+    let h = spawn_harness_with(fake_url).await;
+    let mut ws = connect_ws_ok(
+        &h.ws_url,
+        &h.cookie,
+        "relay_preserves_multibyte_utf8_split_across_body_chunks",
+    )
+    .await;
+    let _ = state.ws_ready.send(true);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut relayed_text: Option<String> = None;
+    let mut raw: Vec<String> = Vec::new();
+    while Instant::now() < deadline && relayed_text.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let next = match tokio::time::timeout(remaining, ws.next()).await {
+            Err(_) => break,
+            Ok(None) => break,
+            Ok(Some(Err(_))) => break,
+            Ok(Some(Ok(message))) => message,
+        };
+        let text = match next {
+            Message::Text(text) => text.as_str().to_owned(),
+            Message::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+            Message::Close(_) => break,
+        };
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if value.get("event_type").and_then(Value::as_str) == Some("session.text.ended") {
+                relayed_text = value
+                    .get("part")
+                    .and_then(|part| part.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+        raw.push(text);
+    }
+
+    assert_eq!(
+        relayed_text.as_deref(),
+        Some("héllo 🚀"),
+        "the relay must buffer raw bytes until a full SSE line is available: \
+         decoding each HTTP chunk independently corrupts a multibyte UTF-8 \
+         character split across chunks. Raw WS messages: {raw:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A relay reconnect must tell clients to resync
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn relay_publishes_stream_reset_after_reconnect() {
+    let (ws_ready, _rx) = watch::channel(false);
+    let state: ReconnectShared = Arc::new(ReconnectState {
+        attempts: AtomicUsize::new(0),
+        ws_ready,
+    });
+    let app = Router::new()
+        .route("/api/event", get(fake_event_reconnect))
+        .with_state(state.clone());
+    let fake_url = spawn_fake(app).await;
+    let h = spawn_harness_with(fake_url).await;
+    let mut ws = connect_ws_ok(
+        &h.ws_url,
+        &h.cookie,
+        "relay_publishes_stream_reset_after_reconnect",
+    )
+    .await;
+    let _ = state.ws_ready.send(true);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_event = false;
+    let mut saw_reset = false;
+    let mut raw: Vec<String> = Vec::new();
+    while Instant::now() < deadline && !saw_reset {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let next = match tokio::time::timeout(remaining, ws.next()).await {
+            Err(_) => break,
+            Ok(None) => break,
+            Ok(Some(Err(_))) => break,
+            Ok(Some(Ok(message))) => message,
+        };
+        let text = match next {
+            Message::Text(text) => text.as_str().to_owned(),
+            Message::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+            Message::Close(_) => break,
+        };
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            match value.get("type").and_then(Value::as_str) {
+                Some("session_event") => saw_event = true,
+                Some("stream_reset") => saw_reset = true,
+                _ => {}
+            }
+        }
+        raw.push(text);
+    }
+
+    assert!(
+        saw_event,
+        "expected the first relay connection's session_event before the \
+         reconnect; raw WS messages: {raw:?}"
+    );
+    assert!(
+        saw_reset,
+        "a relay reconnect opens a new epoch, so it must publish stream_reset \
+         for clients to resync immediately instead of waiting for the next \
+         event or the slow fallback poll; raw WS messages: {raw:?}"
     );
 }

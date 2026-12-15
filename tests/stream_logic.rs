@@ -181,6 +181,29 @@ const HARNESS_JS: &str = r#"
   assertEq(r.kind, "apply", "seq 5 applies after resync");
   state = r.state;
 
+  // -- out-of-order delivery converges without duplicated parts ---------
+  // Mimics the wiring: only "apply" events merge; a gap is left for the
+  // resync fetch, and a late event that fills the gap still applies.
+  var convState = chatStreamStateInit("e1");
+  var convMessages = [];
+  function feed(event) {
+    var result = chatStreamStateObserve(convState, event);
+    convState = result.state;
+    if (result.kind === "apply") {
+      chatStreamMergePart(convMessages, event, convState);
+    }
+    return result.kind;
+  }
+  assertEq(feed({ epoch: "e1", seq: 1, message_id: "m1", part_id: "p1", delta: "a" }), "apply", "out-of-order: seq 1 applies");
+  assertEq(feed({ epoch: "e1", seq: 2, message_id: "m1", part_id: "p1", delta: "b" }), "apply", "out-of-order: seq 2 applies");
+  assertEq(feed({ epoch: "e1", seq: 4, message_id: "m1", part_id: "p1", delta: "d" }), "gap", "out-of-order: seq 4 arrives before 3 and is a gap");
+  assertEq(feed({ epoch: "e1", seq: 3, message_id: "m1", part_id: "p1", delta: "c" }), "apply", "out-of-order: late seq 3 fills the gap and applies");
+  assertEq(feed({ epoch: "e1", seq: 4, message_id: "m1", part_id: "p1", delta: "d" }), "apply", "out-of-order: re-delivered seq 4 now applies");
+  assertEq(feed({ epoch: "e1", seq: 2, message_id: "m1", part_id: "p1", delta: "b" }), "duplicate", "out-of-order: an old replay is a duplicate");
+  assertEq(convMessages.length, 1, "out-of-order delivery creates no duplicate message");
+  assertEq(convMessages[0].content.length, 1, "out-of-order delivery creates no duplicate part");
+  assertEq(convMessages[0].content[0].text, "abcd", "out-of-order delivery converges to the full text exactly once");
+
   // Events without a usable seq are ignored without touching the state.
   var before = JSON.stringify(state);
   r = observe(state, { epoch: "e1" });
