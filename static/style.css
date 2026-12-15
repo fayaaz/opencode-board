@@ -414,13 +414,21 @@ input[type="checkbox"] { width: auto; }
 .sv-reasoning pre { white-space: pre-wrap; word-break: break-word; overflow: auto; font-family: var(--font-mono); font-size: 12px; }
 .sv-tool { border: none; border-left: 2px solid var(--border); border-radius: 0; padding: 2px 0 2px 10px; background: transparent; }
 .sv-tool-error { border-left-color: var(--danger); }
-.sv-tool-header { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-family: var(--font-mono); font-size: 12px; color: var(--text-body); margin-bottom: 4px; }
+.sv-tool-header { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-family: var(--font-mono); font-size: 12px; color: var(--text-body); }
 .sv-tool-header strong { font-weight: 500; color: var(--text); }
 .sv-tool-status { font-size: 11px; color: var(--faint); }
 .sv-tool-completed .sv-tool-status { color: var(--ok); }
 .sv-tool-error .sv-tool-status { color: var(--danger); }
 .sv-tool-running .sv-tool-status, .sv-tool-streaming .sv-tool-status { color: var(--warn); }
 .sv-tool summary { font-family: var(--font-mono); font-size: 11px; color: var(--muted); cursor: pointer; }
+/* Collapsed tool/reasoning disclosures (OpenCode 2 CLI style): the outer
+   <summary> is the one-line header (icon, tool name, status, title/summary);
+   expanding reveals .sv-tool-body with plain labelled Input/Output sections
+   instead of nested disclosures. */
+.sv-tool > summary { font-size: 12px; color: var(--text-body); list-style-position: inside; }
+.sv-tool-body { margin-top: 4px; }
+.sv-tool-section-label { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); margin-top: 6px; }
+.sv-reasoning-status { color: var(--warn); text-transform: none; letter-spacing: normal; }
 .sv-tool pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 300px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
 .sv-tool-error-text { color: var(--danger); }
 .sv-system { text-align: center; font-family: var(--font-mono); color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 4px 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
@@ -761,7 +769,7 @@ pre.sv-code:hover .sv-code-copy-btn, .sv-code-copy-btn:focus-visible { opacity: 
 .sv-table th { background: var(--panel-2); color: var(--text); font-weight: 500; }
 .sv-text blockquote { margin: 6px 0; padding: 2px 0 2px 10px; border-left: 2px solid var(--border-strong); color: var(--muted); }
 .sv-text hr { border: 0; border-top: 1px solid var(--border); margin: 8px 0; }
-.sv-tool-output-large > summary { color: var(--warn); }
+.sv-tool-output-large .sv-tool-section-label { color: var(--warn); }
 .sv-tool-output-size { color: var(--faint); font-size: 11px; }
 .sv-diff-details { margin: 4px 0; }
 .sv-diff-details > summary { cursor: pointer; font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
