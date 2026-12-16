@@ -2120,6 +2120,11 @@ async function loadProjectSettings(projectId) {
   setValue("project-landing-test-commands", commands.join("\n"));
   setValue("project-landing-conflict-policy", landing.conflict_policy || "");
   setValue("project-landing-pre-command", landing.pre_landing_command || "");
+  setValue("project-landing-post-command", landing.post_landing_command || "");
+  setValue("project-landing-test-workdir", landing.test_working_directory || "");
+  setValue("project-landing-custom-command", landing.custom_command || "");
+  setValue("project-landing-pr-command", landing.pr_command || "");
+  setValue("project-landing-dirty-policy", landing.dirty_main_policy || "block");
   const cleanEl = $("project-landing-require-clean");
   if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
   const aheadEl = $("project-landing-require-ahead");
@@ -2183,6 +2188,11 @@ async function saveProjectSettings(event) {
       test_commands: testCommands,
       conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
       pre_landing_command: ($("project-landing-pre-command")?.value || "").trim(),
+      post_landing_command: ($("project-landing-post-command")?.value || "").trim(),
+      test_working_directory: ($("project-landing-test-workdir")?.value || "").trim(),
+      custom_command: ($("project-landing-custom-command")?.value || "").trim(),
+      pr_command: ($("project-landing-pr-command")?.value || "").trim(),
+      dirty_main_policy: $("project-landing-dirty-policy")?.value || "block",
       require_clean_worktree: $("project-landing-require-clean") ? $("project-landing-require-clean").checked : true,
       require_commits_ahead: $("project-landing-require-ahead") ? $("project-landing-require-ahead").checked : true,
     },
@@ -6195,6 +6205,70 @@ function landingDrawerText(card) {
   return "";
 }
 
+function landingPreviewText(preview) {
+  if (!preview) return "";
+  if (preview.available === false) {
+    return "Needs input: " + (preview.reason || preview.status || "no confident landing plan");
+  }
+  const lines = [];
+  lines.push("Strategy: " + (preview.strategy || "discover"));
+  lines.push("Branch: " + (preview.branch || "ticket branch"));
+  lines.push(
+    "Worktree: clean " +
+      (preview.require_clean_worktree ? "required" : "not required") +
+      "; commits ahead " +
+      (preview.require_commits_ahead ? "required" : "not required")
+  );
+  if (preview.pre_landing_command) lines.push("Pre-landing hook: " + preview.pre_landing_command);
+  if (preview.post_landing_command) lines.push("Post-landing hook: " + preview.post_landing_command);
+  const tests = preview.effective_test_commands || preview.test_commands || [];
+  if (tests.length) lines.push("Test command(s): " + tests.join("; "));
+  if (preview.test_working_directory_resolved) {
+    lines.push(
+      "Test working directory: " + preview.test_working_directory_resolved +
+        (preview.test_working_directory ? " (" + preview.test_working_directory + ")" : "")
+    );
+  }
+  if (preview.effective_custom_command) {
+    lines.push("Landing command: " + preview.effective_custom_command);
+  }
+  if (preview.dirty_main_policy) lines.push("Dirty main policy: " + preview.dirty_main_policy);
+  const steps = preview.steps || [];
+  if (steps.length) {
+    lines.push("Expected steps:");
+    for (const step of steps) lines.push(" - " + step);
+  }
+  const commands = preview.commands || [];
+  if (commands.length) {
+    lines.push("Commands: " + commands.join(" | "));
+  }
+  return lines.join("\n");
+}
+
+async function updateDrawerLandingPreview(card) {
+  const row = $("drawer-landing-preview-row");
+  const textEl = $("drawer-landing-preview-text");
+  if (!row || !textEl) return;
+  const kind = cardKindOf(card);
+  if (kind !== "review") {
+    row.hidden = true;
+    textEl.textContent = "";
+    return;
+  }
+  let preview = card && card.landing_preview;
+  if (!preview && card && card.id) {
+    try {
+      preview = await fetchJson(`/api/cards/${card.id}/landing-preview`);
+    } catch (e) {
+      preview = null;
+    }
+  }
+  if (!currentCard || String(currentCard.id) !== String(card.id)) return;
+  const text = landingPreviewText(preview);
+  textEl.textContent = text;
+  row.hidden = !text;
+}
+
 function updateDrawerLandingRow(card) {
   const row = $("drawer-landing-row");
   const textEl = $("drawer-landing-text");
@@ -7019,6 +7093,7 @@ async function openDrawer(card) {
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
   updateDrawerLandingRow(card);
+  updateDrawerLandingPreview(card);
   if (card.landing_status === "landing") {
     pollLanding(card.id);
   }
@@ -7315,6 +7390,10 @@ function closeDrawer() {
   if (landingRow) landingRow.hidden = true;
   const landingText = $("drawer-landing-text");
   if (landingText) landingText.textContent = "";
+  const previewRow = $("drawer-landing-preview-row");
+  if (previewRow) previewRow.hidden = true;
+  const previewText = $("drawer-landing-preview-text");
+  if (previewText) previewText.textContent = "";
   const reviewRow = $("drawer-review-row");
   if (reviewRow) reviewRow.hidden = true;
   const reviewText = $("drawer-review-text");
@@ -11148,6 +11227,12 @@ function landingSetupPayload() {
     strategy: strategy || null,
     test_commands: testCommands,
     conflict_policy: conflictPolicy || null,
+    pre_landing_command: ($("landing-setup-pre-command")?.value || "").trim(),
+    post_landing_command: ($("landing-setup-post-command")?.value || "").trim(),
+    test_working_directory: ($("landing-setup-test-workdir")?.value || "").trim(),
+    custom_command: ($("landing-setup-custom-command")?.value || "").trim(),
+    pr_command: ($("landing-setup-pr-command")?.value || "").trim(),
+    dirty_main_policy: $("landing-setup-dirty-policy")?.value || "block",
     require_clean_worktree: cleanEl ? cleanEl.checked : true,
     require_commits_ahead: commitsEl ? commitsEl.checked : true,
   };
@@ -11206,6 +11291,12 @@ async function openLandingSetupModal(mode, preset) {
   $("landing-setup-conflict-policy").value =
     landing.conflict_policy ||
     (discovered.available && discovered.conflict_policy ? discovered.conflict_policy : "");
+  $("landing-setup-pre-command").value = landing.pre_landing_command || "";
+  $("landing-setup-post-command").value = landing.post_landing_command || "";
+  $("landing-setup-test-workdir").value = landing.test_working_directory || "";
+  $("landing-setup-custom-command").value = landing.custom_command || "";
+  $("landing-setup-pr-command").value = landing.pr_command || "";
+  $("landing-setup-dirty-policy").value = landing.dirty_main_policy || "block";
   $("landing-setup-require-clean").checked =
     landing.require_clean_worktree !== undefined ? !!landing.require_clean_worktree : true;
   $("landing-setup-require-commits").checked =
@@ -12073,9 +12164,14 @@ function wireEvents() {
       const testEl = $("drawer-landing-test-command");
       const strategy = strategyEl ? strategyEl.value : "merge";
       const testCommand = testEl ? testEl.value.trim() : "";
+      const customCommand = ($("drawer-landing-custom-command")?.value || "").trim();
       const payload = { strategy };
-      if (testCommand && strategy !== "mark-done-only") {
+      if (testCommand && strategy !== "mark-done-only" && strategy !== "custom" && strategy !== "pr-only") {
         payload.test_commands = [testCommand];
+      }
+      if (customCommand && (strategy === "custom" || strategy === "pr-only")) {
+        if (strategy === "pr-only") payload.pr_command = customCommand;
+        else payload.custom_command = customCommand;
       }
       await submitLandingChoice(payload);
     });

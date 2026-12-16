@@ -882,3 +882,4 @@ summary:focus-visible, .chat-shell-transcript:focus-visible { outline: 1px solid
   flex-wrap: wrap;
   gap: 0.5rem;
 }
+.drawer-landing-preview { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; max-height: 220px; overflow: auto; }
