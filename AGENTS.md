@@ -24,17 +24,18 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
                         │  ├─ embedded static UI (static/, rust-embed)
                         │  ├─ coordinator loop (background tokio task)
                         │  └─ landing job (serialized, on approval)
-                        │◀─────────▶ volume board-data:/data
+                        │◀─────────▶ volume board-data:/data ONLY
                         │              └─ board.db (SQLite + WAL, sqlx)
-                        │ HTTP + Basic auth (password from the host's
-                        │ service.json, mounted read-only; see §6)
+                        │ HTTP + Basic auth (OPENCODE_PASSWORD env/secret;
+                        │ Compose secret file /run/secrets/opencode_password)
                         ▼
                       OpenCode service on the host (loopback only,
                       e.g. http://127.0.0.1:49374 — port is dynamic)
-                        │ creates worktrees/sessions in project dirs
+                        │ + opencode-board host plugin: workflow commands,
+                        │   host-side file/git bridge, one-time callbacks
                         ▼
-        bind mounts (identity paths, rw): ~/Documents (projects),
-        ~/.local/share/opencode/worktree (OpenCode worktrees)
+        host project trees, worktrees, SSH agent, git and toolchains
+        stay on the host — mountless container, no host bind mounts
 ```
 
 ### Components
@@ -47,10 +48,10 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
 | Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0025_…` (`0022` adds `chat_messages.parts_json`; `0024` retires board-managed agents: drops `agents.source`/`permission_preset` so the table is a pure file-sync cache; `0025` adds `cards.live_child_sessions` for transitive subagent liveness; `0027` adds `projects.settings_json` for per-project ticket-start/landing/review settings; `0028` adds per-card AI review status/verdict/audit columns; `0029` adds `coordinator_chat_sessions.archived_at` so coordinator chat sessions are soft-archived instead of deleted). |
 | Coordinator | `coordinator_tick_inner` / `coordinator_tick` in `src/lib.rs` | Background loop (spawned in `build_app` when `COORDINATOR_ENABLED`) and on-demand via `POST /api/coordinator/tick`. Detects pending agent questions, reconciles sessions, accepts dispatched cards, dispatches Ready cards (`dispatch_to_opencode`), and claims cards entering Review for the project's configured review workflow (`review.mode`: `human` default unchanged, `ai` and `hybrid` run an AI reviewer via a fresh reviewer session and post a structured `approve`/`request_changes`/`needs_human` verdict comment with audit fields on the card; AI approve uses the same serialized landing job and test gate as human Approve). The reviewer session id is recorded on the card and exposed as an additive `review_session` object; the drawer can jump into that transcript read-only, and a missing/expired session answers 404 `{expired:true}` instead of 502. |
 | Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **discovers the plan in precedence order** (§11 is this repo's canonical example — per-project landing settings live in board storage and take precedence over the files): (0) per-project landing settings stored in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable via the project settings UI or coordinator `update_project_settings` action; stored outside ticket worktrees so a ticket cannot rewrite its own gate), (1) local `.opencode/landing.md` in the **main checkout only** (local board state, never ticket-worktree, not committed), (2) the structured AGENTS.md `## Landing` section (main checkout authoritative, ticket-worktree copy only a fallback when main has none, so a ticket cannot rewrite its own landing gate), (3) a plan inferred from the whole project guidance when confident — logged with evidence and persisted to the local file after a successful landing — or (4) ask the user (`landing_status="needs-input"` + card comment + drawer/`POST /api/cards/{id}/landing-choice`, whose answer is persisted locally; conflicting instructions are surfaced, never guessed). It resolves any per-project landing configuration saved in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable by the coordinator via `update_project_settings`, plus the project settings UI) first, then falls back to the file-based discovery below; it parses strategy (merge, squash, rebase-ff, mark-done-only, custom or pr-only), test-command(s), conflict-policy and optional worktree requirement toggles, then preflights step by step (ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges/squashes --no-commit or rebases detached in an isolated landing worktree (or runs the explicit custom/pr-only command sequence in main without merging), dispatches the plan's test-command(s) to host OpenCode sessions in the isolated worktree or `test_working_directory`, commits (except rebase-ff), fast-forwards main (only if main has not moved; dirty overlapping files block by default or are handled by `dirty_main_policy=stash|clean`; unrelated dirty files in main never block), moves the card to Done and revokes its old card-scoped tokens, then dispatches optional `post_landing_command` to a host session (non-fatal, output logged) and, when `landing.post_landing_prompt` is configured, sends the post-landing agent follow-up via the host OpenCode service as a non-fatal `post-landing-agent` step using a freshly minted card-scoped token — `landing.post_landing_session=existing` (default) continues the card's implementation session, `fresh` explicitly opens a new session. All workflow shell commands (`pre_worktree_command`, `pre_landing_command`, `post_landing_command`, landing `test_commands`, `custom_command`, `pr_command`) are executed by host OpenCode sessions through the `opencode-board` plugin's workflow tools/host shell and reported through an authenticated one-time per-run callback; the board container never runs `sh -c` for them and fails closed with an actionable error if the host plugin/callback is unavailable. A read-only landing plan preview is available at `GET /api/cards/{id}/landing-preview` and embedded as `landing_preview` on Review card JSON (and shown in the card drawer). Every outcome comment lists the landing steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A plan listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
-| OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_patch` / `oc_delete_value` (shared `oc_request`) in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE`) for projects, agents, models, providers, sessions, diffs, messages, session rename/archive, message fork/revert, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`). |
+| OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_patch` / `oc_delete_value` (shared `oc_request`) in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD`) for projects, agents, models, providers, sessions, diffs, messages, session rename/archive, message fork/revert, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`) with an actionable OPENCODE_URL/plugin/credential remedy. |
 | Agent CLI | `tools/board` | Zero-dependency Python (stdlib only) CLI agents use to manage cards (`list/get/create/update/move/assign/comment/wait`) and, for coordinator-session tokens, agents (`agent list/create/sync`). Installed to `~/.local/bin/board` on the host where OpenCode runs agents. Agents authenticate with a short-lived, project-scoped API token minted at dispatch (see §8). |
-| OpenCode plugin (host) | `plugin/` | Optional V2 server plugin (`@fayaaz/opencode-board`, id `opencode-board`) loaded into the **host OpenCode process**, not the board container: native `board_*` tools, read-only `/board`, embedded skill; a thin client reusing the per-card dispatch token (no token/password config option, never launches the board server). Agent-facing install/verify/update/troubleshooting instructions: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md) (design: `docs/opencode-plugin.md`). |
-| Deployment | `Dockerfile`, `docker-compose.yml` | Multi-stage Rust build (`rust:1-bookworm` builder → runtime, non-root `appuser` via `gosu` entrypoint). Compose uses **host networking** because OpenCode binds loopback only; there is no port mapping — the app binds `$PORT` (from `BOARD_PORT`, default 8787) directly on the host. |
+| OpenCode plugin (host) | `plugin/` | V2 server plugin (`@fayaaz/opencode-board`, id `opencode-board`) loaded into the **host OpenCode process**, not the board container: native `board_*` tools, read-only `/board`, embedded skill, host workflow tools (`board_run_workflow_command` / `board_report_workflow_command`) and host file/git bridge capabilities; a thin client reusing the per-card dispatch token (no token/password config option, never launches the board server). Required (current `#main` or pinned `plugin-v0.1.0`+) for workflow commands and host bridge operations; failures name the plugin remedy. Agent-facing install/verify/update/troubleshooting/security instructions: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md) (design: `docs/opencode-plugin.md`). |
+| Deployment | `Dockerfile`, `docker-compose.yml` | Multi-stage Rust build (`rust:1-bookworm` builder → runtime, non-root `appuser` via `gosu` entrypoint). **Mountless control plane:** Compose mounts only `board-data:/data`, uses **host networking** to reach loopback OpenCode (no port mapping; app binds `$PORT` from `BOARD_PORT`, default 8787), and injects OpenCode auth via the `opencode_password` Docker secret from `OPENCODE_PASSWORD` (no host bind mounts; project files, worktrees, SSH and toolchains stay on the host). Guarded by `tests/deployment_hardening.rs` and `tests/mountless_deployment.rs`. |
 
 ### Card lifecycle (the core flow)
 
@@ -136,13 +137,39 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
   reach the loopback-bound OpenCode service at `127.0.0.1`. The board binds
   on all interfaces on `$PORT` — LAN-only, plain HTTP (see `README.md`
   "Security notes").
-- **Identity mounts:** project directories are bind-mounted at the *same*
-  absolute path inside and outside the container (`PROJECTS_DIR`), and
-  `BOARD_PROJECT_ROOTS` is an allowlist of canonical host paths under which
-  projects must live. Remapping paths breaks sync, agent-file writes and
-  worktree sessions.
-- **Password file** (`service.json`) is mounted read-only and read once at
-  startup; the board authenticates to OpenCode with HTTP Basic auth.
+- **Mountless container (no project/service bind mounts):** Compose mounts
+  only `board-data:/data`; it must not bind-mount project directories,
+  worktrees, or `service.json`. `BOARD_PROJECT_ROOTS` is an allowlist of host
+  project paths OpenCode reports; host project trees, worktrees, SSH agents,
+  git and toolchains stay on the host. Host workflow commands and host
+  file/git bridge operations go through the host OpenCode plugin/session
+  with one-time per-run callback tokens and fail closed with an actionable
+  plugin remedy when unavailable (never a container `sh -c`, filesystem, or
+  git fallback). `tests/deployment_hardening.rs` guards compose/Docker/docs
+  and blocks new container-mode direct `std::fs`/`Path`/`run_git`/`Command`
+  on project paths; `tests/mountless_deployment.rs` boots `build_app` with no
+  project directories and a fake OpenCode bridge. `tests/worktree_agents.rs`
+  asserts compose has no worktree mount.
+- **OpenCode credential via Docker secret/env:** `OPENCODE_PASSWORD` is
+  injected from the host environment as Compose's `opencode_password` secret
+  at `/run/secrets/opencode_password` (read by `OPENCODE_PASSWORD_FILE`), or
+  set directly as `OPENCODE_PASSWORD`; credentials are read once at startup.
+  Rotate by updating the host env/`.env` and recreating the container
+  (`docker compose up -d --force-recreate`). The password is never copied
+  into the image or board DB.
+- **Required host plugin version/capabilities & security model:** the host
+  `opencode-board` plugin (current `#main` or pinned `plugin-v0.1.0`+ with
+  host workflow/bridge support) must provide `board_run_workflow_command`,
+  `board_report_workflow_command` and host bridge tools. It runs with the
+  host OpenCode user's `$HOME`, `SSH_AUTH_SOCK`, git credentials and
+  toolchains, so treat it as trusted host code; callbacks use one-time
+  per-run tokens, run-id/scope/command/cwd/TTL checks, duplicate rejection,
+  output truncation and timeout cleanup (OPENCO-144 safety). The board
+  container is LAN-only plain HTTP and runs non-root with only `/data`
+  writable. Troubleshooting: check `opencode service status`,
+  `OPENCODE_URL`, `OPENCODE_PASSWORD`/secret rotation, plugin
+  install/update/restart and host shell environment per
+  `docs/opencode-plugin-install.md`.
 - `static/` and `migrations/` are **embedded at compile time**, which is why
   the `Dockerfile` copies them before `cargo build`. A change to either is
   invisible until the binary is rebuilt.
@@ -240,8 +267,8 @@ Parsed in `src/main.rs` into `Config` (plus `RUST_LOG` for `tracing`):
 | --- | --- | --- |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | SQLite database (WAL). |
 | `PORT` | `8787` | Listen port (compose: `PORT=${BOARD_PORT:-8787}`). |
-| `OPENCODE_URL` | `http://host.docker.internal:49374` | Host OpenCode service URL; port is dynamic (`opencode service status`). |
-| `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — (file wins) | OpenCode Basic-auth password: JSON `{"password": …}` file or raw/env value (`parse_opencode_password`). |
+| `OPENCODE_URL` | `http://127.0.0.1:49374` | Host OpenCode service URL (host networking; port is dynamic per `opencode service status`). |
+| `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — (file wins) | OpenCode Basic-auth password: JSON `{"password": …}` file (Compose Docker secret `/run/secrets/opencode_password`) or raw/env value (`parse_opencode_password`); rotate env + recreate. |
 | `BOARD_PROJECT_ROOTS` | — (empty) | Comma-separated allowlist of canonical project roots. |
 | `BOARD_URL` / `BOARD_PUBLIC_URL` | `http://127.0.0.1:$PORT` | URL advertised to dispatched agents for the `board` CLI. |
 | `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. |

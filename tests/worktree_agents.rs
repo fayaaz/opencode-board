@@ -32,9 +32,8 @@
 //!   descendants are idle + output exists + real git evidence passes.
 //!   `session_seen_active` resets on entering/leaving In Progress.
 //!   Non-git projects keep legacy Review.
-//! - `docker-compose.yml` mounts the host worktree dir identity-rw:
-//!   contains ".local/share/opencode/worktree" twice (host:container same
-//!   path).
+//! - `docker-compose.yml` is mountless: no host worktree/project/service
+//!   bind mounts (host-side bridge operations replace direct container fs).
 //!
 //! Fake OpenCode merges `tests/non_git.rs` (worktree fake, `.git` fixtures)
 //! and `tests/outcome_comments.rs` (acceptance/completion drives, transcript
@@ -1751,19 +1750,21 @@ async fn transcript_fetch_failure_still_review() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. docker-compose.yml mounts the host worktree dir identity-rw
+// 7. docker-compose.yml is mountless (no host worktree dir bind mount)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn compose_mounts_worktree_dir() {
+fn compose_has_no_worktree_host_mount() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.yml");
     let content = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("docker-compose.yml should be readable at {}: {err}", path.display()));
-    let count = content.matches(".local/share/opencode/worktree").count();
     assert!(
-        count >= 2,
-        "docker-compose.yml should contain \".local/share/opencode/worktree\" at least twice \
-         (host:container identity mount, same path both sides), found {count} in:\n{content}"
+        !content.contains(".local/share/opencode/worktree"),
+        "docker-compose.yml must not bind-mount the host worktree directory:\n{content}"
+    );
+    assert!(
+        content.contains("board-data:/data"),
+        "docker-compose.yml must keep the board-data volume at /data:\n{content}"
     );
 }
 
