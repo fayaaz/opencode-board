@@ -30,7 +30,8 @@ plus \`blocked\`.
   \`board_get_card\`, \`board_create_card\`, \`board_update_card\`,
   \`board_move_card\`, \`board_comment_card\`, \`board_assign_card\`,
   \`board_list_attachments\`, \`board_upload_attachment\`,
-  \`board_download_attachment\`, \`board_wait\`, \`board_status\`.
+  \`board_download_attachment\`, \`board_wait\`, \`board_review_verdict\`,
+  \`board_status\`.
 - **review** is a human gate: nothing merges or completes automatically.
   On approval the board's landing job merges and tests before Done; the
   human may instead request changes (feedback arrives as a new prompt in
@@ -39,6 +40,19 @@ plus \`blocked\`.
   merge, or mark it done yourself unless told to.
 - **blocked** means a human or agent question is pending (or dispatch
   failed). Answer via the board UI / CLI; Retry returns the card to ready.
+
+## Reviewer sessions (AI review)
+
+When this session is a reviewer for a card in \`review\`, submit the
+structured verdict with \`board_review_verdict\` (\`card_id\`, \`verdict\` =
+\`approve|request_changes|needs_human\`, \`feedback\`), or from the shell:
+
+    BOARD_TOKEN=... BOARD_URL=... board review-verdict <card-id> \\
+      --verdict approve|request_changes|needs_human --feedback "..."
+
+The session carries a short-lived **review-scoped** token that only
+authorizes \`POST /api/cards/{id}/review-verdict\` for its own card/round.
+It cannot edit cards, comment, land, or call human-only actions.
 
 ## The comment-before-Done rule
 
@@ -85,6 +99,7 @@ When a tool is unavailable, use:
     BOARD_TOKEN=... BOARD_URL=... board upload <card-id> screenshot.png
     BOARD_TOKEN=... BOARD_URL=... board attachments <card-id>
     BOARD_TOKEN=... BOARD_URL=... board download <card-id> <attachment-id> screenshot.png
+    BOARD_TOKEN=... BOARD_URL=... board review-verdict <card-id> --verdict approve --feedback "..."
     BOARD_TOKEN=... BOARD_URL=... board wait <other-card-id> --timeout 600
 
 \`board wait\` exit codes: 0 = review, 2 = done, 3 = blocked,

@@ -764,9 +764,23 @@ and test context) or `fresh` (fresh reviewer session with only card
 title/description and the review prompt). `trigger` is `review` (default:
 run automatically on entering Review).
 
-The reviewer is asked for a structured verdict (`REVIEW_VERDICT:
+The reviewer submits its structured verdict primarily through the
+authenticated board tool: `board_review_verdict` (or the CLI
+`board review-verdict <card-id> --verdict approve|request_changes|needs_human --feedback "..."`),
+which POSTs `{"verdict": ..., "feedback": ...}` to
+`POST /api/cards/{id}/review-verdict`. The reviewer session receives a
+short-lived **review-scoped** token (not the implementer/card dispatch
+token): it is bound to that card, review round and reviewer session, is
+accepted only by `POST /api/cards/{id}/review-verdict` (it cannot edit
+cards or comments, land, or call human-only approve/landing-choice
+endpoints), and expires with the review timeout / overall cap and is
+revoked when the review ends. The endpoint records the one-shot verdict
+for the active round; a duplicate, stale/wrong-round, wrong-session or
+expired submission is rejected (409/403/401). The reviewer may also
+answer in streamed text (`REVIEW_VERDICT:
 approve|request_changes|needs_human` plus `REVIEW_FEEDBACK: ...`; a JSON
-object `{"verdict": ..., "feedback": ...}` is also accepted). The verdict
+object `{"verdict": ..., "feedback": ...}` is also accepted) as a
+retained fallback, while tool submission is the primary path. The verdict
 is posted as a Coordinator comment and audit fields are recorded on the
 card (`review_status`, `review_verdict`, `review_feedback`, `review_agent`,
 `review_provider_id`, `review_model`, `review_variant`,
@@ -774,14 +788,15 @@ card (`review_status`, `review_verdict`, `review_feedback`, `review_agent`,
 plus a nested `review` object, an additive `review_session` object
 (`id`/`session_id`, `status`, `verdict`, `feedback`, `agent`,
 provider/model/variant, `round`/`rounds`, `error`, `updated_at`) and
-`reviewer_*` aliases) and shown in the card UI. Reviewer sessions never
-receive board API tokens, and card-scoped API tokens still cannot call
-human-only approve/landing-choice endpoints or merge directly. Reviewer
-failure, timeout (`REVIEW_TIMEOUT_SECS`, an idle/no-progress timeout reset
-by reviewer progress with an overall cap of 10× the idle window, default
-300) or an unparseable verdict marks the review failed with
-`review_verdict: "needs_human"`, leaves the card in Review and posts a
-failure comment so a human can take over.
+`reviewer_*` aliases) and shown in the card UI. Card-scoped (implementer)
+API tokens still cannot call human-only approve/landing-choice endpoints
+or merge directly. Reviewer failure, timeout (`REVIEW_TIMEOUT_SECS`, an
+idle/no-progress timeout reset by reviewer progress with an overall cap
+of 10× the idle window, default 300) or a terminal review result with no
+verdict (neither tool submission nor text fallback) marks the review
+failed with `review_verdict: "needs_human"`, leaves the card in Review
+and posts an actionable failure comment naming `board_review_verdict` /
+`board review-verdict` so a human can take over.
 
 The card drawer's **Jump into reviewer session** action is shown whenever
 a reviewer session id exists (reviewing, failed, `needs_human` and
@@ -1289,6 +1304,8 @@ board update <card-id> --title "..." --description "..." \
 board update <card-id> --landing-status landed|failed|clear \
              --landing-commit <hash> --landing-branch <branch>
 board mark-landed <card-id> --commit <hash> [--branch <branch>] [--reason <text>]
+board review-verdict <card-id> --verdict approve|request_changes|needs_human \
+             --feedback "..."    # AI reviewer verdict (review-scoped token; --reason alias)
 board move <card-id> review       # backlog|ready|in_progress|review|done|blocked
 board assign <card-id> <agent-slug>
 board assign-model <card-id> <provider/model[#variant]>
@@ -1325,7 +1342,8 @@ An optional OpenCode V2 plugin exposes native `board_*` tools
 (`board_list_cards`, `board_get_card`, `board_create_card`,
 `board_update_card`, `board_move_card`, `board_comment_card`,
 `board_assign_card`, `board_list_attachments`, `board_upload_attachment`,
-`board_download_attachment`, `board_wait`, `board_status`), a read-only
+`board_download_attachment`, `board_wait`, `board_review_verdict`,
+`board_status`), a read-only
 `/board` command, and an embedded `opencode-board` skill for cards dispatched
 by the board. It is a thin client for the existing HTTP API (source in
 `plugin/`): it reuses the per-card token already in the dispatch prompt —
@@ -1400,7 +1418,13 @@ maintainer release process, and scope are specified in
   cross-project, `401` expired/revoked). They appear in plaintext only in
   the dispatch/follow-up prompt to their own session — treat session
   transcripts accordingly, and do not hand a token to a less-trusted agent
-  than you would the board.
+  than you would the board. **AI reviewer sessions receive a separate
+  short-lived review-scoped token** (not the implementer token), bound to
+  one card/review round/session, accepted only by
+  `POST /api/cards/{id}/review-verdict` (via `board_review_verdict` or
+  `board review-verdict`), with no card-edit, comment, landing or
+  human-only access; it expires with the review timeout / overall cap and
+  is revoked when the review ends.
 - **Non-root container user.** The image runs the board as `appuser`
   (uid/gid from `APP_UID`/`APP_GID`, default 1002) via a `gosu` entrypoint —
   root is used only briefly to `chown /data`. This keeps host files created

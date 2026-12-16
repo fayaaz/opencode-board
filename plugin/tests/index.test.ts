@@ -74,6 +74,7 @@ describe("plugin entrypoint", () => {
         "board_list_attachments",
         "board_list_cards",
         "board_move_card",
+        "board_review_verdict",
         "board_status",
         "board_update_card",
         "board_upload_attachment",
