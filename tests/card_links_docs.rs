@@ -1,7 +1,7 @@
 //! Guard tests for the card-links documentation.
 //!
 //! The card-links feature shipped across the backend (`card_links` table,
-//! migration `0033`, the `/api/cards/{id}/links` routes), the `board` CLI
+//! migration `0034`, the `/api/cards/{id}/links` routes), the `board` CLI
 //! (`board links` / `board link` / `board unlink`), the host plugin tools
 //! (`board_list_links` / `board_create_link` / `board_delete_link`), the
 //! coordinator snapshot / dispatch prompt and board-actions
@@ -98,9 +98,9 @@ fn markdown_section<'a>(content: &'a str, heading: &str, next: &str) -> &'a str 
 fn agents_md_documents_card_links() {
     let content = read_repo_file("AGENTS.md");
 
-    // Data model: migration 0033 and the card_links table.
+    // Data model: migration 0034 and the card_links table.
     assert_contains_ci(&content, "card links", "AGENTS.md");
-    assert_contains_ci(&content, "0033", "AGENTS.md");
+    assert_contains_ci(&content, "0034", "AGENTS.md");
     assert_contains_ci(&content, "card_links", "AGENTS.md");
 
     // Additive `links` field on card/board JSON.

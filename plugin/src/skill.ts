@@ -103,15 +103,15 @@ so a comment written afterwards is impossible. Use
 
 ## Host workflow commands
 
-OpenCode Board dispatches project workflow shell commands (pre-worktree,
-landing hooks/tests/custom/PR, post-landing) to a host session with a
-fenced \`board-workflow\` context block. When you see one, either call
-\`board_run_workflow_command\` with the \`run_id\` (it runs the exact
-command in the host shell and reports the structured result), or run the
-command with your host shell tool and report through
-\`board_report_workflow_command\` (run_id/exit_code/stdout/stderr/
-duration_ms/timed_out). Never modify the command and do not rely on
-plain assistant text — only the authenticated structured callback counts.
+OpenCode Board executes project workflow shell commands (pre-worktree,
+landing hooks/tests/custom/PR, post-landing) directly through OpenCode's
+own session shell API inside host sessions. There is no workflow prompt
+block, callback, or board tool for you to call or report: just continue the
+card task normally. OpenCode v2.4.5's session shell API executes the command
+directly and does not enforce agent-file permission entries, so workflow
+commands need no additional agent configuration; any non-2xx shell API
+response fails closed with an actionable board error naming the command and
+status.
 
 ## CLI fallback
 

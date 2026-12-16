@@ -1,6 +1,6 @@
 //! Integration tests for card links.
 //!
-//! Contract (migration `migrations/0033_card_links.sql` + backend
+//! Contract (migration `migrations/0034_card_links.sql` + backend
 //! handlers):
 //! - Cards can be linked to other cards in the same project with an
 //!   arbitrary non-empty relation label (e.g. `"blocks"`).
@@ -1353,21 +1353,21 @@ async fn links_persist_across_app_restart() {
 }
 
 #[test]
-fn migration_0033_card_links_exists() {
+fn migration_0034_card_links_exists() {
     let manifest_dir =
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set by cargo");
     let path = Path::new(&manifest_dir)
         .join("migrations")
-        .join("0033_card_links.sql");
+        .join("0034_card_links.sql");
     let content = std::fs::read_to_string(&path).unwrap_or_else(|err| {
         panic!(
-            "migrations/0033_card_links.sql should exist (new numbered migration, \
+            "migrations/0034_card_links.sql should exist (new numbered migration, \
              existing migrations untouched): {err}"
         )
     });
     assert!(
         !content.trim().is_empty(),
-        "migrations/0033_card_links.sql should not be empty"
+        "migrations/0034_card_links.sql should not be empty"
     );
     assert!(
         content.to_lowercase().contains("link"),

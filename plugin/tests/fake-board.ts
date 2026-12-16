@@ -60,7 +60,7 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
   let onCardGet: ((cardId: string, count: number) => void) | undefined;
   let nextAttachmentId = 1;
 
-  // Card links (migration 0033): stored source -> target + relation, and
+  // Card links (migration 0034): stored source -> target + relation, and
   // rendered from the perspective of whichever card the route names, like
   // the real board (direction/card_id/ticket_key/title/... describe the
   // OTHER card). Seeded with card-1 --blocks--> card-2 as link-1.

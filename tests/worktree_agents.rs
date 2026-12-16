@@ -50,14 +50,14 @@
 //!   (normal = [summary text], no_output = [], fail = 500).
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
@@ -157,7 +157,12 @@ fn checkout_ticket_branch(worktree: &Path, card_id: &str) {
     let exists = std::process::Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
         .status()
         .map(|status| status.success())
         .unwrap_or(false);
@@ -188,7 +193,12 @@ async fn setup_real_git_project(s: &Setup) -> (PathBuf, String) {
     }
     git_ok(
         &main_dir,
-        &["worktree", "add", "--detach", &worktree.display().to_string()],
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &worktree.display().to_string(),
+        ],
     );
     let (_dir, project_id) = setup_synced_project(s, "repo", true, "oc-repo").await;
     (main_dir, project_id)
@@ -197,6 +207,71 @@ async fn setup_real_git_project(s: &Setup) -> (PathBuf, String) {
 // ---------------------------------------------------------------------------
 // Fake OpenCode server (merged real shapes)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct FakeShellRecord {
+    id: String,
+    message_id: String,
+    session_id: String,
+    command: String,
+    cwd: String,
+    status: String,
+    exit: Option<i64>,
+    output: String,
+    started_ms: i64,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn shell_message_json(record: &FakeShellRecord) -> Value {
+    let size = record.output.len();
+    json!({
+        "id": record.message_id,
+        "time": { "created": record.started_ms as f64 },
+        "type": "shell",
+        "shellID": record.id,
+        "command": record.command,
+        "status": record.status,
+        "exit": record.exit,
+        "output": {
+            "output": record.output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    })
+}
+
+fn shell_info_json(record: &FakeShellRecord) -> Value {
+    let mut info = json!({
+        "id": record.id,
+        "status": record.status,
+        "command": record.command,
+        "cwd": record.cwd,
+        "shell": "bash",
+        "file": format!("/tmp/{}.out", record.id),
+        "metadata": {},
+        "time": { "started": record.started_ms as f64 },
+    });
+    if let Some(exit) = record.exit {
+        info["exit"] = json!(exit);
+    }
+    info
+}
+
+fn session_directory(st: &mut FakeState, id: &str) -> String {
+    if let Some(directory) = st.session_dirs.get(id) {
+        return directory.clone();
+    }
+    let directory = st.worktree_dir.clone();
+    st.session_dirs.insert(id.to_owned(), directory.clone());
+    directory
+}
 
 struct FakeState {
     calls: Vec<String>,
@@ -209,6 +284,10 @@ struct FakeState {
     session_directory_moves: Vec<(String, String)>,
     active: HashSet<String>,
     session_counter: u32,
+    shell_counter: u32,
+    session_dirs: HashMap<String, String>,
+    shells: HashMap<String, FakeShellRecord>,
+    shell_order: Vec<String>,
     /// Default true: newly created sessions are immediately active.
     activate_on_create: bool,
     worktree_calls: usize,
@@ -371,9 +450,11 @@ async fn fake_create_session(
     let id = {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push(format!("POST /api/session {raw}"));
-        st.session_directories.push(session_directory_from_body(&raw));
+        let directory = session_directory_from_body(&raw);
+        st.session_directories.push(directory.clone());
         st.session_counter += 1;
         let id = format!("ses_{}", st.session_counter);
+        st.session_dirs.insert(id.clone(), directory);
         if st.activate_on_create {
             st.active.insert(id.clone());
         }
@@ -393,8 +474,7 @@ async fn fake_session_agent(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
         st.agent_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -413,8 +493,7 @@ async fn fake_session_model(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/model {raw}"));
         st.model_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -427,7 +506,10 @@ fn parse_workflow_block(text: &str) -> Option<Value> {
     let marker = "```board-workflow";
     let start = text.find(marker)? + marker.len();
     let rest = &text[start..];
-    let rest = rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n")).unwrap_or(rest);
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .unwrap_or(rest);
     let end = rest.find("```")?;
     serde_json::from_str(rest[..end].trim()).ok()
 }
@@ -441,7 +523,10 @@ fn spawn_fake_host_workflow(block: Value) {
         let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
         let timeout_secs = block["timeout_seconds"].as_u64().unwrap_or(300).max(1);
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(&command).current_dir(&cwd).kill_on_drop(true);
+        cmd.arg("-c")
+            .arg(&command)
+            .current_dir(&cwd)
+            .kill_on_drop(true);
         if let Some(env) = block.get("env").and_then(Value::as_object) {
             for (key, value) in env {
                 if let Some(value) = value.as_str() {
@@ -450,21 +535,19 @@ fn spawn_fake_host_workflow(block: Value) {
             }
         }
         let started = std::time::Instant::now();
-        let (exit_code, stdout, stderr, timed_out) = match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            cmd.output(),
-        )
-        .await
-        {
-            Ok(Ok(output)) => (
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-                false,
-            ),
-            Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
-            Err(_) => (None, String::new(), String::new(), true),
-        };
+        let (exit_code, stdout, stderr, timed_out) =
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+                .await
+            {
+                Ok(Ok(output)) => (
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                    false,
+                ),
+                Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
+                Err(_) => (None, String::new(), String::new(), true),
+            };
         let duration_ms = started.elapsed().as_millis() as u64;
         let client = reqwest::Client::new();
         let _ = client
@@ -485,6 +568,147 @@ fn spawn_fake_host_workflow(block: Value) {
             .send()
             .await;
     });
+}
+
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut body_error = None;
+    match value.as_object() {
+        None => body_error = Some("request body must be a JSON object".to_owned()),
+        Some(obj) => {
+            if let Some(extra) = obj
+                .keys()
+                .find(|key| !matches!(key.as_str(), "id" | "command"))
+            {
+                body_error = Some(format!(
+                    "InvalidRequestError: unexpected property `{extra}` (additionalProperties: false)"
+                ));
+            } else if obj
+                .get("command")
+                .and_then(Value::as_str)
+                .map_or(true, str::is_empty)
+            {
+                body_error =
+                    Some("InvalidRequestError: required property `command` is missing".to_owned());
+            }
+        }
+    }
+    let session_cwd = {
+        let mut st = state.lock().expect("fake state lock");
+        let cwd = session_directory(&mut st, &id);
+        st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
+        st.shell_counter += 1;
+        if let Some(message) = body_error {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "_tag": "InvalidRequestError", "message": message })),
+            ));
+        }
+        cwd
+    };
+    let started_ms = now_ms();
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(&command)
+        .current_dir(&session_cwd)
+        .kill_on_drop(true);
+    let (status, exit, output) =
+        match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                (
+                    "exited".to_owned(),
+                    Some(out.status.code().unwrap_or(1) as i64),
+                    combined,
+                )
+            }
+            Ok(Err(err)) => ("exited".to_owned(), Some(1), err.to_string()),
+            Err(_) => ("timeout".to_owned(), None, String::new()),
+        };
+    let mut st = state.lock().expect("fake state lock");
+    let shell_counter = st.shell_counter;
+    let shell_id = format!("sh_{shell_counter}");
+    let record = FakeShellRecord {
+        id: shell_id.clone(),
+        message_id: format!("msg_shell_{shell_counter}"),
+        session_id: id,
+        command,
+        cwd: session_cwd,
+        status,
+        exit,
+        output,
+        started_ms,
+    };
+    st.shell_order.push(shell_id.clone());
+    st.shells.insert(shell_id, record);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fake_shell_get(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({ "_tag": "ShellNotFoundError", "id": shell_id, "message": "shell not found" }),
+            ),
+        ));
+    };
+    Ok(Json(json!({
+        "location": { "directory": record.cwd },
+        "data": shell_info_json(record),
+    })))
+}
+
+async fn fake_shell_output(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({ "_tag": "ShellNotFoundError", "id": shell_id, "message": "shell not found" }),
+            ),
+        ));
+    };
+    let size = record.output.len();
+    Ok(Json(json!({
+        "location": { "directory": record.cwd },
+        "data": {
+            "output": record.output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    })))
 }
 
 async fn fake_session_prompt(
@@ -531,12 +755,18 @@ async fn fake_session_move(
     let raw = body_text(&body);
     let directory = serde_json::from_str::<Value>(&raw)
         .ok()
-        .and_then(|value| value.get("directory").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|value| {
+            value
+                .get("directory")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_default();
     let mut st = state.lock().expect("fake state lock");
-    st.calls
-        .push(format!("POST /api/session/{id}/move {raw}"));
-    st.session_directory_moves.push((id, directory));
+    st.calls.push(format!("POST /api/session/{id}/move {raw}"));
+    st.session_directory_moves
+        .push((id.clone(), directory.clone()));
+    st.session_dirs.insert(id, directory);
     Ok(Json(json!({ "data": {} })))
 }
 
@@ -605,18 +835,26 @@ async fn fake_session_list(
 async fn fake_session_messages(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let (fail, texts, running_tool, task_child) = {
+    let (fail, texts, running_tool, task_child, shell_messages) = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/message "));
+        st.calls.push(format!("GET /api/session/{id}/message "));
+        let shells: Vec<Value> = st
+            .shell_order
+            .iter()
+            .filter_map(|shell_id| st.shells.get(shell_id))
+            .filter(|record| record.session_id == id)
+            .map(shell_message_json)
+            .collect();
         (
             st.fail_messages,
             st.assistant_texts.clone(),
             st.running_tool,
             st.task_child_session_id.clone(),
+            shells,
         )
     };
     if fail {
@@ -624,6 +862,16 @@ async fn fake_session_messages(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "boom" })),
         ));
+    }
+    if params.get("type").map(String::as_str) == Some("shell") {
+        let mut shell_messages = shell_messages;
+        if params.get("order").map(String::as_str) == Some("desc") {
+            shell_messages.reverse();
+        }
+        return Ok(Json(json!({ "data": shell_messages })));
+    }
+    if params.get("type").is_some() {
+        return Ok(Json(json!({ "data": [] })));
     }
     let mut data = vec![json!({
         "role": "user",
@@ -658,6 +906,10 @@ async fn fake_session_messages(
             "role": "assistant",
             "content": content
         }));
+    }
+    data.extend(shell_messages);
+    if params.get("order").map(String::as_str) == Some("desc") {
+        data.reverse();
     }
     Ok(Json(json!({ "data": data })))
 }
@@ -732,10 +984,7 @@ async fn fake_agent_catalog(
     })))
 }
 
-async fn spawn_fake_opencode(
-    root: &Path,
-    worktree_dir: &str,
-) -> (String, Arc<Mutex<FakeState>>) {
+async fn spawn_fake_opencode(root: &Path, worktree_dir: &str) -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         calls: Vec::new(),
         agent_bodies: Vec::new(),
@@ -745,6 +994,10 @@ async fn spawn_fake_opencode(
         session_directory_moves: Vec::new(),
         active: HashSet::new(),
         session_counter: 0,
+        shell_counter: 0,
+        session_dirs: HashMap::new(),
+        shells: HashMap::new(),
+        shell_order: Vec::new(),
         activate_on_create: true,
         worktree_calls: 0,
         worktree_dir: worktree_dir.to_owned(),
@@ -768,8 +1021,11 @@ async fn spawn_fake_opencode(
         .route("/api/session/{id}/model", post(fake_session_model))
         .route("/api/session/{id}/move", post(fake_session_move))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
         .route("/api/session/{id}/message", get(fake_session_messages))
+        .route("/api/shell/{id}", get(fake_shell_get))
+        .route("/api/shell/{id}/output", get(fake_shell_output))
         .route("/api/info", get(fake_info))
         .route("/api/project", get(fake_project))
         .route("/api/model/default", get(fake_default_model))
@@ -793,10 +1049,7 @@ async fn spawn_fake_opencode(
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -857,11 +1110,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -1175,7 +1424,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -1184,7 +1437,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -1224,16 +1480,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -1322,15 +1585,23 @@ fn worktree_calls(fake: &Arc<Mutex<FakeState>>) -> usize {
 }
 
 fn set_worktree_head_probe(fake: &Arc<Mutex<FakeState>>, dir: &Path) {
-    fake.lock().expect("fake state lock").worktree_head_probe_dir = Some(dir.to_path_buf());
+    fake.lock()
+        .expect("fake state lock")
+        .worktree_head_probe_dir = Some(dir.to_path_buf());
 }
 
 fn worktree_head_at_call(fake: &Arc<Mutex<FakeState>>) -> Option<String> {
-    fake.lock().expect("fake state lock").worktree_head_at_call.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .worktree_head_at_call
+        .clone()
 }
 
 fn session_directories(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
-    fake.lock().expect("fake state lock").session_directories.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .session_directories
+        .clone()
 }
 
 fn last_session_directory(fake: &Arc<Mutex<FakeState>>) -> String {
@@ -1374,8 +1645,7 @@ fn set_session_active(fake: &Arc<Mutex<FakeState>>, session_id: &str, active: bo
 /// Link an async `task` tool part (permanently `running`) to a child
 /// session id in the fake transcript.
 fn set_task_child(fake: &Arc<Mutex<FakeState>>, child: Option<&str>) {
-    fake.lock().expect("fake state lock").task_child_session_id =
-        child.map(str::to_owned);
+    fake.lock().expect("fake state lock").task_child_session_id = child.map(str::to_owned);
 }
 
 /// Session-list shape with `children` hanging off `parent` via `parentID`.
@@ -1409,7 +1679,11 @@ async fn move_card_to_kind(s: &Setup, project_id: &str, card_id: &str, kind: &st
 /// Returns the session id.
 async fn dispatch_pending(s: &Setup, project_id: &str, card_id: &str) -> String {
     let body = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(body["dispatched"], json!(1), "tick1 should dispatch 1: {body}");
+    assert_eq!(
+        body["dispatched"],
+        json!(1),
+        "tick1 should dispatch 1: {body}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
         "ready",
@@ -1602,9 +1876,17 @@ async fn imported_global_agent_needs_no_copy() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "pinning global slug should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "pinning global slug should succeed, got: {body}"
+    );
     assert!(
-        !repo_dir.join(".opencode").join("agents").join("deep-reviewer.md").exists(),
+        !repo_dir
+            .join(".opencode")
+            .join("agents")
+            .join("deep-reviewer.md")
+            .exists(),
         "global agent must not be copied verbatim into the project"
     );
 
@@ -1612,7 +1894,11 @@ async fn imported_global_agent_needs_no_copy() {
     assert_eq!(body["dispatched"], json!(1), "tick body: {body}");
     assert_eq!(body["failed"], json!(0), "tick body: {body}");
     assert!(
-        !repo_dir.join(".opencode").join("agents").join("deep-reviewer.md").exists(),
+        !repo_dir
+            .join(".opencode")
+            .join("agents")
+            .join("deep-reviewer.md")
+            .exists(),
         "dispatch must not copy a global agent into the project"
     );
 }
@@ -1666,10 +1952,9 @@ async fn no_output_completion_blocks_instead_of_review() {
     );
 
     let comments = list_comments_ok(&s, &card_id).await;
-    let _comment = find_coordinator_comment(&comments, &["no output"])
-        .unwrap_or_else(|| panic!(
-            "expected a Coordinator comment containing \"no output\", got: {comments:?}"
-        ));
+    let _comment = find_coordinator_comment(&comments, &["no output"]).unwrap_or_else(|| {
+        panic!("expected a Coordinator comment containing \"no output\", got: {comments:?}")
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1766,8 +2051,12 @@ async fn transcript_fetch_failure_still_review() {
 #[test]
 fn compose_mounts_worktree_dir() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.yml");
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("docker-compose.yml should be readable at {}: {err}", path.display()));
+    let content = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "docker-compose.yml should be readable at {}: {err}",
+            path.display()
+        )
+    });
     let count = content.matches(".local/share/opencode/worktree").count();
     assert!(
         count >= 2,
@@ -1784,8 +2073,7 @@ fn compose_mounts_worktree_dir() {
 async fn non_git_in_place_unchanged() {
     let s = setup().await;
     // Synced project WITHOUT .git.
-    let (support_dir, project_id) =
-        setup_synced_project(&s, "support", false, "oc-sup").await;
+    let (support_dir, project_id) = setup_synced_project(&s, "support", false, "oc-sup").await;
 
     let _agent = create_agent_ok(
         s.app.clone(),
@@ -1828,7 +2116,10 @@ async fn non_git_in_place_unchanged() {
 /// Drive a real-git card to in_progress; returns (project_id, card_id,
 /// session_id, worktree). The worktree starts detached at the base
 /// commit, clean, with zero commits ahead.
-async fn drive_real_git_to_in_progress(s: &Setup, title: &str) -> (String, String, String, PathBuf) {
+async fn drive_real_git_to_in_progress(
+    s: &Setup,
+    title: &str,
+) -> (String, String, String, PathBuf) {
     drive_real_git_to_in_progress_with_settings(s, title, None).await
 }
 
@@ -1862,7 +2153,12 @@ async fn drive_real_git_to_in_progress_with_settings(
     (project_id, card_id, session_id, worktree)
 }
 
-async fn assert_blocked_with(s: &Setup, project_id: &str, card_id: &str, needles: &[&str]) -> String {
+async fn assert_blocked_with(
+    s: &Setup,
+    project_id: &str,
+    card_id: &str,
+    needles: &[&str],
+) -> String {
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
         "blocked",
@@ -1881,9 +2177,7 @@ async fn assert_blocked_with(s: &Setup, project_id: &str, card_id: &str, needles
     }
     let comments = list_comments_ok(s, card_id).await;
     let _comment = find_coordinator_comment(&comments, needles).unwrap_or_else(|| {
-        panic!(
-            "expected a Coordinator comment containing {needles:?}, got: {comments:?}"
-        )
+        panic!("expected a Coordinator comment containing {needles:?}, got: {comments:?}")
     });
     last_error
 }
@@ -1893,10 +2187,17 @@ async fn project_settings_api_defaults_persist_and_patch() {
     let s = setup().await;
     let (_main_dir, project_id) = setup_real_git_project(&s).await;
 
-    let (status, _h, defaults) =
-        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
-            .await;
-    assert_eq!(status, StatusCode::OK, "GET settings should succeed: {defaults}");
+    let (status, _h, defaults) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET settings should succeed: {defaults}"
+    );
     assert_eq!(defaults["ticket_start"]["worktree"], json!("opencode"));
     assert_eq!(defaults["ticket_start"]["branch"], json!("none"));
     assert_eq!(defaults["ticket_start"]["prompt"], json!("none"));
@@ -1928,16 +2229,22 @@ async fn project_settings_api_defaults_persist_and_patch() {
     assert_eq!(updated["landing"]["strategy"], json!("squash"));
     assert_eq!(updated["landing"]["test_commands"], json!(["make test"]));
 
-    let (status, _h, persisted) =
-        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
-            .await;
+    let (status, _h, persisted) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(persisted["ticket_start"], updated["ticket_start"]);
     assert_eq!(persisted["landing"], updated["landing"]);
 
     let projects = list_projects_ok(&s).await;
     let project = find_project_by_directory(&projects, &s.root.join("repo"));
-    assert_eq!(project["settings"]["ticket_start"]["branch"], json!("ticket"));
+    assert_eq!(
+        project["settings"]["ticket_start"]["branch"],
+        json!("ticket")
+    );
     assert_eq!(project["settings"]["landing"]["strategy"], json!("squash"));
 
     let (status, _h, patched) = patch_json(
@@ -1967,10 +2274,17 @@ async fn project_settings_pre_worktree_command_round_trips_and_validates() {
     let s = setup().await;
     let (_main_dir, project_id) = setup_real_git_project(&s).await;
 
-    let (status, _h, defaults) =
-        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
-            .await;
-    assert_eq!(status, StatusCode::OK, "GET settings should succeed: {defaults}");
+    let (status, _h, defaults) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET settings should succeed: {defaults}"
+    );
     assert_eq!(
         defaults["ticket_start"]["pre_worktree_command"],
         json!(null),
@@ -1997,12 +2311,23 @@ async fn project_settings_pre_worktree_command_round_trips_and_validates() {
         json!("echo prep\nnpm ci"),
         "PUT should store trimmed multiline pre_worktree_command: {updated}"
     );
-    assert_eq!(updated["ticket_start"]["branch"], json!("none"), "other ticket_start fields preserved: {updated}");
+    assert_eq!(
+        updated["ticket_start"]["branch"],
+        json!("none"),
+        "other ticket_start fields preserved: {updated}"
+    );
 
-    let (status, _h, persisted) =
-        get_json(s.app.clone(), &format!("/api/projects/{project_id}/settings"), Some(&s.cookie))
-            .await;
-    assert_eq!(status, StatusCode::OK, "GET persisted settings: {persisted}");
+    let (status, _h, persisted) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET persisted settings: {persisted}"
+    );
     assert_eq!(
         persisted["ticket_start"]["pre_worktree_command"],
         json!("echo prep\nnpm ci"),
@@ -2030,7 +2355,11 @@ async fn project_settings_pre_worktree_command_round_trips_and_validates() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "PATCH should succeed: {patched}");
-    assert_eq!(patched["ticket_start"]["pre_worktree_command"], json!("echo prep\nnpm ci"), "partial patch must preserve pre_worktree_command: {patched}");
+    assert_eq!(
+        patched["ticket_start"]["pre_worktree_command"],
+        json!("echo prep\nnpm ci"),
+        "partial patch must preserve pre_worktree_command: {patched}"
+    );
     assert_eq!(patched["ticket_start"]["branch"], json!("ticket"));
 
     let (status, _h, cleared) = patch_json(
@@ -2040,8 +2369,16 @@ async fn project_settings_pre_worktree_command_round_trips_and_validates() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "whitespace clear should succeed: {cleared}");
-    assert_eq!(cleared["ticket_start"]["pre_worktree_command"], json!(null), "whitespace-only should clear: {cleared}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "whitespace clear should succeed: {cleared}"
+    );
+    assert_eq!(
+        cleared["ticket_start"]["pre_worktree_command"],
+        json!(null),
+        "whitespace-only should clear: {cleared}"
+    );
 
     let (status, _h, reset_only) = patch_json(
         s.app.clone(),
@@ -2050,8 +2387,16 @@ async fn project_settings_pre_worktree_command_round_trips_and_validates() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "reset-only should succeed: {reset_only}");
-    assert_eq!(reset_only["ticket_start"]["pre_worktree_command"], json!(null), "reset [ticket_start] must clear pre_worktree_command: {reset_only}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "reset-only should succeed: {reset_only}"
+    );
+    assert_eq!(
+        reset_only["ticket_start"]["pre_worktree_command"],
+        json!(null),
+        "reset [ticket_start] must clear pre_worktree_command: {reset_only}"
+    );
 
     // Also cover ticket_start: null reset shape.
     let _ = put_project_settings(
@@ -2067,8 +2412,16 @@ async fn project_settings_pre_worktree_command_round_trips_and_validates() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "ticket_start null reset should succeed: {nulled}");
-    assert_eq!(nulled["ticket_start"]["pre_worktree_command"], json!(null), "ticket_start null must clear pre_worktree_command: {nulled}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "ticket_start null reset should succeed: {nulled}"
+    );
+    assert_eq!(
+        nulled["ticket_start"]["pre_worktree_command"],
+        json!(null),
+        "ticket_start null must clear pre_worktree_command: {nulled}"
+    );
 
     let (status, _h, bad) = put_json(
         s.app.clone(),
@@ -2077,30 +2430,35 @@ async fn project_settings_pre_worktree_command_round_trips_and_validates() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "non-string pre_worktree_command must be rejected: {bad}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "non-string pre_worktree_command must be rejected: {bad}"
+    );
     let msg = bad.to_string().to_lowercase();
-    assert!(msg.contains("pre_worktree_command"), "400 body should mention pre_worktree_command: {bad}");
+    assert!(
+        msg.contains("pre_worktree_command"),
+        "400 body should mention pre_worktree_command: {bad}"
+    );
 }
-
 
 #[tokio::test]
 async fn configured_ticket_start_checks_out_branch_and_prompt_instructs_commit() {
     let s = setup().await;
-    let (project_id, card_id, _session_id, worktree) =
-        drive_real_git_to_in_progress_with_settings(
-            &s,
-            "Configured dispatch work",
-            Some(json!({
-                "ticket_start": {
-                    "worktree": "opencode",
-                    "branch": "ticket",
-                    "branch_template": "feature/{card_id8}",
-                    "prompt": "commit",
-                    "auto_finalize": "commit"
-                }
-            })),
-        )
-        .await;
+    let (project_id, card_id, _session_id, worktree) = drive_real_git_to_in_progress_with_settings(
+        &s,
+        "Configured dispatch work",
+        Some(json!({
+            "ticket_start": {
+                "worktree": "opencode",
+                "branch": "ticket",
+                "branch_template": "feature/{card_id8}",
+                "prompt": "commit",
+                "auto_finalize": "commit"
+            }
+        })),
+    )
+    .await;
 
     let branch = format!("feature/{}", &card_id[..8]);
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
@@ -2172,7 +2530,10 @@ async fn configured_worktree_none_runs_in_project_directory_without_worktree() {
         "session should run in the project directory"
     );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert!(card["worktree_dir"].is_null(), "card should have no worktree: {card}");
+    assert!(
+        card["worktree_dir"].is_null(),
+        "card should have no worktree: {card}"
+    );
 }
 
 #[tokio::test]
@@ -2222,20 +2583,19 @@ async fn default_permissive_dirty_detached_zero_commit_reaches_review_without_gi
 #[tokio::test]
 async fn configured_none_settings_are_permissive() {
     let s = setup().await;
-    let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress_with_settings(
-            &s,
-            "Explicit permissive worktree work",
-            Some(json!({
-                "ticket_start": {
-                    "worktree": "opencode",
-                    "branch": "none",
-                    "prompt": "none",
-                    "auto_finalize": "none"
-                }
-            })),
-        )
-        .await;
+    let (project_id, card_id, session_id, worktree) = drive_real_git_to_in_progress_with_settings(
+        &s,
+        "Explicit permissive worktree work",
+        Some(json!({
+            "ticket_start": {
+                "worktree": "opencode",
+                "branch": "none",
+                "prompt": "none",
+                "auto_finalize": "none"
+            }
+        })),
+    )
+    .await;
 
     assert_eq!(
         git_ok(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -2283,20 +2643,19 @@ async fn zero_commits_reaches_review_without_git_evidence_gate() {
 #[tokio::test]
 async fn configured_dirty_worktree_auto_committed_and_reaches_review() {
     let s = setup().await;
-    let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress_with_settings(
-            &s,
-            "Dirty worktree work",
-            Some(json!({
-                "ticket_start": {
-                    "branch": "ticket",
-                    "branch_template": "board/{card_id8}",
-                    "prompt": "commit",
-                    "auto_finalize": "commit"
-                }
-            })),
-        )
-        .await;
+    let (project_id, card_id, session_id, worktree) = drive_real_git_to_in_progress_with_settings(
+        &s,
+        "Dirty worktree work",
+        Some(json!({
+            "ticket_start": {
+                "branch": "ticket",
+                "branch_template": "board/{card_id8}",
+                "prompt": "commit",
+                "auto_finalize": "commit"
+            }
+        })),
+    )
+    .await;
 
     std::fs::write(worktree.join("dirty.txt"), "uncommitted\n")
         .expect("dirty.txt should be writable");
@@ -2322,7 +2681,10 @@ async fn configured_dirty_worktree_auto_committed_and_reaches_review() {
     let ahead: i64 = git_ok(&worktree, &["rev-list", "--count", "HEAD", "^master"])
         .parse()
         .unwrap_or(0);
-    assert!(ahead >= 1, "auto-commit should be ahead of base, got {ahead}");
+    assert!(
+        ahead >= 1,
+        "auto-commit should be ahead of base, got {ahead}"
+    );
     let comments = list_comments_ok(&s, &card_id).await;
     let _c = find_coordinator_comment(
         &comments,
@@ -2338,20 +2700,19 @@ async fn configured_dirty_worktree_auto_committed_and_reaches_review() {
 #[tokio::test]
 async fn configured_detached_worktree_reattached_to_ticket_branch_and_reaches_review() {
     let s = setup().await;
-    let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress_with_settings(
-            &s,
-            "Detached head work",
-            Some(json!({
-                "ticket_start": {
-                    "branch": "ticket",
-                    "branch_template": "board/{card_id8}",
-                    "prompt": "commit",
-                    "auto_finalize": "commit"
-                }
-            })),
-        )
-        .await;
+    let (project_id, card_id, session_id, worktree) = drive_real_git_to_in_progress_with_settings(
+        &s,
+        "Detached head work",
+        Some(json!({
+            "ticket_start": {
+                "branch": "ticket",
+                "branch_template": "board/{card_id8}",
+                "prompt": "commit",
+                "auto_finalize": "commit"
+            }
+        })),
+    )
+    .await;
 
     git_ok(&worktree, &["checkout", "--detach", "HEAD"]);
     commit_worktree_file(&worktree, "feature.txt", "hello\n", "add feature");
@@ -2374,7 +2735,10 @@ async fn configured_detached_worktree_reattached_to_ticket_branch_and_reaches_re
     let ahead: i64 = git_ok(&worktree, &["rev-list", "--count", "HEAD", "^master"])
         .parse()
         .unwrap_or(0);
-    assert!(ahead >= 1, "detached commit should be preserved on {branch}, ahead={ahead}");
+    assert!(
+        ahead >= 1,
+        "detached commit should be preserved on {branch}, ahead={ahead}"
+    );
     let comments = list_comments_ok(&s, &card_id).await;
     let _c = find_coordinator_comment(&comments, &[&branch, &session_id])
         .unwrap_or_else(|| {
@@ -2387,13 +2751,12 @@ async fn configured_detached_worktree_reattached_to_ticket_branch_and_reaches_re
 #[tokio::test]
 async fn transcript_fetch_failure_with_zero_commits_reaches_review() {
     let s = setup().await;
-    let (project_id, card_id, session_id, worktree) =
-        drive_real_git_to_in_progress_with_settings(
-            &s,
-            "Unfetchable zero-commit work",
-            Some(json!({"ticket_start": {"branch": "ticket", "auto_finalize": "none"}})),
-        )
-        .await;
+    let (project_id, card_id, session_id, worktree) = drive_real_git_to_in_progress_with_settings(
+        &s,
+        "Unfetchable zero-commit work",
+        Some(json!({"ticket_start": {"branch": "ticket", "auto_finalize": "none"}})),
+    )
+    .await;
 
     checkout_ticket_branch(&worktree, &card_id);
     set_message_mode_fail(&s.fake);
@@ -2409,8 +2772,7 @@ async fn transcript_fetch_failure_with_zero_commits_reaches_review() {
 #[tokio::test]
 async fn non_git_project_keeps_legacy_output_review() {
     let s = setup().await;
-    let (_support_dir, project_id) =
-        setup_synced_project(&s, "support", false, "oc-sup").await;
+    let (_support_dir, project_id) = setup_synced_project(&s, "support", false, "oc-sup").await;
 
     let _agent = create_agent_ok(
         s.app.clone(),
@@ -2734,7 +3096,6 @@ async fn running_task_part_corroborated_by_active_child_stays_in_progress() {
     );
 }
 
-
 #[tokio::test]
 async fn pre_worktree_command_runs_before_worktree_and_records_success_comment() {
     let s = setup().await;
@@ -2863,7 +3224,8 @@ async fn pre_worktree_command_failure_blocks_dispatch_with_actionable_error_and_
 
     let tick = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(
-        tick["failed"], json!(1),
+        tick["failed"],
+        json!(1),
         "tick should report a dispatch failure: {tick}"
     );
     assert_eq!(
@@ -2923,7 +3285,8 @@ async fn pre_worktree_command_failure_blocks_dispatch_with_actionable_error_and_
     move_card_to_kind(&s, &project_id, &card_id, "ready").await;
     let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(
-        tick2["dispatched"], json!(1),
+        tick2["dispatched"],
+        json!(1),
         "after clearing the hook and moving back to Ready, dispatch should succeed: {tick2}"
     );
     assert_eq!(
@@ -2968,7 +3331,8 @@ async fn pre_worktree_command_runs_in_worktree_none_mode_in_project_directory() 
 
     let tick = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(
-        tick["dispatched"], json!(1),
+        tick["dispatched"],
+        json!(1),
         "dispatch should succeed in worktree=none mode: {tick}"
     );
     assert_eq!(
@@ -3467,13 +3831,16 @@ async fn create_card_applies_project_default_agent_and_respects_explicit_pin() {
             Some(&s.cookie),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "explicit unassigned create: {card}");
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "explicit unassigned create: {card}"
+        );
         assert!(
             card["pinned_agent_id"].is_null(),
             "explicit pinned_agent_id {pinned} should leave the card unassigned (null), got: {card}"
         );
-        let fetched =
-            fetch_card_ok(s.app.clone(), &s.cookie, &id_of(&card, "card")).await;
+        let fetched = fetch_card_ok(s.app.clone(), &s.cookie, &id_of(&card, "card")).await;
         assert!(
             fetched["pinned_agent_id"].is_null(),
             "fetched card with explicit pinned_agent_id {pinned} should stay unassigned, got: {fetched}"

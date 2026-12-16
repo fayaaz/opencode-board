@@ -119,17 +119,17 @@ pub struct Config {
     /// landing configuration.
     pub landing_test_command: String,
     /// Host-side workflow command timeouts (seconds). Workflow shell
-    /// commands are dispatched to host OpenCode sessions rather than run
-    /// in the board container; these bound how long the board waits for
-    /// the authenticated structured callback before abandoning the run.
+    /// commands are executed inside host OpenCode sessions rather than run
+    /// in the board container; these bound how long the board waits for the
+    /// session shell result before treating the run as timed out.
     pub pre_worktree_command_timeout_secs: u64,
     pub pre_landing_command_timeout_secs: u64,
     pub post_landing_command_timeout_secs: u64,
     pub custom_landing_command_timeout_secs: u64,
     pub landing_test_command_timeout_secs: u64,
-    /// Optional public board URL override used in workflow prompts for the
-    /// callback URL. When `None`, build_app falls back to BOARD_URL /
-    /// BOARD_PUBLIC_URL / http://127.0.0.1:$PORT as before.
+    /// Optional public board URL override advertised to dispatched agents in
+    /// their board CLI instructions. When `None`, build_app falls back to
+    /// BOARD_URL / BOARD_PUBLIC_URL / http://127.0.0.1:$PORT as before.
     pub board_url: Option<String>,
     /// AI review reviewer-session *idle/no-progress* timeout (env
     /// `REVIEW_TIMEOUT_SECS`, default 300): resets whenever the reviewer
@@ -190,6 +190,11 @@ struct AppState {
     cookie_secure: bool,
     project_roots: Vec<PathBuf>,
     oc_client: reqwest::Client,
+    /// Dedicated client for host workflow shell POSTs and result polling. It
+    /// has no shared 15s total request timeout, so long-running landing test
+    /// commands (up to 1800s) are bounded by the configured per-command
+    /// workflow timeout instead.
+    oc_workflow_client: reqwest::Client,
     /// Long-lived streaming client for the upstream `/api/event` SSE relay.
     /// It must NOT set a total request timeout: reqwest's `.timeout` also
     /// covers reading the response body, which would abort a healthy SSE
@@ -211,11 +216,18 @@ struct AppState {
     post_landing_command_timeout_secs: u64,
     custom_landing_command_timeout_secs: u64,
     landing_test_command_timeout_secs: u64,
-    /// In-process waiters for host workflow command callbacks, keyed by run id.
+    /// In-process waiters for host-operation workflow command callbacks,
+    /// keyed by run id.
     workflow_waiters: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>>,
     landing_lock: Arc<tokio::sync::Mutex<()>>,
     review_timeout_secs: u64,
     review_poll_interval_ms: u64,
+    /// Process-instance id recorded on claimed AI review rows so a restarted
+    /// process can tell a dead owner's 'reviewing' row from its own live run.
+    instance_id: String,
+    /// Card ids with a live in-process review task/run; reconciliation never
+    /// starts a second poller for a review this process already owns.
+    review_runs: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 fn publish_json(state: &AppState, payload: Value) {
@@ -1703,8 +1715,21 @@ fn normalize_absolute_path(path: &Path) -> PathBuf {
     out
 }
 
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_absolute_path(path))
+/// Lexically normalize `path` and return it when it lies under one of the
+/// configured project roots, else `None`.
+///
+/// The board runs in a container that cannot resolve host paths reliably, so
+/// this never touches the filesystem: `.`/`..`/trailing slashes are folded
+/// textually and `Path::starts_with` compares whole components (a root
+/// `/a/b` never matches `/a/bc`). OpenCode's canonical project metadata is
+/// authoritative for sync, so a symlink under a root is accepted by its
+/// lexical path rather than resolved.
+fn normalize_under_project_roots(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_absolute_path(path);
+    roots
+        .iter()
+        .any(|root| normalized.starts_with(normalize_absolute_path(root)))
+        .then_some(normalized)
 }
 
 fn is_git_dir(directory: &str) -> bool {
@@ -1930,8 +1955,9 @@ struct LandingSettingsConfig {
     pr_command: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DirtyMainPolicy {
+    #[default]
     Block,
     Stash,
     Clean,
@@ -1944,12 +1970,6 @@ impl DirtyMainPolicy {
             DirtyMainPolicy::Stash => "stash",
             DirtyMainPolicy::Clean => "clean",
         }
-    }
-}
-
-impl Default for DirtyMainPolicy {
-    fn default() -> Self {
-        Self::Block
     }
 }
 
@@ -3032,8 +3052,7 @@ fn parse_dirty_main_policy_setting(value: &Value) -> Result<DirtyMainPolicy, Str
             let norm = text
                 .trim()
                 .to_ascii_lowercase()
-                .replace('_', "-")
-                .replace(' ', "-");
+                .replace(['_', ' '], "-");
             match norm.as_str() {
                 "" | "block" | "fail" | "refuse" | "error" | "none" | "default" => {
                     Ok(DirtyMainPolicy::Block)
@@ -5236,6 +5255,49 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             review_session_id.clone(),
         );
         obj.insert("review_round".to_owned(), review_rounds.clone());
+        // Additive in-flight review run ownership/lease surfacing: expose the
+        // owner + lease, the heartbeat age and a computed `stale` flag so the
+        // API/UI can distinguish an abandoned 'reviewing' run (dead board
+        // process, missing owner or expired lease) from a healthy one.
+        let review_owner = row
+            .try_get::<Option<String>, _>("review_owner")
+            .ok()
+            .flatten();
+        let review_lease_expires_at = row
+            .try_get::<Option<String>, _>("review_lease_expires_at")
+            .ok()
+            .flatten();
+        let now = Utc::now();
+        let review_age_secs = if review_status
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        {
+            review_updated_at
+                .as_str()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| {
+                    now.signed_duration_since(dt.with_timezone(&Utc))
+                        .num_seconds()
+                        .max(0)
+                })
+                .map(|secs| json!(secs))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let review_stale = review_status.as_str() == Some("reviewing") && {
+            let owner_missing = review_owner
+                .as_deref()
+                .map(|owner| owner.trim().is_empty())
+                .unwrap_or(true);
+            let lease_expired = review_lease_expires_at
+                .as_deref()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc) <= now)
+                .unwrap_or(true);
+            owner_missing || lease_expired
+        };
         let mut review = serde_json::Map::new();
         review.insert("status".to_owned(), review_status);
         review.insert("verdict".to_owned(), review_verdict);
@@ -5248,6 +5310,22 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         review.insert("rounds".to_owned(), review_rounds.clone());
         review.insert("error".to_owned(), review_error);
         review.insert("updated_at".to_owned(), review_updated_at);
+        review.insert(
+            "owner".to_owned(),
+            review_owner
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        review.insert(
+            "lease_expires_at".to_owned(),
+            review_lease_expires_at
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        review.insert("age_secs".to_owned(), review_age_secs);
+        review.insert("stale".to_owned(), json!(review_stale));
         // Additive reviewer-session identity/status object for the UI: the
         // same audit data as `review`, plus the `id`/`round` alias keys so
         // the drawer can open the reviewer transcript by session id.
@@ -6489,14 +6567,14 @@ async fn create_project(
         return Err(bad_request("directory is required"));
     }
 
-    let canonical_dir = canonicalize_or_normalize(Path::new(&directory_raw));
-    let under_root = state
-        .project_roots
-        .iter()
-        .any(|root| canonical_dir.starts_with(canonicalize_or_normalize(root)));
-    if !under_root {
-        return Err(bad_request("directory is outside project roots"));
+    if !Path::new(&directory_raw).is_absolute() {
+        return Err(bad_request("directory must be an absolute path"));
     }
+    let Some(canonical_dir) =
+        normalize_under_project_roots(&state.project_roots, Path::new(&directory_raw))
+    else {
+        return Err(bad_request("directory is outside project roots"));
+    };
     let directory = canonical_dir.display().to_string();
 
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE directory = ?")
@@ -6959,7 +7037,7 @@ async fn all_projects_board_response(
 
     let mut flat_cards: Vec<Value> = Vec::new();
     for card_row in &card_rows {
-        let mut card = card_json_with_agent(&state, card_row).await?;
+        let mut card = card_json_with_agent(state, card_row).await?;
         let project_name: Option<String> = card_row.try_get("project_name").ok().flatten();
         let list_kind: Option<String> = card_row.try_get("list_kind").ok().flatten();
         if let Some(obj) = card.as_object_mut() {
@@ -8148,15 +8226,12 @@ async fn sync_projects(
             skipped += 1;
             continue;
         };
-        let canonical_path = canonicalize_or_normalize(Path::new(canonical_raw));
-        let under_root = state
-            .project_roots
-            .iter()
-            .any(|root| canonical_path.starts_with(canonicalize_or_normalize(root)));
-        if !under_root {
+        let Some(canonical_path) =
+            normalize_under_project_roots(&state.project_roots, Path::new(canonical_raw))
+        else {
             skipped += 1;
             continue;
-        }
+        };
         let directory = canonical_path.display().to_string();
         let name = canonical_path
             .file_name()
@@ -8269,6 +8344,142 @@ async fn fetch_opencode_agents(
     Err("opencode agent response missing data array".to_owned())
 }
 
+/// Result of consulting OpenCode's agent catalog for project-local agents.
+struct ProjectLocalAgents {
+    /// Whether the catalog could be consulted at all: both the scoped and the
+    /// unscoped listing succeeded. A scoped listing without a global baseline
+    /// is UNAVAILABLE, never an empty catalog.
+    available: bool,
+    /// Project-local catalog entries (see [`fetch_project_local_agents`]).
+    agents: Vec<Value>,
+}
+
+impl ProjectLocalAgents {
+    /// The catalog could not be consulted, so it proves nothing about which
+    /// agents are project-local.
+    fn unavailable() -> Self {
+        Self {
+            available: false,
+            agents: Vec::new(),
+        }
+    }
+}
+
+/// Project-local agents from OpenCode's catalog: entries in the
+/// directory-scoped listing that the unscoped listing does not also return
+/// (the latter covers builtins and host-global agents) or that override a
+/// global entry's id with different agent-defining metadata.
+///
+/// `available` is false when either listing fails, so callers fall back to
+/// the file scan without treating the missing global baseline as "everything
+/// scoped is project-local".
+async fn fetch_project_local_agents(state: &AppState, directory: &str) -> ProjectLocalAgents {
+    let scoped = fetch_opencode_agents(state, Some(directory)).await;
+    let unscoped = fetch_opencode_agents(state, None).await;
+    let (scoped, unscoped) = match (scoped, unscoped) {
+        (Ok(scoped), Ok(unscoped)) => (scoped, unscoped),
+        (Err(err), _) => {
+            tracing::debug!("scoped agent catalog unavailable for {directory}: {err}");
+            return ProjectLocalAgents::unavailable();
+        }
+        (_, Err(err)) => {
+            tracing::debug!("unscoped agent catalog unavailable for {directory}: {err}");
+            return ProjectLocalAgents::unavailable();
+        }
+    };
+    let global_by_id: HashMap<&str, &Value> = unscoped
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| (id, entry))
+        })
+        .collect();
+    let agents = scoped
+        .into_iter()
+        .filter(|entry| match entry.get("id").and_then(Value::as_str) {
+            Some(id) => match global_by_id.get(id) {
+                // A same-id scoped entry is a project override only when its
+                // agent-defining metadata differs from the global entry.
+                // Identical metadata stays global.
+                Some(global) => {
+                    CatalogAgentFields::from_entry(id, entry)
+                        != CatalogAgentFields::from_entry(id, global)
+                }
+                None => true,
+            },
+            None => true,
+        })
+        .collect();
+    ProjectLocalAgents {
+        available: true,
+        agents,
+    }
+}
+
+/// Normalised fields of an upstream `GET /api/agent` catalog entry, shared by
+/// the import route and the read-model sync so both parse entries the same way.
+///
+/// Equality is the agent's identity: two entries with equal fields describe the
+/// same agent regardless of unrelated location/transport fields, which is how a
+/// project override (same id, different definition) is told apart from a global
+/// agent that merely also appears in the directory-scoped listing.
+#[derive(PartialEq, Eq)]
+struct CatalogAgentFields {
+    name: String,
+    description: String,
+    mode: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    system: String,
+    color: Option<String>,
+}
+
+impl CatalogAgentFields {
+    fn from_entry(slug: &str, entry: &Value) -> Self {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slug.to_owned());
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mode = entry
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "primary".to_owned());
+        let (provider_id, model_id, variant) = parse_agent_model(entry);
+        let system = entry
+            .get("system")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let color = entry
+            .get("color")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self {
+            name,
+            description,
+            mode,
+            provider_id,
+            model_id,
+            variant,
+            system,
+            color,
+        }
+    }
+}
+
 fn parse_agent_model(entry: &Value) -> (Option<String>, Option<String>, Option<String>) {
     fn cleaned(value: Option<&str>) -> Option<String> {
         value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
@@ -8342,34 +8553,7 @@ async fn materialize_opencode_agent(
     if duplicate > 0 {
         return Err(conflict("agent slug already exists"));
     }
-    let name = entry
-        .get("name")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| slug.to_owned());
-    let description = entry
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mode = entry
-        .get("mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "primary".to_owned());
-    let (provider_id, model_id, variant) = parse_agent_model(entry);
-    let system = entry
-        .get("system")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let color = entry
-        .get("color")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let fields = CatalogAgentFields::from_entry(slug, entry);
     let file_path: Option<String> = None;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -8383,14 +8567,14 @@ async fn materialize_opencode_agent(
     .bind(&id)
     .bind(project_id)
     .bind(slug)
-    .bind(&name)
-    .bind(&description)
-    .bind(&mode)
-    .bind(&provider_id)
-    .bind(&model_id)
-    .bind(&variant)
-    .bind(&system)
-    .bind(&color)
+    .bind(&fields.name)
+    .bind(&fields.description)
+    .bind(&fields.mode)
+    .bind(&fields.provider_id)
+    .bind(&fields.model_id)
+    .bind(&fields.variant)
+    .bind(&fields.system)
+    .bind(&fields.color)
     .bind(file_path)
     .bind(&now)
     .bind(&now)
@@ -8635,22 +8819,179 @@ struct AgentSyncReport {
     agent_files: Vec<Value>,
 }
 
-/// Scan `<project>/.opencode/agents/*.md` and upsert the board's
-/// read-model agent rows from the files (the single source of truth).
+/// One `agent_files` entry: `synced` when `error` is `None`, else `error`.
+fn agent_file_entry(slug: &str, file_path: &str, error: Option<String>) -> Value {
+    json!({
+        "slug": slug,
+        "file_path": file_path,
+        "status": if error.is_some() { "error" } else { "synced" },
+        "error": error,
+    })
+}
+
+/// Upsert one OpenCode catalog entry into the agent read-model, returning
+/// `true` when a new row was created. The catalog exposes no
+/// steps/max_concurrent/enabled or file path, so an existing row keeps its DB
+/// id and those local columns.
+async fn upsert_catalog_agent(
+    state: &AppState,
+    project_id: &str,
+    slug: &str,
+    fields: &CatalogAgentFields,
+    file_path: &str,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    let now = Utc::now().to_rfc3339();
+    let existing_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(project_id)
+            .bind(slug)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let Some(row_id) = existing_id else {
+        sqlx::query(
+            "INSERT INTO agents \
+             (id, project_id, slug, name, description, mode, provider_id, model_id, \
+              variant, system, color, steps, tags, max_concurrent, enabled, file_path, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', 3, 1, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(project_id)
+        .bind(slug)
+        .bind(&fields.name)
+        .bind(&fields.description)
+        .bind(&fields.mode)
+        .bind(&fields.provider_id)
+        .bind(&fields.model_id)
+        .bind(&fields.variant)
+        .bind(&fields.system)
+        .bind(&fields.color)
+        .bind(file_path)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        return Ok(true);
+    };
+    sqlx::query(
+        "UPDATE agents SET name = ?, description = ?, mode = ?, provider_id = ?, \
+         model_id = ?, variant = ?, system = ?, color = ?, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&fields.name)
+    .bind(&fields.description)
+    .bind(&fields.mode)
+    .bind(&fields.provider_id)
+    .bind(&fields.model_id)
+    .bind(&fields.variant)
+    .bind(&fields.system)
+    .bind(&fields.color)
+    .bind(&now)
+    .bind(&row_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(false)
+}
+
+/// File-backed rows whose slug no longer appears in the sync source: kept so
+/// pinned cards still resolve, but reported as orphaned (never deleted).
+async fn orphaned_file_agent_slugs(
+    state: &AppState,
+    project_id: &str,
+    present_slugs: &HashSet<String>,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let rows =
+        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND file_path IS NOT NULL")
+            .bind(project_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get::<String, _>("slug"))
+        .filter(|slug| !present_slugs.contains(slug))
+        .map(|slug| json!(slug))
+        .collect())
+}
+
+/// Upsert OpenCode's project-local catalog entries into the read model and
+/// report the departed file-backed rows as orphaned.
+async fn mirror_project_local_agents(
+    state: &AppState,
+    project_id: &str,
+    directory: &str,
+    agents: &[Value],
+    report: &mut AgentSyncReport,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let mut present_slugs: HashSet<String> = HashSet::new();
+    for entry in agents {
+        let slug = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        present_slugs.insert(slug.clone());
+        // The catalog carries no file path; the conventional location
+        // doubles as the sync-owned marker orphan detection reads.
+        let file_path = format!("{directory}/.opencode/agents/{slug}.md");
+        if !valid_slug(&slug) {
+            let entry = agent_file_entry(
+                &slug,
+                &file_path,
+                Some(format!("invalid agent slug: {slug}")),
+            );
+            report.errors.push(entry.clone());
+            report.agent_files.push(entry);
+            continue;
+        }
+        let fields = CatalogAgentFields::from_entry(&slug, entry);
+        if upsert_catalog_agent(state, project_id, &slug, &fields, &file_path).await? {
+            report.created += 1;
+        } else {
+            report.updated += 1;
+        }
+        report
+            .agent_files
+            .push(agent_file_entry(&slug, &file_path, None));
+    }
+    report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
+    Ok(())
+}
+
+/// Sync the board's read-model agent rows for a project.
 ///
-/// Every existing row for a slug tracks its file, keeping its DB id
-/// stable across edits; the board never writes agent files. Deleted
-/// files keep their row and surface as orphaned, never a silent delete.
-/// Malformed files are reported per-file, never fatal.
+/// OpenCode's agent catalog is consulted first: when it is available and lists
+/// project-local agents, those entries are upserted and departed ones are
+/// reported orphaned. The `<project>/.opencode/agents/*.md` scan runs only as a
+/// fallback when the catalog is unavailable or lists no project-local agents.
+///
+/// Every existing row for a slug keeps its DB id stable across edits; the
+/// board never writes agent files. Departed agents keep their row and surface
+/// as orphaned, never a silent delete. Malformed files/entries are reported
+/// per item, never fatal.
 async fn sync_project_agent_files(
     state: &AppState,
     project_id: &str,
     directory: &str,
 ) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
     let mut report = AgentSyncReport::default();
+
+    let catalog = fetch_project_local_agents(state, directory).await;
+    if catalog.available && !catalog.agents.is_empty() {
+        mirror_project_local_agents(state, project_id, directory, &catalog.agents, &mut report)
+            .await?;
+        return Ok(report);
+    }
+
     let agents_dir = Path::new(directory).join(".opencode").join("agents");
     let mut paths: Vec<PathBuf> = Vec::new();
+    let mut agents_dir_read = false;
     if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+        agents_dir_read = true;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|ext| ext == "md").unwrap_or(false) {
@@ -8668,16 +9009,12 @@ async fn sync_project_agent_files(
             .unwrap_or_default();
         present_slugs.insert(slug.clone());
         let file_path = path.display().to_string();
-        let error_entry = |message: String| {
-            json!({
-                "slug": slug,
-                "file_path": file_path,
-                "status": "error",
-                "error": message,
-            })
-        };
         if !valid_slug(&slug) {
-            let entry = error_entry(format!("invalid agent slug: {slug}"));
+            let entry = agent_file_entry(
+                &slug,
+                &file_path,
+                Some(format!("invalid agent slug: {slug}")),
+            );
             report.errors.push(entry.clone());
             report.agent_files.push(entry);
             continue;
@@ -8688,7 +9025,7 @@ async fn sync_project_agent_files(
         {
             Ok(parsed) => parsed,
             Err(message) => {
-                let entry = error_entry(message);
+                let entry = agent_file_entry(&slug, &file_path, Some(message));
                 report.errors.push(entry.clone());
                 report.agent_files.push(entry);
                 continue;
@@ -8734,12 +9071,9 @@ async fn sync_project_agent_files(
             .await
             .map_err(internal_error)?;
             report.created += 1;
-            report.agent_files.push(json!({
-                "slug": slug,
-                "file_path": file_path,
-                "status": "synced",
-                "error": Value::Null,
-            }));
+            report
+                .agent_files
+                .push(agent_file_entry(&slug, &file_path, None));
             continue;
         };
 
@@ -8782,25 +9116,18 @@ async fn sync_project_agent_files(
             .map_err(internal_error)?;
             report.updated += 1;
         }
-        report.agent_files.push(json!({
-            "slug": slug,
-            "file_path": file_path,
-            "status": "synced",
-            "error": Value::Null,
-        }));
+        report
+            .agent_files
+            .push(agent_file_entry(&slug, &file_path, None));
     }
 
-    let file_rows =
-        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND file_path IS NOT NULL")
-            .bind(project_id)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    for row in &file_rows {
-        let slug: String = row.get("slug");
-        if !present_slugs.contains(&slug) {
-            report.orphaned.push(json!(slug));
-        }
+    // Only positive evidence that rows were deleted may orphan them: a
+    // successfully read `.opencode/agents` directory, or a successfully
+    // consulted catalog (which already established the project-local set).
+    // A missing/unreadable directory proves nothing, and neither does an
+    // unavailable catalog (a scoped listing without a global baseline).
+    if agents_dir_read || catalog.available {
+        report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
     }
     Ok(report)
 }
@@ -8928,7 +9255,7 @@ async fn updated_card_json(
     let Some(row) = row else {
         return Err(not_found());
     };
-    card_json_with_agent(&state, &row).await
+    card_json_with_agent(state, &row).await
 }
 
 /// Tolerate both real permission shapes: a bare array and
@@ -9797,8 +10124,8 @@ async fn ensure_ticket_branch_with_host(
     Ok(true)
 }
 
-/// Result of one host-side workflow command run reported through the
-/// authenticated per-run callback. `status` is a human-readable exit/timeout
+/// Result of one host-side workflow command run reported structurally by
+/// the OpenCode session shell API. `status` is a human-readable exit/timeout
 /// summary (e.g. `exit status: 7` or `timed out after 120 second(s)`).
 #[derive(Clone, Debug)]
 struct WorkflowCommandResult {
@@ -9809,6 +10136,8 @@ struct WorkflowCommandResult {
     session_id: Option<String>,
     session_kind: String,
     fallback_reason: Option<String>,
+    /// OpenCode session shell id returned by `POST /api/session/{id}/shell`.
+    shell_id: Option<String>,
     /// Whether the resolved session was created short-lived by the workflow
     /// runner and would normally be cleaned up after the run.
     session_ephemeral: bool,
@@ -9828,15 +10157,19 @@ struct WorkflowRunSnapshot {
 }
 
 /// Human-readable audit suffix naming the host session that ran a workflow
-/// command and whether it was the implementer session, a card-start session,
-/// or a short-lived fallback (plus why a fallback was needed).
+/// command (implementer/card-start vs short-lived fallback, plus fallback
+/// reason) and the OpenCode shell execution id.
 fn workflow_session_label(outcome: &WorkflowCommandResult) -> String {
     let sid = outcome.session_id.as_deref().unwrap_or("?");
-    match outcome.fallback_reason.as_deref() {
+    let base = match outcome.fallback_reason.as_deref() {
         Some(reason) if !reason.is_empty() => {
             format!("host session {sid} ({}; {reason})", outcome.session_kind)
         }
         _ => format!("host session {sid} ({})", outcome.session_kind),
+    };
+    match outcome.shell_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(shell_id) => format!("{base}, OpenCode shell {shell_id}"),
+        None => base,
     }
 }
 
@@ -9877,8 +10210,10 @@ struct WorkflowCommandRequest {
     cwd: String,
     env: Vec<(String, String)>,
     timeout_secs: u64,
-    /// Directory for a newly created short-lived host session (the project
-    /// main checkout); the command's own cwd is passed explicitly in `cwd`.
+    /// Directory an existing target session was created in; used to avoid a
+    /// redundant move when it already matches the command `cwd`. Short-lived
+    /// fallback sessions are created directly in `cwd` because the real
+    /// session shell runs in the session's own working directory.
     session_directory: String,
     session_target: WorkflowSessionTarget,
     /// When true, a short-lived session resolved for this run is not cleaned
@@ -9911,67 +10246,52 @@ fn sanitize_workflow_output(combined: &str) -> String {
 
 const WORKFLOW_OUTPUT_TAIL_CHARS: usize = 2000;
 
-fn workflow_command_prompt(
+fn shell_json_error_text(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .map(|value| {
+            let data = value.get("data").unwrap_or(&value);
+            for key in ["error", "message", "detail"] {
+                if let Some(text) = data.get(key).and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        return text.trim().to_owned();
+                    }
+                }
+            }
+            let truncated: String = body.trim().chars().take(500).collect();
+            truncated
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| body.trim().chars().take(500).collect())
+}
+
+fn shell_api_unavailable_error(command: &str, session_id: &str, status: u16, body: &str) -> String {
+    let detail = shell_json_error_text(body);
+    format!(
+        "OpenCode session shell API is unavailable (POST /api/session/{session_id}/shell \
+         returned HTTP {status}: {detail}); command `{command}` was not run. The host \
+         OpenCode version must support the V2 session shell API (/shell); upgrade OpenCode \
+         to a V2 build exposing the session shell API and retry. There is no container \
+         shell fallback."
+    )
+}
+
+/// Prompt for a fixed deterministic host operation executed by the plugin's
+/// `board_run_host_operation` tool and reported through the authenticated
+/// per-run callback. Shell workflow commands do not use this prompt; they
+/// execute directly through the OpenCode session shell API.
+fn host_operation_prompt(
     run_id: &str,
     token: &str,
     board_url: &str,
     callback_url: &str,
     req: &WorkflowCommandRequest,
 ) -> String {
-    if let Some(host_operation) = &req.host_operation {
-        let block = json!({
-            "kind": "host-operation",
-            "run_id": run_id,
-            "token": token,
-            "url": board_url,
-            "callback_url": callback_url,
-            "card_id": req.card_id,
-            "project_id": req.project_id,
-            "purpose": req.purpose,
-            "operation": host_operation.operation,
-            "args": host_operation.args,
-            "timeout_seconds": req.timeout_secs,
-        });
-        let args_pretty = serde_json::to_string_pretty(&host_operation.args)
-            .unwrap_or_else(|_| host_operation.args.to_string());
-        return format!(
-            "OpenCode Board host operation (run {run_id}, purpose: {purpose}).\n\n\
-             Execute this fixed deterministic host operation on the HOST and report its \
-             structured result to the board. It is a fixed plumbing operation: do not \
-             decide, replace, or modify git commands, and do not do any other work before \
-             reporting the result.\n\n\
-             Operation: {operation}\n\
-             Arguments:\n```json\n{args_pretty}\n```\n\n\
-             Timeout: {timeout_secs} seconds\n\n\
-             Call `board_run_host_operation` with {{\"run_id\":\"{run_id}\"}}; it executes \
-             exactly this fixed operation on the host and posts the structured result for \
-             you. The board accepts only the authenticated structured callback for this \
-             run (per-run token below); plain assistant text is ignored.\n\n\
-             ```board-workflow\n{block}\n```\n",
-            purpose = req.purpose,
-            operation = host_operation.operation,
-            args_pretty = args_pretty,
-            timeout_secs = req.timeout_secs,
-            run_id = run_id,
-            block = block,
-        );
-    }
-    let mut env_obj = serde_json::Map::new();
-    for (key, value) in &req.env {
-        env_obj.insert(key.clone(), Value::String(value.clone()));
-    }
-    let env_value = Value::Object(env_obj);
-    let env_lines = if req.env.is_empty() {
-        "(none beyond the host shell environment)".to_owned()
-    } else {
-        req.env
-            .iter()
-            .map(|(k, v)| format!("export {k}={v:?}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+    let Some(host_operation) = &req.host_operation else {
+        return String::new();
     };
     let block = json!({
-        "kind": "workflow-command",
+        "kind": "host-operation",
         "run_id": run_id,
         "token": token,
         "url": board_url,
@@ -9979,35 +10299,311 @@ fn workflow_command_prompt(
         "card_id": req.card_id,
         "project_id": req.project_id,
         "purpose": req.purpose,
-        "command": req.command,
-        "cwd": req.cwd,
-        "env": env_value,
+        "operation": host_operation.operation,
+        "args": host_operation.args,
         "timeout_seconds": req.timeout_secs,
     });
+    let args_pretty = serde_json::to_string_pretty(&host_operation.args)
+        .unwrap_or_else(|_| host_operation.args.to_string());
     format!(
-        "OpenCode Board host workflow command (run {run_id}, purpose: {purpose}).\n\n\
-         Execute this exact shell command on the HOST, in the given working directory, \
-         with the given environment variables. Do not modify, shorten, or re-quote the \
-         command, and do not do any other work before reporting the result.\n\n\
-         Command:\n```sh\n{command}\n```\n\n\
-         Working directory: {cwd}\n\
-         Environment:\n{env_lines}\n\
+        "OpenCode Board host operation (run {run_id}, purpose: {purpose}).\n\n\
+         Execute this fixed deterministic host operation on the HOST and report its \
+         structured result to the board. It is a fixed plumbing operation: do not \
+         decide, replace, or modify git commands, and do not do any other work before \
+         reporting the result.\n\n\
+         Operation: {operation}\n\
+         Arguments:\n```json\n{args_pretty}\n```\n\n\
          Timeout: {timeout_secs} seconds\n\n\
-         Run it with your host shell tool and then call `board_report_workflow_command` \
-         with run_id, exit_code, stdout, stderr, duration_ms and timed_out; or call \
-         `board_run_workflow_command` with {{\"run_id\":\"{run_id}\"}} and it will execute \
-         exactly this command on the host and report the structured result for you. \
-         The board accepts only the authenticated structured callback for this run \
-         (per-run token below); plain assistant text is ignored.\n\n\
+         Call `board_run_host_operation` with {{\"run_id\":\"{run_id}\"}}; it executes \
+         exactly this fixed operation on the host and posts the structured result for \
+         you. The board accepts only the authenticated structured callback for this \
+         run (per-run token below); plain assistant text is ignored.\n\n\
          ```board-workflow\n{block}\n```\n",
         purpose = req.purpose,
-        command = req.command,
-        cwd = req.cwd,
-        env_lines = env_lines,
+        operation = host_operation.operation,
+        args_pretty = args_pretty,
         timeout_secs = req.timeout_secs,
         run_id = run_id,
         block = block,
     )
+}
+
+/// Quote one value for a POSIX shell assignment (`export KEY='value'`).
+fn shell_quote_assignment(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The real OpenCode session shell API accepts only `{id?, command}` in its
+/// request body (`additionalProperties: false`) and runs in the target
+/// session's own working directory. Propagate workflow env vars through the
+/// command text itself.
+fn build_workflow_shell_command(command: &str, env: &[(String, String)]) -> String {
+    if env.is_empty() {
+        return command.to_owned();
+    }
+    let assignments = env
+        .iter()
+        .map(|(key, value)| format!("{key}={}", shell_quote_assignment(value)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("export {assignments}\n{command}")
+}
+
+const WORKFLOW_SHELL_POLL_INTERVAL_MS: u64 = 100;
+
+#[derive(Clone, Debug)]
+struct WorkflowShellMessage {
+    shell_id: Option<String>,
+    message_id: Option<String>,
+    command: Option<String>,
+    status: String,
+    exit_code: Option<i64>,
+    output: String,
+    timed_out_flag: bool,
+}
+
+impl WorkflowShellMessage {
+    fn identifier(&self) -> Option<&str> {
+        self.shell_id.as_deref().or(self.message_id.as_deref())
+    }
+
+    fn is_terminal(&self) -> bool {
+        let status = self.status.trim().to_ascii_lowercase();
+        !matches!(
+            status.as_str(),
+            "" | "running" | "pending" | "started" | "queued"
+        )
+    }
+}
+
+fn value_string_field(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn parse_workflow_shell_messages(value: &Value) -> Vec<WorkflowShellMessage> {
+    let items: &[Value] = if let Some(array) = value.as_array() {
+        array.as_slice()
+    } else if let Some(array) = value.get("data").and_then(Value::as_array) {
+        array.as_slice()
+    } else if let Some(array) = value.get("messages").and_then(Value::as_array) {
+        array.as_slice()
+    } else {
+        &[]
+    };
+    let mut messages = Vec::new();
+    for item in items {
+        let is_shell = item.get("type").and_then(Value::as_str) == Some("shell")
+            || item.get("shellID").is_some()
+            || item.get("shellId").is_some()
+            || item.get("shell_id").is_some();
+        if !is_shell {
+            continue;
+        }
+        let shell_id = value_string_field(item, &["shellID", "shellId", "shell_id"]);
+        let message_id = value_string_field(item, &["id"]);
+        let command = value_string_field(item, &["command", "cmd"]);
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let exit_code = item
+            .get("exit")
+            .or_else(|| item.get("exitCode"))
+            .or_else(|| item.get("exit_code"))
+            .and_then(Value::as_i64);
+        let mut output = match item.get("output") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Object(map)) => map
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            _ => String::new(),
+        };
+        if let Some(stderr) = item
+            .get("stderr")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(stderr);
+        }
+        let timed_out_flag = item
+            .get("timed_out")
+            .or_else(|| item.get("timedOut"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        messages.push(WorkflowShellMessage {
+            shell_id,
+            message_id,
+            command,
+            status,
+            exit_code,
+            output,
+            timed_out_flag,
+        });
+    }
+    messages
+}
+
+/// Query the session's shell messages (real OpenCode v2.4.5 exposes the
+/// session shell message with `shellID`, `status`, `exit` and output).
+async fn fetch_workflow_shell_messages(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Vec<WorkflowShellMessage>, String> {
+    let path = format!(
+        "/api/session/{}/message?type=shell&order=desc",
+        encode_path_segment(session_id)
+    );
+    let request = state
+        .oc_workflow_client
+        .get(format!("{}{}", state.opencode_url, path));
+    let (status, text) = state.oc_send(request).await?;
+    if !status.is_success() {
+        let detail: String = text.chars().take(300).collect();
+        return Err(format!("opencode {status}: {detail}"));
+    }
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|err| format!("opencode returned invalid JSON: {err}"))?;
+    Ok(parse_workflow_shell_messages(&value))
+}
+
+fn find_new_workflow_shell_message<'a>(
+    messages: &'a [WorkflowShellMessage],
+    snapshot: &HashSet<String>,
+    expected_command: &str,
+) -> Option<&'a WorkflowShellMessage> {
+    let new_messages: Vec<&WorkflowShellMessage> = messages
+        .iter()
+        .filter(|message| {
+            message
+                .identifier()
+                .is_some_and(|id| !snapshot.contains(id))
+        })
+        .collect();
+    new_messages
+        .iter()
+        .copied()
+        .find(|message| {
+            message
+                .command
+                .as_deref()
+                .is_none_or(|command| command == expected_command)
+        })
+        .or_else(|| new_messages.first().copied())
+}
+
+fn workflow_shell_outcome(
+    message: &WorkflowShellMessage,
+    timeout_secs: u64,
+    session_id: String,
+    session_kind: String,
+    fallback_reason: Option<String>,
+) -> WorkflowCommandResult {
+    let status_text = message.status.trim().to_owned();
+    let status_lower = status_text.to_ascii_lowercase();
+    let timed_out = message.timed_out_flag
+        || matches!(
+            status_lower.as_str(),
+            "timed_out" | "timed-out" | "timeout" | "timedout"
+        );
+    let output_tail = sanitize_workflow_output(&message.output);
+    let failed_status = matches!(
+        status_lower.as_str(),
+        "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "aborted"
+            | "killed"
+            | "timed_out"
+            | "timed-out"
+            | "timeout"
+            | "timedout"
+    );
+    let success = !timed_out && !failed_status && message.exit_code == Some(0);
+    let status = if timed_out {
+        format!("timed out after {timeout_secs} second(s)")
+    } else if status_lower == "killed" {
+        match message.exit_code {
+            Some(code) => format!("killed (exit status: {code})"),
+            None => "killed".to_owned(),
+        }
+    } else if let Some(code) = message.exit_code {
+        format!("exit status: {code}")
+    } else if !status_text.is_empty() {
+        format!("shell status: {status_text}")
+    } else {
+        "exit status: 1".to_owned()
+    };
+    WorkflowCommandResult {
+        status,
+        success,
+        timed_out,
+        output_tail,
+        session_id: Some(session_id),
+        session_kind,
+        fallback_reason,
+        shell_id: message.shell_id.clone(),
+        session_ephemeral: false,
+        result: json!({}),
+    }
+}
+
+fn workflow_command_timed_out(
+    timeout_secs: u64,
+    session_id: String,
+    session_kind: String,
+    fallback_reason: Option<String>,
+    shell_id: Option<String>,
+) -> WorkflowCommandResult {
+    WorkflowCommandResult {
+        status: format!("timed out after {timeout_secs} second(s)"),
+        success: false,
+        timed_out: true,
+        output_tail: String::new(),
+        session_id: Some(session_id),
+        session_kind,
+        fallback_reason,
+        shell_id,
+        session_ephemeral: false,
+        result: json!({}),
+    }
+}
+
+async fn interrupt_or_cleanup_workflow_session(
+    state: &AppState,
+    session_id: &str,
+    ephemeral: bool,
+    retain_ephemeral: bool,
+) {
+    if ephemeral {
+        if !retain_ephemeral {
+            cleanup_workflow_session(state, session_id).await;
+        }
+    } else {
+        let _ = state
+            .oc_post(
+                &format!("/api/session/{}/interrupt", encode_path_segment(session_id)),
+                &json!({}),
+            )
+            .await;
+    }
 }
 
 async fn cleanup_workflow_session(state: &AppState, session_id: &str) {
@@ -10248,8 +10844,7 @@ async fn resolve_workflow_target_session(
                             purpose = req.purpose,
                             "implementer card session is busy; falling back to a short-lived host workflow session"
                         );
-                        let session_id =
-                            create_workflow_host_session(state, &req.session_directory).await?;
+                        let session_id = create_workflow_host_session(state, &req.cwd).await?;
                         return Ok(ResolvedWorkflowSession {
                             session_id,
                             ephemeral: true,
@@ -10266,8 +10861,7 @@ async fn resolve_workflow_target_session(
                             purpose = req.purpose,
                             "implementer card session is missing or archived; starting a short-lived host workflow session"
                         );
-                        let session_id =
-                            create_workflow_host_session(state, &req.session_directory).await?;
+                        let session_id = create_workflow_host_session(state, &req.cwd).await?;
                         return Ok(ResolvedWorkflowSession {
                             session_id,
                             ephemeral: true,
@@ -10282,7 +10876,7 @@ async fn resolve_workflow_target_session(
             }
         }
     }
-    let session_id = create_workflow_host_session(state, &req.session_directory).await?;
+    let session_id = create_workflow_host_session(state, &req.cwd).await?;
     Ok(ResolvedWorkflowSession {
         session_id,
         ephemeral: true,
@@ -10298,8 +10892,8 @@ async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<Str
         .map_err(|err| {
             format!(
                 "could not create host OpenCode session for workflow command: {err} \
-                 (ensure the host OpenCode service is reachable and the opencode-board \
-                 plugin with workflow command support is installed)"
+                 (ensure the host OpenCode V2 service is reachable and supports the \
+                 session shell API)"
             )
         })?;
     let session_id = opencode_session_id_from_value(&resp).ok_or_else(|| {
@@ -10334,12 +10928,203 @@ async fn mark_workflow_run_failed(pool: &SqlitePool, run_id: &str) {
     .await;
 }
 
-/// Dispatch one workflow shell command to a host OpenCode session in `cwd`
-/// and wait for the authenticated structured callback. The board itself
-/// never spawns `sh`; a timeout marks the run timed out, invalidates the
-/// one-time callback, and interrupts/removes the host session before
-/// returning (so the serialized landing lock is always released).
+/// Execute one workflow shell command inside a host OpenCode session via the
+/// real OpenCode v2.4.5 session shell API:
+/// `POST /api/session/{session_id}/shell` with a `{ "command": ... }` body
+/// only (`additionalProperties: false`), which runs in the target session's
+/// own working directory and returns `204 No Content`. Explicit command cwd
+/// is reconciled by creating the short-lived session there or moving the
+/// reused session to it, env vars are propagated in the command text, and the
+/// structured result is read from the session shell message (`shellID`,
+/// `status`, `exit`, output) until it reaches a terminal state or the
+/// configured timeout. The board container never spawns `sh -c` for workflow
+/// commands.
 async fn run_host_workflow_command(
+    state: &AppState,
+    req: WorkflowCommandRequest,
+) -> Result<WorkflowCommandResult, String> {
+    if req.host_operation.is_some() {
+        return run_host_operation_command(state, req).await;
+    }
+    let timeout_secs = req.timeout_secs.max(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let resolved = resolve_workflow_target_session(state, &req).await?;
+    let session_id = resolved.session_id;
+    let ephemeral_session = resolved.ephemeral;
+    let session_kind = resolved.session_kind.to_owned();
+    let fallback_reason = resolved.fallback_reason;
+    let should_reconcile_cwd = match &req.session_target {
+        // A reused implementer session may live in the ticket worktree or any
+        // previous command directory; move it to the command cwd.
+        WorkflowSessionTarget::ReuseOrNew(_) => !ephemeral_session,
+        // Existing card-start sessions are created in the project directory;
+        // move only if the requested cwd differs.
+        WorkflowSessionTarget::Existing(_) => req.session_directory != req.cwd,
+        // A cached session shared from a host-operation bridge lives in its
+        // recorded directory; move it when the shell needs a different cwd.
+        WorkflowSessionTarget::Resolved { .. } => req.session_directory != req.cwd,
+    };
+    if should_reconcile_cwd {
+        if let Err(err) = move_workflow_session_to_directory(state, &session_id, &req.cwd).await {
+            if ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
+            }
+            return Err(format!(
+                "could not set host workflow session {session_id} working directory to {} \
+                 for command `{}`: {err}",
+                req.cwd, req.command
+            ));
+        }
+    }
+    let built_command = build_workflow_shell_command(&req.command, &req.env);
+    // The real session shell POST returns 204 with no body, so snapshot the
+    // existing shell messages first to identify the shell created below.
+    let snapshot: HashSet<String> = {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            HashSet::new()
+        } else {
+            match tokio::time::timeout(
+                remaining.min(std::time::Duration::from_secs(5)),
+                fetch_workflow_shell_messages(state, &session_id),
+            )
+            .await
+            {
+                Ok(Ok(messages)) => messages
+                    .into_iter()
+                    .filter_map(|message| message.identifier().map(str::to_owned))
+                    .collect(),
+                _ => HashSet::new(),
+            }
+        }
+    };
+    let path = format!("/api/session/{}/shell", encode_path_segment(&session_id));
+    let request = state
+        .oc_workflow_client
+        .post(format!("{}{}", state.opencode_url, path))
+        .json(&json!({ "command": built_command.clone() }));
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let post_result = if remaining.is_zero() {
+        None
+    } else {
+        tokio::time::timeout(remaining, state.oc_send(request))
+            .await
+            .ok()
+    };
+    let (status, body) = match post_result {
+        None => {
+            interrupt_or_cleanup_workflow_session(
+                state,
+                &session_id,
+                ephemeral_session,
+                req.retain_ephemeral_session,
+            )
+            .await;
+            return Ok(workflow_command_timed_out(
+                timeout_secs,
+                session_id,
+                session_kind,
+                fallback_reason,
+                None,
+            ));
+        }
+        Some(Err(err)) => {
+            if ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
+            }
+            return Err(format!(
+                "OpenCode session shell API request failed for command `{}` on session \
+                 {session_id} (POST /api/session/{session_id}/shell): {err}; the host OpenCode \
+                 version must support the V2 session shell API and be reachable (there is no \
+                 container shell fallback)",
+                req.command
+            ));
+        }
+        Some(Ok((status, body))) => (status.as_u16(), body),
+    };
+    if status == 404 || status == 405 {
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
+        return Err(shell_api_unavailable_error(
+            &req.command,
+            &session_id,
+            status,
+            &body,
+        ));
+    }
+    if !(200..300).contains(&status) {
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
+        let detail = shell_json_error_text(&body);
+        return Err(format!(
+            "OpenCode session shell API request failed for command `{}` on session \
+             {session_id} (POST /api/session/{session_id}/shell returned HTTP {status}): \
+             {detail} (ensure the host OpenCode V2 session shell API is available; there is \
+             no container shell fallback)",
+            req.command
+        ));
+    }
+    let mut last_shell_id: Option<String> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let messages = if remaining.is_zero() {
+            Vec::new()
+        } else {
+            match tokio::time::timeout(remaining, fetch_workflow_shell_messages(state, &session_id))
+                .await
+            {
+                Ok(Ok(messages)) => messages,
+                _ => Vec::new(),
+            }
+        };
+        if let Some(message) = find_new_workflow_shell_message(&messages, &snapshot, &built_command)
+        {
+            if let Some(shell_id) = &message.shell_id {
+                last_shell_id = Some(shell_id.clone());
+            }
+            if message.is_terminal() {
+                if ephemeral_session && !req.retain_ephemeral_session {
+                    cleanup_workflow_session(state, &session_id).await;
+                }
+                return Ok(workflow_shell_outcome(
+                    message,
+                    timeout_secs,
+                    session_id,
+                    session_kind,
+                    fallback_reason,
+                ));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(
+            WORKFLOW_SHELL_POLL_INTERVAL_MS,
+        )))
+        .await;
+    }
+    interrupt_or_cleanup_workflow_session(
+                state,
+                &session_id,
+                ephemeral_session,
+                req.retain_ephemeral_session,
+            )
+            .await;
+    Ok(workflow_command_timed_out(
+        timeout_secs,
+        session_id,
+        session_kind,
+        fallback_reason,
+        last_shell_id,
+    ))
+}
+
+/// Execute a fixed deterministic host operation through the plugin's
+/// `board_run_host_operation` tool and authenticated one-time callback.
+async fn run_host_operation_command(
     state: &AppState,
     req: WorkflowCommandRequest,
 ) -> Result<WorkflowCommandResult, String> {
@@ -10425,7 +11210,7 @@ async fn run_host_workflow_command(
 
     let board_url = state.board_url.trim_end_matches('/');
     let callback_url = format!("{board_url}/api/workflow-commands/{run_id}/complete");
-    let prompt = workflow_command_prompt(&run_id, &token, board_url, &callback_url, &req);
+    let prompt = host_operation_prompt(&run_id, &token, board_url, &callback_url, &req);
     let allow_prompt_fallback = matches!(
         req.session_target,
         WorkflowSessionTarget::ReuseOrNew(_)
@@ -10582,6 +11367,7 @@ async fn run_host_workflow_command(
             session_id: Some(session_id),
             session_kind,
             fallback_reason,
+            shell_id: None,
             session_ephemeral: ephemeral_session,
             result: json!({}),
         });
@@ -10620,6 +11406,7 @@ async fn run_host_workflow_command(
                 session_id: Some(session_id),
                 session_kind,
                 fallback_reason,
+                shell_id: None,
                 session_ephemeral: ephemeral_session,
                 result: result_value,
             })
@@ -10641,6 +11428,7 @@ async fn run_host_workflow_command(
                 session_id: Some(session_id),
                 session_kind,
                 fallback_reason,
+                shell_id: None,
                 session_ephemeral: ephemeral_session,
                 result: json!({}),
             })
@@ -10657,7 +11445,6 @@ async fn run_host_workflow_command(
         }
     }
 }
-
 /// Host-operation bridge used by landing discovery, preview, execution and
 /// choice persistence. Each fixed operation runs through the same
 /// authenticated workflow-command callback contract with `kind =
@@ -11121,9 +11908,9 @@ async fn workflow_command_callback(
 
 /// Run the optional per-project `ticket_start.pre_worktree_command` hook in
 /// the project main checkout inside the card-start session that will become
-/// the implementer session. The command is dispatched to that host OpenCode
-/// session in the main checkout (never run by the board container) and the
-/// structured result arrives through the authenticated per-run callback.
+/// the implementer session. The command is executed through the host OpenCode
+/// session shell API in the main checkout (never run by the board container)
+/// and the structured shell result is trusted directly.
 /// Runs in both worktree modes (`opencode` and `none`) and regardless of
 /// git-ness. Empty/unset command is a no-op. On success a human-facing
 /// Coordinator comment records the command; on non-zero exit, dispatch
@@ -11173,9 +11960,8 @@ async fn run_pre_worktree_command(
         )),
         Ok(outcome) if outcome.timed_out => Err(format!(
             "pre-worktree command timed out after {timeout_secs} seconds: `{command}` \
-             ({}, cwd {project_directory}, did not report a result; ensure the \
-             opencode-board plugin with workflow command support is installed and can \
-             reach the board callback URL)",
+             ({}, cwd {project_directory}, did not finish via the OpenCode session shell \
+             API; ensure the host OpenCode V2 session shell API is reachable and retry)",
             workflow_session_label(&outcome)
         )),
         Ok(outcome) if outcome.success => {
@@ -11999,12 +12785,7 @@ fn collect_review_diff(
                 "file", "path", "filename", "new", "newPath", "new_path", "name",
             ] {
                 if let Some(name) = map.get(key).and_then(Value::as_str) {
-                    if key != "name" || map.get("diff").is_none() && map.get("patch").is_none()
-                    {
-                        push_unique_file(files, name);
-                    } else if key == "name" {
-                        push_unique_file(files, name);
-                    }
+                    push_unique_file(files, name);
                 }
             }
             let mut handled = false;
@@ -12205,10 +12986,10 @@ fn parse_review_verdict_text(text: &str) -> Option<(String, String)> {
                 }
             }
             "review_feedback" | "feedback" | "reason" | "summary" | "comments"
-            | "notes" | "details" => {
-                if !value.is_empty() {
-                    feedback = Some(value);
-                }
+            | "notes" | "details"
+                if !value.is_empty() =>
+            {
+                feedback = Some(value);
             }
             _ => {}
         }
@@ -12382,6 +13163,7 @@ fn ai_review_comment_body(
     body
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ai_review_prompt(
     card_id: &str,
     title: &str,
@@ -12535,6 +13317,87 @@ enum ReviewerRunError {
     Failed(String),
 }
 
+/// Guard for an in-process review run. Dropping it removes the card id from
+/// the live-run registry so reconciliation may recover the row if the task
+/// exits without finalizing the review.
+struct ReviewRunGuard {
+    registry: Arc<std::sync::Mutex<HashSet<String>>>,
+    card_id: String,
+}
+
+impl Drop for ReviewRunGuard {
+    fn drop(&mut self) {
+        match self.registry.lock() {
+            Ok(mut runs) => {
+                runs.remove(&self.card_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(&self.card_id);
+            }
+        }
+    }
+}
+
+fn claim_review_run(state: &AppState, card_id: &str) -> Option<ReviewRunGuard> {
+    let mut runs = match state.review_runs.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !runs.insert(card_id.to_owned()) {
+        return None;
+    }
+    Some(ReviewRunGuard {
+        registry: state.review_runs.clone(),
+        card_id: card_id.to_owned(),
+    })
+}
+
+fn review_lease_expiry(timeout_secs: u64) -> String {
+    let lease_secs = timeout_secs.saturating_mul(10).clamp(60, 24 * 60 * 60);
+    (Utc::now() + chrono::Duration::seconds(lease_secs as i64)).to_rfc3339()
+}
+
+async fn touch_review_heartbeat(
+    pool: &SqlitePool,
+    card_id: &str,
+    session_id: &str,
+    timeout_secs: u64,
+) {
+    let now = Utc::now().to_rfc3339();
+    let lease = review_lease_expiry(timeout_secs);
+    let _ = sqlx::query(
+        "UPDATE cards SET review_updated_at = ?, review_lease_expires_at = ? \
+         WHERE id = ? AND review_status = 'reviewing' AND review_session_id = ?",
+    )
+    .bind(&now)
+    .bind(&lease)
+    .bind(card_id)
+    .bind(session_id)
+    .execute(pool)
+    .await;
+}
+
+/// Clear a stale in-flight review marker when a human action (approve /
+/// landing) supersedes it, so a late reviewer result cannot overwrite it.
+async fn clear_stale_review_marker_for_action(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<(), sqlx::Error> {
+    let cleared = sqlx::query(
+        "UPDATE cards SET review_status = NULL, review_verdict = NULL, \
+         review_feedback = NULL, review_error = NULL, review_updated_at = NULL, \
+         review_owner = NULL, review_lease_expires_at = NULL \
+         WHERE id = ? AND review_status = 'reviewing'",
+    )
+    .bind(card_id)
+    .execute(pool)
+    .await?;
+    if cleared.rows_affected() > 0 {
+        revoke_review_tokens_for_card_best_effort(pool, card_id).await;
+    }
+    Ok(())
+}
+
 /// The one-shot tool-submitted verdict recorded for `(card, review round)`,
 /// if the reviewer already submitted one.
 async fn review_verdict_submission(
@@ -12585,14 +13448,9 @@ fn reviewer_reply_is_terminal(value: &Value) -> bool {
     if let Some(finish) = last.get("finish").and_then(Value::as_str) {
         return !matches!(finish, "tool-calls" | "tool_calls" | "tool-call");
     }
-    if last
-        .get("time")
+    last.get("time")
         .and_then(|time| time.get("completed"))
         .is_some()
-    {
-        return true;
-    }
-    false
 }
 
 /// Whether the reviewer's latest assistant reply is still streaming, so a
@@ -12721,6 +13579,22 @@ async fn run_reviewer_session(
 
     // The reviewer timeout is an idle/no-progress window (reset by transcript
     // progress), bounded by an overall hard cap of 10x from prompt start.
+    poll_reviewer_session(state, card_id, &session_id, run.round, timeout_secs)
+        .await
+        .map_err(|err| (Some(session_id), err))
+}
+
+/// Poll an existing reviewer session for its terminal verdict (or structured
+/// submission), with the idle/no-progress timeout and overall 10x hard cap.
+/// Shared by freshly started reviews and re-attached reviews recovered after
+/// a board restart.
+async fn poll_reviewer_session(
+    state: &AppState,
+    card_id: &str,
+    session_id: &str,
+    round: u32,
+    timeout_secs: u64,
+) -> Result<ReviewerResult, ReviewerRunError> {
     let idle_timeout = std::time::Duration::from_secs(timeout_secs);
     let started = tokio::time::Instant::now();
     let mut idle_deadline = started + idle_timeout;
@@ -12754,7 +13628,7 @@ async fn run_reviewer_session(
                             &json!({}),
                         )
                         .await;
-                    return Err((Some(session_id), ReviewerRunError::Aborted));
+                    return Err(ReviewerRunError::Aborted);
                 }
             }
             Ok(None) => {
@@ -12764,12 +13638,12 @@ async fn run_reviewer_session(
                         &json!({}),
                     )
                     .await;
-                return Err((Some(session_id), ReviewerRunError::Aborted));
+                return Err(ReviewerRunError::Aborted);
             }
             Err(_) => {}
         }
         if let Some(result) =
-            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+            review_verdict_submission(&state.pool, card_id, i64::from(round)).await
         {
             return Ok(result);
         }
@@ -12784,7 +13658,7 @@ async fn run_reviewer_session(
         {
             Ok(value) => {
                 if let Some(result) =
-                    review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+                    review_verdict_submission(&state.pool, card_id, i64::from(round)).await
                 {
                     return Ok(result);
                 }
@@ -12795,6 +13669,7 @@ async fn run_reviewer_session(
                 {
                     idle_deadline =
                         (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
+                    touch_review_heartbeat(&state.pool, card_id, session_id, timeout_secs).await;
                 }
                 previous_transcript_snapshot = Some(transcript_snapshot);
                 if !texts.is_empty() {
@@ -12804,18 +13679,19 @@ async fn run_reviewer_session(
                     };
                     let is_active = active
                         .as_ref()
-                        .map(|set| set.contains(&session_id))
+                        .map(|set| set.contains(session_id))
                         .unwrap_or(false);
-                    if !is_active {
-                        return Ok(ReviewerResult::Texts(texts));
-                    }
                     let running_tool = transcript_has_running_tool_part(&value);
                     let terminal = reviewer_reply_is_terminal(&value);
                     let in_flight = reviewer_reply_is_in_flight(&value);
                     let snapshot = texts.join("\n");
                     let stable =
                         !in_flight && previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
-                    if !running_tool && (terminal || stable) {
+                    // An inactive session counts as finished unless its
+                    // transcript still shows a running tool/in-flight step
+                    // (e.g. re-attached recovery where the active list no
+                    // longer enumerates the existing reviewer session).
+                    if !running_tool && (terminal || stable || !is_active) {
                         return Ok(ReviewerResult::Texts(texts));
                     }
                     previous_reply_snapshot = Some(snapshot);
@@ -12824,7 +13700,7 @@ async fn run_reviewer_session(
             Err(_err) => {}
         }
         if let Some(result) =
-            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+            review_verdict_submission(&state.pool, card_id, i64::from(round)).await
         {
             return Ok(result);
         }
@@ -12843,7 +13719,7 @@ async fn run_reviewer_session(
             } else {
                 format!("reviewer session timed out after {timeout_secs}s")
             };
-            return Err((Some(session_id), ReviewerRunError::Failed(error)));
+            return Err(ReviewerRunError::Failed(error));
         }
     }
 }
@@ -12862,7 +13738,8 @@ async fn finish_ai_review_failure(
         "UPDATE cards SET review_status = 'failed', review_verdict = 'needs_human', \
          review_feedback = ?, review_error = ?, review_session_id = COALESCE(?, review_session_id), \
          review_agent = ?, review_provider_id = ?, review_model = ?, review_variant = ?, \
-         review_updated_at = ?, updated_at = ? \
+         review_updated_at = ?, review_owner = NULL, review_lease_expires_at = NULL, \
+         updated_at = ? \
          WHERE id = ? AND review_status = 'reviewing'",
     )
     .bind(feedback_excerpt)
@@ -12990,7 +13867,8 @@ async fn apply_ai_review_outcome(
                  review_feedback = ?, review_error = NULL, review_agent = ?, \
                  review_provider_id = ?, review_model = ?, review_variant = ?, \
                  review_session_id = COALESCE(?, review_session_id), \
-                 review_updated_at = ?, updated_at = ? \
+                 review_updated_at = ?, review_owner = NULL, review_lease_expires_at = NULL, \
+                 updated_at = ? \
                  WHERE id = ? AND review_status = 'reviewing'",
             )
             .bind(&feedback)
@@ -13118,7 +13996,8 @@ async fn apply_ai_review_outcome(
                          review_feedback = ?, review_error = NULL, review_agent = ?, \
                          review_provider_id = ?, review_model = ?, review_variant = ?, \
                          review_session_id = COALESCE(?, review_session_id), \
-                         review_updated_at = ?, updated_at = ? \
+                         review_updated_at = ?, review_owner = NULL, \
+                         review_lease_expires_at = NULL, updated_at = ? \
                          WHERE id = ? AND review_status = 'reviewing' AND list_id = ?",
                     )
                     .bind(&in_progress_id)
@@ -13168,7 +14047,8 @@ async fn apply_ai_review_outcome(
                          review_error = ?, review_agent = ?, review_provider_id = ?, \
                          review_model = ?, review_variant = ?, \
                          review_session_id = COALESCE(?, review_session_id), \
-                         review_updated_at = ?, updated_at = ? \
+                         review_updated_at = ?, review_owner = NULL, \
+                         review_lease_expires_at = NULL, updated_at = ? \
                          WHERE id = ? AND review_status = 'reviewing'",
                     )
                     .bind(&feedback)
@@ -13219,7 +14099,8 @@ async fn apply_ai_review_outcome(
                      review_error = NULL, review_agent = ?, review_provider_id = ?, \
                      review_model = ?, review_variant = ?, \
                      review_session_id = COALESCE(?, review_session_id), \
-                     review_updated_at = ?, updated_at = ? \
+                     review_updated_at = ?, review_owner = NULL, \
+                     review_lease_expires_at = NULL, updated_at = ? \
                      WHERE id = ? AND review_status = 'reviewing'",
                 )
                 .bind(&feedback)
@@ -13260,7 +14141,8 @@ async fn apply_ai_review_outcome(
                  review_verdict = 'needs_human', review_feedback = ?, review_error = NULL, \
                  review_agent = ?, review_provider_id = ?, review_model = ?, \
                  review_variant = ?, review_session_id = COALESCE(?, review_session_id), \
-                 review_updated_at = ?, updated_at = ? \
+                 review_updated_at = ?, review_owner = NULL, review_lease_expires_at = NULL, \
+                 updated_at = ? \
                  WHERE id = ? AND review_status = 'reviewing'",
             )
             .bind(&feedback)
@@ -13526,6 +14408,7 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
          FROM cards c JOIN lists l ON l.id = c.list_id \
          WHERE l.kind = 'review' \
          AND (c.review_status IS NULL OR c.review_status = 'pending') \
+         AND (c.landing_status IS NULL OR c.landing_status NOT IN ('landing', 'landed', 'needs-input')) \
          ORDER BY c.updated_at ASC, c.rowid ASC",
     )
     .fetch_all(&state.pool)
@@ -13542,15 +14425,27 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
         if !settings.review.is_ai_mode() || settings.review.trigger != "review" {
             continue;
         }
+        let Some(run_guard) = claim_review_run(state, &card_id) else {
+            continue;
+        };
+        let timeout_secs = settings
+            .review
+            .timeout_secs
+            .unwrap_or(state.review_timeout_secs)
+            .max(1);
+        let lease = review_lease_expiry(timeout_secs);
         let now = Utc::now().to_rfc3339();
         let claimed = sqlx::query(
             "UPDATE cards SET review_status = 'reviewing', review_verdict = NULL, \
              review_feedback = NULL, review_error = NULL, \
              review_agent = NULL, review_provider_id = NULL, review_model = NULL, \
              review_variant = NULL, review_session_id = NULL, \
+             review_owner = ?, review_lease_expires_at = ?, \
              review_rounds = review_rounds + 1, review_updated_at = ?, updated_at = ? \
              WHERE id = ? AND (review_status IS NULL OR review_status = 'pending')",
         )
+        .bind(&state.instance_id)
+        .bind(&lease)
         .bind(&now)
         .bind(&now)
         .bind(&card_id)
@@ -13566,6 +14461,7 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
         let review_project_id = project_id.clone();
         let review_settings = settings.review;
         tokio::spawn(async move {
+            let _run_guard = run_guard;
             run_ai_review(
                 review_state,
                 review_card_id,
@@ -13577,6 +14473,293 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
         started += 1;
     }
     Ok(started)
+}
+
+async fn review_audit_for_recovery(
+    state: &AppState,
+    row: &sqlx::sqlite::SqliteRow,
+    project_id: &str,
+    settings: &ReviewSettings,
+) -> ReviewAudit {
+    let mut audit = resolve_review_audit(state, project_id, settings).await;
+    let text_col = |name: &str| -> Option<String> {
+        row.try_get::<Option<String>, _>(name)
+            .ok()
+            .flatten()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(agent) = text_col("review_agent") {
+        audit.agent = agent;
+    }
+    if let Some(value) = text_col("review_provider_id") {
+        audit.provider_id = Some(value);
+    }
+    if let Some(value) = text_col("review_model") {
+        audit.model = Some(value);
+    }
+    if let Some(value) = text_col("review_variant") {
+        audit.variant = Some(value);
+    }
+    audit.session_id = text_col("review_session_id");
+    audit
+}
+
+/// Re-attach to an existing reviewer session after a board restart: poll the
+/// same session/transcript without creating a new session or re-prompting it.
+async fn resume_reviewer_session(
+    state: AppState,
+    card_id: String,
+    project_id: String,
+    session_id: String,
+    settings: ReviewSettings,
+    _guard: ReviewRunGuard,
+) {
+    let row = match fetch_card_row(&state.pool, &card_id).await {
+        Ok(Some(row)) => row,
+        _ => return,
+    };
+    let round: u32 = row
+        .try_get::<Option<i64>, _>("review_rounds")
+        .ok()
+        .flatten()
+        .unwrap_or(1)
+        .max(1) as u32;
+    let audit = review_audit_for_recovery(&state, &row, &project_id, &settings).await;
+    let timeout_secs = settings
+        .timeout_secs
+        .unwrap_or(state.review_timeout_secs)
+        .max(1);
+    let poll_result =
+        poll_reviewer_session(&state, &card_id, &session_id, round, timeout_secs).await;
+    revoke_review_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    match poll_result {
+        Err(ReviewerRunError::Aborted) => {}
+        Err(ReviewerRunError::Failed(error)) => {
+            finish_ai_review_failure(&state, &card_id, &project_id, &audit, round, &error, None)
+                .await;
+        }
+        Ok(output) => {
+            apply_ai_review_outcome(
+                &state,
+                &card_id,
+                &project_id,
+                &settings,
+                round,
+                &audit,
+                output,
+            )
+            .await;
+        }
+    }
+}
+
+/// Reconcile persisted `review_status='reviewing'` rows left behind by a dead
+/// board process: recover a persisted submission/terminal transcript verdict,
+/// re-attach a poller to a still-live reviewer session, or finalize with an
+/// actionable needs-human/failed reason. Rows owned by a live in-process run
+/// are skipped; cleared/finalized rows never overwrite human actions.
+async fn reconcile_stale_ai_reviews(state: &AppState) -> Result<usize, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT c.id AS id, c.project_id AS project_id, l.kind AS kind, \
+                c.review_rounds AS review_rounds, \
+                c.review_session_id AS review_session_id, \
+                c.landing_status AS landing_status \
+         FROM cards c JOIN lists l ON l.id = c.list_id \
+         WHERE c.review_status = 'reviewing' \
+         ORDER BY c.review_updated_at ASC, c.rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut reconciled = 0usize;
+    for row in rows {
+        let card_id: String = row.get("id");
+        let project_id: String = row.get("project_id");
+        let kind: String = row.get("kind");
+        let landing_status: Option<String> = row
+            .try_get::<Option<String>, _>("landing_status")
+            .ok()
+            .flatten();
+        // A review run owned by a live in-process task is never reconciled.
+        {
+            let runs = match state.review_runs.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if runs.contains(&card_id) {
+                continue;
+            }
+        }
+        // Claim this stale card for in-process reconciliation so concurrent
+        // startup/tick passes cannot double-apply the verdict.
+        let Some(guard) = claim_review_run(state, &card_id) else {
+            continue;
+        };
+        let landing_active = matches!(
+            landing_status.as_deref(),
+            Some("landing" | "landed" | "needs-input")
+        );
+        if kind != "review" || landing_active {
+            // Card already left Review or a human landing is in progress:
+            // clear the orphaned marker without applying any verdict/comment.
+            let now = Utc::now().to_rfc3339();
+            let cleared = sqlx::query(
+                "UPDATE cards SET review_status = NULL, review_verdict = NULL, \
+                 review_feedback = NULL, review_error = NULL, \
+                 review_updated_at = NULL, review_owner = NULL, \
+                 review_lease_expires_at = NULL, updated_at = ? \
+                 WHERE id = ? AND review_status = 'reviewing'",
+            )
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await;
+            if let Ok(done) = cleared {
+                if done.rows_affected() > 0 {
+                    revoke_review_tokens_for_card_best_effort(&state.pool, &card_id).await;
+                    publish_board_changed(state, &project_id, Some(&card_id));
+                    reconciled += 1;
+                }
+            }
+            continue;
+        }
+        let settings = match fetch_project_settings(&state.pool, &project_id).await {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(_) => continue,
+        };
+        let round_i: i64 = row
+            .try_get::<Option<i64>, _>("review_rounds")
+            .ok()
+            .flatten()
+            .unwrap_or(1)
+            .max(1);
+        let round = round_i as u32;
+        let mut audit = review_audit_for_recovery(state, &row, &project_id, &settings.review).await;
+        // 1) A structured verdict submission recorded before the restart.
+        if let Some(output) = review_verdict_submission(&state.pool, &card_id, round_i).await {
+            apply_ai_review_outcome(
+                state,
+                &card_id,
+                &project_id,
+                &settings.review,
+                round,
+                &audit,
+                output,
+            )
+            .await;
+            reconciled += 1;
+            continue;
+        }
+        let session_id = row
+            .try_get::<Option<String>, _>("review_session_id")
+            .ok()
+            .flatten()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let Some(session_id) = session_id else {
+            let error = "AI review was interrupted by a board restart before a reviewer session was recorded; no reviewer transcript or verdict exists to recover. Retry by moving the card out of Review and back, or approve/request changes manually.";
+            finish_ai_review_failure(state, &card_id, &project_id, &audit, round, error, None)
+                .await;
+            reconciled += 1;
+            continue;
+        };
+        audit.session_id = Some(session_id.clone());
+        let active = match state.oc_get_value("/api/session/active").await {
+            Ok(value) => parse_active_sessions(&value),
+            Err(_) => None,
+        };
+        let is_active = active
+            .as_ref()
+            .map(|set| set.contains(&session_id))
+            .unwrap_or(false);
+        let transcript = state
+            .oc_get_value(&format!("/api/session/{session_id}/message"))
+            .await
+            .ok();
+        if let Some(value) = transcript.as_ref() {
+            let texts = extract_assistant_texts(value);
+            let running_tool = transcript_has_running_tool_part(value);
+            let in_flight = reviewer_reply_is_in_flight(value);
+            if !is_active && !running_tool && !in_flight {
+                if !texts.is_empty() {
+                    // Session ended with a transcript: apply its terminal
+                    // text verdict (or actionable no-verdict failure).
+                    apply_ai_review_outcome(
+                        state,
+                        &card_id,
+                        &project_id,
+                        &settings.review,
+                        round,
+                        &audit,
+                        ReviewerResult::Texts(texts),
+                    )
+                    .await;
+                    reconciled += 1;
+                    continue;
+                }
+                let error = format!(
+                    "AI reviewer session {session_id} is missing/unavailable after a board restart (no transcript or verdict was found); the review could not be recovered. Retry by moving the card out of Review and back, or approve/request changes manually."
+                );
+                finish_ai_review_failure(state, &card_id, &project_id, &audit, round, &error, None)
+                    .await;
+                reconciled += 1;
+                continue;
+            }
+            // Session still live (active or showing an in-progress step):
+            // re-attach the poller to the existing session below.
+        } else if !is_active {
+            let error = format!(
+                "AI reviewer session {session_id} is missing/unavailable after a board restart (its transcript could not be loaded); the review could not be recovered. Retry by moving the card out of Review and back, or approve/request changes manually."
+            );
+            finish_ai_review_failure(state, &card_id, &project_id, &audit, round, &error, None)
+                .await;
+            reconciled += 1;
+            continue;
+        }
+        let timeout_secs = settings
+            .review
+            .timeout_secs
+            .unwrap_or(state.review_timeout_secs)
+            .max(1);
+        let now = Utc::now().to_rfc3339();
+        let lease = review_lease_expiry(timeout_secs);
+        let attached = sqlx::query(
+            "UPDATE cards SET review_owner = ?, review_lease_expires_at = ?, \
+             review_updated_at = ? WHERE id = ? AND review_status = 'reviewing' \
+             AND review_session_id = ?",
+        )
+        .bind(&state.instance_id)
+        .bind(&lease)
+        .bind(&now)
+        .bind(&card_id)
+        .bind(&session_id)
+        .execute(&state.pool)
+        .await;
+        // The conditional UPDATE lost the row (e.g. a human action cleared the
+        // marker meanwhile): never attach a poller to a superseded review.
+        match attached {
+            Ok(done) if done.rows_affected() == 0 => continue,
+            _ => {}
+        }
+        let resume_state = state.clone();
+        let resume_card_id = card_id.clone();
+        let resume_project_id = project_id.clone();
+        let resume_settings = settings.review.clone();
+        tokio::spawn(async move {
+            resume_reviewer_session(
+                resume_state,
+                resume_card_id,
+                resume_project_id,
+                session_id,
+                resume_settings,
+                guard,
+            )
+            .await;
+        });
+        reconciled += 1;
+    }
+    Ok(reconciled)
 }
 
 /// Clear per-generation review verdict/status when a card enters Review so
@@ -13593,7 +14776,8 @@ async fn reset_card_review_generation(
     if entering_review || leaving_review {
         sqlx::query(
             "UPDATE cards SET review_status = NULL, review_verdict = NULL, \
-             review_feedback = NULL, review_error = NULL, review_updated_at = NULL \
+             review_feedback = NULL, review_error = NULL, review_updated_at = NULL, \
+             review_owner = NULL, review_lease_expires_at = NULL \
              WHERE id = ?",
         )
         .bind(card_id)
@@ -14776,6 +15960,10 @@ async fn coordinator_tick_inner(
     // AI/hybrid reviewer and start each reviewer in the background. The
     // default `human` mode never matches, so behaviour is unchanged.
     let _ = process_pending_ai_reviews(state).await?;
+    // Reconcile stale 'reviewing' markers left by a dead/restarted board
+    // process (re-attach live reviewer sessions, recover verdicts, or
+    // finalize with an actionable reason); never double-runs live reviews.
+    let _ = reconcile_stale_ai_reviews(state).await?;
 
     if dispatched + completed + failed + accepted > 0 || permission_changed {
         for affected_project_id in &affected_project_ids {
@@ -18779,7 +19967,7 @@ async fn append_post_landing_command_step(
                 "post-landing-command: `landing.post_landing_command` `{command}` could not \
                  run in the main checkout: {err}; the landing itself already completed and \
                  stays landed (remedy: make the command runnable by the host OpenCode \
-                 session/plugin shell and ensure the opencode-board plugin is installed)"
+                 session shell API)"
             ));
         }
     }
@@ -19711,14 +20899,16 @@ async fn build_landing_preview_with_host(
                             steps.push("commit: rebased ticket commits fast-forward to main".to_owned());
                         }
                         LandingStrategy::Squash => {
-                            steps.push(format!(
+                            steps.push(
                                 "commit: squashed landing commit in isolated landing worktree"
-                            ));
+                                    .to_owned(),
+                            );
                         }
                         _ => {
-                            steps.push(format!(
+                            steps.push(
                                 "commit: merge landing commit in isolated landing worktree"
-                            ));
+                                    .to_owned(),
+                            );
                         }
                     }
                     match project_settings.landing.dirty_main_policy {
@@ -20327,10 +21517,9 @@ async fn run_landing_with_host(
                          `{pre_landing_command}` could not run in the main checkout: {err}"
                     ),
                     "check the command configured as `landing.pre_landing_command` in the \
-                     project settings is runnable by a host OpenCode session in the main \
-                     checkout (ensure the opencode-board plugin with workflow command \
-                     support is installed, or clear it), then approve again; landing is \
-                     safely retryable and nothing was merged",
+                     project settings is runnable via the host OpenCode session shell API \
+                     (or clear it), then approve again; landing is safely retryable and \
+                     nothing was merged",
                     &steps,
                     Some(&instructions),
                 )
@@ -21068,10 +22257,9 @@ async fn run_landing_with_host(
                         "custom landing command `{command}` could not run in the main \
                          checkout: {err}"
                     ),
-                    "check the configured custom/pr landing command is runnable by a \
-                     host OpenCode session in the main checkout (ensure the \
-                     opencode-board plugin with workflow command support is installed), \
-                     then approve again; landing is safely retryable",
+                    "check the configured custom/pr landing command is runnable via the \
+                     host OpenCode session shell API, then approve again; landing is \
+                     safely retryable",
                     &steps,
                     Some(&instructions),
                 )
@@ -21457,8 +22645,13 @@ async fn run_landing_with_host(
         .await;
         match test_result {
             Ok(outcome) if outcome.success => {
+                let tail = if outcome.output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; output tail: {}", outcome.output_tail)
+                };
                 steps.push(format!(
-                    "test: `{command}` passed (working directory: {test_working_dir}, {})",
+                    "test: `{command}` passed (working directory: {test_working_dir}, {}){tail}",
                     workflow_session_label(&outcome)
                 ));
             }
@@ -21513,9 +22706,8 @@ async fn run_landing_with_host(
                          directory {test_working_dir}): {err}"
                     ),
                     "check the AGENTS.md test-command and configured landing test \
-                     working directory are runnable by a host OpenCode session (ensure \
-                     the opencode-board plugin with workflow command support is \
-                     installed), then approve again; main was not touched",
+                     working directory are runnable via the host OpenCode session shell \
+                     API, then approve again; main was not touched",
                     &steps,
                     Some(&instructions),
                 )
@@ -21997,6 +23189,9 @@ async fn start_landing_for_review_card(
         if let Some(mut host) = approval_host.take() {
             host.cleanup().await;
         }
+        clear_stale_review_marker_for_action(&state.pool, &card_id)
+            .await
+            .map_err(internal_error)?;
         let done_id = list_id_for_kind(&state.pool, &project_id, "done")
             .await?
             .ok_or_else(|| internal_error("done list missing"))?;
@@ -22023,6 +23218,9 @@ async fn start_landing_for_review_card(
         }
         return Err(conflict("landing already in progress"));
     }
+    clear_stale_review_marker_for_action(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
     let branch = format!("board/{}", card_id8(&card_id));
     let now = Utc::now().to_rfc3339();
     if let Err(err) = sqlx::query(
@@ -23448,7 +24646,8 @@ async fn request_changes_card(
     sqlx::query(
         "UPDATE cards SET list_id = ?, session_seen_active = 0, \
          review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
-         review_error = NULL, updated_at = ? WHERE id = ?",
+         review_error = NULL, review_owner = NULL, review_lease_expires_at = NULL, \
+         updated_at = ? WHERE id = ?",
     )
     .bind(&in_progress_id)
     .bind(&now)
@@ -28342,17 +29541,6 @@ fn normalize_session_timestamp(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn session_string_field(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        value
-            .get(*key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })
-}
-
 /// Normalize an upstream V2 session payload (`{"data": {...}}` or a raw
 /// session object) into the additive board session-info shape. Never
 /// fabricates data: missing upstream fields stay null.
@@ -28361,7 +29549,7 @@ fn normalize_session_info(session_id: &str, value: &Value) -> Value {
         .get("data")
         .filter(|data| data.is_object())
         .unwrap_or(value);
-    let id = session_string_field(session, &["id", "sessionID", "session_id"])
+    let id = value_string_field(session, &["id", "sessionID", "session_id"])
         .unwrap_or_else(|| session_id.to_owned());
     let model_raw = session.get("model");
     let model_obj = model_raw.filter(|model| model.is_object());
@@ -28369,8 +29557,8 @@ fn normalize_session_info(session_id: &str, value: &Value) -> Value {
     // session; the nested form wins when both are present.
     let model_field = |keys: &[&str]| {
         model_obj
-            .and_then(|model| session_string_field(model, keys))
-            .or_else(|| session_string_field(session, keys))
+            .and_then(|model| value_string_field(model, keys))
+            .or_else(|| value_string_field(session, keys))
     };
     let provider_id = model_field(&["providerID", "provider_id", "provider"]);
     let model_id = model_field(&["id", "modelID", "model_id"]).or_else(|| {
@@ -28400,7 +29588,7 @@ fn normalize_session_info(session_id: &str, value: &Value) -> Value {
     };
     let agent = match session.get("agent") {
         Some(agent @ Value::String(_)) => agent.clone(),
-        Some(agent) if agent.is_object() => session_string_field(agent, &["slug", "id", "name"])
+        Some(agent) if agent.is_object() => value_string_field(agent, &["slug", "id", "name"])
             .map(Value::String)
             .unwrap_or_else(|| agent.clone()),
         _ => Value::Null,
@@ -30710,6 +31898,12 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     let oc_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
+    // Dedicated client for host workflow shell execution/polling: no total
+    // request timeout (landing tests can run up to 1800s), only a connect
+    // timeout; the command timeout bounds the overall workflow operation.
+    let oc_workflow_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()?;
     // Separate client for the long-lived SSE relay: no total request timeout
     // (it would abort the streaming body every 15s), only a connect timeout.
     let oc_event_client = reqwest::Client::builder()
@@ -30753,6 +31947,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         cookie_secure: config.cookie_secure,
         project_roots: config.project_roots,
         oc_client,
+        oc_workflow_client,
         oc_event_client,
         opencode_url,
         opencode_password: config.opencode_password,
@@ -30762,6 +31957,8 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         acceptance_grace_secs: config.acceptance_grace_secs,
         review_timeout_secs: config.review_timeout_secs,
         review_poll_interval_ms: config.review_poll_interval_ms,
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        review_runs: Arc::new(std::sync::Mutex::new(HashSet::new())),
         chat_reply_timeout_secs: config.chat_reply_timeout_secs,
         board_url,
         tx,
@@ -30785,6 +31982,15 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     .bind(Utc::now().to_rfc3339())
     .execute(&state.pool)
     .await;
+
+    // Startup AI review reconciliation: recover `review_status='reviewing'`
+    // rows left by a dead/restarted board process once at startup even when
+    // the coordinator loop is disabled (the coordinator tick also runs it).
+    match reconcile_stale_ai_reviews(&state).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "reconciled stale AI reviews on startup"),
+        Err(err) => tracing::error!("startup AI review reconciliation failed: {err:?}"),
+    }
 
     {
         let relay_state = state.clone();
@@ -31672,5 +32878,115 @@ mod stream_event_tests {
         assert_eq!(relayed["event_type"], "session.inbox.enqueued");
         assert_eq!(relayed["session_id"], "ses_inbox");
         assert_eq!(relayed["seq"], 1);
+    }
+}
+
+#[cfg(test)]
+mod workflow_shell_tests {
+    use super::*;
+
+    #[test]
+    fn env_is_propagated_as_shell_safe_export_assignments() {
+        let env = vec![
+            ("BOARD_CARD_ID".to_owned(), "card-1".to_owned()),
+            ("BOARD_MAIN_DIR".to_owned(), "/tmp/it's here".to_owned()),
+        ];
+        assert_eq!(
+            build_workflow_shell_command("git pull --ff-only", &env),
+            "export BOARD_CARD_ID='card-1' BOARD_MAIN_DIR='/tmp/it'\\''s here'\n\
+             git pull --ff-only"
+        );
+    }
+
+    #[test]
+    fn empty_env_keeps_the_command_verbatim() {
+        assert_eq!(
+            build_workflow_shell_command("cargo test", &[]),
+            "cargo test"
+        );
+    }
+
+    /// Shape captured from the real host OpenCode v2.4.5
+    /// (`GET /api/session/{id}/message?type=shell&order=desc`).
+    fn real_shell_message(status: &str, exit: Value, output: &str) -> Value {
+        json!({
+            "data": [{
+                "id": "msg_27f4a91e70024ZRpdEa9umrUU0",
+                "metadata": { "background": true },
+                "time": { "created": 1797431923175_i64, "completed": 1797431923501_i64 },
+                "type": "shell",
+                "shellID": "sh_27f4a91c7001oAvS6shqncFumo",
+                "command": "export BOARD_CARD_ID='card-test'\necho done",
+                "status": status,
+                "exit": exit,
+                "output": {
+                    "output": output,
+                    "cursor": output.len(),
+                    "size": output.len(),
+                    "truncated": false,
+                }
+            }],
+            "cursor": { "previous": null, "next": null }
+        })
+    }
+
+    #[test]
+    fn parses_real_v2_4_5_exited_shell_message_as_success() {
+        let value = real_shell_message("exited", json!(0), "done\n");
+        let messages = parse_workflow_shell_messages(&value);
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(
+            message.shell_id.as_deref(),
+            Some("sh_27f4a91c7001oAvS6shqncFumo")
+        );
+        assert_eq!(message.status, "exited");
+        assert_eq!(message.exit_code, Some(0));
+        assert_eq!(message.output, "done\n");
+        assert!(message.is_terminal());
+        let outcome = workflow_shell_outcome(
+            message,
+            30,
+            "ses_test".to_owned(),
+            "short-lived session".to_owned(),
+            None,
+        );
+        assert!(outcome.success);
+        assert!(!outcome.timed_out);
+        assert_eq!(
+            outcome.shell_id.as_deref(),
+            Some("sh_27f4a91c7001oAvS6shqncFumo")
+        );
+    }
+
+    #[test]
+    fn timeout_and_killed_shell_statuses_are_terminal_failures() {
+        let timeout = real_shell_message("timeout", Value::Null, "");
+        let message = &parse_workflow_shell_messages(&timeout)[0];
+        assert!(message.is_terminal());
+        let outcome = workflow_shell_outcome(
+            message,
+            5,
+            "ses_test".to_owned(),
+            "short-lived session".to_owned(),
+            None,
+        );
+        assert!(!outcome.success);
+        assert!(outcome.timed_out);
+        assert!(outcome.status.contains("timed out after 5 second(s)"));
+
+        let killed = real_shell_message("killed", json!(137), "");
+        let message = &parse_workflow_shell_messages(&killed)[0];
+        assert!(message.is_terminal());
+        let outcome = workflow_shell_outcome(
+            message,
+            5,
+            "ses_test".to_owned(),
+            "short-lived session".to_owned(),
+            None,
+        );
+        assert!(!outcome.success);
+        assert!(!outcome.timed_out);
+        assert!(outcome.status.contains("killed"));
     }
 }
