@@ -22,6 +22,9 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/host_ops.rs"]
+mod host_ops;
+
 const EMAIL: &str = "admin@example.com";
 const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
@@ -178,8 +181,15 @@ async fn fake_session_prompt(
         .ok()
         .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default();
+    let block = parse_workflow_block(&text);
+    let is_host_operation = block
+        .as_ref()
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+        == Some("host-operation");
     if state.lock().expect("fake lock").fail_workflow_prompt
-        && parse_workflow_block(&text).is_some()
+        && block.is_some()
+        && !is_host_operation
     {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -189,23 +199,33 @@ async fn fake_session_prompt(
     let (manual, skip_shell) = {
         let mut st = state.lock().expect("fake lock");
         st.prompts.push((id.clone(), text.clone()));
-        if let Some(block) = parse_workflow_block(&text) {
-            let wp = WorkflowPrompt {
-                session_id: id.clone(),
-                run_id: block["run_id"].as_str().unwrap_or("").to_owned(),
-                token: block["token"].as_str().unwrap_or("").to_owned(),
-                command: block["command"].as_str().unwrap_or("").to_owned(),
-                cwd: block["cwd"].as_str().unwrap_or("").to_owned(),
-                env: block.get("env").cloned().unwrap_or_else(|| json!({})),
-                callback_url: block["callback_url"].as_str().unwrap_or("").to_owned(),
-                raw: text.clone(),
-            };
-            st.workflow_prompts.push(wp);
+        if let Some(block) = &block {
+            if !is_host_operation {
+                let wp = WorkflowPrompt {
+                    session_id: id.clone(),
+                    run_id: block["run_id"].as_str().unwrap_or("").to_owned(),
+                    token: block["token"].as_str().unwrap_or("").to_owned(),
+                    command: block["command"].as_str().unwrap_or("").to_owned(),
+                    cwd: block["cwd"].as_str().unwrap_or("").to_owned(),
+                    env: block.get("env").cloned().unwrap_or_else(|| json!({})),
+                    callback_url: block["callback_url"].as_str().unwrap_or("").to_owned(),
+                    raw: text.clone(),
+                };
+                st.workflow_prompts.push(wp);
+            }
         }
         (st.manual_workflow, st.skip_workflow_shell)
     };
+    if is_host_operation {
+        if let Some(block) = block {
+            tokio::spawn(async move {
+                host_ops::spawn_fake_host_operation(block).await;
+            });
+        }
+        return Ok(Json(json!({ "data": {} })));
+    }
     if !manual {
-        if let Some(block) = parse_workflow_block(&text) {
+        if let Some(block) = block {
             let run_id = block["run_id"].as_str().unwrap_or("").to_owned();
             let token = block["token"].as_str().unwrap_or("").to_owned();
             let command = block["command"].as_str().unwrap_or("").to_owned();

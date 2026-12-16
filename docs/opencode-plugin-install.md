@@ -51,6 +51,23 @@ OpenCode config, disk, or logs. In a session with no dispatch prompt,
 OpenCode Board and tools return an actionable error; the `board` CLI stays
 the fallback for shell calls.
 
+### Capability boundary (landing host bridge; dispatch still mounted)
+
+The plugin exposes the native `board_*` tools, the host workflow-command tools
+(`board_run_workflow_command` / `board_report_workflow_command`), and the
+deterministic host-operation bridge (`board_run_host_operation`) used for
+landing git plumbing and ticket-start branch preparation; landing guidance
+files use the host OpenCode V2 file API with the host-operation
+`fs_read_text`/`fs_write_text` bridge as fallback. The plugin does **not** yet
+cover every host file/git operation: project sync, worktree dispatch and
+agent-file copying still run in the mounted board container, so its identity
+`PROJECTS_DIR` / `OPENCODE_WORKTREE_DIR` bind mounts and `git` (plus the
+Rust/cargo toolchain) runtime image stay required until the remaining host
+file/git bridge migration (OPENCO-150/152/153 follow-ups) lands. Removing them
+early would make project paths invisible and is refused by the board
+(dispatch fails closed with an identity-mount remedy and approval never marks a
+card Done without merging/testing).
+
 ## Prerequisites
 
 1. **OpenCode V2** (2.x; this plugin targets V2 only). Check with
