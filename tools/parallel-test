@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Run the full opencode-board test suite in parallel.
+
+`cargo test` builds every integration-test target and then *executes those
+binaries one at a time*. This repository has 150+ independent test binaries;
+most of their wall time is spent waiting for other binaries rather than doing
+work. This runner keeps Cargo as the single source of truth for building and
+for which binaries exist, then runs those exact binaries concurrently in
+separate processes (so test isolation, env-var mutation and temp dirs are
+unchanged). No test is skipped, merged, reordered or rewritten.
+
+Usage:
+    tools/parallel-test [--jobs N] [--verbose] [-- TEST_ARGS...]
+
+`--jobs` defaults to 12. Any arguments after `--` are forwarded unchanged to
+every test binary (e.g. `tools/parallel-test -- board_filters`), matching
+`cargo test <filter>` semantics.
+"""
+
+import argparse
+import glob
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RESULT = re.compile(r"test result: (\w+)\. (\d+) passed; (\d+) failed;")
+
+
+def discover_binaries(profile: str):
+    """Return the test executables Cargo built, without running them.
+
+    Cargo writes each test binary to ``target/<profile>/build/<pkg>/<hash>/out/
+    <target>-<hash>``. Matching the suffix against the build-script hash
+    excludes build-script helpers and other non-test executables that happen
+    to live in the same directory tree.
+    """
+    binaries = []
+    pattern = os.path.join(ROOT, "target", profile, "build", "opencode-board", "*", "out", "*")
+    for path in sorted(glob.glob(pattern)):
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            continue
+        build_hash = os.path.basename(os.path.dirname(os.path.dirname(path)))
+        if not build_hash or not os.path.basename(path).endswith("-" + build_hash):
+            continue
+        binaries.append(path)
+    return binaries
+
+
+def run_one(binary: str, extra_args, verbose: bool):
+    """Run one test binary with the same environment Cargo gives it."""
+    env = os.environ.copy()
+    env["CARGO_MANIFEST_DIR"] = ROOT
+    proc = subprocess.run(
+        [binary] + extra_args,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if verbose or proc.returncode != 0:
+        print(f"=== {os.path.basename(binary)} (exit {proc.returncode}) ===")
+        print(proc.stdout.rstrip())
+    passed = failed = 0
+    for match in RESULT.finditer(proc.stdout):
+        passed += int(match.group(2))
+        failed += int(match.group(3))
+    return proc.returncode == 0, passed, failed, os.path.basename(binary)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=int, default=12, help="concurrent test binaries (default: 12)")
+    parser.add_argument("--profile", default="debug", help="Cargo profile to test (default: debug)")
+    parser.add_argument("--no-build", action="store_true", help="skip `cargo test --no-run`")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print every binary's output")
+    parser.add_argument("test_args", nargs="*", help="filter forwarded to every test binary")
+    args = parser.parse_args()
+
+    if not args.no_build:
+        print("Building all test binaries with cargo test --no-run ...", flush=True)
+        build = subprocess.run(["cargo", "test", "--no-run"], cwd=ROOT)
+        if build.returncode != 0:
+            return build.returncode
+
+    binaries = discover_binaries(args.profile)
+    if not binaries:
+        print("No test binaries found; run cargo test --no-run first", file=sys.stderr)
+        return 1
+    print(f"Running {len(binaries)} test binaries with {args.jobs} workers ...", flush=True)
+
+    failures = []
+    passed = failed = 0
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = {
+            pool.submit(run_one, binary, args.test_args, args.verbose): binary
+            for binary in binaries
+        }
+        for future in as_completed(futures):
+            ok, p, f, name = future.result()
+            passed += p
+            failed += f
+            if not ok:
+                failures.append(name)
+                print(f"FAILED: {name}", file=sys.stderr)
+
+    print(f"Test binaries: {len(binaries)}, passed: {passed}, failed: {failed}, errors: {len(failures)}")
+    if failures:
+        print("Failing binaries: " + ", ".join(sorted(failures)), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -30,6 +30,11 @@ DOCKER_COMPOSE ?= $(DOCKER) compose
 # Extra arguments forwarded to cargo, e.g. ARGS="--test board filters".
 ARGS ?=
 
+# Number of test binaries the fast full-suite runner executes concurrently.
+# Cargo runs test binaries one at a time; the unfiltered `make test` builds
+# once with Cargo and runs those same binaries in parallel instead.
+PARALLEL_TEST_JOBS ?= 12
+
 # Local-run defaults (README.md "Development"). Environment variables
 # and command-line assignments win over these.
 DATABASE_URL ?= sqlite:board.db?mode=rwc
@@ -50,7 +55,11 @@ build: ## Cargo release build
 	$(CARGO) build --release $(ARGS)
 
 test: ## Run the full test suite (ARGS="..." to narrow)
-	$(CARGO) test $(ARGS)
+	@if [ -z "$(strip $(ARGS))" ]; then \
+		python3 tools/parallel-test --jobs $(PARALLEL_TEST_JOBS); \
+	else \
+		$(CARGO) test $(ARGS); \
+	fi
 
 # NOTE: clippy runs on the lib/bin only, with no `cargo fmt --check`
 # gate yet. The existing tree is neither rustfmt-clean nor clippy-clean

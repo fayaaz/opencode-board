@@ -340,7 +340,13 @@ docker compose up --build -d      # containerised run (see README.md)
 
 `make` mirrors the same commands (`make test`, `make run`, `make build`,
 `make up`/`down`/`logs`/`ps`, `make lint`, `make clean` — run
-`make help`). Landing still gates on plain `cargo test`
+`make help`). For the unfiltered suite `make test` builds with
+`cargo test --no-run` and then runs the same Cargo-discovered test
+binaries concurrently through `tools/parallel-test` (`PARALLEL_TEST_JOBS`,
+default 12), because Cargo executes the 150+ independent integration-test
+binaries one at a time. Each binary keeps its own process and Cargo env, so
+no test, assertion or isolation is lost; with `ARGS` set, `make test`
+delegates to plain `cargo test`. Landing still gates on plain `cargo test`
 (`LANDING_TEST_COMMAND`), so the Makefile must never be required to run
 the tests.
 

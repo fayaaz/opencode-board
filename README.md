@@ -1757,16 +1757,29 @@ maintainer release process, and scope are specified in
 ## Development
 
 The `Makefile` is a thin wrapper around the commands below — one
-spelling per workflow (`make help` lists every target). `make test`
-and `cargo test` are interchangeable, as are `make build` and
-`cargo build --release`. The board is run via cargo or Docker
-Compose; there is no installable-package build.
+spelling per workflow (`make help` lists every target). `make build` is
+`cargo build --release`. The board is run via cargo or Docker Compose;
+there is no installable-package build.
+
+For the unfiltered suite, `make test` builds once with
+`cargo test --no-run` and then runs the **same** Cargo-discovered test
+binaries concurrently via `tools/parallel-test` (12 workers by default,
+override with `PARALLEL_TEST_JOBS`). Each binary still runs in its own
+process with Cargo's `CARGO_MANIFEST_DIR`, so no test, assertion or
+isolation is changed — only the waiting between independent binaries is
+removed. This is roughly an order of magnitude faster than Cargo's
+one-binary-at-a-time execution on this repo's 150+ test targets. When
+`ARGS` is set, `make test` delegates to plain `cargo test` as before.
+`cargo test` itself remains the canonical gate (landing uses it); it
+runs every target sequentially and is always equivalent in coverage.
 
 ```sh
 make help             # list every target (the default goal)
-make test             # full test suite (unit + integration)
-make test ARGS="--test landing"   # narrow it (any cargo test args)
-cargo test            # same thing, without make
+make test             # full suite, parallel across test binaries
+make test ARGS="--test landing"   # narrow it (delegates to cargo test)
+PARALLEL_TEST_JOBS=4 make test    # fewer concurrent test binaries
+tools/parallel-test --jobs 8      # run the runner directly
+cargo test            # canonical gate: same tests, Cargo's serial runner
 make run              # local run with the docker-free defaults below
 make dev              # alias for `make run`
 # …or by hand, overriding the docker-oriented defaults:
