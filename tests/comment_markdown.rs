@@ -158,7 +158,8 @@ const HARNESS_JS: &str = r##"
   var unsafeLink = markdownLite("[click](javascript:alert(1))");
   assertNotContains(unsafeLink, 'href="javascript:', "javascript: href refused");
 
-  print("COMMENT_MARKDOWN_OK");
+  if (typeof print === "function") print("COMMENT_MARKDOWN_OK");
+  else console.log("COMMENT_MARKDOWN_OK");
 })();
 "##;
 
