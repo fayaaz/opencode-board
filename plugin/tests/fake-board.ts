@@ -189,6 +189,24 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
         return json({ id: "comment-1", body: (body as { body?: string })?.body }, 201);
       }
 
+      const reviewVerdictMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/review-verdict$/);
+      if (reviewVerdictMatch && req.method === "POST") {
+        const cardId = decodeURIComponent(reviewVerdictMatch[1]);
+        const payload = (typeof body === "object" && body ? body : {}) as {
+          verdict?: unknown;
+          feedback?: unknown;
+        };
+        return json(
+          {
+            recorded: true,
+            card_id: cardId,
+            verdict: payload.verdict,
+            feedback: typeof payload.feedback === "string" ? payload.feedback : "",
+          },
+          201,
+        );
+      }
+
       return json({ error: "unhandled fake route" }, 404);
     },
   });

@@ -9,8 +9,8 @@ for every operation.
 
 Native tools cover the full agent workflow, including image attachments
 (`board_list_attachments`, `board_upload_attachment`,
-`board_download_attachment`) and polling (`board_wait`, the equivalent of
-`board wait`). Attachment tools accept PNG/JPEG/GIF/WebP images up to
+`board_download_attachment`), polling (`board_wait`, the equivalent of
+`board wait`) and reviewer verdict submission (`board_review_verdict`). Attachment tools accept PNG/JPEG/GIF/WebP images up to
 10 MiB. **Relative attachment paths resolve against the session's working
 directory** (the dispatched card's worktree), not the OpenCode server
 process cwd; absolute paths are used as-is.

@@ -1106,9 +1106,10 @@ async fn seed_project_lists(
 struct ApiTokenScope {
     project_id: String,
     card_id: Option<String>,
-    #[allow(dead_code)]
     session_id: Option<String>,
     agent_slug: Option<String>,
+    token_kind: String,
+    review_round: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -1187,13 +1188,17 @@ fn bearer_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> 
 /// Agent definitions are file-defined (.opencode/agents/*.md): tokens
 /// may list agents and trigger the read-only ingestion sync, but the
 /// former create/import routes are 410 stubs and are not allowlisted.
-fn api_token_route_allowed(
-    method: &axum::http::Method,
-    path: &str,
-    card_id: Option<&str>,
-) -> bool {
+fn api_token_route_allowed(method: &axum::http::Method, path: &str, token_kind: &str) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if matches!(
+    if token_kind == "review" {
+        // A review-scoped token may only submit its structured verdict; the
+        // handler additionally pins the path card to the token's card.
+        return matches!(
+            (method.as_str(), segs.as_slice()),
+            ("POST", ["api", "cards", _, "review-verdict"])
+        );
+    }
+    matches!(
         (method.as_str(), segs.as_slice()),
         ("GET", ["api", "projects"])
             | ("GET", ["api", "projects", _, "board"])
@@ -1211,13 +1216,6 @@ fn api_token_route_allowed(
             | ("GET", ["api", "cards", _, "attachments"])
             | ("POST", ["api", "cards", _, "attachments"])
             | ("GET", ["api", "cards", _, "attachments", _])
-    ) {
-        return true;
-    }
-    let _ = card_id;
-    matches!(
-        (method.as_str(), segs.as_slice()),
-        ("POST", ["api", "projects", _, "agents", "sync"])
     )
 }
 
@@ -1237,7 +1235,8 @@ impl FromRequestParts<AppState> for AuthUser {
             let token_hash = sha256_hex(raw_token.as_bytes());
             let now = Utc::now().to_rfc3339();
             let row = sqlx::query(
-                "SELECT id, project_id, card_id, session_id, agent_slug, expires_at, revoked_at \
+                "SELECT id, project_id, card_id, session_id, agent_slug, token_kind, review_round, \
+                 expires_at, revoked_at \
                  FROM api_tokens WHERE token_hash = ?",
             )
             .bind(&token_hash)
@@ -1254,11 +1253,15 @@ impl FromRequestParts<AppState> for AuthUser {
             if expires_at <= now {
                 return Err(unauthorized());
             }
-            if !api_token_route_allowed(
-                &parts.method,
-                parts.uri.path(),
-                row.get::<Option<String>, _>("card_id").as_deref(),
-            ) {
+            let token_kind: String = row
+                .try_get::<Option<String>, _>("token_kind")
+                .ok()
+                .flatten()
+                .filter(|kind| !kind.trim().is_empty())
+                .unwrap_or_else(|| "agent".to_owned());
+            let review_round: Option<i64> =
+                row.try_get::<Option<i64>, _>("review_round").ok().flatten();
+            if !api_token_route_allowed(&parts.method, parts.uri.path(), &token_kind) {
                 return Err(forbidden());
             }
             let agent_slug: Option<String> = row.get("agent_slug");
@@ -1277,6 +1280,8 @@ impl FromRequestParts<AppState> for AuthUser {
                     card_id: row.get("card_id"),
                     session_id: row.get("session_id"),
                     agent_slug,
+                    token_kind,
+                    review_round,
                 }),
             });
         }
@@ -1430,6 +1435,66 @@ async fn revoke_api_tokens_for_card_best_effort(pool: &SqlitePool, card_id: &str
     if let Err(err) = revoke_api_tokens_for_card(pool, card_id).await {
         tracing::error!("failed to revoke api tokens for card {card_id}: {err}");
     }
+}
+
+/// Revoke only the review-scoped tokens for a card (never the implementer /
+/// card dispatch token).
+async fn revoke_review_tokens_for_card(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE api_tokens SET revoked_at = ? \
+         WHERE card_id = ? AND token_kind = 'review' AND revoked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn revoke_review_tokens_for_card_best_effort(pool: &SqlitePool, card_id: &str) {
+    if let Err(err) = revoke_review_tokens_for_card(pool, card_id).await {
+        tracing::error!("failed to revoke review tokens for card {card_id}: {err}");
+    }
+}
+
+/// Mint a short-lived review-scoped token bound to one card review round and
+/// reviewer session. It may only submit the structured verdict for that
+/// review and is revoked/expires when the review ends. Only prior review
+/// tokens for the card are rotated; the implementer token is untouched.
+async fn mint_review_token(
+    pool: &SqlitePool,
+    project_id: &str,
+    card_id: &str,
+    session_id: &str,
+    review_round: i64,
+    ttl_secs: i64,
+) -> Result<String, sqlx::Error> {
+    revoke_review_tokens_for_card(pool, card_id).await?;
+    let token = hex_encode(&random_bytes::<32>());
+    let token_hash = sha256_hex(token.as_bytes());
+    let now = Utc::now();
+    let expires_at = now + Duration::seconds(ttl_secs.max(1));
+    sqlx::query(
+        "INSERT INTO api_tokens \
+         (id, token_hash, project_id, card_id, session_id, agent_slug, token_kind, \
+          review_round, created_at, expires_at, revoked_at) \
+         VALUES (?, ?, ?, ?, ?, NULL, 'review', ?, ?, ?, NULL)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&token_hash)
+    .bind(project_id)
+    .bind(card_id)
+    .bind(session_id)
+    .bind(review_round)
+    .bind(now.to_rfc3339())
+    .bind(expires_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(token)
 }
 
 /// Mint a fresh API token scoped to `project_id` (and bound to the given
@@ -4656,6 +4721,206 @@ fn resolve_card_model(
     }
 }
 
+/// One persisted live-child entry (legacy id string or the rich node object
+/// written by the coordinator) normalized to `(id, node)`. The node keeps the
+/// session id, parent link, role and agent/model identity the quick view
+/// renders; legacy string entries get null metadata with a running default.
+fn live_child_entry(entry: &Value) -> Option<(String, Value)> {
+    match entry {
+        Value::String(raw) => {
+            let id = raw.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some((
+                id.to_owned(),
+                json!({
+                    "id": id,
+                    "parent_id": Value::Null,
+                    "role": "subagent",
+                    "agent": Value::Null,
+                    "provider_id": Value::Null,
+                    "model_id": Value::Null,
+                    "variant": Value::Null,
+                    "running": true,
+                }),
+            ))
+        }
+        Value::Object(map) => {
+            let id = map
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("session_id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?
+                .to_owned();
+            let mut node = map.clone();
+            node.entry("id").or_insert(Value::String(id.clone()));
+            node.entry("parent_id").or_insert(Value::Null);
+            node.entry("role").or_insert(json!("subagent"));
+            node.entry("agent").or_insert(Value::Null);
+            node.entry("provider_id").or_insert(Value::Null);
+            node.entry("model_id").or_insert(Value::Null);
+            node.entry("variant").or_insert(Value::Null);
+            node.entry("running").or_insert(json!(true));
+            Some((id, Value::Object(node)))
+        }
+        _ => None,
+    }
+}
+
+/// Nest flat live-session nodes under `root_id` by their `parent_id` links.
+/// Nodes whose parent is not part of the live set (an idle intermediate
+/// session, a transcript-only link) attach to the root instead of vanishing.
+fn nest_live_session_nodes(root_id: &str, nodes: &[Value]) -> Vec<Value> {
+    let ids: HashSet<&str> = nodes
+        .iter()
+        .filter_map(|node| node.get("id").and_then(Value::as_str))
+        .collect();
+    let mut children_of: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    for node in nodes {
+        let Some(id) = node.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let parent = node
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .filter(|parent| *parent != id && ids.contains(parent))
+            .unwrap_or(root_id)
+            .to_owned();
+        children_of.entry(parent).or_default().push(node.clone());
+    }
+    fn build(
+        parent: &str,
+        children_of: &mut std::collections::HashMap<String, Vec<Value>>,
+    ) -> Vec<Value> {
+        let mut children = children_of.remove(parent).unwrap_or_default();
+        children.sort_by(|a, b| {
+            a.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+        });
+        for node in children.iter_mut() {
+            let Some(id) = node.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let nested = build(&id, children_of);
+            if let Some(obj) = node.as_object_mut() {
+                obj.insert("children".to_owned(), Value::Array(nested));
+            }
+        }
+        children
+    }
+    build(root_id, &mut children_of)
+}
+
+fn quick_view_opt(value: Option<&str>) -> Value {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| Value::String(value.to_owned()))
+        .unwrap_or(Value::Null)
+}
+
+fn quick_view_role_node(
+    role: &str,
+    session_id: Option<&str>,
+    agent: Option<&str>,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    variant: Option<&str>,
+    running: bool,
+) -> Value {
+    json!({
+        "id": quick_view_opt(session_id),
+        "session_id": quick_view_opt(session_id),
+        "parent_id": Value::Null,
+        "role": role,
+        "agent": quick_view_opt(agent),
+        "provider_id": quick_view_opt(provider_id),
+        "model_id": quick_view_opt(model_id),
+        "variant": quick_view_opt(variant),
+        "running": running,
+        "status": if running { "running" } else { "idle" },
+    })
+}
+
+/// Additive quick-view payload for the "Now" strip: ticket key, the
+/// implementer and reviewer roles with their session/agent/model identity,
+/// the nested subagent tree and a roll-up `running` flag. Derived from board
+/// storage only (no OpenCode call on the board path).
+fn build_quick_view(card: &Value, session_running: bool, model: &CardModelSelection) -> Value {
+    let implementer_session = card.get("session_id").and_then(Value::as_str);
+    let implementer_agent = card.get("agent_slug").and_then(Value::as_str);
+    let implementer = quick_view_role_node(
+        "implementer",
+        implementer_session,
+        implementer_agent,
+        model.provider_id.as_deref(),
+        model.model_id.as_deref(),
+        model.variant.as_deref(),
+        session_running,
+    );
+
+    let reviewer_session = card.get("review_session_id").and_then(Value::as_str);
+    let reviewer_agent = card.get("review_agent").and_then(Value::as_str);
+    let reviewer_status = card.get("review_status").and_then(Value::as_str);
+    let reviewer_provider = card.get("review_provider_id").and_then(Value::as_str);
+    let reviewer_model = card.get("review_model").and_then(Value::as_str);
+    let reviewer_variant = card.get("review_variant").and_then(Value::as_str);
+    let reviewer_round = card.get("review_rounds").cloned().unwrap_or(json!(0));
+    let reviewer_verdict = card
+        .get("review_verdict")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let reviewer_running = reviewer_status == Some("reviewing");
+    let reviewer_present =
+        reviewer_session.is_some() || reviewer_agent.is_some() || reviewer_status.is_some();
+    let reviewer = if reviewer_present {
+        let mut node = quick_view_role_node(
+            "reviewer",
+            reviewer_session,
+            reviewer_agent,
+            reviewer_provider,
+            reviewer_model,
+            reviewer_variant,
+            reviewer_running,
+        );
+        if let Some(obj) = node.as_object_mut() {
+            obj.insert("status".to_owned(), quick_view_opt(reviewer_status));
+            obj.insert("verdict".to_owned(), reviewer_verdict);
+            obj.insert("round".to_owned(), reviewer_round);
+        }
+        node
+    } else {
+        Value::Null
+    };
+
+    let live_nodes: Vec<Value> = card
+        .get("live_session_tree")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let subagents_running = live_nodes
+        .iter()
+        .any(|node| node.get("running").and_then(Value::as_bool).unwrap_or(true));
+    let root_id = implementer_session.unwrap_or_default();
+    let children = nest_live_session_nodes(root_id, &live_nodes);
+    let mut implementer_root = implementer.clone();
+    if let Some(obj) = implementer_root.as_object_mut() {
+        obj.insert("children".to_owned(), Value::Array(children));
+    }
+    json!({
+        "ticket_key": card.get("ticket_key").cloned().unwrap_or(Value::Null),
+        "running": session_running || reviewer_running || subagents_running,
+        "implementer": implementer,
+        "reviewer": reviewer,
+        "tree": [implementer_root],
+    })
+}
+
 fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let labels_text: String = row.get::<String, _>("labels");
     let labels: Value = serde_json::from_str(&labels_text).unwrap_or_else(|_| json!([]));
@@ -4836,16 +5101,31 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         // running (session assigned + In Progress list).
         obj.insert("session_running".to_owned(), json!(false));
         // Live descendant (subagent child) sessions, as last observed by
-        // the coordinator tick's transitive-liveness gate. Additive and
-        // always present; `try_get` keeps rows from partial SELECTs safe.
-        let live_children: Value = row
+        // the coordinator tick's transitive-liveness gate. Stored entries
+        // may be legacy id strings or rich node objects; the id list stays
+        // an array of strings for existing API/UI consumers while
+        // `live_session_tree` carries the additive role/agent/model
+        // metadata. Always present; `try_get` keeps rows from partial
+        // SELECTs safe.
+        let live_entries: Vec<Value> = row
             .try_get::<Option<String>, _>("live_child_sessions")
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]));
-        obj.insert("live_child_session_ids".to_owned(), live_children);
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        let mut live_ids: Vec<String> = Vec::new();
+        let mut live_nodes: Vec<Value> = Vec::new();
+        for entry in &live_entries {
+            if let Some((id, node)) = live_child_entry(entry) {
+                if !live_ids.contains(&id) {
+                    live_ids.push(id);
+                    live_nodes.push(node);
+                }
+            }
+        }
+        obj.insert("live_child_session_ids".to_owned(), json!(live_ids));
+        obj.insert("live_session_tree".to_owned(), Value::Array(live_nodes));
         let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
         obj.insert("provider_id".to_owned(), opt(&ticket_model_provider_id));
         obj.insert(
@@ -5084,12 +5364,14 @@ async fn card_json_with_agent(
             opt_string(&pinned_agent_model.variant),
         );
     }
+    let quick_view = build_quick_view(&value, session_running, &effective);
     let landing_preview = if list_kind_row.as_deref() == Some("review") {
         build_landing_preview(state, row).await
     } else {
         Value::Null
     };
     if let Some(obj) = value.as_object_mut() {
+        obj.insert("quick_view".to_owned(), quick_view);
         obj.insert("landing_preview".to_owned(), landing_preview);
     }
     Ok(value)
@@ -10879,9 +11161,43 @@ fn transcript_has_unfinished_step(value: &Value) -> bool {
 /// `{"data": [{id, parentID?, ...}]}`; tolerant of a bare array, a
 /// `data` object keyed by session id, and `parentId`/`parent_id`/
 /// `parent` spellings — the OPENCO-69 discovery shapes).
+/// Agent/model identity of one upstream session, as far as the session list
+/// exposes it. Tolerant like the other upstream parsers: absent fields stay
+/// `None` and the UI falls back to a generic subagent badge.
+#[derive(Clone, Default)]
+struct SessionMeta {
+    agent: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+}
+
 #[derive(Clone)]
 struct SessionListInfo {
     parent_of: std::collections::HashMap<String, String>,
+    meta_of: std::collections::HashMap<String, SessionMeta>,
+}
+
+fn session_meta(item: &Value) -> SessionMeta {
+    let (model_provider, model_id, model_variant) = parse_agent_model(item);
+    SessionMeta {
+        agent: session_string(
+            item,
+            &[
+                "agent",
+                "agentID",
+                "agentId",
+                "agent_id",
+                "agentSlug",
+                "agent_slug",
+            ],
+        ),
+        provider_id: model_provider
+            .or_else(|| session_string(item, &["providerID", "providerId", "provider_id"])),
+        model_id: model_id
+            .or_else(|| session_string(item, &["modelID", "modelId", "model_id"])),
+        variant: model_variant.or_else(|| session_string(item, &["variant"])),
+    }
 }
 
 fn parse_session_list_info(value: &Value) -> SessionListInfo {
@@ -10899,6 +11215,7 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
         },
     }
     let mut parent_of = std::collections::HashMap::new();
+    let mut meta_of = std::collections::HashMap::new();
     for (key_id, item) in entries {
         let Some(id) = session_string(item, &["id", "sessionID", "sessionId", "session_id"])
             .or(key_id)
@@ -10909,11 +11226,19 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
             session_string(item, &["parentID", "parentId", "parent_id", "parent"])
         {
             if parent != id {
-                parent_of.insert(id, parent);
+                parent_of.insert(id.clone(), parent);
             }
         }
+        let meta = session_meta(item);
+        if meta.agent.is_some()
+            || meta.provider_id.is_some()
+            || meta.model_id.is_some()
+            || meta.variant.is_some()
+        {
+            meta_of.insert(id, meta);
+        }
     }
-    SessionListInfo { parent_of }
+    SessionListInfo { parent_of, meta_of }
 }
 
 /// Fetch the session list for descendant discovery. Best-effort: a
@@ -11577,7 +11902,12 @@ fn build_ai_review_prompt(
     test_context: &str,
     settings: &ReviewSettings,
 ) -> String {
-    let verdict_instructions = "Respond with your final structured verdict in this exact format:\n\
+    let verdict_instructions = "Submit your final structured verdict through the authenticated board tool \
+before finishing: call the `board_review_verdict` plugin tool (or run \
+`board review-verdict <card_id> --verdict approve|request_changes|needs_human --feedback \"...\"` \
+with the review-scoped board token from the board-context block below) and include concise, \
+actionable feedback. Do not only describe the verdict in prose.\n\n\
+Fallback only if the tool is unavailable: respond with your final structured verdict in this exact format:\n\
 REVIEW_VERDICT: approve | request_changes | needs_human\n\
 REVIEW_FEEDBACK: <concise, actionable feedback>\n\n\
 Use `approve` only when the card is complete and correct, `request_changes` for concrete \
@@ -11660,9 +11990,83 @@ Test context:\n{}\n",
     )
 }
 
+/// Appended to the reviewer prompt: carries the review-scoped token and
+/// instructs the reviewer to submit its verdict through the authenticated
+/// board tool/CLI rather than only describing it in streamed text.
+fn review_tool_prompt_section(
+    state: &AppState,
+    token: &str,
+    card_id: &str,
+    project_id: &str,
+) -> String {
+    let prefix = board_cli_prefix(state, token);
+    let context_block = board_context_block(
+        state.board_url.trim_end_matches('/'),
+        token,
+        Some(card_id),
+        project_id,
+    );
+    format!(
+        "{context_block}\n\
+         Submit your structured verdict through the authenticated board review tool before \
+         finishing — do not only describe the verdict in prose. Submit exactly one verdict \
+         for this review round:\n\
+         - Plugin tool: `board_review_verdict` with `verdict` one of `approve`, \
+         `request_changes` or `needs_human`, plus concise `feedback`.\n\
+         - CLI: `{prefix} board review-verdict {card_id} --verdict approve|request_changes|needs_human --feedback \"...\"`\n\
+         This review-scoped token only works for this card's review-verdict endpoint, expires \
+         when the review ends, and cannot approve landing or modify cards.\n\n\
+         Fallback only if the tool is unavailable: end your response with exactly \
+         `REVIEW_VERDICT: approve | request_changes | needs_human` and \
+         `REVIEW_FEEDBACK: <feedback>`.\n"
+    )
+}
+
+/// Outcome of a reviewer session: either the streamed assistant text (the
+/// legacy path) or a structured verdict the reviewer submitted through its
+/// scoped board tool.
+enum ReviewerResult {
+    Texts(Vec<String>),
+    Submitted { verdict: String, feedback: String },
+}
+
+/// Per-run inputs of a reviewer session that are not part of the audit or
+/// the prompt itself.
+#[derive(Clone, Copy)]
+struct ReviewerRun {
+    /// Review round the scoped verdict token is bound to.
+    round: u32,
+    /// Project-level timeout override; falls back to the board default.
+    timeout_override_secs: Option<u64>,
+}
+
 enum ReviewerRunError {
     Aborted,
     Failed(String),
+}
+
+/// The one-shot tool-submitted verdict recorded for `(card, review round)`,
+/// if the reviewer already submitted one.
+async fn review_verdict_submission(
+    pool: &SqlitePool,
+    card_id: &str,
+    review_round: i64,
+) -> Option<ReviewerResult> {
+    match sqlx::query(
+        "SELECT verdict, feedback FROM review_verdict_submissions \
+         WHERE card_id = ? AND review_round = ?",
+    )
+    .bind(card_id)
+    .bind(review_round)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(row)) => Some(ReviewerResult::Submitted {
+            verdict: row.get("verdict"),
+            feedback: row.get("feedback"),
+        }),
+        _ => None,
+    }
 }
 
 fn transcript_has_running_tool_part(value: &Value) -> bool {
@@ -11701,6 +12105,25 @@ fn reviewer_reply_is_terminal(value: &Value) -> bool {
     false
 }
 
+/// Whether the reviewer's latest assistant reply is still streaming, so a
+/// repeated text snapshot must not be taken as a finished reply.
+///
+/// A non-terminal reply is in flight when its newest item is an active step
+/// (`assistant_step_in_flight`: `finish:"tool-calls"`, an unfinished tool
+/// part, or real-shaped parts without `time.completed`) or carries a `time`
+/// object (e.g. `time.created` while streaming, with no `time.completed`
+/// yet). Legacy timestamp-less, progress-less text-only items carry none of
+/// these signals and may still finalize via the stability fallback.
+fn reviewer_reply_is_in_flight(value: &Value) -> bool {
+    if reviewer_reply_is_terminal(value) {
+        return false;
+    }
+    sorted_assistant_items(value)
+        .last()
+        .copied()
+        .is_some_and(|item| assistant_step_in_flight(item) || item.get("time").is_some())
+}
+
 async fn run_reviewer_session(
     state: &AppState,
     card_id: &str,
@@ -11708,8 +12131,8 @@ async fn run_reviewer_session(
     audit: &mut ReviewAudit,
     directory: &str,
     prompt: &str,
-    timeout_override_secs: Option<u64>,
-) -> Result<Vec<String>, (Option<String>, ReviewerRunError)> {
+    run: ReviewerRun,
+) -> Result<ReviewerResult, (Option<String>, ReviewerRunError)> {
     let session_resp = state
         .oc_post(
             "/api/session",
@@ -11772,17 +12195,40 @@ async fn run_reviewer_session(
             .await
             .map_err(|err| fail(format!("could not assign reviewer model: {err}"), &session_id))?;
     }
+    let timeout_secs = run
+        .timeout_override_secs
+        .unwrap_or(state.review_timeout_secs)
+        .max(1);
+    // The scoped token lives at most as long as the reviewer's overall cap.
+    let review_token_ttl_secs =
+        i64::try_from(timeout_secs.saturating_mul(10)).unwrap_or(API_TOKEN_TTL_SECS);
+    let review_token = mint_review_token(
+        &state.pool,
+        project_id,
+        card_id,
+        &session_id,
+        i64::from(run.round),
+        review_token_ttl_secs,
+    )
+    .await
+    .map_err(|err| fail(format!("could not mint review token: {err}"), &session_id))?;
+    let reviewer_prompt = format!(
+        "{prompt}{}",
+        review_tool_prompt_section(state, &review_token, card_id, project_id)
+    );
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": prompt }),
+            &json!({ "text": reviewer_prompt }),
         )
         .await
-        .map_err(|err| fail(format!("could not prompt reviewer session: {err}"), &session_id))?;
+        .map_err(|err| {
+            fail(
+                format!("could not prompt reviewer session: {err}"),
+                &session_id,
+            )
+        })?;
 
-    let timeout_secs = timeout_override_secs
-        .unwrap_or(state.review_timeout_secs)
-        .max(1);
     // The reviewer timeout is an idle/no-progress window (reset by transcript
     // progress), bounded by an overall hard cap of 10x from prompt start.
     let idle_timeout = std::time::Duration::from_secs(timeout_secs);
@@ -11832,6 +12278,11 @@ async fn run_reviewer_session(
             }
             Err(_) => {}
         }
+        if let Some(result) =
+            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+        {
+            return Ok(result);
+        }
         let now_instant = tokio::time::Instant::now();
         let sleep_for = idle_deadline
             .saturating_duration_since(now_instant)
@@ -11842,6 +12293,11 @@ async fn run_reviewer_session(
             .await
         {
             Ok(value) => {
+                if let Some(result) =
+                    review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+                {
+                    return Ok(result);
+                }
                 let texts = extract_assistant_texts(&value);
                 let transcript_snapshot = chat_messages_snapshot(&value, &texts.join("\n"));
                 if !transcript_snapshot.is_empty()
@@ -11861,19 +12317,26 @@ async fn run_reviewer_session(
                         .map(|set| set.contains(&session_id))
                         .unwrap_or(false);
                     if !is_active {
-                        return Ok(texts);
+                        return Ok(ReviewerResult::Texts(texts));
                     }
                     let running_tool = transcript_has_running_tool_part(&value);
                     let terminal = reviewer_reply_is_terminal(&value);
+                    let in_flight = reviewer_reply_is_in_flight(&value);
                     let snapshot = texts.join("\n");
-                    let stable = previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
+                    let stable =
+                        !in_flight && previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
                     if !running_tool && (terminal || stable) {
-                        return Ok(texts);
+                        return Ok(ReviewerResult::Texts(texts));
                     }
                     previous_reply_snapshot = Some(snapshot);
                 }
             }
             Err(_err) => {}
+        }
+        if let Some(result) =
+            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+        {
+            return Ok(result);
         }
         let now_after_fetch = tokio::time::Instant::now();
         if now_after_fetch >= idle_deadline {
@@ -11951,6 +12414,20 @@ async fn finish_ai_review_failure(
     publish_board_changed(state, project_id, Some(card_id));
 }
 
+/// Last few assistant texts of a reviewer reply, newest last, trimmed and
+/// joined for verdict parsing and failure excerpts.
+fn review_text_excerpt(texts: &[String]) -> String {
+    let mut recent: Vec<&str> = texts
+        .iter()
+        .rev()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .take(4)
+        .collect();
+    recent.reverse();
+    recent.join("\n\n")
+}
+
 async fn apply_ai_review_outcome(
     state: &AppState,
     card_id: &str,
@@ -11958,7 +12435,7 @@ async fn apply_ai_review_outcome(
     settings: &ReviewSettings,
     round: u32,
     audit: &ReviewAudit,
-    texts: &[String],
+    output: ReviewerResult,
 ) {
     let row = match fetch_card_row(&state.pool, card_id).await {
         Ok(Some(row)) => row,
@@ -11986,25 +12463,22 @@ async fn apply_ai_review_outcome(
     {
         return;
     }
-    let combined: String = texts
-        .iter()
-        .rev()
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let Some((verdict, feedback)) = parse_review_verdict_text(&combined) else {
+    let (submitted_verdict, combined) = match output {
+        ReviewerResult::Submitted { verdict, feedback } => {
+            (Some((verdict, feedback)), String::new())
+        }
+        ReviewerResult::Texts(texts) => (None, review_text_excerpt(&texts)),
+    };
+    let parsed = submitted_verdict.or_else(|| parse_review_verdict_text(&combined));
+    let Some((verdict, feedback)) = parsed else {
         finish_ai_review_failure(
             state,
             card_id,
             project_id,
             audit,
             round,
-            "reviewer response did not contain a recognised verdict (approve, request_changes or needs_human)",
+            "reviewer response did not contain a recognised verdict (approve, request_changes or needs_human); \
+             the reviewer must submit its verdict via board_review_verdict / board review-verdict",
             Some(&combined),
         )
         .await;
@@ -12516,13 +12990,15 @@ async fn run_ai_review(
         &mut audit,
         &review_directory,
         &prompt,
-        settings.timeout_secs,
+        ReviewerRun {
+            round: review_round,
+            timeout_override_secs: settings.timeout_secs,
+        },
     )
     .await;
+    revoke_review_tokens_for_card_best_effort(&state.pool, &card_id).await;
     match session_result {
-        Err((_session_id, ReviewerRunError::Aborted)) => {
-            return;
-        }
+        Err((_session_id, ReviewerRunError::Aborted)) => {}
         Err((_session_id, ReviewerRunError::Failed(error))) => {
             finish_ai_review_failure(
                 &state,
@@ -12535,7 +13011,7 @@ async fn run_ai_review(
             )
             .await;
         }
-        Ok(texts) => {
+        Ok(output) => {
             apply_ai_review_outcome(
                 &state,
                 &card_id,
@@ -12543,7 +13019,7 @@ async fn run_ai_review(
                 &settings,
                 review_round,
                 &audit,
-                &texts,
+                output,
             )
             .await;
         }
@@ -13086,7 +13562,35 @@ async fn coordinator_tick_inner(
                         .await
                         .map_err(internal_error)?;
                     }
-                    let live_json = serde_json::to_string(&known_live_children)
+                    // Persist the live children as rich nodes (id, parent
+                    // link, agent/model identity from the session list) so
+                    // the quick view can render the subagent tree without an
+                    // upstream call on the board path. `live_child_session_ids`
+                    // is derived from these entries at read time.
+                    let live_nodes: Vec<Value> = known_live_children
+                        .iter()
+                        .map(|child| {
+                            let meta = list_info
+                                .as_ref()
+                                .and_then(|info| info.meta_of.get(child));
+                            let parent = list_info
+                                .as_ref()
+                                .and_then(|info| info.parent_of.get(child))
+                                .cloned()
+                                .unwrap_or_else(|| session_id.clone());
+                            json!({
+                                "id": child,
+                                "parent_id": parent,
+                                "role": "subagent",
+                                "agent": meta.and_then(|m| m.agent.clone()),
+                                "provider_id": meta.and_then(|m| m.provider_id.clone()),
+                                "model_id": meta.and_then(|m| m.model_id.clone()),
+                                "variant": meta.and_then(|m| m.variant.clone()),
+                                "running": true,
+                            })
+                        })
+                        .collect();
+                    let live_json = serde_json::to_string(&live_nodes)
                         .unwrap_or_else(|_| "[]".to_owned());
                     sqlx::query(
                         "UPDATE cards SET live_child_sessions = ?, updated_at = ? WHERE id = ?",
@@ -20010,6 +20514,159 @@ async fn approve_card(
     Ok((status, Json(body)).into_response())
 }
 
+/// Structured verdict submission from the reviewer session's short-lived
+/// review-scoped token. Records the one-shot verdict for the matching
+/// (card, review round, reviewer session); the review poll loop observes it
+/// and applies the normal review outcome.
+async fn submit_review_verdict(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let Some(scope) = user.api_token.as_ref() else {
+        return Err(forbidden());
+    };
+    if scope.token_kind != "review" {
+        return Err(forbidden());
+    }
+    if scope.card_id.as_deref() != Some(card_id.as_str()) {
+        return Err(forbidden());
+    }
+    let verdict_raw = payload
+        .get("verdict")
+        .or_else(|| payload.get("review_verdict"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(verdict) = normalize_review_verdict_token(verdict_raw) else {
+        return Err(bad_request(
+            "verdict is required (approve, request_changes or needs_human)",
+        ));
+    };
+    let feedback = ["feedback", "reason", "summary"]
+        .iter()
+        .find_map(|key| payload.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim();
+    let feedback = truncate_chars_text(feedback, 4000);
+
+    if let Some(round_value) = payload
+        .get("round")
+        .or_else(|| payload.get("review_round"))
+        .filter(|value| !value.is_null())
+    {
+        let requested_round = round_value.as_i64().or_else(|| {
+            round_value
+                .as_str()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        });
+        if requested_round != scope.review_round {
+            return Err(conflict(
+                "verdict submission review round does not match the active review",
+            ));
+        }
+    }
+    if let Some(session_value) = payload
+        .get("session_id")
+        .or_else(|| payload.get("review_session_id"))
+        .filter(|value| !value.is_null())
+    {
+        if session_value.as_str() != scope.session_id.as_deref() {
+            return Err(conflict(
+                "verdict submission reviewer session does not match the active review",
+            ));
+        }
+    }
+
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
+    let list_id: String = row.get("list_id");
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    let review_status: Option<String> = row
+        .try_get::<Option<String>, _>("review_status")
+        .ok()
+        .flatten();
+    let landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    if kind.as_deref() != Some("review")
+        || review_status.as_deref() != Some("reviewing")
+        || matches!(
+            landing_status.as_deref(),
+            Some("landing" | "landed" | "needs-input")
+        )
+    {
+        return Err(conflict("card is not currently in AI review"));
+    }
+    let card_round: i64 = row
+        .try_get::<Option<i64>, _>("review_rounds")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let Some(token_round) = scope.review_round else {
+        return Err(conflict("review token is not bound to a review round"));
+    };
+    if token_round != card_round {
+        return Err(conflict("verdict submission is for a stale review round"));
+    }
+    let card_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("review_session_id")
+        .ok()
+        .flatten();
+    let Some(token_session_id) = scope.session_id.as_deref() else {
+        return Err(conflict("review token is not bound to a reviewer session"));
+    };
+    if card_session_id.as_deref() != Some(token_session_id) {
+        return Err(conflict(
+            "verdict submission is for a different reviewer session",
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO review_verdict_submissions \
+         (id, card_id, project_id, review_round, session_id, verdict, feedback, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(card_id, review_round) DO NOTHING",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&card_id)
+    .bind(&project_id)
+    .bind(token_round)
+    .bind(token_session_id)
+    .bind(verdict)
+    .bind(&feedback)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if inserted.rows_affected() == 0 {
+        return Err(conflict("verdict already submitted for this review round"));
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "recorded": true,
+            "card_id": card_id,
+            "project_id": project_id,
+            "review_round": token_round,
+            "session_id": token_session_id,
+            "verdict": verdict,
+            "feedback": feedback,
+            "created_at": now,
+        })),
+    )
+        .into_response())
+}
+
 /// Read-only preview of the resolved landing plan for a card: the
 /// strategy, branch, worktree requirements, hooks, test command(s) and
 /// expected steps/commands Approve will execute. Performs no landing
@@ -23761,6 +24418,39 @@ fn direct_sync_turn_id(
     format!("{DIRECT_SYNC_TURN_PREFIX}{}", sha256_hex(seed.as_bytes()))
 }
 
+/// First-line prefixes of board-added coordinator context, mirroring
+/// `COORDINATOR_CONTEXT_PREFIX_RE` in `static/app.js`.
+const COORDINATOR_CONTEXT_PREFIXES: &[&str] = &[
+    "You are the board coordinator",
+    "Board changes since your last turn",
+    "Board snapshot",
+    "Transcript divergence detected",
+    "Context note: this coordinator session",
+    "Board CLI token update:",
+    "System note:",
+];
+
+/// The user-authored text of an upstream coordinator prompt. The board
+/// prepends context (instructions on a (re-)prime, delta/snapshot/token
+/// notes on follow-ups) before a trailing `\nUser message: ` marker; when
+/// that prefix is recognisably board context it is stripped so a stored
+/// chat message never renders the internal priming instructions as user
+/// text. Ordinary messages (including text that merely contains the
+/// marker) are returned unchanged.
+fn coordinator_prompt_user_text(raw: &str) -> &str {
+    const MARKER: &str = "\nUser message: ";
+    if let Some(at) = raw.find(MARKER) {
+        let prefix = raw[..at].trim_start();
+        if COORDINATOR_CONTEXT_PREFIXES
+            .iter()
+            .any(|known| prefix.starts_with(known))
+        {
+            return &raw[at + MARKER.len()..];
+        }
+    }
+    raw
+}
+
 fn upstream_user_text_matches_board_message(user_text: &str, body: &str) -> bool {
     let body = body.trim();
     if body.is_empty() {
@@ -24096,7 +24786,10 @@ async fn sync_direct_coordinator_session(
         if exchange_consumed[exchange_index] {
             continue;
         }
-        let user_text = exchange.user_text.trim();
+        // Store and display only the user-authored text: a re-prime prompt's
+        // instructions are internal priming (the upstream transcript keeps
+        // the full prompt). The raw text still keys the stable turn id.
+        let user_text = coordinator_prompt_user_text(&exchange.user_text).trim();
         if user_text.is_empty() {
             continue;
         }
@@ -24150,7 +24843,7 @@ async fn sync_direct_coordinator_session(
         .bind(&user_message_id)
         .bind(project_id)
         .bind(local_session_id)
-        .bind(&exchange.user_text)
+        .bind(user_text)
         .bind(&now)
         .execute(&state.pool)
         .await
@@ -27224,6 +27917,13 @@ async fn post_coordinator_chat(
     let full_prime = created_new_session
         || message_items(&baseline_value).is_empty()
         || priming_lost;
+    // A full prime on an already-existing upstream session is a re-prime:
+    // the instructions are sent upstream for continuity but they are
+    // internal priming, never visible board context. Only a genuinely new
+    // upstream session is a first prime (kept visible), and a new local
+    // session that still has stored board history is treated as a re-prime
+    // too (OPENCO-143).
+    let is_reprime = full_prime && (!created_new_session || !stored_messages.is_empty());
 
     let board_snapshot = fetch_coordinator_board_snapshot(&state, &project_id).await?;
     let previous_snapshot =
@@ -27311,18 +28011,30 @@ async fn post_coordinator_chat(
                  described above. Using both paths for the same outcome posts duplicate comments/cards.\n"
             ));
         }
-        if !stored_messages.is_empty() {
+        if is_reprime {
             // Re-prime after compaction/reset/session switch: say what
             // the board retained and what upstream may have lost, and
-            // surface any stored-vs-upstream divergence.
+            // surface any stored-vs-upstream divergence. The note is also
+            // the visible-transcript anchor that marks this turn's
+            // instructions as internal priming, so it is emitted even when
+            // the board stores no messages for the session.
+            let retained = if stored_messages.is_empty() {
+                "no earlier board chat messages are stored for this session, \
+                 and the snapshot above is the current board state"
+                    .to_owned()
+            } else {
+                format!(
+                    "the board still stores {} earlier chat message(s) for this session, \
+                     and the snapshot above is the current board state",
+                    stored_messages.len()
+                )
+            };
             prompt.push_str(&format!(
                 "Context note: this coordinator session was re-primed with the current board snapshot above \
                  because the upstream context was compacted/reset or its priming turn is no longer in the \
-                 upstream transcript. Retained: the board still stores {} earlier chat message(s) for this \
-                 session, and the snapshot above is the current board state. Lost: earlier upstream-only \
+                 upstream transcript. Retained: {retained}. Lost: earlier upstream-only \
                  context (including the original priming turn) may no longer be available to you upstream; \
-                 do not rely on remembering details that are not in this prompt or the retained transcript.\n",
-                stored_messages.len()
+                 do not rely on remembering details that are not in this prompt or the retained transcript.\n"
             ));
             if !divergence_notes.is_empty() {
                 prompt.push_str(&format!(
@@ -27422,7 +28134,6 @@ async fn post_coordinator_chat(
     // the upstream prompt still carries the full coordinator instructions,
     // but they are internal priming: hide the instructions block from the
     // visible system context, keeping the board snapshot and context note.
-    let is_reprime = full_prime && !stored_messages.is_empty();
     let system_context = match (is_reprime, coordinator_instructions_end) {
         (true, Some(end)) => prompt[end..].trim().to_owned(),
         _ => prompt.trim().to_owned(),
@@ -28182,6 +28893,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             get(get_card_landing_preview),
         )
         .route("/api/cards/{id}/landing-choice", post(landing_choice_card))
+        .route(
+            "/api/cards/{id}/review-verdict",
+            post(submit_review_verdict),
+        )
         .route(
             "/api/cards/{id}/comments",
             get(list_card_comments).post(create_card_comment),

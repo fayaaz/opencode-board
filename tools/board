@@ -21,6 +21,8 @@ Commands:
                  [--landing-status landed|failed|clear]
                  [--landing-commit HASH] [--landing-branch NAME]
     board mark-landed <id> [--commit HASH] [--branch NAME] [--reason TEXT]
+    board review-verdict <id> --verdict approve|request_changes|needs_human
+                         [--feedback TEXT]
     board move <id> <kind>
     board assign <id> <agent-slug>
     board assign-model <id> <provider/model[#variant]> [--variant V]
@@ -403,6 +405,30 @@ def cmd_mark_landed(args):
     return 0
 
 
+def cmd_review_verdict(args):
+    """Submit an AI reviewer session's structured verdict.
+
+    Uses the review-scoped token from the reviewer prompt (it only
+    authorizes this card's verdict endpoint) and never calls
+    /api/projects."""
+    verdict = str(args.verdict or "").strip().lower().replace("-", "_")
+    if verdict not in ("approve", "request_changes", "needs_human"):
+        print(
+            "error: verdict must be approve, request_changes or needs_human",
+            file=sys.stderr,
+        )
+        return 2
+    payload = {
+        "verdict": verdict,
+        "feedback": args.feedback if args.feedback is not None else "",
+    }
+    code, result = call("POST", f"/api/cards/{args.id}/review-verdict", payload)
+    if code is not None:
+        return code
+    print_json(result)
+    return 0
+
+
 def cmd_move(args):
     kind_raw = getattr(args, "to", None) or getattr(args, "list_kind", None) or args.kind
     if not kind_raw:
@@ -742,6 +768,19 @@ def build_parser():
     p_mark_landed.add_argument("--reason", dest="reason", default=None,
                                help="explanation recorded in the outcome comment")
     p_mark_landed.set_defaults(func=cmd_mark_landed)
+
+    p_review_verdict = sub.add_parser(
+        "review-verdict",
+        help="submit the reviewer session's structured verdict "
+             "(review-scoped token; POST /api/cards/<id>/review-verdict)",
+    )
+    p_review_verdict.add_argument("id")
+    p_review_verdict.add_argument("--verdict", required=True,
+                                  choices=["approve", "request_changes", "needs_human"],
+                                  help="structured review verdict")
+    p_review_verdict.add_argument("--feedback", "--reason", dest="feedback", default="",
+                                  help="concise reviewer feedback/reasoning")
+    p_review_verdict.set_defaults(func=cmd_review_verdict)
 
     p_move = sub.add_parser("move", help="move a card to a list kind")
     p_move.add_argument("id")
