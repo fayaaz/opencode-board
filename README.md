@@ -508,7 +508,15 @@ string values). That follow-up is a normal durable turn, so its reply is
 captured, shown in the transcript, and its corrected actions apply
 exactly once. Automatic retries are bounded (two follow-ups); once the
 cap is exhausted a persistent system note says so and the failed reply
-stays visible. Capture timeouts and upstream errors are never
+stays visible. Retries serialize prompt+capture per upstream session
+with blocking human turns, yield if a newer human turn or human chat
+request appears (so a retry never consumes or attributes a newer
+turn's reply), and skip actions already applied ok by the failed reply
+or an earlier retry in the chain. Known crash window: if the board dies
+after recording the durable retry turn but before sending its
+correction prompt, that pending retry is later failed as stale and no
+further automatic retry is sent — send a message or use the failed
+turn's Retry control. Capture timeouts and upstream errors are never
 auto-retried. Other non-ok action error chips are still re-surfaced in
 the next coordinator turn's prompt so the coordinator can re-emit a
 corrected block without applying anything twice.

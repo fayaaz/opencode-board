@@ -431,6 +431,13 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with_timeout(3).await
+}
+
+/// Same harness as `setup()` but with an explicit idle capture timeout. Tests
+/// that deliberately leave an upstream turn in flight (the race case) need a
+/// comfortable window so the scenario is deterministic rather than timed.
+async fn setup_with_timeout(chat_reply_timeout_secs: u64) -> Setup {
     let root = temp_project_root();
     let dir = project_dir(&root, "alpha");
     let (fake_url, fake) = spawn_fake_opencode().await;
@@ -440,7 +447,7 @@ async fn setup() -> Setup {
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
-    config.chat_reply_timeout_secs = 3;
+    config.chat_reply_timeout_secs = chat_reply_timeout_secs;
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -604,6 +611,53 @@ fn action_entries<'a>(history: &'a Value, op: &str, status: &str) -> Vec<&'a Val
         .flat_map(|m| m["actions"].as_array().into_iter().flatten())
         .filter(|a| a["op"].as_str() == Some(op) && a["status"].as_str() == Some(status))
         .collect()
+}
+
+/// Whether an in-flight automatic retry turn has settled (finalized its own
+/// reply, or failed). Used by the race test to give a polling retry chain a
+/// deterministic chance to interfere with a newer human turn before checking
+/// that it did not steal that turn's reply.
+async fn retry_turn_settled(pool: &sqlx::SqlitePool) -> bool {
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT status, reply_text FROM coordinator_turns \
+         WHERE id LIKE 'coordinator-auto-retry:%'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("coordinator_turns should be queryable");
+    rows.iter()
+        .any(|(status, reply)| status != "pending" || !reply.trim().is_empty())
+}
+
+async fn retry_turn_create_card_actions(s: &Setup) -> i64 {
+    let pool = db_pool(s).await;
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM coordinator_turn_actions \
+         WHERE turn_id LIKE 'coordinator-auto-retry:%' AND op = 'create_card'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("coordinator_turn_actions should be queryable");
+    pool.close().await;
+    count
+}
+
+/// Stored coordinator messages whose prose contains `part`, with the turn row
+/// that owns each message. `(body, turn_id)` pairs make attribution checkable:
+/// a reply to a second human turn must be stored under that human turn, not
+/// duplicated under a concurrent automatic retry turn.
+async fn coordinator_messages_with(s: &Setup, part: &str) -> Vec<(String, Option<String>)> {
+    let pool = db_pool(s).await;
+    let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT body, turn_id FROM chat_messages \
+         WHERE role = 'coordinator' AND body LIKE ? ORDER BY created_at, id",
+    )
+    .bind(format!("%{part}%"))
+    .fetch_all(&pool)
+    .await
+    .expect("chat_messages should be queryable");
+    pool.close().await;
+    rows
 }
 
 fn messages_with<'a>(history: &'a Value, role: &str, body_part: &str) -> Vec<&'a Value> {
@@ -821,8 +875,9 @@ async fn blocking_chat_auto_retries_parse_error_and_applies_correction_once() {
 #[tokio::test]
 async fn repeated_parse_failures_stop_at_cap_with_visible_error() {
     let s = setup().await;
-    // Every reply is malformed: the board must stop after a small fixed cap
-    // (1-3 retries) instead of retrying forever.
+    // Every reply is malformed: the board must stop at the EXACT configured
+    // cap (COORDINATOR_AUTO_RETRY_CAP = 2 follow-ups, so 3 prompts in total)
+    // instead of retrying forever.
     for _ in 0..8 {
         queue_reply(&s.fake, &malformed_reply("Still broken."));
     }
@@ -833,30 +888,49 @@ async fn repeated_parse_failures_stop_at_cap_with_visible_error() {
         "coordinator-chat should succeed, got status {status} body: {body}"
     );
 
-    // Give the retry loop time to reach its cap, then assert it is bounded.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let total_prompts = prompt_count(&s.fake);
-    let followups = total_prompts.saturating_sub(1);
-    assert!(
-        (1..=3).contains(&followups),
-        "auto-retry must run at least once and stop at a small fixed cap (1-3), got {followups} follow-ups ({total_prompts} prompts total)"
-    );
-
-    // It really stopped: the prompt count stays stable across more waiting.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // Poll for the persistent exhaustion note instead of a fixed sleep: the
+    // note is written only after the last allowed retry was finalized, so
+    // seeing it proves the chain has finished.
+    const EXPECTED_PROMPTS: usize = 3; // one human + exactly two follow-ups
+    let history = wait_for_messages(
+        &s,
+        |h| {
+            chat_messages(h).iter().any(|m| {
+                m["role"].as_str() == Some("system")
+                    && m["body"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains("exhausted")
+            })
+        },
+        "the persistent automatic-retry exhaustion note",
+    )
+    .await;
     assert_eq!(
         prompt_count(&s.fake),
-        total_prompts,
-        "no further retries should be sent once the cap is reached"
+        EXPECTED_PROMPTS,
+        "the retry cap must be exactly 2 follow-ups (3 prompts total), got {} prompts: {:?}",
+        prompt_count(&s.fake),
+        prompt_texts(&s.fake)
     );
 
-    let history = get_messages(&s).await;
+    // It really stopped: a coordinator tick and a transcript reload must not
+    // revive the chain or send another follow-up.
+    tick_ok(&s).await;
+    let history_again = get_messages(&s).await;
+    assert_eq!(
+        prompt_count(&s.fake),
+        EXPECTED_PROMPTS,
+        "no further retries should be sent after the cap (tick/reload), got: {:?}",
+        prompt_texts(&s.fake)
+    );
+
     let notes = retry_indicators(&history);
     assert!(
         !notes.is_empty(),
         "an exhausted retry cap must leave a visible persistent note, transcript: {history}"
     );
-    let history_again = get_messages(&s).await;
     assert_eq!(
         retry_indicators(&history_again).len(),
         notes.len(),
@@ -992,5 +1066,352 @@ async fn direct_sync_auto_retries_parse_error_once_without_duplicating_actions()
         user_bubbles,
         1,
         "the synthetic retry must not create a duplicate user bubble, transcript: {history_after}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. A retry reply that re-emits an ALREADY-APPLIED action must not duplicate
+//    it (dedup across the failed reply's salvaged actions and the retry).
+// ---------------------------------------------------------------------------
+
+/// The first reply is truncated INSIDE a JSON string, so suffix-repair refuses
+/// to invent data and `salvage_actions` recovers the first complete action
+/// (First card) while recording a `parse_block` for the missing rest. The
+/// automatic follow-up re-emits BOTH actions as valid JSON. The board must
+/// apply "First card" once (the salvaged application wins) and "Second card"
+/// once — never re-apply the already-salvaged "First card".
+#[tokio::test]
+async fn retry_dedupes_actions_already_applied_in_failed_reply() {
+    let s = setup().await;
+    let truncated = "Creating two cards.\n```board-actions\n\
+         {\"actions\":[{\"op\":\"create_card\",\"title\":\"First card\",\"list_kind\":\"backlog\"},\
+         {\"op\":\"create_card\",\"title\":\"Second card\",\"list_kind\":\"backlog\",\
+         \"description\":\"cut off mid-string\n```";
+    queue_reply(&s.fake, truncated);
+    let reemit_both = "Corrected: re-emitting both cards.\n```board-actions\n\
+         {\"actions\":[{\"op\":\"create_card\",\"title\":\"First card\",\"list_kind\":\"backlog\"},\
+         {\"op\":\"create_card\",\"title\":\"Second card\",\"list_kind\":\"backlog\"}]}\n```";
+    queue_reply(&s.fake, reemit_both);
+
+    let (status, body) = post_chat(&s, "Create both cards").await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::ACCEPTED,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    // The salvaged first action must be applied by the original turn, and the
+    // automatic retry must apply the missing second one.
+    let history = wait_for_messages(
+        &s,
+        |h| {
+            action_entries(h, "create_card", "ok")
+                .iter()
+                .any(|a| a["title"].as_str() == Some("Second card"))
+        },
+        "the retry's corrected Second card action",
+    )
+    .await;
+
+    wait_for_prompts(&s, 2, "the automatic retry prompt after a salvaged action").await;
+    let prompts = prompt_texts(&s.fake);
+    assert_eq!(
+        prompts.len(),
+        2,
+        "one human prompt plus exactly one automatic retry prompt expected, got: {prompts:?}"
+    );
+    assert_correction_prompt(&prompts[1], "dedup auto-retry");
+
+    // The failed reply recorded exactly one parse_block; the corrected reply
+    // was valid so it must not add a second one.
+    assert_eq!(
+        action_entries(&history, "parse_block", "error").len(),
+        1,
+        "only the original truncated block should record a parse_block error: {history}"
+    );
+
+    let titles = board_titles(&s).await;
+    assert_eq!(
+        titles.iter().filter(|t| t.as_str() == "First card").count(),
+        1,
+        "the already-applied First card must not be duplicated by the retry, board: {titles:?}"
+    );
+    assert_eq!(
+        titles
+            .iter()
+            .filter(|t| t.as_str() == "Second card")
+            .count(),
+        1,
+        "the missing Second card must be created exactly once, board: {titles:?}"
+    );
+
+    let ok_creates = action_entries(&history, "create_card", "ok");
+    assert_eq!(
+        ok_creates
+            .iter()
+            .filter(|a| a["title"].as_str() == Some("First card"))
+            .count(),
+        1,
+        "the First card create action must be applied once (no duplicate from retry): {ok_creates:?}"
+    );
+    assert_eq!(
+        ok_creates
+            .iter()
+            .filter(|a| a["title"].as_str() == Some("Second card"))
+            .count(),
+        1,
+        "the Second card create action must be applied once: {ok_creates:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. A newer human turn must not be stolen by an in-flight auto-retry.
+// ---------------------------------------------------------------------------
+
+/// Reproduces the full-suite regression in
+/// `tests/chat_actions_tolerance.rs::truncated_block_surfaces_actionable_parse_error_and_next_turn_note`:
+/// the first reply is malformed and its follow-up prompt is sent with NO reply
+/// queued, leaving the retry turn polling. A second human message is then
+/// posted with a queued corrected reply. That reply belongs to the human turn:
+/// the retry must not consume it, finalize it, or apply its actions.
+#[tokio::test]
+async fn human_turn_is_not_stolen_by_inflight_auto_retry() {
+    let s = setup_with_timeout(10).await;
+    queue_reply(&s.fake, &malformed_reply("First attempt is malformed."));
+    // Deliberately NO retry reply queued: the retry prompt goes upstream and
+    // the chain polls, while the second human turn's reply is queued below.
+
+    let (status, body) = post_chat(&s, "Create a card called First attempt").await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::ACCEPTED,
+        "first coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    // Human prompt (1) + automatic retry prompt (2), no reply for the retry.
+    wait_for_prompts(&s, 2, "the in-flight retry prompt").await;
+    assert_eq!(
+        prompt_count(&s.fake),
+        2,
+        "the retry prompt must be outstanding before the second human turn is posted"
+    );
+    assert_correction_prompt(&prompt_texts(&s.fake)[1], "in-flight retry");
+
+    queue_reply(
+        &s.fake,
+        "HUMAN_RACE_REPLY - re-emit the follow-up card.\n```board-actions\n\
+         {\"actions\":[{\"op\":\"create_card\",\"title\":\"Race-human card\",\"list_kind\":\"backlog\"}]}\n```",
+    );
+    let (status, body) = post_chat(&s, "Please create the follow-up card").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the second human turn must capture its own queued reply (not 202 pending), got status {status} body: {body}"
+    );
+    let reply = body["reply"].as_str().unwrap_or_default();
+    assert!(
+        reply.contains("HUMAN_RACE_REPLY"),
+        "the second human turn must return its own queued reply text, got: {body}"
+    );
+
+    // Give the already-in-flight retry chain several poll intervals to act
+    // on the new transcript. On a broken implementation it finalizes the
+    // human reply here; on a correctly serialized/cancelled implementation
+    // the retry stays untouched and the bounded wait simply elapses.
+    let pool = db_pool(&s).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !retry_turn_settled(&pool).await && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pool.close().await;
+
+    let history = wait_for_messages(
+        &s,
+        |h| {
+            action_entries(h, "create_card", "ok")
+                .iter()
+                .any(|a| a["title"].as_str() == Some("Race-human card"))
+        },
+        "the human turn's followed-up card action",
+    )
+    .await;
+
+    // The human reply's action is applied exactly once and the card exists
+    // exactly once — never duplicated by a competing retry finalize.
+    let ok_creates = action_entries(&history, "create_card", "ok");
+    assert_eq!(
+        ok_creates.len(),
+        1,
+        "the human turn's create_card must be applied once, not stolen/duplicated by the retry: {ok_creates:?} transcript: {history}"
+    );
+    assert_eq!(
+        ok_creates[0]["title"].as_str(),
+        Some("Race-human card"),
+        "the applied action must be the human turn's action: {ok_creates:?}"
+    );
+    let titles = board_titles(&s).await;
+    assert_eq!(
+        titles
+            .iter()
+            .filter(|t| t.as_str() == "Race-human card")
+            .count(),
+        1,
+        "exactly one card must be created by the human turn, board: {titles:?}"
+    );
+
+    // The retry turn did not apply the human reply's action.
+    assert_eq!(
+        retry_turn_create_card_actions(&s).await,
+        0,
+        "the in-flight retry must not apply actions from a newer human turn's reply"
+    );
+
+    // The reply is stored under the human turn, exactly once (not copied onto
+    // the retry turn's coordinator message).
+    let stored = coordinator_messages_with(&s, "HUMAN_RACE_REPLY").await;
+    assert_eq!(
+        stored.len(),
+        1,
+        "the human reply must be stored once, got: {stored:?}"
+    );
+    assert!(
+        stored[0]
+            .1
+            .as_deref()
+            .map(|id| !id.starts_with("coordinator-auto-retry:"))
+            .unwrap_or(true),
+        "the human reply must be attributed to the human turn, not an auto-retry turn: {stored:?}"
+    );
+
+    assert!(
+        prompt_session_ids(&s.fake)
+            .iter()
+            .all(|id| id == "chat_ses_1"),
+        "every prompt must stay on the single upstream session"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. The durable-turn reconciler (POST /api/coordinator/tick) path retries.
+// ---------------------------------------------------------------------------
+
+/// Seed a durable pending turn whose upstream transcript already contains a
+/// terminal malformed reply beyond its baseline, and let the reconciler tick
+/// (not a blocking chat POST) finalize it. The wrapper must spawn the same
+/// bounded auto-retry exactly once; a second tick must not re-trigger it.
+#[tokio::test]
+async fn reconciler_tick_auto_retries_parse_error_once() {
+    let s = setup().await;
+    const LOCAL: &str = "local_coord_tick_retry";
+    const UPSTREAM: &str = "ses_coordinator_tick_retry";
+    seed_coordinator_session(&s, LOCAL, UPSTREAM).await;
+    // Assistant-only transcript (no user exchange) so the direct-exchange
+    // sync path has nothing to consume — this test is specifically about the
+    // durable-turn reconciler's finalize path.
+    set_transcript(
+        &s.fake,
+        UPSTREAM,
+        vec![
+            assistant_item(
+                "msg_a_tick_broken",
+                1_700_000_031_000,
+                1_700_000_031_500,
+                &malformed_reply("Reconciled attempt: create a card."),
+            ),
+            idle_item("msg_idle_tick_broken", 1_700_000_032_000),
+        ],
+    );
+    queue_reply(
+        &s.fake,
+        &corrected_reply("Tick corrected.", "Tick-corrected card", "backlog"),
+    );
+
+    let now = "2026-01-01T00:00:00+00:00";
+    let pool = db_pool(&s).await;
+    sqlx::query(
+        "INSERT INTO coordinator_turns \
+         (id, project_id, coordinator_session_id, upstream_session_id, baseline_json, \
+          status, reply_text, actions_json, error, attempts, unchanged_polls, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'pending', '', '[]', NULL, 0, 0, ?, ?)",
+    )
+    .bind("durable-turn-tick-retry")
+    .bind(&s.project_id)
+    .bind(LOCAL)
+    .bind(UPSTREAM)
+    // Empty baseline: every assistant item in the transcript is new to this turn.
+    .bind(
+        serde_json::to_string(&json!({
+            "ids": [],
+            "newest_created": Value::Null,
+            "assistant_texts": 0,
+            "idle_items": 0,
+        }))
+        .expect("baseline should serialize"),
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("test should seed a pending durable turn");
+    pool.close().await;
+
+    // ONLY the tick/reconciler can finalize this turn (no blocking chat POST).
+    tick_ok(&s).await;
+    wait_for_prompts(&s, 1, "the reconciler path's automatic retry prompt").await;
+    let history = wait_for_messages(
+        &s,
+        |h| !action_entries(h, "create_card", "ok").is_empty(),
+        "the reconciler auto-retry's corrected create_card action",
+    )
+    .await;
+
+    let prompts = prompt_texts(&s.fake);
+    let sessions = prompt_session_ids(&s.fake);
+    assert_eq!(
+        prompts.len(),
+        1,
+        "the reconciler must send exactly one automatic retry prompt, got: {prompts:?}"
+    );
+    assert!(
+        sessions.iter().all(|id| id == UPSTREAM),
+        "the retry must go to the reconciled turn's upstream session, got: {sessions:?}"
+    );
+    assert_correction_prompt(&prompts[0], "reconciler-tick auto-retry");
+
+    assert_eq!(
+        action_entries(&history, "create_card", "ok").len(),
+        1,
+        "the reconciler retry must apply the corrected action exactly once: {history}"
+    );
+    assert_eq!(
+        board_titles(&s)
+            .await
+            .iter()
+            .filter(|t| t.as_str() == "Tick-corrected card")
+            .count(),
+        1,
+        "exactly one card must be created by the reconciler retry"
+    );
+    assert_eq!(
+        action_entries(&history, "parse_block", "error").len(),
+        1,
+        "only the original malformed reply should record a parse_block error: {history}"
+    );
+    assert!(
+        !retry_indicators(&history).is_empty(),
+        "the reconciler auto-retry must leave a retry indicator: {history}"
+    );
+
+    // A second tick and a reload must not re-finalize or duplicate anything.
+    tick_ok(&s).await;
+    let history_after = get_messages(&s).await;
+    assert_eq!(
+        prompt_count(&s.fake),
+        1,
+        "a second reconciler tick must not send another retry prompt"
+    );
+    assert_eq!(
+        action_entries(&history_after, "create_card", "ok").len(),
+        1,
+        "a second tick must not duplicate the corrected action: {history_after}"
     );
 }

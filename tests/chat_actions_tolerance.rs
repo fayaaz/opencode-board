@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 const EMAIL: &str = "admin@example.com";
@@ -749,6 +750,26 @@ fn fake_user_prompts(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
         .collect()
 }
 
+/// Wait until the automatic retry prompt for the malformed reply has been
+/// sent upstream. The retry runs asynchronously after the turn finalizes;
+/// queueing the next turn's reply before it is sent would let the retry
+/// consume it (the fake upstream pops queued replies FIFO per prompt), so the
+/// next human turn would time out without a reply of its own.
+async fn wait_for_auto_retry_prompt(fake: &Arc<Mutex<FakeState>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fake_user_prompts(fake)
+        .iter()
+        .any(|text| text.contains("Automatic retry"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the automatic retry prompt, prompts: {:?}",
+            fake_user_prompts(fake)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// RED: a board-actions block truncated mid-string (no complete action
 /// to salvage) must not end the turn quietly. The parse_block chip must
 /// be actionable (say re-emit), and the NEXT coordinator turn's prompt
@@ -780,7 +801,10 @@ async fn truncated_block_surfaces_actionable_parse_error_and_next_turn_note() {
         "the parse_block error must be actionable (tell the coordinator to re-emit), got: {error:?}"
     );
 
-    // Next turn: the prompt sent upstream must surface the failure.
+    // Next turn: the prompt sent upstream must surface the failure. Wait for
+    // the malformed reply's automatic retry prompt first so it cannot consume
+    // the next turn's queued reply.
+    wait_for_auto_retry_prompt(&s.fake).await;
     queue_replies(
         &s.fake,
         vec!["Understood — the previous block failed. Re-emitting is noted.".to_owned()],

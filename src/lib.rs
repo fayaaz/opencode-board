@@ -256,6 +256,15 @@ struct AppState {
     /// Card ids with a live in-process review task/run; reconciliation never
     /// starts a second poller for a review this process already owns.
     review_runs: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Per-upstream-session serialization for coordinator prompt+capture
+    /// (blocking chat POSTs and automatic retry chains) so two turns never
+    /// interleave prompts or attribute each other's assistant replies.
+    coordinator_session_locks:
+        Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// In-flight human coordinator-chat POSTs per project. An automatic retry
+    /// yields/cancels instead of prompting or finalizing a newer human turn's
+    /// reply when this is non-zero.
+    coordinator_human_turns: Arc<std::sync::Mutex<HashMap<String, usize>>>,
 }
 
 fn publish_json(state: &AppState, payload: Value) {
@@ -26168,6 +26177,52 @@ fn action_str<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
     action.get(key).and_then(Value::as_str)
 }
 
+/// Canonical normalized JSON for an action, used by the durable-turn
+/// action ledger to dedupe an automatic retry's re-emitted operations.
+fn canonical_action_json(action: &Value) -> String {
+    serde_json::to_string(&normalize_action(action.clone())).unwrap_or_default()
+}
+
+/// Canonical action JSONs applied ok by the failed reply and any earlier
+/// retry turns in this retry turn's chain.
+async fn coordinator_prior_applied_action_keys(
+    state: &AppState,
+    retry_turn_id: &str,
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let mut cursor = retry_turn_id;
+    while let Some(parent_id) = coordinator_auto_retry_parent_id(cursor) {
+        let rows = match sqlx::query(
+            "SELECT action_json, result_json FROM coordinator_turn_actions WHERE turn_id = ?",
+        )
+        .bind(parent_id)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!("coordinator retry dedup lookup failed: {err}");
+                break;
+            }
+        };
+        for row in &rows {
+            let result_json: String = row.get("result_json");
+            let applied_ok = serde_json::from_str::<Value>(&result_json)
+                .ok()
+                .is_some_and(|entry| entry.get("status").and_then(Value::as_str) == Some("ok"));
+            if !applied_ok {
+                continue;
+            }
+            let action_json: String = row.get("action_json");
+            if !action_json.is_empty() {
+                keys.insert(action_json);
+            }
+        }
+        cursor = parent_id;
+    }
+    keys
+}
+
 /// Normalized `op` of an action, shared by live application and the
 /// durable-turn idempotency ledger.
 fn action_op(action: &Value) -> String {
@@ -27744,19 +27799,38 @@ async fn finalize_coordinator_turn_core(
         return Ok(None);
     };
     let user = coordinator_turn_user(state, turn.user_message_id.as_deref()).await;
+    // A retry reply may re-emit operations that the failed reply already
+    // salvaged and applied (or an earlier retry in this chain applied). Skip
+    // those duplicates by comparing the canonical normalized action JSON.
+    let prior_applied_actions = if is_coordinator_auto_retry_turn_id(turn_id) {
+        coordinator_prior_applied_action_keys(state, turn_id).await
+    } else {
+        HashSet::new()
+    };
 
     let (reply_text, parsed_actions) = parse_reply_actions(raw_reply);
     let mut actions: Vec<Value> = Vec::new();
     for (index, action) in parsed_actions.actions.iter().enumerate() {
         let op = action_op(action);
+        let canonical_action = canonical_action_json(action);
+        if prior_applied_actions.contains(&canonical_action) {
+            actions.push(json!({
+                "op": "deduplicated_action",
+                "status": "ok",
+                "original_op": op,
+                "reason": "already applied by an earlier turn in this retry chain; skipped duplicate re-emission",
+            }));
+            continue;
+        }
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO coordinator_turn_actions \
-             (turn_id, action_index, op, result_json, applied_at) \
-             VALUES (?, ?, ?, 'null', ?)",
+             (turn_id, action_index, op, action_json, result_json, applied_at) \
+             VALUES (?, ?, ?, ?, 'null', ?)",
         )
         .bind(turn_id)
         .bind(index as i64)
         .bind(&op)
+        .bind(&canonical_action)
         .bind(&now)
         .execute(&state.pool)
         .await
@@ -27904,6 +27978,140 @@ async fn finalize_coordinator_turn(
 
 /// Maximum automatic follow-up prompts sent for one failed turn chain.
 const COORDINATOR_AUTO_RETRY_CAP: i64 = 2;
+const COORDINATOR_AUTO_RETRY_TURN_PREFIX: &str = "coordinator-auto-retry:";
+
+fn is_coordinator_auto_retry_turn_id(id: &str) -> bool {
+    id.starts_with(COORDINATOR_AUTO_RETRY_TURN_PREFIX)
+}
+
+/// The parent turn id encoded in a retry turn's deterministic id
+/// (`coordinator-auto-retry:<parent>:<retry_count>`).
+fn coordinator_auto_retry_parent_id(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix(COORDINATOR_AUTO_RETRY_TURN_PREFIX)?;
+    let (parent, _attempt) = rest.rsplit_once(':')?;
+    (!parent.is_empty()).then_some(parent)
+}
+
+async fn coordinator_session_lock(
+    state: &AppState,
+    session_id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = state.coordinator_session_locks.lock().await;
+    locks
+        .entry(session_id.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Marks a human blocking coordinator-chat POST as in flight for its project
+/// so an automatic retry yields instead of sending or capturing a prompt.
+struct CoordinatorHumanTurnGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    project_id: String,
+}
+
+impl Drop for CoordinatorHumanTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(count) = map.get_mut(&self.project_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.project_id);
+                }
+            }
+        }
+    }
+}
+
+fn begin_coordinator_human_turn(state: &AppState, project_id: &str) -> CoordinatorHumanTurnGuard {
+    if let Ok(mut map) = state.coordinator_human_turns.lock() {
+        let entry = map.entry(project_id.to_owned()).or_insert(0);
+        *entry += 1;
+    }
+    CoordinatorHumanTurnGuard {
+        map: state.coordinator_human_turns.clone(),
+        project_id: project_id.to_owned(),
+    }
+}
+
+fn coordinator_human_turn_pending(state: &AppState, project_id: &str) -> bool {
+    state
+        .coordinator_human_turns
+        .lock()
+        .map(|map| map.get(project_id).copied().unwrap_or(0) > 0)
+        .unwrap_or(false)
+}
+
+/// Whether an automatic retry for `turn` must yield to a newer human turn:
+/// either a blocking human coordinator-chat POST is in flight for the project
+/// or a durable non-retry turn row was inserted after the failed anchor turn
+/// in the same session (e.g. a direct-session turn or another chat turn).
+async fn coordinator_retry_should_yield(
+    state: &AppState,
+    anchor_turn_id: &str,
+    turn: &CoordinatorTurn,
+) -> bool {
+    let retry_id_pattern = format!("{COORDINATOR_AUTO_RETRY_TURN_PREFIX}%");
+    let newer: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT 1 FROM coordinator_turns \
+         WHERE project_id = ? AND coordinator_session_id = ? AND upstream_session_id = ? \
+           AND id NOT LIKE ? \
+           AND rowid > COALESCE((SELECT rowid FROM coordinator_turns WHERE id = ?), -1) \
+         LIMIT 1",
+    )
+    .bind(&turn.project_id)
+    .bind(&turn.coordinator_session_id)
+    .bind(&turn.upstream_session_id)
+    .bind(&retry_id_pattern)
+    .bind(anchor_turn_id)
+    .fetch_optional(&state.pool)
+    .await;
+    if newer.ok().flatten().is_some() {
+        return true;
+    }
+    // Check the in-flight human marker AFTER the DB await (it may have been
+    // registered while the query was in flight). The caller holds the
+    // per-session prompt lock, so a human turn cannot insert its durable row
+    // or send its prompt until this retry releases the lock; the marker check
+    // is what makes the retry release it promptly.
+    coordinator_human_turn_pending(state, &turn.project_id)
+}
+
+async fn cancel_coordinator_auto_retry_turn(state: &AppState, retry_turn_id: &str, reason: &str) {
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) = sqlx::query(
+        "UPDATE coordinator_turns SET status = 'failed', error = ?, lease_until = NULL, \
+         updated_at = ? WHERE id = ? AND status IN ('pending', 'partial')",
+    )
+    .bind(reason)
+    .bind(&now)
+    .bind(retry_turn_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!("coordinator auto-retry cancel update failed: {err}");
+    }
+}
+
+/// Cancel a claimed retry turn when a newer coordinator turn has taken over
+/// the session; returns true when the retry yielded and must stop.
+async fn yield_coordinator_auto_retry_turn(
+    state: &AppState,
+    anchor_turn_id: &str,
+    turn: &CoordinatorTurn,
+    retry_turn_id: &str,
+) -> bool {
+    if !coordinator_retry_should_yield(state, anchor_turn_id, turn).await {
+        return false;
+    }
+    cancel_coordinator_auto_retry_turn(
+        state,
+        retry_turn_id,
+        "cancelled: a newer coordinator turn started in this session",
+    )
+    .await;
+    true
+}
 
 fn coordinator_parse_block_error(actions: &[Value]) -> Option<String> {
     actions.iter().find_map(|action| {
@@ -27997,12 +28205,21 @@ async fn insert_coordinator_auto_retry_note(
 /// retry note, sends the correction prompt, captures/finalizes the retry reply
 /// (applying corrected actions exactly once) and stops at the fixed cap with
 /// a persistent system note.
+///
+/// Prompt+capture for the retry is serialized per upstream session with the
+/// blocking human chat path, and the chain yields (cancelling its claimed
+/// retry turn) as soon as a newer human/non-retry turn or an in-flight human
+/// chat POST appears, so it can never consume/attribute a newer turn's reply.
 async fn coordinator_auto_retry_chain(
     state: AppState,
     mut turn: CoordinatorTurn,
     mut parse_error: String,
 ) {
+    let anchor_turn_id = turn.id.clone();
     loop {
+        if coordinator_retry_should_yield(&state, &anchor_turn_id, &turn).await {
+            return;
+        }
         if turn.retry_count >= COORDINATOR_AUTO_RETRY_CAP {
             let note_id = format!("coordinator-auto-retry-exhausted:{}", turn.id);
             let note_body = format!(
@@ -28016,7 +28233,18 @@ async fn coordinator_auto_retry_chain(
             return;
         }
         let next_retry = turn.retry_count + 1;
-        let retry_turn_id = format!("coordinator-auto-retry:{}:{next_retry}", turn.id);
+        let retry_turn_id = format!(
+            "{COORDINATOR_AUTO_RETRY_TURN_PREFIX}{}:{next_retry}",
+            turn.id
+        );
+        // Serialize prompt+capture per upstream coordinator session. A human
+        // POST registers its in-flight marker before waiting on this lock, so
+        // a polling retry observes it and releases the lock promptly.
+        let session_lock = coordinator_session_lock(&state, &turn.upstream_session_id).await;
+        let session_guard = session_lock.lock().await;
+        if coordinator_retry_should_yield(&state, &anchor_turn_id, &turn).await {
+            return;
+        }
         let Some(baseline) =
             claim_coordinator_auto_retry_turn(&state, &turn, &retry_turn_id, next_retry).await
         else {
@@ -28024,6 +28252,9 @@ async fn coordinator_auto_retry_chain(
             // retry: never prompt or note twice.
             return;
         };
+        if yield_coordinator_auto_retry_turn(&state, &anchor_turn_id, &turn, &retry_turn_id).await {
+            return;
+        }
         let note_id = format!("coordinator-auto-retry-note:{retry_turn_id}");
         let note_body = format!(
             "Automatic retry {next_retry}/{cap}: the previous coordinator reply had board-actions \
@@ -28035,6 +28266,9 @@ async fn coordinator_auto_retry_chain(
 
         let prompt =
             coordinator_auto_retry_prompt(&parse_error, next_retry, COORDINATOR_AUTO_RETRY_CAP);
+        if yield_coordinator_auto_retry_turn(&state, &anchor_turn_id, &turn, &retry_turn_id).await {
+            return;
+        }
         if !send_coordinator_auto_retry_prompt(&state, &turn, &retry_turn_id, &prompt).await {
             return;
         }
@@ -28042,8 +28276,9 @@ async fn coordinator_auto_retry_chain(
         // any further retry: only continue the chain when this one did.
         let Some(actions) = capture_coordinator_retry_reply(
             &state,
+            &turn,
+            &anchor_turn_id,
             &retry_turn_id,
-            &turn.upstream_session_id,
             &baseline,
         )
         .await
@@ -28058,6 +28293,7 @@ async fn coordinator_auto_retry_chain(
             Ok(Some(next_turn)) => turn = next_turn,
             _ => return,
         }
+        drop(session_guard);
     }
 }
 
@@ -28066,6 +28302,15 @@ async fn coordinator_auto_retry_chain(
 /// reply) and claim its durable turn row with the deterministic id via
 /// `INSERT OR IGNORE`. Returns `None` when the baseline cannot be read or a
 /// concurrent path already claimed the retry.
+///
+/// Crash-gap note: the durable retry row is inserted here BEFORE the
+/// correction prompt is sent (so the reply is never orphaned once sent). If
+/// the process dies between this INSERT and
+/// `send_coordinator_auto_retry_prompt`, the pending row has no upstream
+/// prompt behind it: the later reconciler finds no assistant text past its
+/// baseline and eventually fails it as stale ("upstream turn ended without a
+/// reply") without sending another retry prompt — the chain ends there and a
+/// human can re-ask or use the failed turn's Retry control.
 async fn claim_coordinator_auto_retry_turn(
     state: &AppState,
     turn: &CoordinatorTurn,
@@ -28184,10 +28429,12 @@ async fn send_coordinator_auto_retry_prompt(
 /// reconciler, which continues any further retry itself).
 async fn capture_coordinator_retry_reply(
     state: &AppState,
+    turn: &CoordinatorTurn,
+    anchor_turn_id: &str,
     retry_turn_id: &str,
-    session_id: &str,
     baseline: &ReplyBaseline,
 ) -> Option<Vec<Value>> {
+    let session_id = &turn.upstream_session_id;
     let idle_timeout = std::time::Duration::from_secs(state.chat_reply_timeout_secs.max(1));
     let started = tokio::time::Instant::now();
     let hard_deadline = started + idle_timeout.saturating_mul(10);
@@ -28195,11 +28442,20 @@ async fn capture_coordinator_retry_reply(
     let mut last_text = String::new();
     let mut last_parts: Vec<Value> = Vec::new();
     loop {
+        if yield_coordinator_auto_retry_turn(state, anchor_turn_id, turn, retry_turn_id).await {
+            return None;
+        }
         let fetched = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             state.oc_get_value(&format!("/api/session/{session_id}/message")),
         )
         .await;
+        // Re-check after the fetch await: a newer human turn may have been
+        // registered while the transcript request was in flight; never
+        // process/finalize its reply under this retry turn.
+        if yield_coordinator_auto_retry_turn(state, anchor_turn_id, turn, retry_turn_id).await {
+            return None;
+        }
         if let Ok(Ok(value)) = fetched {
             let new_texts = assistant_texts_since(&value, baseline);
             let joined = new_texts.join("\n");
@@ -28223,6 +28479,11 @@ async fn capture_coordinator_retry_reply(
             }
             if !new_texts.is_empty() && !joined.trim().is_empty() {
                 let active = fetch_active_set(state).await;
+                if yield_coordinator_auto_retry_turn(state, anchor_turn_id, turn, retry_turn_id)
+                    .await
+                {
+                    return None;
+                }
                 if coordinator_transcript_terminal(&value, baseline, active.as_ref(), session_id) {
                     match finalize_coordinator_turn_core(
                         state,
@@ -31731,6 +31992,9 @@ async fn post_coordinator_chat(
     AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<Value>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    // Register this human turn before the first await so an in-flight
+    // automatic retry yields instead of prompting/capturing this turn's reply.
+    let human_turn_guard = begin_coordinator_human_turn(&state, &project_id);
     let project_row = sqlx::query("SELECT id, name, directory FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.pool)
@@ -31892,6 +32156,13 @@ async fn post_coordinator_chat(
             .await
             .map_err(bad_gateway)?;
     }
+
+    // Serialize prompt+capture per upstream session with automatic retry
+    // chains (and other blocking turns). A polling retry observes this human
+    // turn's in-flight marker and releases the lock promptly; the baseline is
+    // then taken only after acquiring the lock so it reflects any prior turn.
+    let coordinator_session_lock_handle = coordinator_session_lock(&state, &session_id).await;
+    let coordinator_session_guard = coordinator_session_lock_handle.lock().await;
 
     // Baseline snapshot before prompting. Anchor to message ids/timestamps
     // (not a text count): the upstream `/message` endpoint is a sliding
@@ -32527,6 +32798,10 @@ async fn post_coordinator_chat(
         }
     };
 
+    // The durable human turn row exists under the session lock; drop the
+    // in-flight human marker before finalize so an automatic retry spawned for
+    // THIS turn's malformed reply is not mistaken for a newer human turn.
+    drop(human_turn_guard);
     let finalized =
         finalize_coordinator_turn(&state, &turn_id, &reply_raw, !capture_timed_out, &captured_parts).await?;
     let (reply_text, actions_applied) = match finalized {
@@ -32556,6 +32831,7 @@ async fn post_coordinator_chat(
             }
         }
     };
+    drop(coordinator_session_guard);
 
     // Union with OPENCO-50: its post-turn insert/publish is dropped here
     // because OPENCO-51's finalize_coordinator_turn already inserts the
@@ -32696,6 +32972,8 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         review_poll_interval_ms: config.review_poll_interval_ms,
         instance_id: uuid::Uuid::new_v4().to_string(),
         review_runs: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        coordinator_session_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        coordinator_human_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         chat_reply_timeout_secs: config.chat_reply_timeout_secs,
         board_url,
         tx,
