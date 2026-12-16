@@ -710,6 +710,7 @@ async fn remote_host_bridge_project_probe_and_agent_sync_use_host_operations() {
         "agents.list reported one host agent file, so sync should create one agent, got: {sync_report}"
     );
 
+    let ops_before_agent_list = recorded_operations(&fake).len();
     let (status, _h, agents) = get_json(
         app.clone(),
         &format!("/api/projects/{project_id}/agents"),
@@ -720,6 +721,12 @@ async fn remote_host_bridge_project_probe_and_agent_sync_use_host_operations() {
         status,
         StatusCode::OK,
         "listing agents should succeed, got: {agents}"
+    );
+    assert_eq!(
+        recorded_operations(&fake).len(),
+        ops_before_agent_list,
+        "GET /agents must not dispatch host file operations (agents.list/fs.exists) \
+         on the implicit listing path"
     );
     let remote = agents["agents"]
         .as_array()
@@ -766,5 +773,126 @@ async fn remote_host_bridge_project_probe_and_agent_sync_use_host_operations() {
         ops.iter()
             .any(|op| op["operation"].as_str() == Some("agents.list")),
         "agent sync must dispatch a host `agents.list` operation, recorded: {ops:?}"
+    );
+}
+
+#[tokio::test]
+async fn project_list_and_sync_do_not_dispatch_host_probe_operations() {
+    let (fake_url, fake) = spawn_fake_opencode().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("board test listener should bind");
+    let board_addr = listener.local_addr().expect("board test listener address");
+
+    let mut config = Config::for_test(&temp_database_url());
+    config.host_bridge = HostBridgeMode::Opencode;
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![PathBuf::from(HOST_PROJECT_ROOT)];
+    config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
+    let app = build_app(config).await.expect("build_app should succeed");
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
+    let cookie = session_cookie_pair(&headers);
+
+    // Creating a remote project probes it once and persists git-ness.
+    let (status, _h, project) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Demo", "directory": HOST_PROJECT_DIR }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating a host-local project should succeed, got: {project}"
+    );
+    assert_eq!(project["is_git"], json!(true));
+    let ops_after_create = recorded_operations(&fake).len();
+
+    // Listing projects must not spawn a host OpenCode session/probe per row.
+    let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(&cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing projects should succeed, got: {projects}"
+    );
+    let listed = projects
+        .as_array()
+        .expect("projects list should be an array")
+        .iter()
+        .find(|entry| entry["directory"] == json!(HOST_PROJECT_DIR))
+        .unwrap_or_else(|| panic!("project should be listed, got: {projects}"));
+    assert_eq!(
+        listed["is_git"],
+        json!(true),
+        "persisted is_git should survive project listing, got: {listed}"
+    );
+    assert_eq!(
+        recorded_operations(&fake).len(),
+        ops_after_create,
+        "GET /api/projects must not dispatch host project.probe operations"
+    );
+
+    // Sync reads git-ness from OpenCode's authoritative project metadata
+    // (`vcs: "git"`), without host probes either.
+    {
+        let mut st = fake.lock().expect("fake state lock");
+        st.project_list = json!([
+            { "id": "oc-demo", "canonical": HOST_PROJECT_DIR, "vcs": "git" },
+            { "id": "oc-plain", "canonical": "/host-node-a/projects/plain" }
+        ]);
+    }
+    let (status, _h, sync_body) = post_json(
+        app.clone(),
+        "/api/projects/sync",
+        &json!({}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "syncing projects should succeed, got: {sync_body}"
+    );
+    assert_eq!(
+        recorded_operations(&fake).len(),
+        ops_after_create,
+        "POST /api/projects/sync must not dispatch host project.probe operations"
+    );
+
+    let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "listing projects should succeed");
+    let entries = projects.as_array().expect("projects array");
+    let demo = entries
+        .iter()
+        .find(|entry| entry["directory"] == json!(HOST_PROJECT_DIR))
+        .unwrap_or_else(|| panic!("synced git project should be listed, got: {projects}"));
+    assert_eq!(demo["is_git"], json!(true), "vcs git => is_git=true: {demo}");
+    let plain = entries
+        .iter()
+        .find(|entry| entry["directory"] == json!("/host-node-a/projects/plain"))
+        .unwrap_or_else(|| panic!("synced non-git project should be listed, got: {projects}"));
+    assert_eq!(plain["is_git"], json!(false), "missing vcs => is_git=false: {plain}");
+    assert_eq!(
+        recorded_operations(&fake).len(),
+        ops_after_create,
+        "GET /api/projects after sync must not dispatch host project.probe operations"
     );
 }

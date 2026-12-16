@@ -3911,7 +3911,7 @@ async fn save_project_settings(
 /// DB cache stays authoritative when the project directory is unavailable.
 async fn sync_project_agent_files_best_effort(state: &AppState, project_id: &str) {
     if let Ok(Some(directory)) = state.project_directory(project_id).await {
-        let _ = sync_project_agent_files(state, project_id, &directory).await;
+        let _ = sync_project_agent_files(state, project_id, &directory, true).await;
     }
 }
 
@@ -4344,11 +4344,11 @@ fn derive_prefix(name: &str) -> String {
 
 async fn project_json(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value {
     let directory: String = row.get::<String, _>("directory");
-    let project_id: String = row.get::<String, _>("id");
-    let host_ctx = HostOperationContext::for_project(&project_id, &directory);
-    let is_git = host_bridge::project_probe(state, &host_ctx, &directory, &[])
-        .await
-        .map(|probe| probe.is_git)
+    let is_git = row
+        .try_get::<Option<i64>, _>("is_git")
+        .ok()
+        .flatten()
+        .map(|value| value != 0)
         .unwrap_or(false);
     let name: String = row.get::<String, _>("name");
     let settings = project_settings_from_row(row);
@@ -6222,11 +6222,7 @@ async fn agent_label_for_card(
     agent_label(pool, agent_id, agent_slug).await
 }
 
-async fn agent_json(
-    state: &AppState,
-    ctx: &HostOperationContext,
-    row: &sqlx::sqlite::SqliteRow,
-) -> Value {
+fn agent_json(row: &sqlx::sqlite::SqliteRow, orphaned: bool) -> Value {
     let tags_text: String = row.get::<String, _>("tags");
     let tags: Value = serde_json::from_str(&tags_text).unwrap_or_else(|_| json!([]));
     // A row whose defining .opencode/agents/<slug>.md file has been
@@ -6234,10 +6230,6 @@ async fn agent_json(
     // restored file re-syncs onto the same id). Rows materialised from
     // OpenCode global/builtin agents have no project file (file_path
     // NULL) and are not orphaned.
-    let orphaned = match row.try_get::<Option<String>, _>("file_path") {
-        Ok(Some(path)) => !host_bridge::fs_exists(state, ctx, &path).await,
-        _ => false,
-    };
     json!({
         "id": row.get::<String, _>("id"),
         "project_id": row.get::<String, _>("project_id"),
@@ -6586,7 +6578,7 @@ async fn list_projects(
     // `board` CLI discovers its scoped project from BOARD_TOKEN alone).
     let rows = if let Some(scope) = &user.api_token {
         sqlx::query(
-            "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
+            "SELECT id, name, directory, opencode_project_id, is_git, settings_json, created_at, updated_at \
              FROM projects WHERE id = ? ORDER BY created_at ASC, rowid ASC",
         )
         .bind(&scope.project_id)
@@ -6595,7 +6587,7 @@ async fn list_projects(
         .map_err(internal_error)?
     } else {
         sqlx::query(
-            "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
+            "SELECT id, name, directory, opencode_project_id, is_git, settings_json, created_at, updated_at \
              FROM projects ORDER BY created_at ASC, rowid ASC",
         )
         .fetch_all(&state.pool)
@@ -6685,12 +6677,13 @@ async fn create_project(
     let now = Utc::now().to_rfc3339();
 
     let result = sqlx::query(
-        "INSERT INTO projects (id, name, directory, opencode_project_id, created_at, updated_at) \
-         VALUES (?, ?, ?, NULL, ?, ?)",
+        "INSERT INTO projects (id, name, directory, opencode_project_id, is_git, created_at, updated_at) \
+         VALUES (?, ?, ?, NULL, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
     .bind(&directory)
+    .bind(is_git as i64)
     .bind(&now)
     .bind(&now)
     .execute(&state.pool)
@@ -7099,7 +7092,7 @@ async fn all_projects_board_response(
     params: &BoardFilterParams,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
     let project_rows = sqlx::query(
-        "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
+        "SELECT id, name, directory, opencode_project_id, is_git, settings_json, created_at, updated_at \
          FROM projects ORDER BY created_at ASC, rowid ASC",
     )
     .fetch_all(&state.pool)
@@ -7266,7 +7259,7 @@ async fn get_board(
     }
     user.require_project_scope(&project_id)?;
     let project_row = sqlx::query(
-        "SELECT id, name, directory, opencode_project_id, settings_json, created_at, updated_at \
+        "SELECT id, name, directory, opencode_project_id, is_git, settings_json, created_at, updated_at \
          FROM projects WHERE id = ?",
     )
     .bind(&project_id)
@@ -8343,19 +8336,39 @@ async fn sync_projects(
                 .fetch_optional(&state.pool)
                 .await
                 .map_err(internal_error)?;
+        // OpenCode's project list is authoritative for sync: its `vcs` field
+        // (`"git"` for git repos, absent otherwise) is read without spawning a
+        // host probe session per project. Local/dev mode keeps the direct
+        // filesystem check for fake upstreams that omit `vcs`.
+        let is_git = match entry.get("vcs").and_then(Value::as_str) {
+            Some(vcs) => vcs.eq_ignore_ascii_case("git"),
+            None => match state.host_bridge {
+                HostBridgeMode::Local => {
+                    let host_ctx =
+                        HostOperationContext::for_project("", &directory);
+                    host_bridge::project_probe(&state, &host_ctx, &directory, &[])
+                        .await
+                        .map(|probe| probe.is_git)
+                        .unwrap_or(false)
+                }
+                HostBridgeMode::Opencode => false,
+            },
+        };
         let new_id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "INSERT INTO projects (id, name, directory, opencode_project_id, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+            "INSERT INTO projects (id, name, directory, opencode_project_id, is_git, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(directory) DO UPDATE SET name = excluded.name, \
                opencode_project_id = excluded.opencode_project_id, \
+               is_git = excluded.is_git, \
                updated_at = excluded.updated_at",
         )
         .bind(&new_id)
         .bind(&name)
         .bind(&directory)
         .bind(&oc_id)
+        .bind(is_git as i64)
         .bind(&now)
         .bind(&now)
         .execute(&state.pool)
@@ -9071,6 +9084,7 @@ async fn sync_project_agent_files(
     state: &AppState,
     project_id: &str,
     directory: &str,
+    allow_host_fallback: bool,
 ) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
     let mut report = AgentSyncReport::default();
 
@@ -9078,6 +9092,13 @@ async fn sync_project_agent_files(
     if catalog.available && !catalog.agents.is_empty() {
         mirror_project_local_agents(state, project_id, directory, &catalog.agents, &mut report)
             .await?;
+        return Ok(report);
+    }
+    if !allow_host_fallback {
+        // Implicit listing paths (GET /agents) never dispatch host sessions.
+        // A non-empty catalog was already mirrored above; an empty or
+        // unavailable catalog proves nothing on the read path and leaves
+        // existing rows untouched (explicit POST /agents/sync reconciles).
         return Ok(report);
     }
 
@@ -9239,7 +9260,7 @@ async fn sync_agent_files(
     let Some(directory) = state.project_directory(&project_id).await? else {
         return Err(not_found());
     };
-    let report = sync_project_agent_files(&state, &project_id, &directory).await?;
+    let report = sync_project_agent_files(&state, &project_id, &directory, true).await?;
     publish_board_changed(&state, &project_id, None);
     Ok(Json(json!({
         "created": report.created,
@@ -9262,7 +9283,13 @@ async fn list_agents(
     // File-defined agents appear instantly: sync .opencode/agents/*.md into
     // board rows before listing (best-effort per file; malformed files are
     // reported in agent_files rather than failing the list).
-    let sync_report = sync_project_agent_files(&state, &project_id, &directory).await?;
+    let sync_report = sync_project_agent_files(
+        &state,
+        &project_id,
+        &directory,
+        matches!(state.host_bridge, HostBridgeMode::Local),
+    )
+    .await?;
     let rows =
         sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
             .bind(&project_id)
@@ -9285,10 +9312,22 @@ async fn list_agents(
             None => true,
         })
         .collect::<Vec<Value>>();
-    let host_ctx = HostOperationContext::for_project(&project_id, &directory);
+    let orphaned_slugs: HashSet<String> = sync_report
+        .orphaned
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     let mut agents = Vec::with_capacity(rows.len());
     for row in &rows {
-        agents.push(agent_json(&state, &host_ctx, row).await);
+        let slug: String = row.get("slug");
+        let file_backed = row
+            .try_get::<Option<String>, _>("file_path")
+            .ok()
+            .flatten()
+            .is_some();
+        let orphaned = file_backed && orphaned_slugs.contains(&slug);
+        agents.push(agent_json(row, orphaned));
     }
     Ok(Json(json!({
         "agents": agents,
@@ -15789,7 +15828,7 @@ async fn coordinator_tick_inner(
         // Ingest .opencode/agents/*.md first: agent files are the single
         // source of truth, so dispatch must see files created/edited
         // since the agents list was last loaded. Read-only w.r.t. files.
-        let _ = sync_project_agent_files(state, &project_id, &project_directory).await;
+        let _ = sync_project_agent_files(state, &project_id, &project_directory, true).await;
 
         // Fetch project settings once so the configured default agent can
         // steer dispatch selection and ticket_start is reused for the prompt.

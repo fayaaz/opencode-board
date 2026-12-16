@@ -1661,6 +1661,12 @@ filesystem/agent/project operations on absolute paths) and reports a
 structured result to the authenticated one-time callback
 `POST /api/host-operations/{run_id}/complete`. A timeout invalidates the run
 and interrupts/removes the host session, so landing is safely retryable.
+Project list/board JSON reads the persisted `projects.is_git` value (set
+once on project create and from OpenCode's `vcs` metadata on sync), so
+loading projects never dispatches a host probe session per project.
+`GET /api/projects/{id}/agents` mirrors OpenCode's agent catalog without
+dispatching host file operations either; the explicit `POST …/agents/sync`
+path runs the host file fallback and orphan reconciliation.
 
 Two modes: **plugin + a separately running board server** (required — the
 server stays a Docker Compose / `cargo run` task, and native tools work in

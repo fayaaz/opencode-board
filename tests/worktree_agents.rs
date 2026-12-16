@@ -1843,6 +1843,21 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
     std::fs::write(agents_dir.join(format!("{slug}.md")), md)
         .expect("agent file should be writable");
+    // In Opencode bridge mode the implicit GET listing never dispatches host
+    // file operations; the explicit sync endpoint reconciles file-defined
+    // agents before we list them.
+    let (status, _h, sync_body) = post_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents/sync"),
+        &json!({}),
+        Some(cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "agent sync should succeed, got: {sync_body}"
+    );
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
