@@ -4,6 +4,12 @@
 let currentUser = null;
 let currentProjectId = null;
 let currentBoard = null;
+// Board reload coalescing: one in-flight load per project id (WS events,
+// drop reloads and mutations often request the same refresh several times),
+// plus a generation bumped by optimistic moves so a snapshot fetched before
+// the move is dropped instead of rendering over it.
+const boardLoadsInFlight = new Map();
+let boardLoadGeneration = 0;
 let currentCard = null;
 let currentCardKind = null;
 let allProviders = [];
@@ -6071,6 +6077,99 @@ function findCardById(cardId) {
   return findCardOnBoard(cardId);
 }
 
+// BEGIN board-optimistic-move-pure
+// Optimistic drag/drop rendering: apply a card move to the current board
+// snapshot immediately so the card visibly changes column before the PATCH
+// round trip finishes. Pure data helpers (no DOM), extracted by
+// tests/board_optimistic_move_pure.rs. `boardOptimisticMoveCard` mutates the
+// snapshot in place and returns a token that `boardOptimisticMoveRestore`
+// uses to undo it when the PATCH fails; the next loadBoard replaces the whole
+// snapshot anyway.
+function boardOptimisticLists(board) {
+  if (!board) return [];
+  if (Array.isArray(board.lists)) return board.lists;
+  if (board.data && Array.isArray(board.data.lists)) return board.data.lists;
+  return [];
+}
+
+function boardOptimisticMoveCard(board, cardId, targetListId) {
+  if (!board || !cardId || !targetListId) return null;
+  var lists = boardOptimisticLists(board);
+  var target = lists.find(function (list) {
+    return String(list.id) === String(targetListId);
+  });
+  if (!target) return null;
+  var card = null;
+  var source = null;
+  var sourceIndex = -1;
+  for (var i = 0; i < lists.length; i += 1) {
+    var cards = Array.isArray(lists[i].cards) ? lists[i].cards : [];
+    for (var j = 0; j < cards.length; j += 1) {
+      if (String(cards[j].id) === String(cardId)) {
+        source = lists[i];
+        sourceIndex = j;
+        card = cards[j];
+        break;
+      }
+    }
+    if (card) break;
+  }
+  if (!card || !source) return null;
+  var previous = {
+    list_id: card.list_id,
+    list_kind: card.list_kind,
+    kind: card.kind,
+    list_name: card.list_name,
+    position: card.position
+  };
+  (Array.isArray(source.cards) ? source.cards : []).splice(sourceIndex, 1);
+  if (!Array.isArray(target.cards)) target.cards = [];
+  target.cards.push(card);
+  card.list_id = target.id;
+  card.list_kind = target.kind || "";
+  card.kind = target.kind || card.kind;
+  card.list_name = target.name || "";
+  return {
+    cardId: String(cardId),
+    fromListId: source.id,
+    fromIndex: sourceIndex,
+    previous: previous
+  };
+}
+
+function boardOptimisticMoveRestore(board, move) {
+  if (!board || !move) return false;
+  var lists = boardOptimisticLists(board);
+  var from = lists.find(function (list) {
+    return String(list.id) === String(move.fromListId);
+  });
+  if (!from) return false;
+  var card = null;
+  for (var i = 0; i < lists.length; i += 1) {
+    var cards = Array.isArray(lists[i].cards) ? lists[i].cards : [];
+    for (var j = 0; j < cards.length; j += 1) {
+      if (String(cards[j].id) === String(move.cardId)) {
+        card = cards[j];
+        cards.splice(j, 1);
+        break;
+      }
+    }
+    if (card) break;
+  }
+  if (!card) return false;
+  if (!Array.isArray(from.cards)) from.cards = [];
+  from.cards.splice(Math.min(move.fromIndex, from.cards.length), 0, card);
+  if (move.previous) {
+    card.list_id = move.previous.list_id;
+    card.list_kind = move.previous.list_kind;
+    card.kind = move.previous.kind;
+    card.list_name = move.previous.list_name;
+    card.position = move.previous.position;
+  }
+  return true;
+}
+// END board-optimistic-move-pure
+
 // Distinct labels present on the current board, sorted case-insensitively.
 function availableBoardLabels(board) {
   const seen = new Map();
@@ -6587,6 +6686,24 @@ function confirmCrossProjectMove(card, targetProjectId) {
 
 // ---------------------------------------------------------------- board
 
+async function fetchAndRenderBoard(pid, generation) {
+  let boardData;
+  try {
+    boardData = await fetchJson(`/api/projects/${pid}/board`);
+  } catch (e) {
+    setMessage("Failed to load board: " + e.message);
+    return;
+  }
+  // A mutation happened while this snapshot was in flight: rendering it
+  // would visually undo the optimistic move, so drop it. The reload that
+  // follows the mutation fetches a fresh snapshot instead.
+  if (generation !== boardLoadGeneration) return;
+  currentBoard = boardData;
+  renderBoard(boardData);
+  renderBoardNowStrip(boardData);
+  refreshBoardFilterControls();
+}
+
 async function loadBoard(projectId) {
   // In the All-projects view every reload (WS events, drawer saves, quick
   // adds, ticks) must refresh the aggregated board, not one project.
@@ -6599,17 +6716,28 @@ async function loadBoard(projectId) {
     return;
   }
   loadBoardSortForCurrentScope();
-  let boardData;
-  try {
-    boardData = await fetchJson(`/api/projects/${pid}/board`);
-  } catch (e) {
-    setMessage("Failed to load board: " + e.message);
-    return;
+  const generation = boardLoadGeneration;
+  const existing = boardLoadsInFlight.get(pid);
+  if (existing && existing.generation === generation) {
+    // Coalesce duplicate reloads (WS board_changed plus the post-PATCH
+    // refresh, …): queue exactly one trailing fetch so every caller still
+    // gets a snapshot at least as new as its request.
+    existing.rerun = true;
+    return existing.promise;
   }
-  currentBoard = boardData;
-  renderBoard(boardData);
-  renderBoardNowStrip(boardData);
-  refreshBoardFilterControls();
+  const entry = { generation, rerun: false, promise: null };
+  entry.promise = (async () => {
+    do {
+      entry.rerun = false;
+      await fetchAndRenderBoard(pid, generation);
+    } while (entry.rerun && generation === boardLoadGeneration);
+  })();
+  boardLoadsInFlight.set(pid, entry);
+  try {
+    return await entry.promise;
+  } finally {
+    if (boardLoadsInFlight.get(pid) === entry) boardLoadsInFlight.delete(pid);
+  }
 }
 
 function boardLists(data) {
@@ -6921,12 +7049,30 @@ function renderBoard(data) {
         announceAndClearFiltersBeforeDrag();
         pendingFilterClearBeforeDrag = null;
       }
+      // Render the move immediately (optimistic) so the card changes column
+      // at once, then persist it; the reload after the PATCH reconciles with
+      // the server. Bumping the generation invalidates any board snapshot
+      // already in flight from before the move.
+      const optimistic = boardOptimisticMoveCard(currentBoard, cardId, list.id);
+      if (optimistic) {
+        // The re-render below replaces the drag source, so its dragend may
+        // never fire: clear the drag state here instead of leaking it.
+        draggedCardId = null;
+        boardLoadGeneration += 1;
+        renderBoard(currentBoard);
+        renderBoardNowStrip(currentBoard);
+      }
       try {
         await fetchJson(`/api/cards/${cardId}`, jsonOptions("PATCH", { list_id: list.id }));
-        await loadBoard(currentProjectId);
       } catch (e) {
+        if (optimistic && boardOptimisticMoveRestore(currentBoard, optimistic)) {
+          renderBoard(currentBoard);
+          renderBoardNowStrip(currentBoard);
+        }
         setMessage("Failed to move card: " + e.message);
+        return;
       }
+      await loadBoard(currentProjectId);
     });
 
     // Per-column quick-add. Hidden in the All-projects view: synthetic

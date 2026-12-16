@@ -2225,6 +2225,75 @@ async fn remote_host_bridge_dispatch_copies_agents_via_host_operation() {
 }
 
 // ---------------------------------------------------------------------------
+// 1c. Remote host bridge: an acknowledged workflow adds no host round trips
+// ---------------------------------------------------------------------------
+
+/// Regression (Backlog -> Ready lag): once first-run workflow setup has been
+/// acknowledged/prompted, moving a card to Ready must not re-run onboarding
+/// discovery through the host bridge. In `HostBridgeMode::Opencode` every
+/// host check is a `board-host-operation` prompt + plugin callback round trip
+/// (a model turn), so a plain move would otherwise stall behind several of
+/// them even though the project already said "use defaults".
+#[tokio::test]
+async fn move_to_ready_with_acknowledged_workflow_skips_host_operations() {
+    let s = setup_with_bridge(HostBridgeMode::Opencode).await;
+    let (_repo_dir, project_id) = setup_synced_project(&s, "repo", true, "oc-repo").await;
+
+    // The first-run setup was already acknowledged (what the project settings
+    // UI / use_defaults records).
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({ "workflow_acknowledged": true, "workflow_prompted": true }),
+    )
+    .await;
+
+    let card = create_card_ok(
+        s.app.clone(),
+        &s.cookie,
+        &project_id,
+        "Move me to Ready",
+        "An acknowledged workflow must not dispatch host operations",
+    )
+    .await;
+    let card_id = id_of(&card, "card");
+    let board = get_board_ok(s.app.clone(), &s.cookie, &project_id).await;
+    let ready_id = list_id_by_kind(&board, "ready");
+
+    let operations_before = {
+        let st = s.fake.lock().expect("fake state lock");
+        st.host_operations.len()
+    };
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": ready_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "moving the card to Ready should succeed, got: {body}"
+    );
+
+    let dispatched_operations: Vec<Value> = {
+        let st = s.fake.lock().expect("fake state lock");
+        st.host_operations[operations_before..].to_vec()
+    };
+    assert!(
+        dispatched_operations.is_empty(),
+        "moving a card to Ready in an acknowledged project must not dispatch host \
+         operations (each one is a model-turn round trip), got: {dispatched_operations:?}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &project_id, &card_id).await,
+        "ready",
+        "the card must still end up in Ready"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 2. Missing agent source file blocks dispatch
 // ---------------------------------------------------------------------------
 

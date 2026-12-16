@@ -5976,6 +5976,18 @@ async fn maybe_surface_workflow_setup_prompt(
     project_id: &str,
     card_id: &str,
 ) -> bool {
+    // DB-only short-circuit first: once the defaults were acknowledged or the
+    // prompt was already posted, there is nothing left to surface. This runs
+    // on every card move to Ready, and every host check below
+    // (`host_git_entry_exists`, landing discovery) is a model-turn round trip
+    // on the host bridge, so an already-onboarded project must never pay for
+    // them.
+    let Ok(Some(settings)) = fetch_project_settings(&state.pool, project_id).await else {
+        return false;
+    };
+    if settings.workflow_acknowledged || settings.acknowledged || settings.workflow_prompted {
+        return false;
+    }
     let Ok(Some(main_dir)) = state.project_directory(project_id).await else {
         return false;
     };
@@ -5985,9 +5997,6 @@ async fn maybe_surface_workflow_setup_prompt(
     if !host_git_entry_exists(state, &host_ctx, &main_dir).await {
         return false;
     }
-    let Ok(Some(settings)) = fetch_project_settings(&state.pool, project_id).await else {
-        return false;
-    };
     let info = workflow_setup_info_json(state, Some(&main_dir), &settings).await;
     if !info["prompt_required"].as_bool().unwrap_or(false) {
         return false;
