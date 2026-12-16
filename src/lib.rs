@@ -23959,6 +23959,39 @@ fn direct_sync_turn_id(
     format!("{DIRECT_SYNC_TURN_PREFIX}{}", sha256_hex(seed.as_bytes()))
 }
 
+/// First-line prefixes of board-added coordinator context, mirroring
+/// `COORDINATOR_CONTEXT_PREFIX_RE` in `static/app.js`.
+const COORDINATOR_CONTEXT_PREFIXES: &[&str] = &[
+    "You are the board coordinator",
+    "Board changes since your last turn",
+    "Board snapshot",
+    "Transcript divergence detected",
+    "Context note: this coordinator session",
+    "Board CLI token update:",
+    "System note:",
+];
+
+/// The user-authored text of an upstream coordinator prompt. The board
+/// prepends context (instructions on a (re-)prime, delta/snapshot/token
+/// notes on follow-ups) before a trailing `\nUser message: ` marker; when
+/// that prefix is recognisably board context it is stripped so a stored
+/// chat message never renders the internal priming instructions as user
+/// text. Ordinary messages (including text that merely contains the
+/// marker) are returned unchanged.
+fn coordinator_prompt_user_text(raw: &str) -> &str {
+    const MARKER: &str = "\nUser message: ";
+    if let Some(at) = raw.find(MARKER) {
+        let prefix = raw[..at].trim_start();
+        if COORDINATOR_CONTEXT_PREFIXES
+            .iter()
+            .any(|known| prefix.starts_with(known))
+        {
+            return &raw[at + MARKER.len()..];
+        }
+    }
+    raw
+}
+
 fn upstream_user_text_matches_board_message(user_text: &str, body: &str) -> bool {
     let body = body.trim();
     if body.is_empty() {
@@ -24294,7 +24327,10 @@ async fn sync_direct_coordinator_session(
         if exchange_consumed[exchange_index] {
             continue;
         }
-        let user_text = exchange.user_text.trim();
+        // Store and display only the user-authored text: a re-prime prompt's
+        // instructions are internal priming (the upstream transcript keeps
+        // the full prompt). The raw text still keys the stable turn id.
+        let user_text = coordinator_prompt_user_text(&exchange.user_text).trim();
         if user_text.is_empty() {
             continue;
         }
@@ -24348,7 +24384,7 @@ async fn sync_direct_coordinator_session(
         .bind(&user_message_id)
         .bind(project_id)
         .bind(local_session_id)
-        .bind(&exchange.user_text)
+        .bind(user_text)
         .bind(&now)
         .execute(&state.pool)
         .await
@@ -27422,6 +27458,13 @@ async fn post_coordinator_chat(
     let full_prime = created_new_session
         || message_items(&baseline_value).is_empty()
         || priming_lost;
+    // A full prime on an already-existing upstream session is a re-prime:
+    // the instructions are sent upstream for continuity but they are
+    // internal priming, never visible board context. Only a genuinely new
+    // upstream session is a first prime (kept visible), and a new local
+    // session that still has stored board history is treated as a re-prime
+    // too (OPENCO-143).
+    let is_reprime = full_prime && (!created_new_session || !stored_messages.is_empty());
 
     let board_snapshot = fetch_coordinator_board_snapshot(&state, &project_id).await?;
     let previous_snapshot =
@@ -27509,18 +27552,30 @@ async fn post_coordinator_chat(
                  described above. Using both paths for the same outcome posts duplicate comments/cards.\n"
             ));
         }
-        if !stored_messages.is_empty() {
+        if is_reprime {
             // Re-prime after compaction/reset/session switch: say what
             // the board retained and what upstream may have lost, and
-            // surface any stored-vs-upstream divergence.
+            // surface any stored-vs-upstream divergence. The note is also
+            // the visible-transcript anchor that marks this turn's
+            // instructions as internal priming, so it is emitted even when
+            // the board stores no messages for the session.
+            let retained = if stored_messages.is_empty() {
+                "no earlier board chat messages are stored for this session, \
+                 and the snapshot above is the current board state"
+                    .to_owned()
+            } else {
+                format!(
+                    "the board still stores {} earlier chat message(s) for this session, \
+                     and the snapshot above is the current board state",
+                    stored_messages.len()
+                )
+            };
             prompt.push_str(&format!(
                 "Context note: this coordinator session was re-primed with the current board snapshot above \
                  because the upstream context was compacted/reset or its priming turn is no longer in the \
-                 upstream transcript. Retained: the board still stores {} earlier chat message(s) for this \
-                 session, and the snapshot above is the current board state. Lost: earlier upstream-only \
+                 upstream transcript. Retained: {retained}. Lost: earlier upstream-only \
                  context (including the original priming turn) may no longer be available to you upstream; \
-                 do not rely on remembering details that are not in this prompt or the retained transcript.\n",
-                stored_messages.len()
+                 do not rely on remembering details that are not in this prompt or the retained transcript.\n"
             ));
             if !divergence_notes.is_empty() {
                 prompt.push_str(&format!(
@@ -27620,7 +27675,6 @@ async fn post_coordinator_chat(
     // the upstream prompt still carries the full coordinator instructions,
     // but they are internal priming: hide the instructions block from the
     // visible system context, keeping the board snapshot and context note.
-    let is_reprime = full_prime && !stored_messages.is_empty();
     let system_context = match (is_reprime, coordinator_instructions_end) {
         (true, Some(end)) => prompt[end..].trim().to_owned(),
         _ => prompt.trim().to_owned(),

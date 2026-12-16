@@ -486,9 +486,15 @@ coordinator is told; if the upstream transcript has lost its priming
 turn (compaction/reset or the sliding message window) or disagrees
 with the stored board messages, the session is re-primed upstream with
 the full coordinator instructions, a fresh snapshot and a note saying
-what was retained vs lost. The re-prime instructions are internal
-priming and are not shown again as a visible system-context note; the
-visible note keeps the snapshot and the retained/lost context note.
+what was retained vs lost (the note is emitted even when the board stores
+no messages for the session, e.g. after a session switch or a recovered
+turn). The re-prime instructions are internal priming and are not shown
+again as a visible system-context note or chat message; the visible note
+keeps the snapshot and the retained/lost context note. The same rule
+covers stored history: a user message imported from the upstream
+transcript keeps only the user's own text, and the stored-history
+fallback renders it through the same parser, so the instructions never
+reappear in the coordinator chat.
 
 ### Picking a model for a ticket
 

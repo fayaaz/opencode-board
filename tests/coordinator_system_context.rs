@@ -178,6 +178,23 @@ __try("OPTIMISTIC_REPRIME_RAW", () => {
   });
   return el && el.innerHTML;
 });
+__try("STORED_REPRIME_RENDER", () => {
+  // A stored user message whose body is the raw upstream re-prime prompt
+  // (direct-sync import / recovered turn): the stored-history fallback must
+  // render the user's text, never the internal priming instructions.
+  const el = renderCoordinatorChatMessage({
+    role: "user", author_name: "Admin", body: REPRIME_PROMPT,
+  });
+  return el && el.innerHTML;
+});
+const EMPTY_STORED_REPRIME_CONTEXT = "Project: Alpha (/tmp/alpha)\nLists/cards:\n- [backlog] ALPHA-1 CARD-1 \"Surviving card\"\nBoard URL: http://127.0.0.1:8787/ — share this link with the user when they ask for a link to the board.\nContext note: this coordinator session was re-primed with the current board snapshot above because the upstream context was compacted/reset or its priming turn is no longer in the upstream transcript. Retained: no earlier board chat messages are stored for this session, and the snapshot above is the current board state. Lost: earlier upstream-only context (including the original priming turn) may no longer be available to you upstream; do not rely on remembering details that are not in this prompt or the retained transcript.";
+__try("OPTIMISTIC_EMPTY_STORED_REPRIME", () => {
+  const el = renderCoordinatorChatMessage({
+    role: "user", author_name: "Admin", body: "second turn",
+    system_context: EMPTY_STORED_REPRIME_CONTEXT,
+  });
+  return el && el.innerHTML;
+});
 "##;
 
 fn run_harness_once() -> Option<String> {
@@ -677,5 +694,54 @@ async fn send_and_message_event_attach_system_context_to_optimistic_bubble() {
         helper_region,
         "attachCoordinatorChatOptimisticSystemContext",
         &["coordinator-chat-optimistic", "sv-system-context", "systemContextNoteHtml"],
+    );
+}
+
+#[tokio::test]
+async fn stored_reprime_message_body_never_renders_coordinator_instructions() {
+    // Stored-history fallback (and the restored pending-turn bubble): a
+    // stored user body may be the raw upstream re-prime prompt when the
+    // exchange was imported by direct sync or recovered after a capture
+    // timeout. Rendering it verbatim put the full instructions block back in
+    // the visible coordinator chat (OPENCO-143 recurrence).
+    let Some(html) = harness_section("STORED_REPRIME_RENDER") else {
+        return;
+    };
+    if html.starts_with("__ERROR__") {
+        panic!("renderCoordinatorChatMessage threw on stored re-prime body: {html}");
+    }
+    assert_contains_all(&html, "stored re-prime render", &["second turn"]);
+    assert_lacks(
+        &html,
+        "stored re-prime render",
+        &[
+            "You are the board coordinator",
+            "Valid list_kind values",
+            "User message: second turn",
+        ],
+    );
+
+    // The re-prime context produced when the board stores no messages must
+    // still render its snapshot/context note (no instructions to hide).
+    let Some(optimistic) = harness_section("OPTIMISTIC_EMPTY_STORED_REPRIME") else {
+        return;
+    };
+    if optimistic.starts_with("__ERROR__") {
+        panic!("renderCoordinatorChatMessage threw on empty-stored re-prime context: {optimistic}");
+    }
+    assert_contains_all(
+        &optimistic,
+        "empty-stored re-prime context render",
+        &[
+            "second turn",
+            "sv-system-context",
+            "Project: Alpha",
+            "Context note: this coordinator session was re-primed",
+        ],
+    );
+    assert_lacks(
+        &optimistic,
+        "empty-stored re-prime context render",
+        &["You are the board coordinator", "Valid list_kind values"],
     );
 }
