@@ -329,7 +329,10 @@ a card session they swap the viewer into the child session's transcript
 (`GET /api/cards/{id}/sessions/{sessionID}/messages`, human auth only),
 and from coordinator chat they open the same shared session viewer by
 bare session id (`GET /api/session/{sessionID}/messages`, human auth
-only) without disturbing coordinator-chat state;
+only) without disturbing coordinator-chat state; when the upstream
+session is missing/expired both routes answer HTTP 404 with
+`{"error":"session not found or expired","expired":true}` instead of a
+502 so the viewer can explain it;
 a nav bar at the top of the transcript — **← Back to parent session** —
 returns, and the composer is disabled while viewing a child (it posts
 to the card's own session). Incremental patching, open-`<details>`
@@ -768,14 +771,27 @@ is posted as a Coordinator comment and audit fields are recorded on the
 card (`review_status`, `review_verdict`, `review_feedback`, `review_agent`,
 `review_provider_id`, `review_model`, `review_variant`,
 `review_session_id`, `review_rounds`, `review_error`, `review_updated_at`,
-plus a nested `review` object and `reviewer_*` aliases) and shown in the
-card UI. Reviewer sessions never receive board API tokens, and card-scoped
-API tokens still cannot call human-only approve/landing-choice endpoints
-or merge directly. Reviewer failure, timeout (`REVIEW_TIMEOUT_SECS`, an
-idle/no-progress timeout reset by reviewer progress with an overall cap
-of 10× the idle window, default 300) or an unparseable verdict marks the review failed with
+plus a nested `review` object, an additive `review_session` object
+(`id`/`session_id`, `status`, `verdict`, `feedback`, `agent`,
+provider/model/variant, `round`/`rounds`, `error`, `updated_at`) and
+`reviewer_*` aliases) and shown in the card UI. Reviewer sessions never
+receive board API tokens, and card-scoped API tokens still cannot call
+human-only approve/landing-choice endpoints or merge directly. Reviewer
+failure, timeout (`REVIEW_TIMEOUT_SECS`, an idle/no-progress timeout reset
+by reviewer progress with an overall cap of 10× the idle window, default
+300) or an unparseable verdict marks the review failed with
 `review_verdict: "needs_human"`, leaves the card in Review and posts a
 failure comment so a human can take over.
+
+The card drawer's **Jump into reviewer session** action is shown whenever
+a reviewer session id exists (reviewing, failed, `needs_human` and
+approved reviews) with the reviewer agent/model/round in the header and
+opens that session's transcript read-only in the shared session chat
+viewer, so what the reviewer did, its tool calls and why it timed out or
+failed stay inspectable. A missing or expired reviewer session is handled
+gracefully: the transcript routes answer HTTP 404 `{expired:true}` (see
+above), the viewer explains the session is unavailable, and the card keeps
+its verdict and comments.
 
 The coordinator can update review settings with the nested section or the
 `update_review_settings` alias, for example:

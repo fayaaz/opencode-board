@@ -4668,11 +4668,18 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         review.insert("provider_id".to_owned(), review_provider_id);
         review.insert("model".to_owned(), review_model);
         review.insert("variant".to_owned(), review_variant);
-        review.insert("session_id".to_owned(), review_session_id);
-        review.insert("rounds".to_owned(), review_rounds);
+        review.insert("session_id".to_owned(), review_session_id.clone());
+        review.insert("rounds".to_owned(), review_rounds.clone());
         review.insert("error".to_owned(), review_error);
         review.insert("updated_at".to_owned(), review_updated_at);
+        // Additive reviewer-session identity/status object for the UI: the
+        // same audit data as `review`, plus the `id`/`round` alias keys so
+        // the drawer can open the reviewer transcript by session id.
+        let mut review_session = review.clone();
+        review_session.insert("id".to_owned(), review_session_id);
+        review_session.insert("round".to_owned(), review_rounds);
         obj.insert("review".to_owned(), Value::Object(review));
+        obj.insert("review_session".to_owned(), Value::Object(review_session));
     }
     value
 }
@@ -10383,8 +10390,8 @@ fn reviewer_reply_is_terminal(value: &Value) -> bool {
 async fn run_reviewer_session(
     state: &AppState,
     card_id: &str,
+    project_id: &str,
     audit: &mut ReviewAudit,
-    review_round: u32,
     directory: &str,
     prompt: &str,
     timeout_override_secs: Option<u64>,
@@ -10404,7 +10411,7 @@ async fn run_reviewer_session(
     })?;
     audit.session_id = Some(session_id.clone());
     let now = Utc::now().to_rfc3339();
-    let _ = sqlx::query(
+    let recorded = sqlx::query(
         "UPDATE cards SET review_session_id = ?, review_agent = ?, \
          review_provider_id = ?, review_model = ?, review_variant = ?, \
          review_updated_at = ? WHERE id = ? AND review_status = 'reviewing'",
@@ -10418,6 +10425,11 @@ async fn run_reviewer_session(
     .bind(card_id)
     .execute(&state.pool)
     .await;
+    if let Ok(done) = recorded {
+        if done.rows_affected() > 0 {
+            publish_board_changed(state, project_id, Some(card_id));
+        }
+    }
 
     let fail = |error: String, session_id: &str| {
         (Some(session_id.to_owned()), ReviewerRunError::Failed(error))
@@ -10453,7 +10465,6 @@ async fn run_reviewer_session(
         )
         .await
         .map_err(|err| fail(format!("could not prompt reviewer session: {err}"), &session_id))?;
-    let _ = review_round;
 
     let timeout_secs = timeout_override_secs
         .unwrap_or(state.review_timeout_secs)
@@ -11187,8 +11198,8 @@ async fn run_ai_review(
     let session_result = run_reviewer_session(
         &state,
         &card_id,
+        &project_id,
         &mut audit,
-        review_round,
         &review_directory,
         &prompt,
         settings.timeout_secs,
@@ -12965,7 +12976,16 @@ async fn child_session_transcript(
     query: &str,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = with_query(format!("/api/session/{session_id}/message"), query);
-    Ok(Json(state.oc_get(&path).await?))
+    match state.oc_get_value(&path).await {
+        Ok(value) => Ok(Json(value)),
+        // A missing/expired upstream session is a friendly 404, not a
+        // board-to-upstream failure; the UI adds the reviewer context.
+        Err(err) if upstream_endpoint_missing(&err) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "session not found or expired", "expired": true })),
+        )),
+        Err(err) => Err(bad_gateway(err)),
+    }
 }
 
 /// Child-session transcript for subtask navigation from a card's
