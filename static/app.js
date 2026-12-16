@@ -108,6 +108,8 @@ let sessionChatQueue = [];
 let sessionChatSendDepth = 0;
 let sessionModalReturnFocusEl = null;
 let sessionModalInertEntries = null;
+let cardDrawerReturnFocusEl = null;
+let cardDrawerInertEntries = null;
 let lastSessionDraftCardId = null;
 
 function loadChatDraftsFromStorage() {
@@ -2271,6 +2273,8 @@ async function loadProjectSettings(projectId) {
   setValue("project-landing-conflict-policy", landing.conflict_policy || "");
   setValue("project-landing-pre-command", landing.pre_landing_command || "");
   setValue("project-landing-post-command", landing.post_landing_command || "");
+  setValue("project-landing-post-prompt", landing.post_landing_prompt || "");
+  setValue("project-landing-post-session", landing.post_landing_session || "existing");
   setValue("project-landing-test-workdir", landing.test_working_directory || "");
   setValue("project-landing-custom-command", landing.custom_command || "");
   setValue("project-landing-pr-command", landing.pr_command || "");
@@ -2339,6 +2343,8 @@ async function saveProjectSettings(event) {
       conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
       pre_landing_command: ($("project-landing-pre-command")?.value || "").trim(),
       post_landing_command: ($("project-landing-post-command")?.value || "").trim(),
+      post_landing_prompt: ($("project-landing-post-prompt")?.value || "").trim(),
+      post_landing_session: $("project-landing-post-session")?.value || "existing",
       test_working_directory: ($("project-landing-test-workdir")?.value || "").trim(),
       custom_command: ($("project-landing-custom-command")?.value || "").trim(),
       pr_command: ($("project-landing-pr-command")?.value || "").trim(),
@@ -7046,6 +7052,13 @@ function landingPreviewText(preview) {
   );
   if (preview.pre_landing_command) lines.push("Pre-landing hook: " + preview.pre_landing_command);
   if (preview.post_landing_command) lines.push("Post-landing hook: " + preview.post_landing_command);
+  if (preview.post_landing_prompt) {
+    lines.push(
+      "Post-landing agent: " +
+        preview.post_landing_prompt +
+        " (" + (preview.post_landing_session || "existing") + " session)"
+    );
+  }
   const tests = preview.effective_test_commands || preview.test_commands || [];
   if (tests.length) lines.push("Test command(s): " + tests.join("; "));
   if (preview.test_working_directory_resolved) {
@@ -7409,11 +7422,14 @@ function renderCard(card, options) {
   el.appendChild(meta);
 
   if (card.description) {
-    // Render the saved Markdown (escaping first inside markdownLite) so the
-    // card face shows formatted text instead of literal `**`/`- [ ]` syntax.
+    // Render a short Markdown preview (escaped first inside markdownLite) so
+    // the card face shows formatted text instead of literal `**`/`- [ ]`
+    // syntax while long descriptions stay compact. The drawer keeps the full
+    // saved description.
     const desc = document.createElement("div");
     desc.className = "card-description markdown-lite";
-    desc.innerHTML = markdownLite(card.description);
+    const preview = cardDescriptionPreview(card.description);
+    desc.innerHTML = markdownLite(preview);
     el.appendChild(desc);
   }
 
@@ -7756,6 +7772,7 @@ async function openDrawer(card) {
   stopLandingPoll();
   cancelCreateTaskFromSession();
   pendingCreateFromSession = null;
+  if ($("card-drawer").hidden) cardDrawerReturnFocusEl = document.activeElement;
   currentCard = card;
   currentCardKind = cardKindOf(card);
   const headingEl = $("drawer-heading");
@@ -7775,8 +7792,7 @@ async function openDrawer(card) {
   if (viewDiffBtnEl) viewDiffBtnEl.hidden = false;
   $("drawer-title").value = card.title || "";
   $("drawer-description").value = card.description || "";
-  setDescriptionEditorMode("write");
-  renderDescriptionPreview();
+  setDescriptionEditorMode("preview");
   const priorityEl = $("drawer-priority");
   if (card.priority) {
     if (!Array.from(priorityEl.options).some((o) => o.value === card.priority)) {
@@ -7937,6 +7953,12 @@ async function openDrawer(card) {
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
+  const drawerBackdrop = $("card-drawer-backdrop");
+  if (drawerBackdrop) drawerBackdrop.hidden = false;
+  setCardDrawerBackgroundInert(true);
+  document.body.classList.add("drawer-modal-open");
+  const drawerFocusEl = $("drawer-close-btn");
+  if (drawerFocusEl) drawerFocusEl.focus();
   updateDrawerLandingRow(card);
   updateDrawerLandingPreview(card);
   if (card.landing_status === "landing") {
@@ -8252,6 +8274,14 @@ function closeDrawer() {
   stopSessionViewerAutoRefresh();
   closeSessionViewer();
   $("card-drawer").hidden = true;
+  const drawerBackdrop = $("card-drawer-backdrop");
+  if (drawerBackdrop) drawerBackdrop.hidden = true;
+  setCardDrawerBackgroundInert(false);
+  document.body.classList.remove("drawer-modal-open");
+  if (cardDrawerReturnFocusEl && document.contains(cardDrawerReturnFocusEl)) {
+    try { cardDrawerReturnFocusEl.focus(); } catch (e) { /* ignore */ }
+  }
+  cardDrawerReturnFocusEl = null;
   currentCard = null;
   currentCardKind = null;
   const headingEl = $("drawer-heading");
@@ -8315,6 +8345,25 @@ const COORDINATOR_USER_MESSAGE_MARKER = "\nUser message: ";
 const COORDINATOR_CONTEXT_PREFIX_RE =
   /^(?:You are the board coordinator|Board changes since your last turn|Board snapshot\b|Transcript divergence detected|Context note: this coordinator session|Board CLI token update:|System note:)/;
 
+// After upstream compaction/reset the coordinator is re-primed upstream
+// with the full instructions block, but those instructions are internal
+// priming and must not be shown again as a visible system-context note.
+// Strip the leading instructions only on a re-prime context (one carrying
+// the re-prime context note); first-prime prompts keep them visible.
+function stripCoordinatorReprimeInstructions(context) {
+  const text = String(context == null ? "" : context);
+  if (!text.startsWith("You are the board coordinator")) return text;
+  if (!text.includes("Context note: this coordinator session was re-primed")) return text;
+  const projectAt = text.indexOf("\nProject: ");
+  if (projectAt >= 0) return text.slice(projectAt + 1);
+  const tailAt = text.indexOf("Valid list_kind values");
+  if (tailAt >= 0) {
+    const lineEnd = text.indexOf("\n", tailAt);
+    if (lineEnd >= 0) return text.slice(lineEnd + 1).replace(/^\s+/, "");
+  }
+  return "";
+}
+
 function parseCoordinatorUserPrompt(raw) {
   const text = String(raw == null ? "" : raw);
   const markerAt = text.indexOf(COORDINATOR_USER_MESSAGE_MARKER);
@@ -8325,12 +8374,14 @@ function parseCoordinatorUserPrompt(raw) {
   if (!hasBoardPrefix) return { userText: text, systemContext: "" };
   return {
     userText: text.slice(markerAt + COORDINATOR_USER_MESSAGE_MARKER.length),
-    systemContext: prefix,
+    systemContext: stripCoordinatorReprimeInstructions(prefix),
   };
 }
 
 function systemContextNoteHtml(context) {
-  const text = String(context == null ? "" : context).trim();
+  const text = stripCoordinatorReprimeInstructions(
+    String(context == null ? "" : context).trim()
+  ).trim();
   if (!text) return "";
   return (
     '<div class="sv-system-context" role="note">' +
@@ -8796,10 +8847,77 @@ function markdownLite(text, options) {
 }
 // chat-pure:markdown:end
 
+// BEGIN card-description-preview-pure
+// Card faces show a short preview of the saved Markdown instead of the whole
+// description. Short descriptions pass through unchanged; longer ones are cut
+// to a clean ellipsis, never splitting a surrogate pair, and a code span or
+// fenced code block cut by truncation is closed (best effort) so markdownLite
+// still renders valid Markdown. Pure (no DOM) so it can run under node/gjs.
+function cardDescriptionPreview(markdown) {
+  const MAX_CHARS = 300;
+  const ELLIPSIS = "\u2026";
+  const source = String(markdown == null ? "" : markdown);
+  if (source.length <= MAX_CHARS) return source;
+
+  const countOccurrences = (text, needle) => {
+    let total = 0;
+    let from = 0;
+    while (from < text.length) {
+      const at = text.indexOf(needle, from);
+      if (at === -1) break;
+      total += 1;
+      from = at + needle.length;
+    }
+    return total;
+  };
+  const sliceSafe = (length) => {
+    let text = source.slice(0, Math.max(0, length));
+    // Never split a surrogate pair (e.g. an emoji at the cut point).
+    if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+    return text;
+  };
+
+  // Reserve room for a closing fence/code backtick when the cut lands inside
+  // one, and only ever shrink the budget so the result stays <= MAX_CHARS.
+  let suffix = ELLIPSIS;
+  let available = MAX_CHARS - suffix.length;
+  let cut = "";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    cut = sliceSafe(available).replace(/\s+$/, "");
+    const unclosedFence = countOccurrences(cut, "```") % 2 === 1;
+    const unclosedTick = !unclosedFence && countOccurrences(cut, "`") % 2 === 1;
+    const requiredSuffix = unclosedFence
+      ? ELLIPSIS + "\n```"
+      : unclosedTick
+        ? ELLIPSIS + "`"
+        : ELLIPSIS;
+    const requiredAvailable = MAX_CHARS - requiredSuffix.length;
+    if (requiredSuffix === suffix && requiredAvailable >= available) break;
+    suffix = requiredSuffix;
+    available = Math.min(available, requiredAvailable);
+  }
+
+  // Prefer ending on a word boundary for prose. When a closing marker had to
+  // be appended the cut already ends at a code boundary, so leave it alone.
+  // Never apply the backtrack if it would leave an unmatched backtick (e.g.
+  // trimming the tail of a complete inline code span); keep the balanced cut.
+  if (suffix === ELLIPSIS) {
+    const wordBoundary = cut.replace(/\S+$/, "").replace(/\s+$/, "");
+    if (
+      wordBoundary.length > 0 &&
+      countOccurrences(wordBoundary, "`") % 2 === 0
+    ) {
+      cut = wordBoundary;
+    }
+  }
+  return cut + suffix;
+}
+// END card-description-preview-pure
+
 // ---------------------------------------------------------------------------
 // Description editor: Write / Preview tabs + clickable checklist preview
 
-let descriptionEditorMode = "write";
+let descriptionEditorMode = "preview";
 
 function setDescriptionEditorMode(mode) {
   descriptionEditorMode = mode === "preview" ? "preview" : "write";
@@ -11392,6 +11510,70 @@ function showSessionChatBackdrop() {
   if (backdrop) backdrop.hidden = false;
 }
 
+// While the card drawer modal is open, the rest of #app is inert and hidden
+// from assistive technology; the drawer, its backdrop and the session viewer
+// modal that can layer above it are skipped. Closing restores each element's
+// previous inert/aria-hidden state.
+function setCardDrawerBackgroundInert(inert) {
+  const appEl = $("app");
+  if (!appEl) return;
+  const skipIds = ["card-drawer", "card-drawer-backdrop", "session-chat-modal"];
+  if (inert) {
+    if (cardDrawerInertEntries) return;
+    const entries = [];
+    for (const child of Array.from(appEl.children)) {
+      if (skipIds.includes(child.id)) continue;
+      entries.push({
+        el: child,
+        inert: !!child.inert,
+        ariaHidden: child.getAttribute("aria-hidden"),
+      });
+      child.inert = true;
+      child.setAttribute("aria-hidden", "true");
+    }
+    cardDrawerInertEntries = entries;
+    return;
+  }
+  if (!cardDrawerInertEntries) return;
+  for (const entry of cardDrawerInertEntries) {
+    entry.el.inert = entry.inert;
+    if (entry.ariaHidden === null) entry.el.removeAttribute("aria-hidden");
+    else entry.el.setAttribute("aria-hidden", entry.ariaHidden);
+  }
+  cardDrawerInertEntries = null;
+}
+
+function handleCardDrawerKeydown(event) {
+  const drawer = $("card-drawer");
+  if (!drawer || drawer.hidden) return;
+  // The session viewer can open on top of the drawer and handles its own
+  // keydown first (registered earlier); never close both layers at once.
+  if (event.defaultPrevented) return;
+  const viewer = $("session-viewer");
+  if (viewer && !viewer.hidden) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeDrawer();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    drawer.querySelectorAll(
+      'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => !el.hidden && el.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 // While the session viewer modal is open, everything under #app except
 // the modal container is inert and hidden from assistive technology;
 // closing restores each element's previous inert/aria-hidden state.
@@ -11590,6 +11772,7 @@ function openNewCardForm(prefill) {
 
   $("drawer-title").value = opts.title || "";
   $("drawer-description").value = opts.description || "";
+  setDescriptionEditorMode("preview");
   const priorityEl = $("drawer-priority");
   priorityEl.value = opts.priority || "medium";
   $("drawer-labels").value =
@@ -11666,9 +11849,14 @@ function openNewCardForm(prefill) {
   stopLandingPoll();
   updateDrawerLandingRow(null);
   closeSessionViewer();
+  if ($("card-drawer").hidden) cardDrawerReturnFocusEl = document.activeElement;
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
+  const drawerBackdrop = $("card-drawer-backdrop");
+  if (drawerBackdrop) drawerBackdrop.hidden = false;
+  setCardDrawerBackgroundInert(true);
+  document.body.classList.add("drawer-modal-open");
   resetCreateTaskButton();
   const titleEl = $("drawer-title");
   if (titleEl) titleEl.focus();
@@ -13071,6 +13259,10 @@ function wireEvents() {
   }
   // Drawer buttons.
   $("drawer-close-btn").addEventListener("click", closeDrawer);
+  const cardDrawerBackdrop = $("card-drawer-backdrop");
+  if (cardDrawerBackdrop) {
+    cardDrawerBackdrop.addEventListener("click", closeDrawer);
+  }
 
   // Description editor Write/Preview tabs.
   const descWriteTab = $("drawer-description-write-tab");
@@ -13424,6 +13616,7 @@ function wireEvents() {
     });
   }
   document.addEventListener("keydown", handleSessionModalKeydown);
+  document.addEventListener("keydown", handleCardDrawerKeydown);
 
   const sessionJumpBtn = $("session-viewer-jump-latest");
   if (sessionJumpBtn) {

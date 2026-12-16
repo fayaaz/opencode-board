@@ -4,7 +4,11 @@
 //! paragraph with `textContent`, so Markdown syntax (headings, emphasis,
 //! checklists, code spans) showed up literally on the card. Descriptions
 //! must go through the shared, HTML-escaping `markdownLite` renderer
-//! instead, exactly like the drawer preview and chat transcripts.
+//! instead, exactly like the drawer preview and chat transcripts. The
+//! card face shows only a short preview
+//! (`markdownLite(cardDescriptionPreview(card.description))` — see
+//! `tests/card_description_preview.rs`); the full description stays in
+//! storage/API and in the drawer.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -76,7 +80,15 @@ async fn card_face_description_is_rendered_markdown() {
         "renderCard must not show the raw Markdown description as text:\n{render_card}"
     );
     assert!(
-        render_card.contains("markdownLite(card.description)"),
-        "renderCard should render the description with markdownLite:\n{render_card}"
+        render_card.contains("cardDescriptionPreview(card.description)"),
+        "renderCard should render a short preview via cardDescriptionPreview:\n{render_card}"
+    );
+    assert!(
+        render_card.contains("markdownLite("),
+        "renderCard should render the preview with markdownLite:\n{render_card}"
+    );
+    assert!(
+        !render_card.contains("markdownLite(card.description)"),
+        "renderCard must not render the raw full card.description on the card face:\n{render_card}"
     );
 }

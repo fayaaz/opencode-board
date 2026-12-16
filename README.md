@@ -173,7 +173,8 @@ OpenCode on port 49374) — override them on any other host.
 | `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — | Binary-only alternatives to the compose password mount: a JSON `{"password": …}` file path (wins) or a raw password value, used for HTTP Basic auth to OpenCode when running via `cargo run`. |
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (ticket/landing worktrees and the agent files copied into them) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
+| `PRE_WORKTREE_COMMAND_TIMEOUT_SECS` / `PRE_LANDING_COMMAND_TIMEOUT_SECS` / `POST_LANDING_COMMAND_TIMEOUT_SECS` / `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS` / `LANDING_TEST_COMMAND_TIMEOUT_SECS` | `300` / `120` / `120` / `300` / `1800` | Per-run wait limits (seconds) for workflow commands dispatched to host OpenCode sessions (`WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS` etc. are accepted aliases). A timeout invalidates the run's one-time callback, interrupts/removes the host session and releases the landing lock; post-landing timeout is logged but non-fatal. |
 | `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session idle/no-progress timeout and poll interval: it resets whenever the reviewer transcript makes progress (assistant texts, message parts, tool call status or completion timestamps), up to an overall cap of 10× the idle timeout from prompt start (per-project review workflows; mode `human` never starts a reviewer). |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
 | `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
@@ -483,8 +484,11 @@ that session, without re-sending the full coordinator instructions.
 If the primed board-CLI token has expired (24h) it is rotated and the
 coordinator is told; if the upstream transcript has lost its priming
 turn (compaction/reset or the sliding message window) or disagrees
-with the stored board messages, the session is re-primed with a fresh
-snapshot and a note saying what was retained vs lost.
+with the stored board messages, the session is re-primed upstream with
+the full coordinator instructions, a fresh snapshot and a note saying
+what was retained vs lost. The re-prime instructions are internal
+priming and are not shown again as a visible system-context note; the
+visible note keeps the snapshot and the retained/lost context note.
 
 ### Picking a model for a ticket
 
@@ -593,11 +597,22 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   default, meaning no commands run) naming a command to run in the main
   checkout before dispatch/worktree creation, e.g. `git pull --ff-only`.
   Stored trimmed; whitespace-only or `null` clears it; non-string values
-  are rejected. It runs via `sh -c` in both worktree modes, with a
-  300-second timeout; success is recorded as a card comment, while a
-  non-zero exit or timeout blocks the card with the command, exit status
-  and output tail in `last_error` (fix it and move the card back to
-  Ready to retry).
+  are rejected. At card start the board first creates ONE new host OpenCode
+  session using the card's selected implementer agent/model, runs
+  `pre_worktree_command` in that session with cwd = project main checkout
+  (never with `sh -c` in the board container; the host user's `$HOME`, SSH
+  agent/keys, git credentials and dev toolchain apply), and on success
+  keeps that same session id: it creates the ticket worktree, moves/
+  repoints the session to the worktree, sends the implementer task prompt
+  to it, and stores its id as `card.session_id` (no second implementer
+  session). It runs in both worktree modes, with a 300-second timeout;
+  success is recorded as a card comment (logging the session id), while a
+  non-zero exit, timeout or missing host plugin/callback blocks the card
+  with the command, exit status and output tail in `last_error`, cleans up
+  the card-start session, and creates no worktree or implementer prompt
+  (setup failure is not counted as a card attempt; fix it and move the card
+  back to Ready to retry). Requires the `opencode-board` OpenCode plugin
+  with workflow-command support (no silent container fallback).
 
 - `default_agent`: agent slug or id for newly created cards and unpinned
   cards at dispatch; defaults to the built-in `build` agent. `null`, an
@@ -640,8 +655,9 @@ discovery), `test_commands` (array, empty falls back to
 `LANDING_TEST_COMMAND`), `conflict_policy`, and optional
 `require_clean_worktree` / `require_commits_ahead` booleans (default
 `true`, matching landing preflight). `pre_landing_command` (default `""`)
-is a freeform shell command (multiline allowed) run via `sh -c` in the
-**main checkout** when a card is approved and the landing job runs —
+is a freeform shell command (multiline allowed) dispatched to a host
+OpenCode session in the **main checkout** when a card is approved and the
+landing job runs —
 after landing-plan discovery and **before** landing preflight/merge, so
 prep such as `git pull --ff-only` updates the base main HEAD the landing
 then uses. It runs for every executing strategy, including
@@ -655,16 +671,49 @@ trusted local content stored outside ticket worktrees and cannot be set
 by card-scoped API tokens.
 
 `post_landing_command` (default `""`) is the symmetric post-landing hook:
-a freeform shell command run via `sh -c` in the **main checkout** after a
-successful landing (after the fast-forward/commit for merge/squash/
-rebase-ff, after the custom/PR command for `custom`/`pr-only`, and after
-marking done for `mark-done-only`). Its outcome and truncated output tail
-are logged as a `post-landing-command` step in the landing outcome
-comment. Failure or timeout (120s) is **non-fatal**: the landing has
-already completed (main may have moved), so the card stays landed and
+a freeform shell command dispatched to a host OpenCode session in the
+**main checkout** after a successful landing (after the fast-forward/commit
+for merge/squash/rebase-ff, after the custom/PR command for
+`custom`/`pr-only`, and after marking done for `mark-done-only`). It uses
+the same session routing as approval: prefers the implementer's existing
+card session when still usable, otherwise a short-lived host session,
+never a permanent dedicated post session. It receives the same `BOARD_*`
+env vars as the landing commands, including `BOARD_LANDING_COMMIT` and
+`BOARD_LANDING_STRATEGY`, and runs with host `gh`/SSH credentials because
+the board container image does not install `gh` and has no host SSH
+credentials. Its outcome and truncated output tail are logged as a
+`post-landing-command` step in the landing outcome comment. Failure or
+timeout (120s) is **non-fatal**: the landing has already completed (main
+may have moved), so the card stays landed and
 moved to Done, while the comment records the failed hook, exit status,
 output tail and a remedy to fix the command and run it manually if
 needed. Empty means nothing runs.
+
+`post_landing_prompt` (default `""` = disabled) and `post_landing_session`
+(`existing` default, or `fresh`) configure the opt-in **post-landing agent
+follow-up**. After a successful landing moves the card to Done and revokes
+its old card-scoped tokens, the board sends the prompt to an agent session
+**through the host OpenCode service** — the host-side service with host
+`gh`/SSH credentials (the board container image does not install `gh` and
+has no host SSH credentials). The prompt includes the card id/title,
+project id, landing branch, landing commit, landing strategy, main
+checkout/worktree paths, and a fresh short-lived card-scoped board CLI
+token minted after Done-time revocation so the follow-up can use
+allowlisted board routes; the token still cannot approve cards, edit
+landing fields, or answer a `landing-choice` (those remain human-only).
+With the default `post_landing_session = existing`, the follow-up continues
+the card's existing implementation session (`cards.session_id`) so the
+agent keeps its full context; the board never silently creates a fresh
+chat. If the card has no existing session, or the session is missing,
+ended or otherwise unresumable, the outcome comment records a clear
+`post-landing-agent` trouble step with the remedy (configure
+`post_landing_session = fresh`), while the card remains landed and Done.
+Setting `post_landing_session = fresh` is the explicit opt-in that opens a
+new OpenCode session in the main checkout (assigning the card's agent/model
+when set) for the follow-up. Both success and failure are logged as a
+`post-landing-agent` step in the landing outcome comment; failures
+(including the host OpenCode service being unavailable) are **non-fatal**
+and never roll back or unland an already-completed landing.
 
 `test_working_directory` (default `""`) controls where landing test/check
 commands run: empty, `landing` or `worktree` runs them in the isolated
@@ -688,10 +737,13 @@ aliases for `stash` / `clean`.
 
 `custom_command` / `pr_command` (default `""`) define the explicit
 project-defined shell command sequences for the `custom` and `pr-only`
-strategies, executed via `sh -c` in the main checkout (300s timeout)
-instead of a built-in merge. They receive stable env vars
-`BOARD_CARD_ID`, `BOARD_CARD_ID8`, `BOARD_LANDING_BRANCH`,
-`BOARD_TICKET_BRANCH`, `BOARD_MAIN_DIR` and `BOARD_TICKET_WORKTREE`.
+strategies, dispatched to host OpenCode sessions in the main checkout
+(300s timeout) instead of a built-in merge. They (and the
+`post_landing_command` hook) receive stable env vars `BOARD_CARD_ID`,
+`BOARD_CARD_ID8`, `BOARD_LANDING_BRANCH`, `BOARD_TICKET_BRANCH`,
+`BOARD_MAIN_DIR`, `BOARD_TICKET_WORKTREE`, `BOARD_LANDING_COMMIT` and
+`BOARD_LANDING_STRATEGY` propagated into the host-side execution
+environment (where host `gh`/SSH credentials are available).
 Preflight still runs (clean worktree, commits ahead, main on a branch);
 no isolated landing worktree is created, the board never merges or
 fast-forwards main, built-in test commands are reported as skipped (the
@@ -704,8 +756,14 @@ again retries the command, so external side effects (e.g. PR creation)
 should be idempotent. `pr-only` uses `pr_command` when set, else
 `custom_command`, else a built-in idempotent sequence that pushes the
 ticket branch and creates a PR with `gh` only when one does not already
-exist for that head branch. A `custom` strategy with no command fails
-clearly at the `custom-landing` step.
+exist for that head branch. The default `pr-only` command requires `gh`
+on the host PATH unless overridden via `pr_command`: the board container
+image does not install `gh` nor carry host SSH credentials, so either set
+`pr_command` explicitly to a command that works in that environment or use
+a `custom` command / `post_landing_prompt` host agent follow-up (which runs
+host-side via OpenCode where host `gh`/SSH credentials are available). A
+`custom` strategy with no command fails clearly at the `custom-landing`
+step.
 
 **Landing plan preview (read-only):** `GET /api/cards/{id}/landing-preview`
 (alias `/api/cards/{id}/landing-plan`) and the additive `landing_preview`
@@ -954,11 +1012,27 @@ canonical AGENTS.md example):
   joined as a multiline shell sequence; project-settings
   `custom_command` / `pr_command` take precedence when saved settings
   configure the plan.
-- `test-command:` may repeat; the commands run via `sh -c`, in order, in
-  an isolated landing worktree before the merge/squash commit lands
-  (after the rebase, for `rebase-ff`). A plan listing no test-command
-  falls back to the board's `LANDING_TEST_COMMAND` env var (logged as a
-  step on the card).
+- `test-command:` may repeat; the commands are dispatched in order to
+  the implementer's existing card session when it still exists and is
+  usable (otherwise a short-lived host OpenCode session) in an isolated
+  landing worktree (or `test_working_directory`) before the merge/squash
+  commit lands (after the rebase, for `rebase-ff`), with the same board
+  env vars as custom commands and a bounded timeout. Approval/landing
+  commands (`pre_landing_command`, test commands, `custom_command`/
+  `pr_command`, and `post_landing_command`) reuse the usable implementer
+  session or fall back to a short-lived session if it is archived/deleted
+  or stays busy/running a turn/waiting on a permission or question;
+  `post_landing_command` runs in the main checkout with the same routing
+  (always preferring the implementer session if it exists by then, never a
+  permanent dedicated post session), keeps non-fatal logged-only failure/
+  timeout behavior, and uses the per-run command token so it works after
+  Done revokes card tokens. Short-lived fallback sessions are created in
+  the project main checkout, cleaned up after the result, and never
+  increment card attempts; each step logs the executing session id plus
+  whether it was the implementer session or a short-lived fallback (with
+  the fallback reason), explicit per-command cwd, exit status and output
+  tail. A plan listing no test-command falls back to the
+  board's `LANDING_TEST_COMMAND` env var (logged as a step on the card).
 - `conflict-policy:` is free text quoted on the card when a merge
   conflict aborts landing, alongside the conflicted file list.
 
@@ -990,7 +1064,8 @@ for `rebase-ff`) in the isolated landing worktree (stale bases merge
 as-is for merge/squash, with no automatic rebase), runs the
 test gate (in the isolated worktree or `test_working_directory`),
 commits, fast-forwards main if it has not moved, and then runs
-`post_landing_command` (non-fatal failure logged with output tail). Cards
+`post_landing_command` host-side (non-fatal failure logged with output
+tail). Cards
 land one at a time in approval order (the same serialized
 `landing_lock` as before). Every outcome comment on the card lists the
 landing steps followed, the commands run, and the result; any failure
@@ -1002,9 +1077,13 @@ Unconfident discovery is not a failure: it leaves
 file and re-approve).
 
 Security: a project's AGENTS.md and local landing file are already
-trusted project/local content that agents follow, and test commands
-run as the board user via `sh -c` in the isolated landing worktree —
-treat them as trusted code. They never bypass board auth, API-token
+trusted project/local content that agents follow, and workflow commands
+run on the host through the agent shell/plugin in the isolated landing
+worktree (or configured working directory) — treat them as trusted code.
+The board never runs these commands with `sh -c` in its container, and
+the host session reports back only through a one-time per-run
+authenticated callback scoped to the run id, card/project, command, cwd
+and TTL; plain assistant text is never trusted as the result. They never bypass board auth, API-token
 scopes (card-scoped tokens still cannot approve, set landing fields,
 or answer a landing choice — that endpoint is human-only), the
 serialized landing lock, or the human Approve click that starts
@@ -1058,6 +1137,11 @@ ignored):
   description contains task-list items. Card JSON also carries
   `checklist_done` / `checklist_total` and a `checklist` object with the
   per-item state.
+- The card face shows only a short escaped Markdown preview of the
+  description (bounded to about 300 characters / four lines with a clean
+  ellipsis; long words and code wrap instead of overflowing). The complete
+  saved description is unchanged in storage/API and remains visible and
+  editable in the card drawer.
 - When a dispatched card's description contains a checklist, the dispatch
   prompt tells the agent to tick each item off (`- [ ]` → `- [x]`) as it
   completes it — via a `board update` CLI if one is available in the
@@ -1338,18 +1422,27 @@ can branch on it:
 
 ## OpenCode plugin (optional)
 
-An optional OpenCode V2 plugin exposes native `board_*` tools
+An OpenCode V2 plugin exposes native `board_*` tools
 (`board_list_cards`, `board_get_card`, `board_create_card`,
 `board_update_card`, `board_move_card`, `board_comment_card`,
 `board_assign_card`, `board_list_attachments`, `board_upload_attachment`,
 `board_download_attachment`, `board_wait`, `board_review_verdict`,
-`board_status`), a read-only
-`/board` command, and an embedded `opencode-board` skill for cards dispatched
-by the board. It is a thin client for the existing HTTP API (source in
-`plugin/`): it reuses the per-card token already in the dispatch prompt —
-there is deliberately no token/password config option — and it does **not**
-launch, stop, or manage the board server. The board and `board` CLI work
-unchanged without the plugin, and the CLI remains the fallback.
+`board_status`), the host workflow tools `board_run_workflow_command` /
+`board_report_workflow_command`, a read-only `/board` command, and an
+embedded `opencode-board` skill for cards dispatched by the board. It is a
+thin client for the existing HTTP API (source in `plugin/`): it reuses the
+per-card token already in the dispatch prompt — there is deliberately no
+token/password config option — and it does **not** launch, stop, or manage
+the board server. The board and `board` CLI work unchanged without the
+plugin, and the CLI remains the fallback. **Project workflow shell commands**
+(`pre_worktree_command`, `pre_landing_command`, `post_landing_command`,
+landing `test_commands`, `custom_command` / `pr_command`) require this
+plugin (with workflow-command support) installed and active in the host
+OpenCode service: the board dispatches each command to a host OpenCode
+session and waits for the plugin/agent's authenticated structured callback.
+Without the plugin/tool the command fails closed with an actionable error —
+there is no container `sh -c` fallback. All other board and `board` CLI
+features work unchanged without the plugin.
 
 Two modes: **plugin + a separately running board server** (required — the
 server stays a Docker Compose / `cargo run` task, and native tools work in

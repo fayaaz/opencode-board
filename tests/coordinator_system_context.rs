@@ -156,6 +156,28 @@ __try("OPTIMISTIC_WITH_CONTEXT", () => {
   });
   return el && el.innerHTML;
 });
+const COORDINATOR_INSTRUCTIONS = "You are the board coordinator. Help the user manage this board and respond naturally. To create/update/move/assign/comment/delete cards include exactly one fenced board-actions block. Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n";
+const REPRIME_SYSTEM_CONTEXT = COORDINATOR_INSTRUCTIONS + "Project: Alpha (/tmp/alpha)\nLists/cards:\n- [backlog] ALPHA-1 CARD-1 \"Surviving card\"\nBoard URL: http://127.0.0.1:8787/ — share this link with the user when they ask for a link to the board.\nContext note: this coordinator session was re-primed with the current board snapshot above because the upstream context was compacted/reset or its priming turn is no longer in the upstream transcript. Retained: the board still stores 2 earlier chat message(s) for this session, and the snapshot above is the current board state. Lost: earlier upstream-only context (including the original priming turn) may no longer be available to you upstream; do not rely on remembering details that are not in this prompt or the retained transcript.\nTranscript divergence detected (stored board messages vs upstream transcript): upstream transcript is empty but the board stores 2 message(s) for this session (upstream compaction/reset). The fresh snapshot above replaces any stale upstream board state.";
+const REPRIME_PROMPT = REPRIME_SYSTEM_CONTEXT + "\n\nUser message: second turn";
+const FIRST_PRIME_SYSTEM_CONTEXT = COORDINATOR_INSTRUCTIONS + "Project: Alpha (/tmp/alpha)\nLists/cards:\n- [backlog] ALPHA-1 CARD-1 \"Surviving card\"\nBoard URL: http://127.0.0.1:8787/ — share this link with the user when they ask for a link to the board.";
+const FIRST_PRIME_PROMPT = FIRST_PRIME_SYSTEM_CONTEXT + "\n\nUser message: first turn";
+__try("REPRIME_RENDER", () => sessionMessageHtml({
+  id: "msg_u_reprime", type: "user", time: { created: 1700000006000 },
+  text: REPRIME_PROMPT,
+}, null));
+__try("FIRST_PRIME_RENDER", () => sessionMessageHtml({
+  id: "msg_u_first_prime", type: "user", time: { created: 1700000007000 },
+  text: FIRST_PRIME_PROMPT,
+}, null));
+__try("PARSED_REPRIME", () => JSON.stringify(parseCoordinatorUserPrompt(REPRIME_PROMPT)));
+__try("PARSED_FIRST_PRIME", () => JSON.stringify(parseCoordinatorUserPrompt(FIRST_PRIME_PROMPT)));
+__try("OPTIMISTIC_REPRIME_RAW", () => {
+  const el = renderCoordinatorChatMessage({
+    role: "user", author_name: "Admin", body: "second turn",
+    system_context: REPRIME_SYSTEM_CONTEXT,
+  });
+  return el && el.innerHTML;
+});
 "##;
 
 fn run_harness_once() -> Option<String> {
@@ -469,6 +491,129 @@ async fn optimistic_and_stored_coordinator_messages_can_show_system_context_note
         ],
     );
     assert_lacks(&html, "optimistic coordinator message", &["User message:"]);
+}
+
+#[tokio::test]
+async fn reprime_prompt_hides_coordinator_instructions_from_visible_system_context() {
+    // Raw upstream re-prime prompt: render must keep the clean user bubble
+    // and visible re-prime context note, but hide the internal coordinator
+    // priming instructions block.
+    let Some(html) = harness_section("REPRIME_RENDER") else {
+        return;
+    };
+    if html.starts_with("__ERROR__") {
+        panic!("sessionMessageHtml threw while rendering re-prime prompt: {html}");
+    }
+    assert_contains_all(
+        &html,
+        "re-prime prompt render",
+        &[
+            "sv-user-bubble",
+            "second turn",
+            "sv-system-context",
+            "System added board context",
+            "Context note: this coordinator session was re-primed",
+            "Project: Alpha",
+            "CARD-1",
+            "Retained:",
+            "Lost:",
+        ],
+    );
+    assert_lacks(
+        &html,
+        "re-prime prompt render",
+        &[
+            "You are the board coordinator",
+            "Valid list_kind values",
+            "User message: second turn",
+        ],
+    );
+    let bubble = user_bubble_html(&html);
+    assert_contains_all(bubble, "re-prime prompt user bubble", &["second turn"]);
+    assert_lacks(
+        bubble,
+        "re-prime prompt user bubble",
+        &[
+            "You are the board coordinator",
+            "Valid list_kind values",
+            "Project: Alpha",
+            "Context note: this coordinator session was re-primed",
+        ],
+    );
+
+    if let Some(parsed) = harness_section("PARSED_REPRIME") {
+        if parsed.starts_with("__ERROR__") {
+            panic!("parseCoordinatorUserPrompt threw on re-prime prompt: {parsed}");
+        }
+        assert_contains_all(
+            &parsed,
+            "parseCoordinatorUserPrompt(re-prime)",
+            &[
+                "\"userText\":\"second turn\"",
+                "Context note: this coordinator session was re-primed",
+                "Project: Alpha",
+                "CARD-1",
+            ],
+        );
+        assert_lacks(
+            &parsed,
+            "parseCoordinatorUserPrompt(re-prime)",
+            &[
+                "You are the board coordinator",
+                "Valid list_kind values",
+                "User message: second turn",
+            ],
+        );
+    }
+
+    // Optimistic path: a raw re-prime system_context (as returned before
+    // the backend stripped it) must also render without the instructions.
+    if let Some(optimistic) = harness_section("OPTIMISTIC_REPRIME_RAW") {
+        if optimistic.starts_with("__ERROR__") {
+            panic!("renderCoordinatorChatMessage threw on raw re-prime system_context: {optimistic}");
+        }
+        assert_contains_all(
+            &optimistic,
+            "optimistic raw re-prime render",
+            &[
+                "second turn",
+                "sv-system-context",
+                "Context note: this coordinator session was re-primed",
+                "Project: Alpha",
+            ],
+        );
+        assert_lacks(
+            &optimistic,
+            "optimistic raw re-prime render",
+            &["You are the board coordinator", "Valid list_kind values"],
+        );
+    }
+
+    // First priming turn stays unchanged: instructions remain visible in
+    // the system context (existing behaviour, do not hide first-turn priming).
+    if let Some(first_html) = harness_section("FIRST_PRIME_RENDER") {
+        assert_contains_all(
+            &first_html,
+            "first-prime prompt render",
+            &[
+                "first turn",
+                "sv-system-context",
+                "You are the board coordinator",
+                "Project: Alpha",
+            ],
+        );
+    }
+    if let Some(parsed_first) = harness_section("PARSED_FIRST_PRIME") {
+        assert_contains_all(
+            &parsed_first,
+            "parseCoordinatorUserPrompt(first prime)",
+            &[
+                "\"userText\":\"first turn\"",
+                "You are the board coordinator",
+                "Project: Alpha",
+            ],
+        );
+    }
 }
 
 /// Slice a top-level `function <name>(` declaration up to the next

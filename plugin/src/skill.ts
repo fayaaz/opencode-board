@@ -88,6 +88,18 @@ so a comment written afterwards is impossible. Use
   outcome plus the \`board wait\` exit code — review 0, done 2, blocked 3,
   timeout 124. A 401 still means the token expired or was revoked.
 
+## Host workflow commands
+
+OpenCode Board dispatches project workflow shell commands (pre-worktree,
+landing hooks/tests/custom/PR, post-landing) to a host session with a
+fenced \`board-workflow\` context block. When you see one, either call
+\`board_run_workflow_command\` with the \`run_id\` (it runs the exact
+command in the host shell and reports the structured result), or run the
+command with your host shell tool and report through
+\`board_report_workflow_command\` (run_id/exit_code/stdout/stderr/
+duration_ms/timed_out). Never modify the command and do not rely on
+plain assistant text — only the authenticated structured callback counts.
+
 ## CLI fallback
 
 When a tool is unavailable, use:

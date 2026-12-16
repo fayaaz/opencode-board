@@ -125,6 +125,15 @@
           <label>Post-landing command (optional, runs in the main checkout after a successful landing)
             <textarea id="project-landing-post-command" rows="2" placeholder="e.g. deploy or notify"></textarea>
           </label>
+          <label>Post-landing agent follow-up prompt (optional; sent via the host OpenCode service after a successful landing)
+            <textarea id="project-landing-post-prompt" rows="2" placeholder="e.g. run the release follow-up (create the GitHub release, post the changelog)"></textarea>
+          </label>
+          <label>Post-landing agent session
+            <select id="project-landing-post-session">
+              <option value="existing">Continue the implementation agent's existing session (default)</option>
+              <option value="fresh">Explicitly start a fresh OpenCode session</option>
+            </select>
+          </label>
           <label>Custom landing command (used by custom strategy)
             <textarea id="project-landing-custom-command" rows="2" placeholder="e.g. ./scripts/custom-landing.sh"></textarea>
           </label>
@@ -473,7 +482,8 @@
     </aside>
   </div>
 
-  <aside id="card-drawer" class="drawer" hidden>
+  <div id="card-drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="card-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-heading" hidden>
     <div class="drawer-header">
       <h2 id="drawer-heading">Card</h2>
       <button id="drawer-close-btn" type="button">Close</button>
@@ -482,16 +492,16 @@
     <label>Title <input id="drawer-title" type="text"></label>
     <div class="description-editor">
       <div class="description-editor-tabs" role="tablist" aria-label="Description editor">
-        <button id="drawer-description-write-tab" type="button" role="tab" aria-selected="true" class="desc-tab description-tab active" data-description-tab="write">Write</button>
-        <button id="drawer-description-preview-tab" type="button" role="tab" aria-selected="false" class="desc-tab description-tab" data-description-tab="preview">Preview</button>
+        <button id="drawer-description-write-tab" type="button" role="tab" aria-selected="false" class="desc-tab description-tab" data-description-tab="write">Write</button>
+        <button id="drawer-description-preview-tab" type="button" role="tab" aria-selected="true" class="desc-tab description-tab active" data-description-tab="preview">Preview</button>
         <span id="drawer-checklist-progress" class="badge checklist-progress" hidden></span>
       </div>
-      <div id="drawer-description-write-pane" class="description-write-pane">
+      <div id="drawer-description-write-pane" class="description-write-pane" hidden>
         <label>Description
           <textarea id="drawer-description" rows="5" placeholder="- [ ] first step&#10;- [x] done step"></textarea>
         </label>
       </div>
-      <div id="drawer-description-preview-pane" class="description-preview-pane" hidden>
+      <div id="drawer-description-preview-pane" class="description-preview-pane">
         <div id="drawer-description-preview" class="description-preview markdown-lite"></div>
         <p class="muted">Preview — checklist checkboxes are clickable and save back into the Markdown description.</p>
       </div>
