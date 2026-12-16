@@ -674,13 +674,46 @@ by card-scoped API tokens.
 a freeform shell command dispatched to a host OpenCode session in the
 **main checkout** after a successful landing (after the fast-forward/commit
 for merge/squash/rebase-ff, after the custom/PR command for
-`custom`/`pr-only`, and after marking done for `mark-done-only`). Its outcome and truncated output tail
-are logged as a `post-landing-command` step in the landing outcome
-comment. Failure or timeout (120s) is **non-fatal**: the landing has
-already completed (main may have moved), so the card stays landed and
+`custom`/`pr-only`, and after marking done for `mark-done-only`). It uses
+the same session routing as approval: prefers the implementer's existing
+card session when still usable, otherwise a short-lived host session,
+never a permanent dedicated post session. It receives the same `BOARD_*`
+env vars as the landing commands, including `BOARD_LANDING_COMMIT` and
+`BOARD_LANDING_STRATEGY`, and runs with host `gh`/SSH credentials because
+the board container image does not install `gh` and has no host SSH
+credentials. Its outcome and truncated output tail are logged as a
+`post-landing-command` step in the landing outcome comment. Failure or
+timeout (120s) is **non-fatal**: the landing has already completed (main
+may have moved), so the card stays landed and
 moved to Done, while the comment records the failed hook, exit status,
 output tail and a remedy to fix the command and run it manually if
 needed. Empty means nothing runs.
+
+`post_landing_prompt` (default `""` = disabled) and `post_landing_session`
+(`existing` default, or `fresh`) configure the opt-in **post-landing agent
+follow-up**. After a successful landing moves the card to Done and revokes
+its old card-scoped tokens, the board sends the prompt to an agent session
+**through the host OpenCode service** — the host-side service with host
+`gh`/SSH credentials (the board container image does not install `gh` and
+has no host SSH credentials). The prompt includes the card id/title,
+project id, landing branch, landing commit, landing strategy, main
+checkout/worktree paths, and a fresh short-lived card-scoped board CLI
+token minted after Done-time revocation so the follow-up can use
+allowlisted board routes; the token still cannot approve cards, edit
+landing fields, or answer a `landing-choice` (those remain human-only).
+With the default `post_landing_session = existing`, the follow-up continues
+the card's existing implementation session (`cards.session_id`) so the
+agent keeps its full context; the board never silently creates a fresh
+chat. If the card has no existing session, or the session is missing,
+ended or otherwise unresumable, the outcome comment records a clear
+`post-landing-agent` trouble step with the remedy (configure
+`post_landing_session = fresh`), while the card remains landed and Done.
+Setting `post_landing_session = fresh` is the explicit opt-in that opens a
+new OpenCode session in the main checkout (assigning the card's agent/model
+when set) for the follow-up. Both success and failure are logged as a
+`post-landing-agent` step in the landing outcome comment; failures
+(including the host OpenCode service being unavailable) are **non-fatal**
+and never roll back or unland an already-completed landing.
 
 `test_working_directory` (default `""`) controls where landing test/check
 commands run: empty, `landing` or `worktree` runs them in the isolated
@@ -704,10 +737,13 @@ aliases for `stash` / `clean`.
 
 `custom_command` / `pr_command` (default `""`) define the explicit
 project-defined shell command sequences for the `custom` and `pr-only`
-strategies, executed by a host OpenCode session in the main checkout
-(300s timeout) instead of a built-in merge. They receive stable env vars
-`BOARD_CARD_ID`, `BOARD_CARD_ID8`, `BOARD_LANDING_BRANCH`,
-`BOARD_TICKET_BRANCH`, `BOARD_MAIN_DIR` and `BOARD_TICKET_WORKTREE`.
+strategies, dispatched to host OpenCode sessions in the main checkout
+(300s timeout) instead of a built-in merge. They (and the
+`post_landing_command` hook) receive stable env vars `BOARD_CARD_ID`,
+`BOARD_CARD_ID8`, `BOARD_LANDING_BRANCH`, `BOARD_TICKET_BRANCH`,
+`BOARD_MAIN_DIR`, `BOARD_TICKET_WORKTREE`, `BOARD_LANDING_COMMIT` and
+`BOARD_LANDING_STRATEGY` propagated into the host-side execution
+environment (where host `gh`/SSH credentials are available).
 Preflight still runs (clean worktree, commits ahead, main on a branch);
 no isolated landing worktree is created, the board never merges or
 fast-forwards main, built-in test commands are reported as skipped (the
@@ -720,8 +756,14 @@ again retries the command, so external side effects (e.g. PR creation)
 should be idempotent. `pr-only` uses `pr_command` when set, else
 `custom_command`, else a built-in idempotent sequence that pushes the
 ticket branch and creates a PR with `gh` only when one does not already
-exist for that head branch. A `custom` strategy with no command fails
-clearly at the `custom-landing` step.
+exist for that head branch. The default `pr-only` command requires `gh`
+on the host PATH unless overridden via `pr_command`: the board container
+image does not install `gh` nor carry host SSH credentials, so either set
+`pr_command` explicitly to a command that works in that environment or use
+a `custom` command / `post_landing_prompt` host agent follow-up (which runs
+host-side via OpenCode where host `gh`/SSH credentials are available). A
+`custom` strategy with no command fails clearly at the `custom-landing`
+step.
 
 **Landing plan preview (read-only):** `GET /api/cards/{id}/landing-preview`
 (alias `/api/cards/{id}/landing-plan`) and the additive `landing_preview`
@@ -1007,7 +1049,8 @@ for `rebase-ff`) in the isolated landing worktree (stale bases merge
 as-is for merge/squash, with no automatic rebase), runs the
 test gate (in the isolated worktree or `test_working_directory`),
 commits, fast-forwards main if it has not moved, and then runs
-`post_landing_command` (non-fatal failure logged with output tail). Cards
+`post_landing_command` host-side (non-fatal failure logged with output
+tail). Cards
 land one at a time in approval order (the same serialized
 `landing_lock` as before). Every outcome comment on the card lists the
 landing steps followed, the commands run, and the result; any failure

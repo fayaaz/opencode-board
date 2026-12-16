@@ -161,3 +161,34 @@ async fn landing_preview_and_followup_settings_are_exposed_in_ui() {
     let css = get_ok_text(app, "/style.css").await;
     assert_contains_all(&css, "GET /style.css", &[".drawer-landing-preview"]);
 }
+
+// ---------------------------------------------------------------------------
+// 4. Project settings UI exposes the post-landing agent follow-up fields
+//    (`landing.post_landing_prompt` / `landing.post_landing_session`):
+//    the settings form needs controls for both, and app.js must load/save
+//    them like the other landing fields.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn post_landing_agent_settings_are_exposed_in_ui() {
+    let app = test_app().await;
+    let html = get_ok_text(app.clone(), "/").await;
+    assert_contains_all(
+        &html,
+        "GET /",
+        &[
+            // Existing project-landing settings form context.
+            r#"id="project-landing-post-command""#,
+            r#"id="project-landing-pr-command""#,
+            // Post-landing agent follow-up controls.
+            r#"id="project-landing-post-prompt""#,
+            r#"id="project-landing-post-session""#,
+        ],
+    );
+    let js = get_ok_text(app, "/app.js").await;
+    assert_contains_all(
+        &js,
+        "GET /app.js",
+        &["post_landing_prompt", "post_landing_session"],
+    );
+}

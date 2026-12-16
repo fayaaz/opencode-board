@@ -1703,6 +1703,17 @@ struct LandingSettingsConfig {
     /// Failure is logged in the landing outcome comment but never undoes an
     /// already-completed landing.
     post_landing_command: String,
+    /// Optional opt-in post-landing follow-up prompt sent to an OpenCode
+    /// agent session via the host OpenCode service after a successful
+    /// landing (after the card reaches Done and its tokens are revoked, with
+    /// a fresh card-scoped board token minted for the follow-up). Empty
+    /// (default) sends nothing.
+    post_landing_prompt: String,
+    /// Which OpenCode session receives `post_landing_prompt`: `existing`
+    /// (default) continues the card's existing implementation session
+    /// (`cards.session_id`) and never silently creates a new one; `fresh`
+    /// explicitly creates a new session in the main checkout.
+    post_landing_session: PostLandingSession,
     /// Optional working directory for landing test/check commands.
     /// Empty / `landing` / `worktree` (default) runs them in the isolated
     /// landing worktree; `main` / `main-checkout` / `project` runs them in
@@ -1746,6 +1757,31 @@ impl Default for DirtyMainPolicy {
     }
 }
 
+/// Which OpenCode session receives the opt-in post-landing follow-up prompt
+/// (`landing.post_landing_session`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PostLandingSession {
+    /// Continue the card's existing implementation session (`session_id`);
+    /// never silently create a new one.
+    #[default]
+    Existing,
+    /// Explicit opt-in: open a fresh session in the main checkout.
+    Fresh,
+}
+
+impl PostLandingSession {
+    fn as_str(self) -> &'static str {
+        match self {
+            PostLandingSession::Existing => "existing",
+            PostLandingSession::Fresh => "fresh",
+        }
+    }
+
+    fn is_fresh(self) -> bool {
+        matches!(self, PostLandingSession::Fresh)
+    }
+}
+
 impl Default for LandingSettingsConfig {
     fn default() -> Self {
         Self {
@@ -1756,6 +1792,8 @@ impl Default for LandingSettingsConfig {
             require_commits_ahead: true,
             pre_landing_command: String::new(),
             post_landing_command: String::new(),
+            post_landing_prompt: String::new(),
+            post_landing_session: PostLandingSession::default(),
             test_working_directory: String::new(),
             dirty_main_policy: DirtyMainPolicy::default(),
             custom_command: String::new(),
@@ -1783,6 +1821,8 @@ impl LandingSettingsConfig {
             "require_commits_ahead": self.require_commits_ahead,
             "pre_landing_command": self.pre_landing_command,
             "post_landing_command": self.post_landing_command,
+            "post_landing_prompt": self.post_landing_prompt,
+            "post_landing_session": self.post_landing_session.as_str(),
             "test_working_directory": self.test_working_directory,
             "dirty_main_policy": self.dirty_main_policy.as_str(),
             "custom_command": self.custom_command,
@@ -1804,6 +1844,8 @@ impl LandingSettingsConfig {
             "allow_no_commits": !self.require_commits_ahead,
             "pre_landing_command": self.pre_landing_command,
             "post_landing_command": self.post_landing_command,
+            "post_landing_prompt": self.post_landing_prompt,
+            "post_landing_session": self.post_landing_session.as_str(),
             "test_working_directory": self.test_working_directory,
             "check_working_directory": self.test_working_directory,
             "test_working_dir": self.test_working_directory,
@@ -2692,6 +2734,7 @@ fn parse_test_commands_setting(value: &Value) -> Result<Vec<String>, String> {
 /// Maximum accepted length for a freeform landing command hook.
 const PRE_LANDING_COMMAND_MAX_CHARS: usize = 100_000;
 const POST_LANDING_COMMAND_MAX_CHARS: usize = 100_000;
+const POST_LANDING_PROMPT_MAX_CHARS: usize = 200_000;
 const CUSTOM_LANDING_COMMAND_MAX_CHARS: usize = 100_000;
 
 fn parse_freeform_command_setting(
@@ -2733,6 +2776,37 @@ fn parse_pre_landing_command_setting(value: &Value) -> Result<String, String> {
 
 fn parse_post_landing_command_setting(value: &Value) -> Result<String, String> {
     parse_freeform_command_setting(value, "post_landing_command", POST_LANDING_COMMAND_MAX_CHARS)
+}
+
+fn parse_post_landing_prompt_setting(value: &Value) -> Result<String, String> {
+    parse_freeform_command_setting(value, "post_landing_prompt", POST_LANDING_PROMPT_MAX_CHARS)
+}
+
+fn parse_post_landing_session_setting(value: &Value) -> Result<PostLandingSession, String> {
+    if value.is_null() {
+        return Ok(PostLandingSession::Existing);
+    }
+    let Some(text) = value.as_str() else {
+        return Err("post_landing_session must be a string or null".to_owned());
+    };
+    let norm = text.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    match norm.as_str() {
+        ""
+        | "existing"
+        | "current"
+        | "same"
+        | "continue"
+        | "existing-session"
+        | "current-session"
+        | "implementation"
+        | "implementation-session" => Ok(PostLandingSession::Existing),
+        "fresh" | "new" | "fresh-session" | "new-session" | "new-chat" | "fresh-chat" => {
+            Ok(PostLandingSession::Fresh)
+        }
+        other => Err(format!(
+            "unknown post_landing_session `{other}` (allowed: existing, fresh)"
+        )),
+    }
 }
 
 fn parse_custom_landing_command_setting(value: &Value, field: &str) -> Result<String, String> {
@@ -2887,6 +2961,26 @@ fn normalize_landing_settings(
         "after_landing_command",
     ]) {
         next.post_landing_command = parse_post_landing_command_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "post_landing_prompt",
+        "post-landing-prompt",
+        "post_landing_agent_prompt",
+        "post-landing-agent-prompt",
+        "post_landing_follow_up",
+        "post-landing-follow-up",
+        "post_landing_followup",
+        "post-landing-followup",
+    ]) {
+        next.post_landing_prompt = parse_post_landing_prompt_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "post_landing_session",
+        "post-landing-session",
+        "post_landing_agent_session",
+        "post-landing-agent-session",
+    ]) {
+        next.post_landing_session = parse_post_landing_session_setting(raw)?;
     }
     if let Some(raw) = get(&[
         "test_working_directory",
@@ -3147,7 +3241,7 @@ const TICKET_START_FIELD_KEYS: [&str; 44] = [
     "agent",
     "agent_slug",
 ];
-const LANDING_FIELD_KEYS: [&str; 53] = [
+const LANDING_FIELD_KEYS: [&str; 65] = [
     "strategy",
     "landing_strategy",
     "mode",
@@ -3178,6 +3272,18 @@ const LANDING_FIELD_KEYS: [&str; 53] = [
     "post_landing_commands",
     "post-landing-commands",
     "after_landing_command",
+    "post_landing_prompt",
+    "post-landing-prompt",
+    "post_landing_agent_prompt",
+    "post-landing-agent-prompt",
+    "post_landing_follow_up",
+    "post-landing-follow-up",
+    "post_landing_followup",
+    "post-landing-followup",
+    "post_landing_session",
+    "post-landing-session",
+    "post_landing_agent_session",
+    "post-landing-agent-session",
     "test_working_directory",
     "test-working-directory",
     "test_working_dir",
@@ -10200,7 +10306,7 @@ async fn run_pre_worktree_command(
         return Ok(());
     };
     let timeout_secs = state.pre_worktree_command_timeout_secs;
-    let envs = landing_command_env(card_id, "", project_directory, "");
+    let envs = landing_command_env(card_id, "", project_directory, "", "", "");
     let result = run_host_workflow_command(
         state,
         WorkflowCommandRequest {
@@ -15851,6 +15957,8 @@ fn landing_setup_discovered_json(
             "require_commits_ahead": settings.landing.require_commits_ahead,
             "pre_landing_command": settings.landing.pre_landing_command,
             "post_landing_command": settings.landing.post_landing_command,
+            "post_landing_prompt": settings.landing.post_landing_prompt,
+            "post_landing_session": settings.landing.post_landing_session.as_str(),
             "test_working_directory": settings.landing.test_working_directory,
             "dirty_main_policy": settings.landing.dirty_main_policy.as_str(),
             "custom_command": settings.landing.custom_command,
@@ -15869,6 +15977,8 @@ fn landing_setup_discovered_json(
             "require_commits_ahead": settings.landing.require_commits_ahead,
             "pre_landing_command": settings.landing.pre_landing_command,
             "post_landing_command": settings.landing.post_landing_command,
+            "post_landing_prompt": settings.landing.post_landing_prompt,
+            "post_landing_session": settings.landing.post_landing_session.as_str(),
             "test_working_directory": settings.landing.test_working_directory,
             "dirty_main_policy": settings.landing.dirty_main_policy.as_str(),
             "custom_command": settings.landing.custom_command,
@@ -17066,7 +17176,7 @@ async fn run_pre_landing_command(
     timeout_secs: u64,
     reuse_session_id: Option<&str>,
 ) -> Result<WorkflowCommandResult, String> {
-    let envs = landing_command_env(card_id, "", main_dir, worktree);
+    let envs = landing_command_env(card_id, "", main_dir, worktree, "", "");
     run_host_workflow_command(
         state,
         WorkflowCommandRequest {
@@ -17126,6 +17236,8 @@ async fn append_post_landing_command_step(
     worktree: &str,
     card_id: &str,
     branch: &str,
+    landing_commit: &str,
+    strategy: &str,
     reuse_session_id: Option<&str>,
     steps: &mut Vec<String>,
 ) {
@@ -17134,7 +17246,14 @@ async fn append_post_landing_command_step(
         return;
     }
     let timeout_secs = state.post_landing_command_timeout_secs;
-    let envs = landing_command_env(card_id, branch, main_dir, worktree);
+    let envs = landing_command_env(
+        card_id,
+        branch,
+        main_dir,
+        worktree,
+        landing_commit,
+        strategy,
+    );
     let result = run_host_workflow_command(
         state,
         WorkflowCommandRequest {
@@ -17194,11 +17313,324 @@ async fn append_post_landing_command_step(
     }
 }
 
+/// Build the opt-in post-landing follow-up prompt with the card + landing
+/// context and fresh card-scoped board CLI credentials.
+#[allow(clippy::too_many_arguments)]
+fn build_post_landing_agent_prompt(
+    state: &AppState,
+    token: &str,
+    card_id: &str,
+    title: &str,
+    project_id: &str,
+    branch: &str,
+    landing_commit: &str,
+    strategy: &str,
+    main_dir: &str,
+    worktree_dir: &str,
+    follow_up: &str,
+) -> String {
+    let worktree_line = if worktree_dir.trim().is_empty() {
+        "Ticket worktree: (not available)".to_owned()
+    } else {
+        format!("Ticket worktree: {}", worktree_dir.trim())
+    };
+    let credentials = board_cli_section(state, token, card_id, project_id);
+    let id8 = card_id8(card_id);
+    format!(
+        "Post-landing follow-up for card {id8} ({title}).\n\n\
+         Card id: {card_id}\n\
+         Card title: {title}\n\
+         Project id: {project_id}\n\
+         Ticket/landing branch: {branch}\n\
+         Landing commit: {landing_commit}\n\
+         Landing strategy: {strategy}\n\
+         Main checkout: {main_dir}\n\
+         {worktree_line}\n\n\
+         The ticket has landed. Complete this post-landing follow-up:\n\n\
+         {follow_up}\n\
+         {credentials}"
+    )
+}
+
+/// Record a non-fatal post-landing follow-up failure. The landing has
+/// already completed, so the step explains what went wrong and the remedy
+/// instead of failing the card.
+fn push_post_landing_agent_failure(steps: &mut Vec<String>, detail: &str, remedy: &str) {
+    steps.push(format!(
+        "post-landing-agent: {detail}; the landing itself already completed and stays \
+         landed (remedy: {remedy})"
+    ));
+}
+
+/// Prompt one OpenCode session with the post-landing follow-up and record
+/// the outcome as a non-fatal step. `target` names the session in the
+/// outcome comment (for example `the existing implementation session ses_1`).
+async fn send_post_landing_agent_prompt(
+    state: &AppState,
+    session_id: &str,
+    target: &str,
+    prompt: &str,
+    remedy: &str,
+    steps: &mut Vec<String>,
+) {
+    match state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt }),
+        )
+        .await
+    {
+        Ok(_) => steps.push(format!(
+            "post-landing-agent: sent `landing.post_landing_prompt` to {target} via the host \
+             OpenCode service after landing"
+        )),
+        Err(err) => push_post_landing_agent_failure(
+            steps,
+            &format!("`landing.post_landing_prompt` could not be sent to {target}: {err}"),
+            remedy,
+        ),
+    }
+}
+
+/// Run the opt-in post-landing agent follow-up as a non-fatal step: the
+/// landing has already completed and the card is in Done with its previous
+/// tokens revoked, so any failure here is logged in the outcome comment and
+/// never rolls back the landing. A fresh card-scoped board token is minted
+/// after revocation so the follow-up can still use allowlisted card routes
+/// (never human-only approve/landing access). With the default
+/// `post_landing_session = existing` the card's implementation session is
+/// continued and no new session is ever created silently; explicit `fresh`
+/// creates a new session in the main checkout.
+#[allow(clippy::too_many_arguments)]
+async fn append_post_landing_agent_step(
+    state: &AppState,
+    card_row: &sqlx::sqlite::SqliteRow,
+    card_id: &str,
+    project_id: &str,
+    title: &str,
+    worktree_dir: Option<&str>,
+    settings: &LandingSettingsConfig,
+    main_dir: &str,
+    branch: &str,
+    landing_commit: &str,
+    strategy: &str,
+    steps: &mut Vec<String>,
+) {
+    let follow_up = settings.post_landing_prompt.trim();
+    if follow_up.is_empty() {
+        return;
+    }
+    let existing_session: Option<String> = card_row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .map(|session| session.trim().to_owned())
+        .filter(|session| !session.is_empty());
+    let card_agent_slug: Option<String> = card_row
+        .try_get::<Option<String>, _>("agent_slug")
+        .ok()
+        .flatten()
+        .map(|slug| slug.trim().to_owned())
+        .filter(|slug| !slug.is_empty());
+    let card_model = card_model_from_row(card_row);
+    let worktree = worktree_dir.unwrap_or("");
+
+    if !settings.post_landing_session.is_fresh() {
+        let Some(session_id) = existing_session else {
+            push_post_landing_agent_failure(
+                steps,
+                "`landing.post_landing_prompt` was not sent because the card has no existing \
+                 implementation session (missing session_id)",
+                "configure `landing.post_landing_session` = `fresh` to open a fresh \
+                 OpenCode session for the post-landing follow-up",
+            );
+            return;
+        };
+        let token = match mint_api_token(
+            &state.pool,
+            project_id,
+            Some(card_id),
+            Some(&session_id),
+            card_agent_slug.as_deref(),
+        )
+        .await
+        {
+            Ok(token) => token,
+            Err(err) => {
+                push_post_landing_agent_failure(
+                    steps,
+                    &format!(
+                        "could not mint a board token for the existing implementation \
+                         session {session_id}: {err}"
+                    ),
+                    "check the board database, or configure `landing.post_landing_session` \
+                     = `fresh` for the follow-up",
+                );
+                return;
+            }
+        };
+        let prompt = build_post_landing_agent_prompt(
+            state,
+            &token,
+            card_id,
+            title,
+            project_id,
+            branch,
+            landing_commit,
+            strategy,
+            main_dir,
+            worktree,
+            follow_up,
+        );
+        send_post_landing_agent_prompt(
+            state,
+            &session_id,
+            &format!("the existing implementation session {session_id}"),
+            &prompt,
+            "check the card's implementation session, or configure \
+             `landing.post_landing_session` = `fresh` to use a fresh OpenCode session for \
+             the follow-up",
+            steps,
+        )
+        .await;
+        return;
+    }
+
+    // Explicit per-project opt-in: `post_landing_session = fresh`.
+    let session_resp = match state
+        .oc_post(
+            "/api/session",
+            &json!({ "location": { "directory": main_dir } }),
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            push_post_landing_agent_failure(
+                steps,
+                &format!(
+                    "could not create a fresh OpenCode session for \
+                     `landing.post_landing_prompt`: {err}"
+                ),
+                "check the host OpenCode service, or configure \
+                 `landing.post_landing_session` = `existing`",
+            );
+            return;
+        }
+    };
+    let Some(fresh_session) = opencode_session_id_from_value(&session_resp) else {
+        push_post_landing_agent_failure(
+            steps,
+            "could not create a fresh OpenCode session for \
+             `landing.post_landing_prompt`: opencode session response missing id",
+            "check the host OpenCode service, or configure \
+             `landing.post_landing_session` = `existing`",
+        );
+        return;
+    };
+    let agent_slug = card_agent_slug.as_deref().unwrap_or("build");
+    if let Err(err) = state
+        .oc_post(
+            &format!("/api/session/{fresh_session}/agent"),
+            &json!({ "agent": agent_slug }),
+        )
+        .await
+    {
+        push_post_landing_agent_failure(
+            steps,
+            &format!(
+                "could not assign agent `{agent_slug}` to fresh OpenCode session \
+                 {fresh_session}: {err}"
+            ),
+            "check the host OpenCode service",
+        );
+        return;
+    }
+    if let (Some(provider_id), Some(model_id)) = (
+        card_model.provider_id.as_deref(),
+        card_model.model_id.as_deref(),
+    ) {
+        if !provider_id.is_empty() && !model_id.is_empty() {
+            let mut body = json!({
+                "model": {
+                    "id": model_id,
+                    "providerID": provider_id,
+                }
+            });
+            if let Some(variant) = card_model.variant.as_deref().filter(|v| !v.is_empty()) {
+                body["model"]["variant"] = json!(variant);
+            }
+            if let Err(err) = state
+                .oc_post(&format!("/api/session/{fresh_session}/model"), &body)
+                .await
+            {
+                push_post_landing_agent_failure(
+                    steps,
+                    &format!(
+                        "could not apply the card's model to fresh OpenCode session \
+                         {fresh_session}: {err}"
+                    ),
+                    "check the host OpenCode service",
+                );
+                return;
+            }
+        }
+    }
+    let token = match mint_api_token(
+        &state.pool,
+        project_id,
+        Some(card_id),
+        Some(&fresh_session),
+        Some(agent_slug),
+    )
+    .await
+    {
+        Ok(token) => token,
+        Err(err) => {
+            push_post_landing_agent_failure(
+                steps,
+                &format!(
+                    "could not mint a board token for fresh OpenCode session \
+                     {fresh_session}: {err}"
+                ),
+                "check the board database",
+            );
+            return;
+        }
+    };
+    let prompt = build_post_landing_agent_prompt(
+        state,
+        &token,
+        card_id,
+        title,
+        project_id,
+        branch,
+        landing_commit,
+        strategy,
+        main_dir,
+        worktree,
+        follow_up,
+    );
+    send_post_landing_agent_prompt(
+        state,
+        &fresh_session,
+        &format!(
+            "a fresh OpenCode session {fresh_session} (`landing.post_landing_session` = `fresh`)"
+        ),
+        &prompt,
+        "check the host OpenCode service",
+        steps,
+    )
+    .await;
+}
+
 fn landing_command_env(
     card_id: &str,
     branch: &str,
     main_dir: &str,
     worktree_dir: &str,
+    landing_commit: &str,
+    strategy: &str,
 ) -> Vec<(String, String)> {
     vec![
         ("BOARD_CARD_ID".to_owned(), card_id.to_owned()),
@@ -17207,6 +17639,8 @@ fn landing_command_env(
         ("BOARD_TICKET_BRANCH".to_owned(), branch.to_owned()),
         ("BOARD_MAIN_DIR".to_owned(), main_dir.to_owned()),
         ("BOARD_TICKET_WORKTREE".to_owned(), worktree_dir.to_owned()),
+        ("BOARD_LANDING_COMMIT".to_owned(), landing_commit.to_owned()),
+        ("BOARD_LANDING_STRATEGY".to_owned(), strategy.to_owned()),
     ]
 }
 
@@ -17533,6 +17967,14 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
             json!(project_settings.landing.post_landing_command.trim()),
         );
         values.insert(
+            "post_landing_prompt".to_owned(),
+            json!(project_settings.landing.post_landing_prompt.trim()),
+        );
+        values.insert(
+            "post_landing_session".to_owned(),
+            json!(project_settings.landing.post_landing_session.as_str()),
+        );
+        values.insert(
             "test_working_directory".to_owned(),
             json!(working_dir_raw),
         );
@@ -17742,6 +18184,18 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
                 ));
                 commands.push(post.to_owned());
             }
+            let post_prompt = project_settings.landing.post_landing_prompt.trim();
+            if !post_prompt.is_empty() {
+                let session_target = if project_settings.landing.post_landing_session.is_fresh() {
+                    "a fresh OpenCode session"
+                } else {
+                    "the card's existing implementation session"
+                };
+                steps.push(format!(
+                    "post-landing-agent: send `landing.post_landing_prompt` to {session_target} \
+                     via the host OpenCode service after landing"
+                ));
+            }
             steps.push("move-to-done: move the card to Done".to_owned());
             let mut value = json!({
                 "available": true,
@@ -17837,7 +18291,7 @@ async fn run_landing(state: AppState, card_id: String) {
             }
         };
 
-    let Some(worktree) = worktree_dir else {
+    let Some(worktree) = worktree_dir.clone() else {
         fail_landing(
             &state,
             &card_id,
@@ -18333,7 +18787,24 @@ async fn run_landing(state: AppState, card_id: String) {
             &worktree,
             &card_id,
             &branch,
+            ticket_head.as_deref().unwrap_or(""),
+            instructions.strategy.as_str(),
             card_session_id.as_deref(),
+            &mut steps,
+        )
+        .await;
+        append_post_landing_agent_step(
+            &state,
+            &row,
+            &card_id,
+            &project_id,
+            &title,
+            worktree_dir.as_deref(),
+            &project_settings.landing,
+            &main_dir,
+            &branch,
+            ticket_head.as_deref().unwrap_or(""),
+            instructions.strategy.as_str(),
             &mut steps,
         )
         .await;
@@ -18520,7 +18991,14 @@ async fn run_landing(state: AppState, card_id: String) {
             None
         };
         let timeout_secs = state.custom_landing_command_timeout_secs;
-        let envs = landing_command_env(&card_id, &branch, &main_dir, &worktree);
+        let envs = landing_command_env(
+            &card_id,
+            &branch,
+            &main_dir,
+            &worktree,
+            ticket_head.as_deref().unwrap_or(""),
+            strategy.as_str(),
+        );
         match run_host_workflow_command(
             &state,
             WorkflowCommandRequest {
@@ -18667,7 +19145,24 @@ async fn run_landing(state: AppState, card_id: String) {
             &worktree,
             &card_id,
             &branch,
+            ticket_head.as_deref().unwrap_or(""),
+            strategy.as_str(),
             card_session_id.as_deref(),
+            &mut steps,
+        )
+        .await;
+        append_post_landing_agent_step(
+            &state,
+            &row,
+            &card_id,
+            &project_id,
+            &title,
+            worktree_dir.as_deref(),
+            &project_settings.landing,
+            &main_dir,
+            &branch,
+            ticket_head.as_deref().unwrap_or(""),
+            strategy.as_str(),
             &mut steps,
         )
         .await;
@@ -18890,7 +19385,7 @@ async fn run_landing(state: AppState, card_id: String) {
     // cannot wedge the serialized landing lock. Each command that runs is
     // a logged step.
     for command in &effective_test_commands {
-        let envs = landing_command_env(&card_id, &branch, &main_dir, &worktree);
+        let envs = landing_command_env(&card_id, &branch, &main_dir, &worktree, "", instructions.strategy.as_str());
         let test_result = run_host_workflow_command(
             &state,
             WorkflowCommandRequest {
@@ -19131,18 +19626,6 @@ async fn run_landing(state: AppState, card_id: String) {
 
     // Main now points at the merge commit; the landing worktree is done.
     cleanup_landing_worktree(&main_dir, &landing_dir).await;
-    append_post_landing_command_step(
-        &state,
-        &project_settings,
-        &project_id,
-        &main_dir,
-        &worktree,
-        &card_id,
-        &branch,
-        card_session_id.as_deref(),
-        &mut steps,
-    )
-    .await;
 
     let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
         Ok(Some(id)) => id,
@@ -19194,6 +19677,38 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
     revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    // Post-landing steps run after the card is moved to Done and its old
+    // card-scoped tokens are revoked, so a freshly minted follow-up token
+    // is not immediately revoked by the Done transition.
+    append_post_landing_command_step(
+        &state,
+        &project_settings,
+        &project_id,
+        &main_dir,
+        &worktree,
+        &card_id,
+        &branch,
+        &landing_commit,
+        instructions.strategy.as_str(),
+        card_session_id.as_deref(),
+        &mut steps,
+    )
+    .await;
+    append_post_landing_agent_step(
+        &state,
+        &row,
+        &card_id,
+        &project_id,
+        &title,
+        worktree_dir.as_deref(),
+        &project_settings.landing,
+        &main_dir,
+        &branch,
+        &landing_commit,
+        instructions.strategy.as_str(),
+        &mut steps,
+    )
+    .await;
     // Persist an inferred plan locally in main AFTER the fast-forward:
     // the write cannot block landing and is never part of the landed
     // commits. (User choices are persisted at choice time; structured
@@ -26592,7 +27107,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs after a completed landing (failure logged, never rolls back), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,post_landing_prompt?:string,post_landing_session?:\"existing\"|\"fresh\",test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs in the main checkout after a completed landing (failure logged, never rolls back), post_landing_prompt optionally sends an agent follow-up prompt via the host OpenCode service after a completed landing (post_landing_session \"existing\" default continues the card's existing implementation session preserving context, \"fresh\" explicitly opens a new OpenCode session; logged as a non-fatal post-landing-agent step with a fresh card-scoped board token restricted to allowlisted routes, never approve/landing-choice; custom/pr-only commands and post_landing_command receive BOARD_LANDING_COMMIT and BOARD_LANDING_STRATEGY), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         coordinator_instructions_end = Some(prompt.len());

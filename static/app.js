@@ -2271,6 +2271,8 @@ async function loadProjectSettings(projectId) {
   setValue("project-landing-conflict-policy", landing.conflict_policy || "");
   setValue("project-landing-pre-command", landing.pre_landing_command || "");
   setValue("project-landing-post-command", landing.post_landing_command || "");
+  setValue("project-landing-post-prompt", landing.post_landing_prompt || "");
+  setValue("project-landing-post-session", landing.post_landing_session || "existing");
   setValue("project-landing-test-workdir", landing.test_working_directory || "");
   setValue("project-landing-custom-command", landing.custom_command || "");
   setValue("project-landing-pr-command", landing.pr_command || "");
@@ -2339,6 +2341,8 @@ async function saveProjectSettings(event) {
       conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
       pre_landing_command: ($("project-landing-pre-command")?.value || "").trim(),
       post_landing_command: ($("project-landing-post-command")?.value || "").trim(),
+      post_landing_prompt: ($("project-landing-post-prompt")?.value || "").trim(),
+      post_landing_session: $("project-landing-post-session")?.value || "existing",
       test_working_directory: ($("project-landing-test-workdir")?.value || "").trim(),
       custom_command: ($("project-landing-custom-command")?.value || "").trim(),
       pr_command: ($("project-landing-pr-command")?.value || "").trim(),
@@ -7046,6 +7050,13 @@ function landingPreviewText(preview) {
   );
   if (preview.pre_landing_command) lines.push("Pre-landing hook: " + preview.pre_landing_command);
   if (preview.post_landing_command) lines.push("Post-landing hook: " + preview.post_landing_command);
+  if (preview.post_landing_prompt) {
+    lines.push(
+      "Post-landing agent: " +
+        preview.post_landing_prompt +
+        " (" + (preview.post_landing_session || "existing") + " session)"
+    );
+  }
   const tests = preview.effective_test_commands || preview.test_commands || [];
   if (tests.length) lines.push("Test command(s): " + tests.join("; "));
   if (preview.test_working_directory_resolved) {

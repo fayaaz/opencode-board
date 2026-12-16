@@ -274,6 +274,10 @@ struct FakeState {
     project_list: Value,
     assistant_texts: Vec<String>,
     fail_messages: bool,
+    /// Test-only: when set, prompting this exact session fails with a
+    /// 500 (simulating an ended/unresumable implementation session for
+    /// the post-landing agent follow-up failure case).
+    fail_prompt_session: Option<String>,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -519,11 +523,18 @@ async fn fake_session_prompt(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     let raw = body_text(&body);
-    {
+    let fail_prompt = {
         let mut st = state.lock().expect("fake state lock");
         st.calls
             .push(format!("POST /api/session/{id}/prompt {raw}"));
         st.prompt_bodies.push(raw.clone());
+        st.fail_prompt_session.as_deref() == Some(id.as_str())
+    };
+    if fail_prompt {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("session {id} has ended and cannot be resumed") })),
+        ));
     }
     let parsed = parse_body(&raw);
     let text = parsed
@@ -667,6 +678,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         project_list: json!([]),
         assistant_texts: vec![SUMMARY.to_owned()],
         fail_messages: false,
+        fail_prompt_session: None,
     }));
     let app = Router::new()
         .route("/api/worktree", post(fake_worktree))
@@ -809,6 +821,7 @@ struct Setup {
     app: Router,
     cookie: String,
     fake: Arc<Mutex<FakeState>>,
+    db_url: String,
 }
 
 /// Spawn the fake, build the app (optionally overriding the landing
@@ -824,7 +837,8 @@ async fn bootstrap(
         .expect("board test listener should bind");
     let board_addr = listener.local_addr().expect("board test listener address");
 
-    let mut config = Config::for_test(&temp_database_url());
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
@@ -852,7 +866,12 @@ async fn bootstrap(
     );
     let cookie = session_cookie_pair(&headers);
 
-    Setup { app, cookie, fake }
+    Setup {
+        app,
+        cookie,
+        fake,
+        db_url,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5011,4 +5030,1059 @@ async fn dirty_main_policy_settings_aliases_and_validation() {
     assert_eq!(status, StatusCode::OK, "set block/main: {cleared}");
     assert_eq!(cleared["landing"]["dirty_main_policy"], json!("block"));
     assert_eq!(cleared["landing"]["test_working_directory"], json!("main"));
+}
+
+// ---------------------------------------------------------------------------
+// Landing context env vars for shell hooks: BOARD_LANDING_COMMIT and
+// BOARD_LANDING_STRATEGY must be exposed to the post-landing hook and to
+// the custom / pr-only landing commands, in addition to the existing
+// BOARD_CARD_ID / BOARD_LANDING_BRANCH / BOARD_MAIN_DIR / ... vars.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn post_landing_env_exposes_landing_commit_and_strategy() {
+    // Default fixture AGENTS.md resolves to the `merge` strategy; only the
+    // post-landing hook is configured via project settings, so the hook
+    // must see the *resolved* strategy (`merge`) and the landed commit
+    // (the new main HEAD after the merge fast-forward).
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_command": "printf '%s|%s' \"$BOARD_LANDING_STRATEGY\" \"$BOARD_LANDING_COMMIT\" > post-env.txt"}}),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Post landing env work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "merge landing should complete"
+    );
+
+    let landed_commit = git_head(&env.main_dir);
+    assert_eq!(
+        landed["landing_commit"],
+        json!(landed_commit),
+        "merge landing_commit should be the new main HEAD, got: {landed}"
+    );
+    let marker = std::fs::read_to_string(env.main_dir.join("post-env.txt"))
+        .expect("post-landing hook should write its env marker in main");
+    assert_eq!(
+        marker,
+        format!("merge|{landed_commit}"),
+        "post-landing hook env should expose BOARD_LANDING_STRATEGY=merge and \
+         BOARD_LANDING_COMMIT=<landed commit>"
+    );
+}
+
+#[tokio::test]
+async fn mark_done_only_post_landing_env_exposes_strategy_and_ticket_commit() {
+    // mark-done-only is resolved from AGENTS.md (not project landing
+    // settings): the post hook must still see strategy `mark-done-only`
+    // and BOARD_LANDING_COMMIT = the ticket HEAD (the recorded
+    // landing_commit), with main HEAD unchanged.
+    let agents = agents_md_with("mark-done-only", "true", "union for additive changes");
+    let env = setup_git_with_agents(None, Some(&agents)).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_command": "printf '%s|%s' \"$BOARD_LANDING_STRATEGY\" \"$BOARD_LANDING_COMMIT\" > post-env.txt"}}),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Mark done only post env work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let ticket_head = git_head(&env.worktree);
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "mark-done-only landing should complete"
+    );
+    assert_eq!(
+        landed["landing_commit"],
+        json!(ticket_head),
+        "mark-done-only landing_commit should be the ticket HEAD, got: {landed}"
+    );
+    assert_eq!(
+        git_head(&env.main_dir),
+        main_head_before,
+        "mark-done-only must not move main HEAD"
+    );
+    let marker = std::fs::read_to_string(env.main_dir.join("post-env.txt"))
+        .expect("post-landing hook should write its env marker in main");
+    assert_eq!(
+        marker,
+        format!("mark-done-only|{ticket_head}"),
+        "post-landing hook env should expose BOARD_LANDING_STRATEGY=mark-done-only \
+         and BOARD_LANDING_COMMIT=<ticket HEAD>"
+    );
+}
+
+#[tokio::test]
+async fn custom_landing_command_env_exposes_strategy_and_commit() {
+    // The custom landing command itself (not just the post hook) must
+    // receive BOARD_LANDING_STRATEGY=custom and BOARD_LANDING_COMMIT =
+    // the ticket HEAD / recorded landing commit.
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "custom",
+                "custom_command": "printf '%s|%s' \"$BOARD_LANDING_STRATEGY\" \"$BOARD_LANDING_COMMIT\" > custom-env.txt"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Custom landing env work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let ticket_head = git_head(&env.worktree);
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "custom landing should complete"
+    );
+    assert_eq!(
+        landed["landing_commit"],
+        json!(ticket_head),
+        "custom landing_commit should be the ticket HEAD, got: {landed}"
+    );
+    assert_eq!(
+        git_head(&env.main_dir),
+        main_head_before,
+        "custom strategy must not merge into main"
+    );
+    let marker = std::fs::read_to_string(env.main_dir.join("custom-env.txt"))
+        .expect("custom landing command should write its env marker in main");
+    assert_eq!(
+        marker,
+        format!("custom|{ticket_head}"),
+        "custom landing command env should expose BOARD_LANDING_STRATEGY=custom \
+         and BOARD_LANDING_COMMIT=<ticket HEAD>"
+    );
+}
+
+#[tokio::test]
+async fn pr_only_landing_command_env_exposes_strategy_and_commit() {
+    // Same contract as the custom command, via `pr_command`/`pr-only`:
+    // BOARD_LANDING_STRATEGY=pr-only and BOARD_LANDING_COMMIT = ticket HEAD.
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "pr-only",
+                "pr_command": "printf '%s|%s' \"$BOARD_LANDING_STRATEGY\" \"$BOARD_LANDING_COMMIT\" > pr-env.txt"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "PR-only landing env work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let ticket_head = git_head(&env.worktree);
+    let main_head_before = git_head(&env.main_dir);
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "pr-only landing should complete"
+    );
+    assert_eq!(
+        landed["landing_commit"],
+        json!(ticket_head),
+        "pr-only landing_commit should be the ticket HEAD, got: {landed}"
+    );
+    assert_eq!(
+        git_head(&env.main_dir),
+        main_head_before,
+        "pr-only must not merge into main"
+    );
+    let marker = std::fs::read_to_string(env.main_dir.join("pr-env.txt"))
+        .expect("pr-only landing command should write its env marker in main");
+    assert_eq!(
+        marker,
+        format!("pr-only|{ticket_head}"),
+        "pr-only landing command env should expose BOARD_LANDING_STRATEGY=pr-only \
+         and BOARD_LANDING_COMMIT=<ticket HEAD>"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Post-landing OpenCode agent follow-up (`landing.post_landing_prompt` /
+// `landing.post_landing_session`): after a successful landing (and after
+// `post_landing_command`), an opt-in prompt is sent via the host OpenCode
+// service — by default continuing the card's existing implementation
+// session, or, with explicit `post_landing_session: "fresh"`, via a new
+// session. The prompt carries the card + landing context and a fresh
+// card-scoped board token minted after the Done-time revocation. Failure
+// is non-fatal (the landing stays landed/Done) and never silently falls
+// back to a new session when `existing` is configured.
+// ---------------------------------------------------------------------------
+
+const POST_LANDING_FOLLOW_UP: &str = "Push the landed main branch to origin and \
+watch the GitHub Actions release run to completion; comment the outcome on this card.";
+
+fn fake_session_counter(fake: &Arc<Mutex<FakeState>>) -> u32 {
+    fake.lock().expect("fake state lock").session_counter
+}
+
+/// `(session_id, prompt_text)` for every prompt the board posted to the
+/// fake OpenCode, parsed from the recorded `POST /api/session/{id}/prompt`
+/// calls.
+fn prompt_targets(fake: &Arc<Mutex<FakeState>>) -> Vec<(String, String)> {
+    let calls = fake.lock().expect("fake state lock").calls.clone();
+    let mut out = Vec::new();
+    for call in &calls {
+        let Some(rest) = call.strip_prefix("POST /api/session/") else {
+            continue;
+        };
+        let Some((session_id, raw)) = rest.split_once("/prompt ") else {
+            continue;
+        };
+        let text = serde_json::from_str::<Value>(raw.trim())
+            .ok()
+            .and_then(|value| value.get("text").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        out.push((session_id.to_owned(), text));
+    }
+    out
+}
+
+/// Prompt targets excluding host workflow-command prompts (the landing
+/// test gate / command hooks also prompt a host session).
+fn non_workflow_prompt_targets(fake: &Arc<Mutex<FakeState>>) -> Vec<(String, String)> {
+    prompt_targets(fake)
+        .into_iter()
+        .filter(|(_session_id, text)| !text.contains("```board-workflow"))
+        .collect()
+}
+
+fn prompts_containing(fake: &Arc<Mutex<FakeState>>, needle: &str) -> Vec<(String, String)> {
+    prompt_targets(fake)
+        .into_iter()
+        .filter(|(_session_id, text)| text.contains(needle))
+        .collect()
+}
+
+/// Parse the fenced ```board-context JSON block from a prompt.
+fn extract_board_context(prompt: &str) -> Value {
+    let fence = "```board-context";
+    let start = prompt
+        .find(fence)
+        .unwrap_or_else(|| panic!("prompt should contain a board-context block, got:\n{prompt}"));
+    let rest = &prompt[start + fence.len()..];
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let end = rest
+        .find("```")
+        .unwrap_or_else(|| panic!("board-context block should be fenced closed, got:\n{prompt}"));
+    serde_json::from_str(rest[..end].trim()).unwrap_or_else(|err| {
+        panic!("board-context block should be valid JSON ({err}), got:\n{prompt}")
+    })
+}
+
+async fn request_bearer_json(
+    app: Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    payload: Option<&Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if payload.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let body = match payload {
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
+        None => Body::empty(),
+    };
+    let request = builder.body(body).expect("request should build");
+    let (status, _headers, bytes) = send(app, request).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+/// Assert the follow-up prompt carries every required context element and
+/// return the board token from its board-context block.
+fn assert_post_landing_prompt_context(
+    text: &str,
+    card_id: &str,
+    title: &str,
+    project_id: &str,
+    branch: &str,
+    landing_commit: &str,
+    strategy: &str,
+    main_dir: &Path,
+    follow_up: &str,
+) -> String {
+    for (label, needle) in [
+        ("card id", card_id),
+        ("card title", title),
+        ("project id", project_id),
+        ("ticket/landing branch", branch),
+        ("full landing commit", landing_commit),
+        ("landing strategy", strategy),
+        ("configured follow-up prompt", follow_up),
+    ] {
+        assert!(
+            text.contains(needle),
+            "post-landing prompt should contain {label} {needle:?}, got:\n{text}"
+        );
+    }
+    let main_dir_text = main_dir.display().to_string();
+    assert!(
+        text.contains(&main_dir_text),
+        "post-landing prompt should contain the main checkout path {main_dir_text:?}, got:\n{text}"
+    );
+    let context = extract_board_context(text);
+    assert_eq!(
+        context["card_id"],
+        json!(card_id),
+        "board-context card_id: {context}"
+    );
+    assert_eq!(
+        context["project_id"],
+        json!(project_id),
+        "board-context project_id: {context}"
+    );
+    let token = context["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("board-context should carry a token string, got: {context}"))
+        .to_owned();
+    assert!(
+        !token.is_empty(),
+        "board-context token should be non-empty: {context}"
+    );
+    token
+}
+
+/// The follow-up token must work for allowed card routes but must not
+/// grant human-only approve.
+async fn assert_follow_up_token_scoped(s: &Setup, card_id: &str, token: &str) {
+    let (status, body) = request_bearer_json(
+        s.app.clone(),
+        "GET",
+        &format!("/api/cards/{card_id}"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "follow-up token should be usable for GET card, got {status}: {body}"
+    );
+    let (status, body) = request_bearer_json(
+        s.app.clone(),
+        "POST",
+        &format!("/api/cards/{card_id}/approve"),
+        token,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "follow-up token must not grant human-only approve, got {status}: {body}"
+    );
+}
+
+async fn clear_card_session_id(s: &Setup, card_id: &str) {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool should connect to the board db");
+    sqlx::query("UPDATE cards SET session_id = NULL WHERE id = ?")
+        .bind(card_id)
+        .execute(&pool)
+        .await
+        .expect("clearing cards.session_id should succeed");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn post_landing_agent_settings_defaults_validation_and_reset() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let uri = format!("/api/projects/{}/settings", env.project_id);
+
+    let (status, _h, defaults) = get_json(s.app.clone(), &uri, Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {defaults}");
+    assert_eq!(
+        defaults["landing"]["post_landing_prompt"],
+        json!(""),
+        "post_landing_prompt should default to empty, got: {defaults}"
+    );
+    assert_eq!(
+        defaults["landing"]["post_landing_session"],
+        json!("existing"),
+        "post_landing_session should default to \"existing\", got: {defaults}"
+    );
+
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {
+            "post_landing_prompt": POST_LANDING_FOLLOW_UP,
+            "post_landing_session": "fresh"
+        }}),
+    )
+    .await;
+    assert_eq!(
+        saved["landing"]["post_landing_prompt"],
+        json!(POST_LANDING_FOLLOW_UP),
+        "PUT should persist post_landing_prompt, got: {saved}"
+    );
+    assert_eq!(
+        saved["landing"]["post_landing_session"],
+        json!("fresh"),
+        "PUT should persist post_landing_session=fresh, got: {saved}"
+    );
+
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"post_landing_session": "existing"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH settings: {patched}");
+    assert_eq!(
+        patched["landing"]["post_landing_prompt"],
+        json!(POST_LANDING_FOLLOW_UP),
+        "PATCH of post_landing_session must preserve post_landing_prompt, got: {patched}"
+    );
+    assert_eq!(
+        patched["landing"]["post_landing_session"],
+        json!("existing"),
+        "PATCH should set post_landing_session=existing, got: {patched}"
+    );
+
+    let (status, _h, bad) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"post_landing_prompt": 123}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "numeric post_landing_prompt should be rejected, got: {bad}"
+    );
+
+    let (status, _h, bad) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"post_landing_session": "banana"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid post_landing_session value should be rejected, got: {bad}"
+    );
+
+    // Null / empty reset post_landing_session back to the default.
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_session": "fresh"}}),
+    )
+    .await;
+    let (status, _h, nulled) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"post_landing_session": null}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "null post_landing_session: {nulled}"
+    );
+    assert_eq!(
+        nulled["landing"]["post_landing_session"],
+        json!("existing"),
+        "null post_landing_session should reset to existing, got: {nulled}"
+    );
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_session": "fresh"}}),
+    )
+    .await;
+    let (status, _h, emptied) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"post_landing_session": ""}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "empty post_landing_session: {emptied}"
+    );
+    assert_eq!(
+        emptied["landing"]["post_landing_session"],
+        json!("existing"),
+        "empty post_landing_session should reset to existing, got: {emptied}"
+    );
+
+    // Resetting the whole landing section restores both defaults.
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {
+            "post_landing_prompt": POST_LANDING_FOLLOW_UP,
+            "post_landing_session": "fresh"
+        }}),
+    )
+    .await;
+    let (status, _h, reset) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"reset": ["landing"]}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reset landing: {reset}");
+    assert_eq!(
+        reset["landing"]["post_landing_prompt"],
+        json!(""),
+        "reset landing should restore post_landing_prompt default, got: {reset}"
+    );
+    assert_eq!(
+        reset["landing"]["post_landing_session"],
+        json!("existing"),
+        "reset landing should restore post_landing_session default, got: {reset}"
+    );
+}
+
+#[tokio::test]
+async fn post_landing_agent_preview_exposes_prompt_session_and_step() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {
+            "post_landing_prompt": POST_LANDING_FOLLOW_UP,
+            "post_landing_session": "fresh"
+        }}),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Post landing agent preview work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let head_before = git_head(&env.main_dir);
+    let sessions_before = fake_session_counter(&s.fake);
+
+    let (status, _h, preview) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/landing-preview"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET landing preview should succeed, got: {preview}"
+    );
+    assert_eq!(
+        preview["post_landing_prompt"],
+        json!(POST_LANDING_FOLLOW_UP),
+        "preview should expose post_landing_prompt, got: {preview}"
+    );
+    assert_eq!(
+        preview["post_landing_session"],
+        json!("fresh"),
+        "preview should expose post_landing_session, got: {preview}"
+    );
+    let steps = preview["steps"]
+        .as_array()
+        .unwrap_or_else(|| panic!("preview.steps should be an array, got: {preview}"));
+    assert!(
+        steps.iter().any(|step| step
+            .as_str()
+            .is_some_and(|text| text.contains("post-landing-agent"))),
+        "preview steps should include a post-landing-agent step when configured, got: {steps:?}"
+    );
+
+    // Embedded preview in the card JSON exposes the same fields.
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["landing_preview"]["post_landing_prompt"],
+        json!(POST_LANDING_FOLLOW_UP),
+        "embedded landing_preview should expose post_landing_prompt: {card}"
+    );
+    assert_eq!(
+        card["landing_preview"]["post_landing_session"],
+        json!("fresh"),
+        "embedded landing_preview should expose post_landing_session: {card}"
+    );
+
+    // Read-only preview: no session created, no landing started, main untouched.
+    assert_eq!(
+        fake_session_counter(&s.fake),
+        sessions_before,
+        "preview must not create an OpenCode session"
+    );
+    assert_eq!(git_head(&env.main_dir), head_before);
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review"
+    );
+    assert!(fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await["landing_status"].is_null());
+}
+
+#[tokio::test]
+async fn post_landing_agent_existing_session_prompts_original_session_after_landing() {
+    // Only post_landing_prompt is configured: the default target must be
+    // the card's existing implementation session, never a new chat.
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_prompt": POST_LANDING_FOLLOW_UP}}),
+    )
+    .await;
+
+    let title = "Post landing existing session work";
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        title,
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let card_before = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let original_session = card_before["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("dispatched card should have a session_id, got: {card_before}"))
+        .to_owned();
+    let sessions_before = fake_session_counter(&s.fake);
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "landed card should be in Done"
+    );
+    let landing_commit = git_head(&env.main_dir);
+    assert_eq!(
+        landed["landing_commit"],
+        json!(landing_commit),
+        "landing_commit should be the new main HEAD, got: {landed}"
+    );
+
+    assert_eq!(
+        fake_session_counter(&s.fake),
+        sessions_before,
+        "existing-session follow-up must not create a new OpenCode session"
+    );
+    let follow_ups = prompts_containing(&s.fake, POST_LANDING_FOLLOW_UP);
+    assert_eq!(
+        follow_ups.len(),
+        1,
+        "exactly one post-landing follow-up prompt should be sent, got: {follow_ups:?}"
+    );
+    assert_eq!(
+        follow_ups[0].0, original_session,
+        "follow-up prompt must go to the card's existing implementation session"
+    );
+    let token = assert_post_landing_prompt_context(
+        &follow_ups[0].1,
+        &card_id,
+        title,
+        &env.project_id,
+        &format!("board/{}", card_id8(&card_id)),
+        &landing_commit,
+        "merge",
+        &env.main_dir,
+        POST_LANDING_FOLLOW_UP,
+    );
+    assert_follow_up_token_scoped(s, &card_id, &token).await;
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("post-landing-agent") && bodies.contains(&original_session),
+        "outcome comment should contain a post-landing-agent step naming the existing session {original_session}, got: {bodies}"
+    );
+    assert!(
+        bodies.to_lowercase().contains("existing"),
+        "outcome comment should say the existing session was continued, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn post_landing_agent_fresh_session_opt_in_creates_new_session_and_prompts_it() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {
+            "post_landing_prompt": POST_LANDING_FOLLOW_UP,
+            "post_landing_session": "fresh"
+        }}),
+    )
+    .await;
+
+    let title = "Post landing fresh session work";
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        title,
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let card_before = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let original_session = card_before["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("dispatched card should have a session_id, got: {card_before}"))
+        .to_owned();
+    let sessions_before = fake_session_counter(&s.fake);
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "landed card should be in Done"
+    );
+    let landing_commit = git_head(&env.main_dir);
+    assert_eq!(
+        landed["landing_commit"],
+        json!(landing_commit),
+        "landing_commit should be the new main HEAD, got: {landed}"
+    );
+
+    let sessions_after = fake_session_counter(&s.fake);
+    assert_eq!(
+        sessions_after,
+        sessions_before + 1,
+        "fresh-session opt-in should create exactly one new OpenCode session"
+    );
+    let fresh_session = format!("ses_{sessions_after}");
+    assert_ne!(
+        fresh_session, original_session,
+        "fresh session must differ from the card's implementation session"
+    );
+
+    // The new session gets the card's agent (builtin build fallback here).
+    let calls = s.fake.lock().expect("fake state lock").calls.clone();
+    let agent_prefix = format!("POST /api/session/{fresh_session}/agent ");
+    let agent_body = calls
+        .iter()
+        .find(|call| call.starts_with(&agent_prefix))
+        .unwrap_or_else(|| {
+            panic!("fresh session {fresh_session} should receive an /agent call, calls: {calls:?}")
+        });
+    let agent_body = agent_body.strip_prefix(&agent_prefix).unwrap_or_default();
+    let agent_value: Value = serde_json::from_str(agent_body).unwrap_or_else(|err| {
+        panic!("agent call body should be JSON ({err}), got: {agent_body:?}")
+    });
+    assert_eq!(
+        agent_value["agent"],
+        json!("build"),
+        "fresh session should be assigned the card's agent (build fallback), got: {agent_value}"
+    );
+
+    let follow_ups = prompts_containing(&s.fake, POST_LANDING_FOLLOW_UP);
+    assert_eq!(
+        follow_ups.len(),
+        1,
+        "exactly one post-landing follow-up prompt should be sent, got: {follow_ups:?}"
+    );
+    assert_eq!(
+        follow_ups[0].0, fresh_session,
+        "follow-up prompt must go to the fresh session, not the card's implementation session"
+    );
+    let token = assert_post_landing_prompt_context(
+        &follow_ups[0].1,
+        &card_id,
+        title,
+        &env.project_id,
+        &format!("board/{}", card_id8(&card_id)),
+        &landing_commit,
+        "merge",
+        &env.main_dir,
+        POST_LANDING_FOLLOW_UP,
+    );
+    assert_follow_up_token_scoped(s, &card_id, &token).await;
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("post-landing-agent") && bodies.contains(&fresh_session),
+        "outcome comment should contain a post-landing-agent step naming the fresh session {fresh_session}, got: {bodies}"
+    );
+    assert!(
+        bodies.to_lowercase().contains("fresh"),
+        "outcome comment should say a fresh session was used, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn post_landing_agent_existing_session_prompt_failure_is_nonfatal_and_never_fresh() {
+    // The existing implementation session has ended: prompting it fails.
+    // The landing must still succeed, no new session may be created, and
+    // the outcome comment must log the failure with the remedy.
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_prompt": POST_LANDING_FOLLOW_UP}}),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Post landing ended session work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let card_before = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let original_session = card_before["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("dispatched card should have a session_id, got: {card_before}"))
+        .to_owned();
+    let sessions_before = fake_session_counter(&s.fake);
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.fail_prompt_session = Some(original_session.clone());
+    }
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(landed["landing_status"], json!("landed"), "card: {landed}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "prompt failure must not undo the completed landing"
+    );
+    let follow_ups = prompts_containing(&s.fake, POST_LANDING_FOLLOW_UP);
+    assert!(
+        follow_ups
+            .iter()
+            .all(|(session_id, _)| session_id == &original_session),
+        "a failed existing-session prompt must never silently send the follow-up to a fresh session, got: {follow_ups:?}"
+    );
+    assert!(
+        fake_session_counter(&s.fake) <= sessions_before + 1,
+        "at most the host workflow fallback session may be created; a failed existing-session prompt must never silently create a fresh post-landing session"
+    );
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("post-landing-agent"),
+        "outcome comment should log the post-landing-agent failure step, got: {bodies}"
+    );
+    assert!(
+        bodies.contains(&original_session),
+        "failure step should mention the session that could not be prompted ({original_session}), got: {bodies}"
+    );
+    let lowered = bodies.to_lowercase();
+    assert!(
+        lowered.contains("fresh") && bodies.contains("post_landing_session"),
+        "failure step should name the remedy (`landing.post_landing_session` = `fresh`), got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn post_landing_agent_missing_existing_session_is_nonfatal_and_never_fresh() {
+    // The card has no implementation session at all (session_id cleared):
+    // again the landing succeeds, no prompt is sent anywhere, no new
+    // session is created, and the failure is logged with its remedy.
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_prompt": POST_LANDING_FOLLOW_UP}}),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Post landing missing session work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let sessions_before = fake_session_counter(&s.fake);
+    clear_card_session_id(s, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(landed["landing_status"], json!("landed"), "card: {landed}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "missing session must not undo the completed landing"
+    );
+    assert!(
+        fake_session_counter(&s.fake) <= sessions_before + 1,
+        "at most the host workflow fallback session may be created; a missing existing session must never silently create a fresh post-landing session"
+    );
+    assert!(
+        prompts_containing(&s.fake, POST_LANDING_FOLLOW_UP).is_empty(),
+        "no follow-up prompt should be sent when the existing session is missing"
+    );
+
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("post-landing-agent"),
+        "outcome comment should log the post-landing-agent failure step, got: {bodies}"
+    );
+    let lowered = bodies.to_lowercase();
+    assert!(
+        lowered.contains("missing")
+            || lowered.contains("no session")
+            || lowered.contains("session_id"),
+        "failure step should explain the existing session is missing, got: {bodies}"
+    );
+    assert!(
+        lowered.contains("fresh") && bodies.contains("post_landing_session"),
+        "failure step should name the remedy (`landing.post_landing_session` = `fresh`), got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn post_landing_agent_empty_prompt_leaves_default_behaviour_unchanged() {
+    // No post_landing_prompt configured (the default): no agent
+    // follow-up, no new session, no extra prompt, no step in the
+    // outcome comment.
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Post landing default behaviour work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let sessions_before = fake_session_counter(&s.fake);
+    let prompts_before = non_workflow_prompt_targets(&s.fake).len();
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "landed card should be in Done"
+    );
+    assert_eq!(
+        fake_session_counter(&s.fake),
+        sessions_before,
+        "default behaviour must not create an OpenCode session after landing"
+    );
+    assert_eq!(
+        non_workflow_prompt_targets(&s.fake).len(),
+        prompts_before,
+        "default behaviour must not send any post-landing agent prompt after landing"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        !bodies.contains("post-landing-agent"),
+        "default outcome comment must not contain a post-landing-agent step, got: {bodies}"
+    );
 }

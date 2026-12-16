@@ -1973,6 +1973,48 @@ async fn chat_updates_project_settings_and_they_persist_in_coordinator_context()
 }
 
 #[tokio::test]
+async fn coordinator_prompt_advertises_post_landing_agent_settings() {
+    let s = setup().await;
+    queue_replies(&s.fake, vec!["All set.".to_owned()]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Show me the settings options").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    // Scope the assertion to the update_project_settings schema/description
+    // segment of the first-turn priming prompt (from the op advertisement
+    // up to the Project: context that follows it). The Project settings
+    // snapshot JSON later in the prompt may already carry stored values;
+    // what must be advertised there is that the coordinator can *set*
+    // `landing.post_landing_prompt` / `landing.post_landing_session` via
+    // update_project_settings.
+    let prompts = fake_prompt_texts(&s.fake);
+    let first = prompts.first().cloned().unwrap_or_default();
+    let start = first.find("update_project_settings{").unwrap_or_else(|| {
+        panic!("coordinator prompt should advertise update_project_settings: {first}")
+    });
+    let end = first[start..]
+        .find("\nProject:")
+        .map(|offset| start + offset)
+        .unwrap_or(first.len());
+    let schema = &first[start..end];
+    let missing: Vec<&str> = ["post_landing_prompt", "post_landing_session"]
+        .iter()
+        .copied()
+        .filter(|needle| !schema.contains(needle))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "coordinator update_project_settings schema should advertise the \
+         post-landing agent fields; missing from the schema segment: {missing:?} \
+         (schema segment: {schema})"
+    );
+}
+
+#[tokio::test]
 async fn chat_update_landing_settings_alias_persists_without_file_edits() {
     let s = setup().await;
     queue_replies(
