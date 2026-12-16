@@ -46,7 +46,7 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
 | Web UI | `static/index.html`, `static/app.js`, `static/style.css` | Vanilla HTML/CSS/JS single-page app, **embedded at compile time** via `rust-embed` (`Assets` in `src/lib.rs`) and served at `/`, `/app.js`, `/style.css` with `Cache-Control: no-cache`. Talks to the JSON API and subscribes to live updates over WebSocket (`/api/ws`). |
 | Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0025_…` (`0022` adds `chat_messages.parts_json`; `0024` retires board-managed agents: drops `agents.source`/`permission_preset` so the table is a pure file-sync cache; `0025` adds `cards.live_child_sessions` for transitive subagent liveness; `0027` adds `projects.settings_json` for per-project ticket-start/landing/review settings; `0028` adds per-card AI review status/verdict/audit columns; `0029` adds `coordinator_chat_sessions.archived_at` so coordinator chat sessions are soft-archived instead of deleted). |
 | Coordinator | `coordinator_tick_inner` / `coordinator_tick` in `src/lib.rs` | Background loop (spawned in `build_app` when `COORDINATOR_ENABLED`) and on-demand via `POST /api/coordinator/tick`. Detects pending agent questions, reconciles sessions, accepts dispatched cards, dispatches Ready cards (`dispatch_to_opencode`), and claims cards entering Review for the project's configured review workflow (`review.mode`: `human` default unchanged, `ai` and `hybrid` run an AI reviewer via a fresh reviewer session and post a structured `approve`/`request_changes`/`needs_human` verdict comment with audit fields on the card; AI approve uses the same serialized landing job and test gate as human Approve). |
-| Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **discovers the plan in precedence order** (§11 is this repo's canonical example — per-project landing settings live in board storage and take precedence over the files): (0) per-project landing settings stored in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable via the project settings UI or coordinator `update_project_settings` action; stored outside ticket worktrees so a ticket cannot rewrite its own gate), (1) local `.opencode/landing.md` in the **main checkout only** (local board state, never ticket-worktree, not committed), (2) the structured AGENTS.md `## Landing` section (main checkout authoritative, ticket-worktree copy only a fallback when main has none, so a ticket cannot rewrite its own landing gate), (3) a plan inferred from the whole project guidance when confident — logged with evidence and persisted to the local file after a successful landing — or (4) ask the user (`landing_status="needs-input"` + card comment + drawer/`POST /api/cards/{id}/landing-choice`, whose answer is persisted locally; conflicting instructions are surfaced, never guessed). It resolves any per-project landing configuration saved in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable by the coordinator via `update_project_settings`, plus the project settings UI) first, then falls back to the file-based discovery below; it parses strategy (merge, squash, rebase-ff, mark-done-only, custom or pr-only), test-command(s), conflict-policy and optional worktree requirement toggles, then preflights step by step (ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges/squashes --no-commit or rebases detached in an isolated landing worktree (or runs the explicit custom/pr-only command sequence in main without merging), runs the plan's test-command(s) in the isolated worktree or `test_working_directory`, commits (except rebase-ff), fast-forwards main (only if main has not moved; dirty overlapping files block by default or are handled by `dirty_main_policy=stash|clean`; unrelated dirty files in main never block), runs optional `post_landing_command` (non-fatal, output logged), and moves the card to Done. A read-only landing plan preview is available at `GET /api/cards/{id}/landing-preview` and embedded as `landing_preview` on Review card JSON (and shown in the card drawer). Every outcome comment lists the landing steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A plan listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
+| Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **discovers the plan in precedence order** (§11 is this repo's canonical example — per-project landing settings live in board storage and take precedence over the files): (0) per-project landing settings stored in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable via the project settings UI or coordinator `update_project_settings` action; stored outside ticket worktrees so a ticket cannot rewrite its own gate), (1) local `.opencode/landing.md` in the **main checkout only** (local board state, never ticket-worktree, not committed), (2) the structured AGENTS.md `## Landing` section (main checkout authoritative, ticket-worktree copy only a fallback when main has none, so a ticket cannot rewrite its own landing gate), (3) a plan inferred from the whole project guidance when confident — logged with evidence and persisted to the local file after a successful landing — or (4) ask the user (`landing_status="needs-input"` + card comment + drawer/`POST /api/cards/{id}/landing-choice`, whose answer is persisted locally; conflicting instructions are surfaced, never guessed). It resolves any per-project landing configuration saved in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable by the coordinator via `update_project_settings`, plus the project settings UI) first, then falls back to the file-based discovery below; it parses strategy (merge, squash, rebase-ff, mark-done-only, custom or pr-only), test-command(s), conflict-policy and optional worktree requirement toggles, then preflights step by step (ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges/squashes --no-commit or rebases detached in an isolated landing worktree (or runs the explicit custom/pr-only command sequence in main without merging), runs the plan's test-command(s) in the isolated worktree or `test_working_directory`, commits (except rebase-ff), fast-forwards main (only if main has not moved; dirty overlapping files block by default or are handled by `dirty_main_policy=stash|clean`; unrelated dirty files in main never block), moves the card to Done and revokes its old card-scoped tokens, then runs optional `post_landing_command` (non-fatal, output logged) and (when `landing.post_landing_prompt` is configured) sends the post-landing agent follow-up via the host OpenCode service as a non-fatal `post-landing-agent` step using a freshly minted card-scoped token — `landing.post_landing_session=existing` (default) continues the card's implementation session, `fresh` explicitly opens a new session. A read-only landing plan preview is available at `GET /api/cards/{id}/landing-preview` and embedded as `landing_preview` on Review card JSON (and shown in the card drawer). Every outcome comment lists the landing steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A plan listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
 | OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_patch` / `oc_delete_value` (shared `oc_request`) in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE`) for projects, agents, models, providers, sessions, diffs, messages, session rename/archive, message fork/revert, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`). |
 | Agent CLI | `tools/board` | Zero-dependency Python (stdlib only) CLI agents use to manage cards (`list/get/create/update/move/assign/comment/wait`) and, for coordinator-session tokens, agents (`agent list/create/sync`). Installed to `~/.local/bin/board` on the host where OpenCode runs agents. Agents authenticate with a short-lived, project-scoped API token minted at dispatch (see §8). |
 | OpenCode plugin (host) | `plugin/` | Optional V2 server plugin (`@fayaaz/opencode-board`, id `opencode-board`) loaded into the **host OpenCode process**, not the board container: native `board_*` tools, read-only `/board`, embedded skill; a thin client reusing the per-card dispatch token (no token/password config option, never launches the board server). Agent-facing install/verify/update/troubleshooting instructions: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md) (design: `docs/opencode-plugin.md`). |
@@ -460,24 +460,53 @@ exit or the 120s timeout aborts landing before any merge
 It is trusted local content like the landing test commands, stored in
 board settings only, and card-scoped tokens cannot edit it. Three further
 optional landing settings live alongside it: `post_landing_command`
-(freeform `sh -c` hook run in main after a successful landing with its
-output tail logged; failure/timeout is logged as a `post-landing-command`
-step but never rolls back or fails an already-completed landing),
+(freeform `sh -c` hook run host-side via the host OpenCode service/host
+shell with explicit cwd/env in main after a successful landing, receiving
+the same `BOARD_*` env vars including `BOARD_LANDING_COMMIT` and
+`BOARD_LANDING_STRATEGY`, with its output tail logged; it uses host
+`gh`/SSH credentials because the board container image does not install
+`gh` and has no host SSH credentials; failure/timeout is logged as a
+`post-landing-command` step but never rolls back or fails an
+already-completed landing),
 `test_working_directory` (`""`/`landing` = isolated landing worktree
 default, `main` = main checkout, or a path relative to main for running
 checks outside the worktree), and `dirty_main_policy` (`block` default,
 `stash` to `git stash push -u` only overlapping dirty files in main
 before fast-forward, or `clean` to discard only those overlapping dirty
 files; unrelated dirty files are never touched; `auto_stash_dirty_main` /
-`auto_clean_dirty_main` boolean aliases are accepted). `custom_command`
-and `pr_command` provide explicit command sequences for the `custom` and
-`pr-only` strategies: they run via `sh -c` in main (300s timeout) with
-`BOARD_CARD_ID`, `BOARD_LANDING_BRANCH`, `BOARD_MAIN_DIR` and related env
-vars, skip the built-in merge/test gate (reported skipped), log the output
-tail, move the card to Done with `landing_commit` = ticket HEAD, and are
-retried on a later human Approve after failure (external side effects
-should be idempotent; `pr-only` defaults to an idempotent push + `gh pr
-create` when no PR exists). `GET /api/cards/{id}/landing-preview` (alias
+`auto_clean_dirty_main` boolean aliases are accepted). `post_landing_prompt`
+(default empty = disabled) and `post_landing_session` (`existing` default,
+`fresh` explicit opt-in) configure an optional host-side post-landing agent
+follow-up sent **via the host OpenCode service** after a successful landing
+has moved the card to Done and revoked its old card-scoped tokens. The prompt carries
+the card id/title, project id, branch, landing commit, strategy and
+main/worktree paths plus a fresh short-lived card-scoped board CLI token
+minted after Done-time revocation (still limited to the API-token route
+allowlist — no human-only approve or landing-choice access). The default
+`existing` continues the card's implementation session (`cards.session_id`)
+preserving context and never silently creates a fresh chat; a missing,
+ended or unresumable session logs a `post-landing-agent` trouble step with
+the remedy to configure `post_landing_session=fresh` while the card stays
+landed/Done. `fresh` explicitly opens a new OpenCode session in the main
+checkout (assigning the card's agent/model when set). Success/failure is
+logged as a `post-landing-agent` landing step and failures are **non-fatal**
+(never roll back an already-completed landing). `custom_command` and
+`pr_command` provide explicit command sequences for the `custom` and
+`pr-only` strategies: they run host-side via `sh -c` in main (300s
+timeout) with `BOARD_CARD_ID`, `BOARD_CARD_ID8`, `BOARD_LANDING_BRANCH`,
+`BOARD_TICKET_BRANCH`, `BOARD_MAIN_DIR`, `BOARD_TICKET_WORKTREE`,
+`BOARD_LANDING_COMMIT` and `BOARD_LANDING_STRATEGY` propagated into the
+host-side execution environment (the same env vars are available to the
+`post_landing_command` hook and host `gh`/SSH credentials are available),
+skip the built-in merge/test gate (reported skipped), log the output tail,
+move the card to Done with `landing_commit` = ticket HEAD, and are retried
+on a later human Approve after failure (external side effects should be
+idempotent; `pr-only` defaults to an idempotent push + `gh pr create` when
+no PR exists — the default requires `gh` on the host PATH unless
+overridden via `pr_command`, and the board container image does not
+install `gh` nor carry host SSH credentials, so use an explicit
+`pr_command`, a `custom` command, or the host-side OpenCode agent follow-up
+where host `gh`/SSH credentials exist). `GET /api/cards/{id}/landing-preview` (alias
 `/landing-plan`) and Review card JSON `landing_preview` expose the
 resolved plan/expected steps/commands read-only with no side effects. A
 project with no configured plan keeps the local-file -> AGENTS.md ->
@@ -596,8 +625,12 @@ How landing runs, step by step (each step named in the outcome comment):
 7. **Commit** the merge/squash in the landing worktree (rebase-ff
    needs no new commit), **fast-forward** main (after the configured
    dirty-main handling) but only if main HEAD has not moved since
-   landing started, run optional `post_landing_command` (failure is
-   logged, never rolls back), then move the card to Done. Only after a successful inferred-plan landing does the job
+   landing started, move the card to Done and revoke its old tokens, then
+   run optional `post_landing_command` host-side (failure is logged, never
+   rolls back) and optional `post_landing_prompt` (host-side OpenCode
+   follow-up, `post_landing_session` `existing` default / `fresh` opt-in,
+   logged as a non-fatal `post-landing-agent` step with a fresh
+   card-scoped token restricted to the allowlist). Only after a successful inferred-plan landing does the job
    write/update the local `.opencode/landing.md` in main — after the
    fast-forward, so the write never blocks it and is never committed
    as part of the landed branch.
