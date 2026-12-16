@@ -5800,6 +5800,26 @@ function setColumnCollapsed(listId, collapsed) {
   }
 }
 
+// BEGIN board-column-header-pure
+function normalizeColumnHeaderLabel(value) {
+  return String(value == null ? "" : value)
+    .toLowerCase()
+    .replace(/[\s_-]+/g, " ")
+    .trim();
+}
+
+function columnHeaderLabels(list) {
+  const name = list ? String(list.name == null ? "" : list.name).trim() : "";
+  const rawKind = list ? String(list.kind == null ? "" : list.kind).trim() : "";
+  const title = name || rawKind || "List";
+  const kindBadge =
+    rawKind && normalizeColumnHeaderLabel(rawKind) !== normalizeColumnHeaderLabel(title)
+      ? rawKind
+      : "";
+  return { title, kindBadge };
+}
+// END board-column-header-pure
+
 function renderBoard(data) {
   const columnsEl = $("board-columns");
   columnsEl.innerHTML = "";
@@ -5832,17 +5852,22 @@ function renderBoard(data) {
     visibleCount += cards.length;
 
     const heading = document.createElement("h3");
+    const headerLabels = columnHeaderLabels(list);
     const nameSpan = document.createElement("span");
     nameSpan.className = "column-name";
-    nameSpan.textContent = list.name || list.kind || "List";
-    const kindBadge = document.createElement("span");
-    kindBadge.className = "badge kind";
-    kindBadge.textContent = list.kind || "";
+    nameSpan.textContent = headerLabels.title;
     const countBadge = document.createElement("span");
     countBadge.className = "badge column-count";
     countBadge.textContent = String(allCards.length);
     countBadge.title = allCards.length + (allCards.length === 1 ? " card" : " cards");
-    heading.append(nameSpan, kindBadge, countBadge);
+    heading.append(nameSpan);
+    if (headerLabels.kindBadge) {
+      const kindBadge = document.createElement("span");
+      kindBadge.className = "badge kind";
+      kindBadge.textContent = headerLabels.kindBadge;
+      heading.append(kindBadge);
+    }
+    heading.append(countBadge);
 
     // Column controls: collapse to a narrow rail, inline rename, and
     // display-reorder via list position (swap positions with the
