@@ -129,6 +129,139 @@ export function extractCredentialsFromMessages(
   return undefined;
 }
 
+/**
+ * Per-run host workflow command context delivered in a fenced
+ * ```board-workflow JSON block. Unlike the per-card dispatch token this
+ * credential is one-time and scoped to a single command run's callback.
+ */
+export interface WorkflowContext {
+  run_id: string;
+  token: string;
+  url: string;
+  callback_url: string;
+  command: string;
+  cwd: string;
+  env: Record<string, string>;
+  timeout_seconds: number;
+  card_id?: string;
+  project_id?: string;
+}
+
+function workflowContextFromValue(value: unknown, fallbackUrl?: string): WorkflowContext | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const runId = typeof record.run_id === "string" ? record.run_id.trim() : "";
+  const token = typeof record.token === "string" && HEX_64.test(record.token) ? record.token : undefined;
+  const command = typeof record.command === "string" ? record.command : "";
+  const cwd = typeof record.cwd === "string" ? record.cwd : "";
+  if (!runId || !token || !command || !cwd) return undefined;
+  const url =
+    (typeof record.url === "string" ? normalizeBoardUrl(record.url) : undefined) ??
+    (fallbackUrl ? normalizeBoardUrl(fallbackUrl) : undefined) ??
+    "http://127.0.0.1:8787";
+  const callbackUrl =
+    (typeof record.callback_url === "string" ? record.callback_url : undefined) ??
+    `${url}/api/workflow-commands/${encodeURIComponent(runId)}/complete`;
+  const env: Record<string, string> = {};
+  if (typeof record.env === "object" && record.env !== null) {
+    for (const [key, raw] of Object.entries(record.env as Record<string, unknown>)) {
+      if (typeof raw === "string") env[key] = raw;
+    }
+  }
+  const timeout = typeof record.timeout_seconds === "number" && Number.isFinite(record.timeout_seconds) && record.timeout_seconds > 0
+    ? record.timeout_seconds
+    : 300;
+  return {
+    run_id: runId,
+    token,
+    url,
+    callback_url: callbackUrl,
+    command,
+    cwd,
+    env,
+    timeout_seconds: timeout,
+    card_id: typeof record.card_id === "string" ? record.card_id : undefined,
+    project_id: typeof record.project_id === "string" ? record.project_id : undefined,
+  };
+}
+
+function parseWorkflowContextBlock(text: string, fallbackUrl?: string): WorkflowContext | undefined {
+  const blockPattern = /```board-workflow[^\S\r\n]*(?:\r?\n|\\r\\n|\\n)?([\s\S]*?)```/g;
+  let found: WorkflowContext | undefined;
+  for (const match of text.matchAll(blockPattern)) {
+    const raw = match[1].trim();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      try {
+        parsed = JSON.parse(raw.replace(/\\"/g, '"').replace(/\\n/g, "\n").replace(/\\r/g, "\r"));
+      } catch {
+        continue;
+      }
+    }
+    found = workflowContextFromValue(parsed, fallbackUrl) ?? found;
+  }
+  return found;
+}
+
+export function parseWorkflowContext(text: string, fallbackUrl?: string): WorkflowContext | undefined {
+  if (!text) return undefined;
+  return parseWorkflowContextBlock(text, fallbackUrl);
+}
+
+export function extractWorkflowContextFromMessages(
+  messages: readonly unknown[],
+  fallbackUrl?: string,
+): WorkflowContext | undefined {
+  const recent = messages.slice(-RECENT_MESSAGE_LIMIT);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const message = recent[i];
+    const text =
+      typeof message === "string"
+        ? message
+        : (() => {
+            try {
+              return JSON.stringify(message) ?? "";
+            } catch {
+              return "";
+            }
+          })();
+    const found = parseWorkflowContext(text, fallbackUrl);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** In-memory cache of the latest workflow command context per session. */
+export class SessionWorkflowContextCache {
+  readonly #bySession = new Map<string, WorkflowContext>();
+
+  get(sessionID: string): WorkflowContext | undefined {
+    return this.#bySession.get(sessionID);
+  }
+
+  set(sessionID: string, context: WorkflowContext): void {
+    this.#bySession.set(sessionID, context);
+  }
+
+  clear(sessionID: string): void {
+    this.#bySession.delete(sessionID);
+  }
+
+  observePrompt(sessionID: string, text: string, fallbackUrl?: string): WorkflowContext | undefined {
+    const found = parseWorkflowContext(text, fallbackUrl);
+    if (found) this.#bySession.set(sessionID, found);
+    return found;
+  }
+
+  observeMessages(sessionID: string, messages: readonly unknown[], fallbackUrl?: string): WorkflowContext | undefined {
+    const found = extractWorkflowContextFromMessages(messages, fallbackUrl);
+    if (found) this.#bySession.set(sessionID, found);
+    return found;
+  }
+}
+
 export class SessionCredentialCache {
   readonly #bySession = new Map<string, BoardCredentials>();
 
@@ -172,8 +305,11 @@ export interface SessionPromptEventLike {
 export function createPromptHook(
   cache: SessionCredentialCache,
   fallbackUrl?: string,
+  workflowCache?: SessionWorkflowContextCache,
 ): (event: SessionPromptEventLike) => void {
   return (event) => {
-    cache.observePrompt(String(event.sessionID), event.prompt?.text ?? "", fallbackUrl);
+    const text = event.prompt?.text ?? "";
+    cache.observePrompt(String(event.sessionID), text, fallbackUrl);
+    workflowCache?.observePrompt(String(event.sessionID), text, fallbackUrl);
   };
 }

@@ -88,6 +88,38 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .unwrap_or(60);
     let landing_test_command = env_or("LANDING_TEST_COMMAND", "cargo test");
+    let timeout_secs = |names: &[&str], default: u64| -> u64 {
+        for name in names {
+            if let Ok(raw) = std::env::var(name) {
+                if let Ok(parsed) = raw.trim().parse::<u64>() {
+                    if parsed > 0 {
+                        return parsed;
+                    }
+                }
+            }
+        }
+        default
+    };
+    let pre_worktree_command_timeout_secs = timeout_secs(
+        &["PRE_WORKTREE_COMMAND_TIMEOUT_SECS", "WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS"],
+        300,
+    );
+    let pre_landing_command_timeout_secs = timeout_secs(
+        &["PRE_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_PRE_LANDING_TIMEOUT_SECS"],
+        120,
+    );
+    let post_landing_command_timeout_secs = timeout_secs(
+        &["POST_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_POST_LANDING_TIMEOUT_SECS"],
+        120,
+    );
+    let custom_landing_command_timeout_secs = timeout_secs(
+        &["CUSTOM_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_CUSTOM_LANDING_TIMEOUT_SECS"],
+        300,
+    );
+    let landing_test_command_timeout_secs = timeout_secs(
+        &["LANDING_TEST_COMMAND_TIMEOUT_SECS", "WORKFLOW_TEST_COMMAND_TIMEOUT_SECS"],
+        1800,
+    );
     let review_timeout_secs: u64 = env_or("REVIEW_TIMEOUT_SECS", "300")
         .parse()
         .unwrap_or(300);
@@ -107,6 +139,12 @@ async fn main() -> anyhow::Result<()> {
         acceptance_grace_secs,
         chat_reply_timeout_secs,
         landing_test_command,
+        pre_worktree_command_timeout_secs,
+        pre_landing_command_timeout_secs,
+        post_landing_command_timeout_secs,
+        custom_landing_command_timeout_secs,
+        landing_test_command_timeout_secs,
+        board_url: None,
         review_timeout_secs,
         review_poll_interval_ms,
     };

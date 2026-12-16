@@ -8,7 +8,12 @@
 import { Plugin, Skill } from "@opencode/plugin";
 import { createBoardClientResolver } from "./board-client.ts";
 import { createBoardCommand } from "./commands.ts";
-import { SessionCredentialCache, createPromptHook, normalizeBoardUrl } from "./prompt.ts";
+import {
+  SessionCredentialCache,
+  SessionWorkflowContextCache,
+  createPromptHook,
+  normalizeBoardUrl,
+} from "./prompt.ts";
 import { addBoardSkill, createBoardSkill, type BoardSkillFactories } from "./skill.ts";
 import { createBoardTools } from "./tools.ts";
 
@@ -30,13 +35,17 @@ export default Plugin.define({
     const optionUrl = typeof ctx.options?.url === "string" ? normalizeBoardUrl(ctx.options.url) : undefined;
 
     const cache = new SessionCredentialCache();
+    const workflowCache = new SessionWorkflowContextCache();
     const resolveClient = createBoardClientResolver({
       cache,
       defaultUrl: optionUrl,
       loadMessages: async (sessionID) => ctx.session.context({ sessionID: sessionID as any }),
     });
 
-    await ctx.session.hook("prompt", createPromptHook(cache, optionUrl) as any);
+    await ctx.session.hook(
+      "prompt",
+      createPromptHook(cache, optionUrl, workflowCache) as any,
+    );
 
     const tools = createBoardTools(resolveClient, {
       // Relative attachment paths belong to the session's working
@@ -47,6 +56,18 @@ export default Plugin.define({
           location?: { directory?: string };
         };
         return info?.location?.directory;
+      },
+      resolveWorkflowContext: async (sessionID) => {
+        let workflow = workflowCache.get(sessionID);
+        if (!workflow) {
+          try {
+            const messages = await ctx.session.context({ sessionID: sessionID as any });
+            workflow = workflowCache.observeMessages(sessionID, messages, optionUrl);
+          } catch {
+            // best-effort cache-miss scan
+          }
+        }
+        return workflow;
       },
     });
     await ctx.tool.transform((editor) => {

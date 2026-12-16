@@ -444,6 +444,73 @@ async fn fake_session_model(
     }
 }
 
+fn parse_workflow_block(text: &str) -> Option<Value> {
+    let marker = "```board-workflow";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let rest = rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n")).unwrap_or(rest);
+    let end = rest.find("```")?;
+    serde_json::from_str(rest[..end].trim()).ok()
+}
+
+/// Simulate the host OpenCode agent executing a workflow command prompt:
+/// run the shell command on the host side (test process) and report the
+/// structured result through the authenticated callback URL in the prompt.
+fn spawn_fake_host_workflow(block: Value) {
+    tokio::spawn(async move {
+        let run_id = block["run_id"].as_str().unwrap_or("").to_owned();
+        let token = block["token"].as_str().unwrap_or("").to_owned();
+        let command = block["command"].as_str().unwrap_or("").to_owned();
+        let cwd = block["cwd"].as_str().unwrap_or("").to_owned();
+        let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
+        let timeout_secs = block["timeout_seconds"].as_u64().unwrap_or(300).max(1);
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(&command).current_dir(&cwd).kill_on_drop(true);
+        if let Some(env) = block.get("env").and_then(Value::as_object) {
+            for (key, value) in env {
+                if let Some(value) = value.as_str() {
+                    cmd.env(key, value);
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        let (exit_code, stdout, stderr, timed_out) = match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            cmd.output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+                false,
+            ),
+            Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
+            Err(_) => (None, String::new(), String::new(), true),
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let client = reqwest::Client::new();
+        let _ = client
+            .post(&callback_url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "run_id": run_id,
+                "card_id": block.get("card_id").cloned().unwrap_or(Value::Null),
+                "project_id": block.get("project_id").cloned().unwrap_or(Value::Null),
+                "command": command,
+                "cwd": cwd,
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "duration_ms": duration_ms,
+                "timed_out": timed_out,
+            }))
+            .send()
+            .await;
+    });
+}
+
 async fn fake_session_prompt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -458,17 +525,18 @@ async fn fake_session_prompt(
             .push(format!("POST /api/session/{id}/prompt {raw}"));
         st.prompt_bodies.push(raw.clone());
     }
-    match parse_body(&raw) {
-        Some(value)
-            if value
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty()) =>
-        {
-            Ok(Json(json!({ "data": {} })))
-        }
-        _ => Err(invalid_request()),
+    let parsed = parse_body(&raw);
+    let text = parsed
+        .as_ref()
+        .and_then(|value| value.get("text").and_then(Value::as_str))
+        .map(str::to_owned);
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        return Err(invalid_request());
+    };
+    if let Some(block) = parse_workflow_block(&text) {
+        spawn_fake_host_workflow(block);
     }
+    Ok(Json(json!({ "data": {} })))
 }
 
 async fn fake_session_interrupt(
@@ -751,15 +819,24 @@ async fn bootstrap(
     landing_test_command: Option<&str>,
 ) -> Setup {
     let (fake_url, fake) = spawn_fake_opencode(&worktree_dir).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("board test listener should bind");
+    let board_addr = listener.local_addr().expect("board test listener address");
 
     let mut config = Config::for_test(&temp_database_url());
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
+    config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     if let Some(command) = landing_test_command {
         config.landing_test_command = command.to_owned();
     }
     let app = build_app(config).await.expect("build_app should succeed");
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
 
     let (status, headers, body) = post_json(
         app.clone(),

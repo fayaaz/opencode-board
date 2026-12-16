@@ -4,6 +4,7 @@
 // credentials, calls the same REST routes as the `board` CLI, and returns
 // the JSON response as tool content. There is deliberately no delete
 // tool.
+import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import {
@@ -13,6 +14,7 @@ import {
   type BoardClient,
   type BoardClientResolver,
 } from "./board-client.ts";
+import type { WorkflowContext } from "./prompt.ts";
 
 /** The slice of the V2 tool-execution context the tools read. */
 export interface ToolContextLike {
@@ -28,6 +30,8 @@ export interface ToolContextLike {
  */
 export interface BoardToolRuntime {
   resolveSessionDirectory?: (sessionID: string) => Promise<string | undefined>;
+  /** Resolve the latest per-run workflow command context for a session. */
+  resolveWorkflowContext?: (sessionID: string) => Promise<WorkflowContext | undefined>;
 }
 
 export interface BoardToolDefinition {
@@ -297,5 +301,253 @@ export function createBoardTools(
       input: objectSchema({}, []),
       execute: run((client) => client.status()),
     },
+    {
+      name: "board_run_workflow_command",
+      description:
+        "Execute the pending OpenCode Board host workflow command for this session (exact command, cwd and env from the prompt's board-workflow context) in the host shell and report the structured exit code/output to the board callback.",
+      input: objectSchema({ run_id: { type: "string" } }, ["run_id"]),
+      execute: async (input, context) => {
+        try {
+          const runId = requireString(input ?? {}, "run_id");
+          const workflow = await resolveWorkflow(runtime, context);
+          if (workflow.run_id !== runId) {
+            throw new BoardError("run_id does not match this session's workflow command");
+          }
+          const result = await runHostShell(workflow);
+          await postWorkflowResult(workflow, result);
+          return jsonResult(result.public_result);
+        } catch (err) {
+          if (err instanceof Error) throw new Error(redactToken(err.message));
+          throw err;
+        }
+      },
+    },
+    {
+      name: "board_report_workflow_command",
+      description:
+        "Report the structured result of a pending OpenCode Board host workflow command (after running it with the host shell tool) to the authenticated per-run callback.",
+      input: objectSchema(
+        {
+          run_id: { type: "string" },
+          exit_code: { type: "number" },
+          stdout: { type: "string" },
+          stderr: { type: "string" },
+          duration_ms: { type: "number" },
+          timed_out: { type: "boolean" },
+        },
+        ["run_id"],
+      ),
+      execute: async (input, context) => {
+        try {
+          const runId = requireString(input ?? {}, "run_id");
+          const workflow = await resolveWorkflow(runtime, context);
+          if (workflow.run_id !== runId) {
+            throw new BoardError("run_id does not match this session's workflow command");
+          }
+          const timedOut = input?.timed_out === true;
+          const exitCode =
+            typeof input?.exit_code === "number" && Number.isFinite(input.exit_code)
+              ? Math.trunc(input.exit_code)
+              : undefined;
+          if (exitCode === undefined && !timedOut) {
+            throw new BoardError("exit_code is required unless timed_out is true");
+          }
+          const durationMs =
+            typeof input?.duration_ms === "number" && Number.isFinite(input.duration_ms) && input.duration_ms >= 0
+              ? Math.trunc(input.duration_ms)
+              : undefined;
+          const result = {
+            exit_code: exitCode ?? null,
+            stdout: typeof input?.stdout === "string" ? input.stdout : "",
+            stderr: typeof input?.stderr === "string" ? input.stderr : "",
+            duration_ms: durationMs ?? null,
+            timed_out: timedOut,
+          };
+          await postWorkflowResult(workflow, result);
+          return jsonResult({ run_id: runId, reported: true, ...result });
+        } catch (err) {
+          if (err instanceof Error) throw new Error(redactToken(err.message));
+          throw err;
+        }
+      },
+    },
   ];
+}
+
+async function resolveWorkflow(runtime: BoardToolRuntime, context: ToolContextLike): Promise<WorkflowContext> {
+  const workflow = await runtime.resolveWorkflowContext?.(String(context.sessionID));
+  if (!workflow) {
+    throw new BoardError(
+      "no host workflow command context for this session (no board-workflow prompt block seen)",
+    );
+  }
+  return workflow;
+}
+
+interface WorkflowExecResult {
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  timed_out: boolean;
+  public_result: Record<string, unknown>;
+}
+
+const MAX_WORKFLOW_CAPTURE_CHARS = 200_000;
+
+function appendBounded(current: string, chunk: Buffer): string {
+  const next = current + chunk.toString("utf8");
+  if (next.length <= MAX_WORKFLOW_CAPTURE_CHARS) return next;
+  return next.slice(next.length - MAX_WORKFLOW_CAPTURE_CHARS);
+}
+
+function runHostShell(workflow: WorkflowContext): Promise<WorkflowExecResult> {
+  return new Promise((resolvePromise) => {
+    const started = Date.now();
+    const env: Record<string, string | undefined> = { ...process.env, ...workflow.env };
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("sh", ["-c", workflow.command], {
+        cwd: workflow.cwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      resolvePromise({
+        exit_code: 1,
+        stdout: "",
+        stderr: message,
+        duration_ms: Date.now() - started,
+        timed_out: false,
+        public_result: {
+          run_id: workflow.run_id,
+          exit_code: 1,
+          stdout: "",
+          stderr: message,
+          duration_ms: Date.now() - started,
+          timed_out: false,
+        },
+      });
+      return;
+    }
+    const killTree = () => {
+      try {
+        if (child.pid && process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // best effort
+        }
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, Math.max(1, workflow.timeout_seconds) * 1000);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = appendBounded(stdout, chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = appendBounded(stderr, chunk);
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const message = err instanceof Error ? err.message : String(err);
+      const duration = Date.now() - started;
+      resolvePromise({
+        exit_code: 1,
+        stdout,
+        stderr: stderr ? `${stderr}
+${message}` : message,
+        duration_ms: duration,
+        timed_out: timedOut,
+        public_result: {
+          run_id: workflow.run_id,
+          exit_code: 1,
+          stdout,
+          stderr: stderr ? `${stderr}
+${message}` : message,
+          duration_ms: duration,
+          timed_out: timedOut,
+        },
+      });
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const duration = Date.now() - started;
+      const exitCode = timedOut ? null : code ?? 1;
+      resolvePromise({
+        exit_code: exitCode,
+        stdout,
+        stderr,
+        duration_ms: duration,
+        timed_out: timedOut,
+        public_result: {
+          run_id: workflow.run_id,
+          exit_code: exitCode,
+          stdout,
+          stderr,
+          duration_ms: duration,
+          timed_out: timedOut,
+        },
+      });
+    });
+  });
+}
+
+async function postWorkflowResult(
+  workflow: WorkflowContext,
+  result: {
+    exit_code: number | null;
+    stdout: string;
+    stderr: string;
+    duration_ms: number | null;
+    timed_out: boolean;
+  },
+): Promise<void> {
+  const payload: Record<string, unknown> = {
+    run_id: workflow.run_id,
+    card_id: workflow.card_id,
+    project_id: workflow.project_id,
+    command: workflow.command,
+    cwd: workflow.cwd,
+    exit_code: result.exit_code,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    duration_ms: result.duration_ms,
+    timed_out: result.timed_out,
+  };
+  let response: Response;
+  try {
+    response = await fetch(workflow.callback_url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${workflow.token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new BoardError(redactToken(`could not reach board workflow callback: ${reason}`, workflow.token));
+  }
+  if (!response.ok) {
+    const raw = await response.text().catch(() => "");
+    throw new BoardError(
+      redactToken(`workflow callback failed (HTTP ${response.status}): ${raw || "request failed"}`, workflow.token),
+      response.status,
+    );
+  }
 }
