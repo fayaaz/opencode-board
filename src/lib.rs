@@ -3718,9 +3718,7 @@ async fn save_project_settings(
 /// DB cache stays authoritative when the project directory is unavailable.
 async fn sync_project_agent_files_best_effort(state: &AppState, project_id: &str) {
     if let Ok(Some(directory)) = state.project_directory(project_id).await {
-        let _ =
-            sync_project_agent_files(state, project_id, &directory, CatalogPrecedence::FileFirst)
-                .await;
+        let _ = sync_project_agent_files(state, project_id, &directory).await;
     }
 }
 
@@ -8496,19 +8494,6 @@ async fn orphaned_file_agent_slugs(
         .collect())
 }
 
-/// Slugs of the agent read-model rows for a project.
-async fn project_agent_slugs(
-    state: &AppState,
-    project_id: &str,
-) -> Result<HashSet<String>, (StatusCode, Json<Value>)> {
-    let slugs: Vec<String> = sqlx::query_scalar("SELECT slug FROM agents WHERE project_id = ?")
-        .bind(project_id)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(internal_error)?;
-    Ok(slugs.into_iter().collect())
-}
-
 /// Upsert OpenCode's project-local catalog entries into the read model and
 /// report the departed file-backed rows as orphaned.
 async fn mirror_project_local_agents(
@@ -8554,34 +8539,12 @@ async fn mirror_project_local_agents(
     Ok(())
 }
 
-/// Which sync source wins when OpenCode's catalog and the project's
-/// `.opencode/agents` files disagree.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CatalogPrecedence {
-    /// The explicit sync endpoint: the catalog wins even for a project
-    /// directory visible on disk, and the file scan is only a fallback.
-    CatalogFirst,
-    /// Listing and best-effort syncs: a visible project directory keeps the
-    /// file scan as the source of truth, except once the catalog is fully
-    /// mirrored in the read model.
-    FileFirst,
-}
-
 /// Sync the board's read-model agent rows for a project.
 ///
-/// `precedence` selects how the two sync sources compete. With
-/// [`CatalogPrecedence::CatalogFirst`] (the explicit sync endpoint), OpenCode's
-/// agent catalog is consulted first even if the project directory is visible on
-/// disk: project-local catalog entries are upserted and departed ones are
-/// reported orphaned, and the `<project>/.opencode/agents/*.md` scan runs only
-/// when the catalog is unavailable or lists no project-local agents.
-///
-/// With [`CatalogPrecedence::FileFirst`] (listing and best-effort syncs), a
-/// visible project directory keeps the file scan as the source of truth, and
-/// the catalog is consulted only when the directory is not visible. Exception:
-/// once the catalog's project-local entries are all mirrored in the read model,
-/// the catalog is authoritative and the file scan is skipped (it would
-/// otherwise resurrect stale file agents and orphan the catalog-backed rows).
+/// OpenCode's agent catalog is consulted first: when it is available and lists
+/// project-local agents, those entries are upserted and departed ones are
+/// reported orphaned. The `<project>/.opencode/agents/*.md` scan runs only as a
+/// fallback when the catalog is unavailable or lists no project-local agents.
 ///
 /// Every existing row for a slug keeps its DB id stable across edits; the
 /// board never writes agent files. Departed agents keep their row and surface
@@ -8591,31 +8554,14 @@ async fn sync_project_agent_files(
     state: &AppState,
     project_id: &str,
     directory: &str,
-    precedence: CatalogPrecedence,
 ) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
     let mut report = AgentSyncReport::default();
 
     let catalog = fetch_project_local_agents(state, directory).await;
-    let catalog_authoritative =
-        precedence == CatalogPrecedence::CatalogFirst || !Path::new(directory).exists();
-    if catalog_authoritative && !catalog.agents.is_empty() {
+    if catalog.available && !catalog.agents.is_empty() {
         mirror_project_local_agents(state, project_id, directory, &catalog.agents, &mut report)
             .await?;
         return Ok(report);
-    }
-    // In the file-first mode, a catalog that is already fully mirrored must
-    // not be overridden by the file scan.
-    if !catalog_authoritative && !catalog.agents.is_empty() {
-        let known = project_agent_slugs(state, project_id).await?;
-        let fully_mirrored = catalog.agents.iter().all(|entry| {
-            entry
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|slug| known.contains(slug))
-        });
-        if fully_mirrored {
-            return Ok(report);
-        }
     }
 
     let agents_dir = Path::new(directory).join(".opencode").join("agents");
@@ -8772,13 +8718,7 @@ async fn sync_agent_files(
     let Some(directory) = state.project_directory(&project_id).await? else {
         return Err(not_found());
     };
-    let report = sync_project_agent_files(
-        &state,
-        &project_id,
-        &directory,
-        CatalogPrecedence::CatalogFirst,
-    )
-    .await?;
+    let report = sync_project_agent_files(&state, &project_id, &directory).await?;
     publish_board_changed(&state, &project_id, None);
     Ok(Json(json!({
         "created": report.created,
@@ -8801,13 +8741,7 @@ async fn list_agents(
     // File-defined agents appear instantly: sync .opencode/agents/*.md into
     // board rows before listing (best-effort per file; malformed files are
     // reported in agent_files rather than failing the list).
-    let sync_report = sync_project_agent_files(
-        &state,
-        &project_id,
-        &directory,
-        CatalogPrecedence::FileFirst,
-    )
-    .await?;
+    let sync_report = sync_project_agent_files(&state, &project_id, &directory).await?;
     let rows =
         sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
             .bind(&project_id)
@@ -13950,13 +13884,7 @@ async fn coordinator_tick_inner(
         // Ingest .opencode/agents/*.md first: agent files are the single
         // source of truth, so dispatch must see files created/edited
         // since the agents list was last loaded. Read-only w.r.t. files.
-        let _ = sync_project_agent_files(
-            state,
-            &project_id,
-            &project_directory,
-            CatalogPrecedence::FileFirst,
-        )
-        .await;
+        let _ = sync_project_agent_files(state, &project_id, &project_directory).await;
 
         // Fetch project settings once so the configured default agent can
         // steer dispatch selection and ticket_start is reused for the prompt.

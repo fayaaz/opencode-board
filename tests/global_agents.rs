@@ -1176,9 +1176,11 @@ async fn list_includes_opencode_agents() {
 // ---------------------------------------------------------------------------
 
 /// The host `/api/agent` API is directory-scoped through the
-/// `x-opencode-directory` header. Both the raw passthrough and the import list
-/// (`opencode_agents`) must therefore include the project's own file-defined
-/// agents, not just the host-global catalog.
+/// `x-opencode-directory` header, so the raw passthrough includes the project's
+/// own agents. The LISTING is catalog-first (ticket d1089349, increment 4): the
+/// scoped catalog's project-local agent is mirrored into the board read model
+/// exactly once and de-duplicated out of the `opencode_agents` import list
+/// instead of being offered for import a second time.
 #[tokio::test]
 async fn project_agents_visible_in_import_list_and_passthrough() {
     let s = setup().await;
@@ -1201,14 +1203,28 @@ async fn project_agents_visible_in_import_list_and_passthrough() {
     );
 
     let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let agents = body["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.agents should be an array, got: {body}"));
+    let project_rows: Vec<&Value> = agents
+        .iter()
+        .filter(|a| a["slug"] == json!("project-reviewer"))
+        .collect();
+    assert_eq!(
+        project_rows.len(),
+        1,
+        "the scoped catalog's project-local agent must be mirrored into exactly one board \
+         row, got: {body}"
+    );
     let opencode_agents = body["opencode_agents"]
         .as_array()
         .unwrap_or_else(|| panic!("body.opencode_agents should be an array, got: {body}"));
     assert!(
-        opencode_agents
+        !opencode_agents
             .iter()
             .any(|a| entry_id(a).as_deref() == Some("project-reviewer")),
-        "import list should contain the project-local agent, got: {opencode_agents:?}"
+        "the mirrored project-local agent must be de-duplicated out of the import list, \
+         got: {opencode_agents:?}"
     );
 
     // Evidence for HOW the project is scoped: the upstream call must carry the
@@ -1221,36 +1237,83 @@ async fn project_agents_visible_in_import_list_and_passthrough() {
     );
 }
 
-/// A project-local agent imports into a correct DB row (provider/model/variant
-/// from the `provider/model#variant` string form preserved) and then disappears
-/// from the import list because the list de-duplicates against DB slugs.
+/// The OpenCode catalog is first on the listing path too: when a file-defined
+/// agent and a catalog entry share an id, the board shows ONE row whose fields
+/// come from the catalog entry (never a duplicate, never the file's fields).
+/// A file-defined agent the catalog does not define still appears through the
+/// `.opencode/agents` file fallback once the catalog stops defining it.
+///
+/// UPDATED CONTRACT (ticket d1089349, increment 4): this test previously pinned
+/// the old file-first listing contract (the row's fields came from
+/// `.opencode/agents/project-reviewer.md` even though the catalog defined the
+/// same id). Per AGENTS.md §7 the test is updated together with the behaviour
+/// it guards: catalog first unconditionally, file scan only as a fallback.
 #[tokio::test]
 async fn file_project_agent_appears_in_list_and_dedupes_opencode_list() {
     let s = setup().await;
 
-    // The project-local agent is defined by its file (single source of
-    // truth): writing .opencode/agents/project-reviewer.md is enough.
+    // The same id is defined BOTH by a file and by the setup catalog, with
+    // deliberately different fields so the assertions can tell which source
+    // won. The setup catalog's project-reviewer is
+    // {name: "Project Reviewer", description: "Project-local reviewer",
+    //  mode: "subagent", model: "opencode-go/muse-ember-1.1-free#high"}.
     let agents_dir = s.dir.join(".opencode").join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir");
     std::fs::write(
         agents_dir.join("project-reviewer.md"),
-        "---\ndescription: Project-local reviewer\nmode: subagent\nmodel: opencode-go/muse-ember-1.1-free#high\n---\n\nReview project code.\n",
+        "---\ndescription: File-defined reviewer\nmode: primary\nmodel: anthropic/claude-sonnet-5\n---\n\nReview project code from the file.\n",
+    )
+    .expect("agent file");
+    // A second file agent the catalog never defines.
+    std::fs::write(
+        agents_dir.join("file-only.md"),
+        "---\ndescription: File only\nmode: subagent\n---\n\nFile only.\n",
     )
     .expect("agent file");
 
     let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
     let agents = body["agents"].as_array().expect("agents array");
-    let profile = agents
+    let project_rows: Vec<Value> = agents
         .iter()
-        .find(|a| a["slug"] == json!("project-reviewer"))
-        .unwrap_or_else(|| panic!("project-reviewer should be listed from its file, got: {body}"))
-        .clone();
-    assert_eq!(profile["name"], json!("project-reviewer"), "profile: {profile}");
-    assert_eq!(profile["description"], json!("Project-local reviewer"), "profile: {profile}");
-    assert_eq!(profile["mode"], json!("subagent"), "profile: {profile}");
-    assert_eq!(profile["provider_id"], json!("opencode-go"), "profile: {profile}");
-    assert_eq!(profile["model_id"], json!("muse-ember-1.1-free"), "profile: {profile}");
-    assert_eq!(profile["variant"], json!("high"), "profile: {profile}");
+        .filter(|a| a["slug"] == json!("project-reviewer"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        project_rows.len(),
+        1,
+        "catalog entry + file for the same id must collapse into exactly one row, got: {body}"
+    );
+    let profile = project_rows[0].clone();
+    assert_eq!(
+        profile["name"],
+        json!("Project Reviewer"),
+        "the catalog entry's name must win over the file, profile: {profile}"
+    );
+    assert_eq!(
+        profile["description"],
+        json!("Project-local reviewer"),
+        "the catalog entry's description must win over the file, profile: {profile}"
+    );
+    assert_eq!(
+        profile["mode"],
+        json!("subagent"),
+        "the catalog entry's mode must win over the file, profile: {profile}"
+    );
+    assert_eq!(
+        profile["provider_id"],
+        json!("opencode-go"),
+        "the catalog entry's provider must win over the file, profile: {profile}"
+    );
+    assert_eq!(
+        profile["model_id"],
+        json!("muse-ember-1.1-free"),
+        "the catalog entry's model must win over the file, profile: {profile}"
+    );
+    assert_eq!(
+        profile["variant"],
+        json!("high"),
+        "the catalog entry's variant must win over the file, profile: {profile}"
+    );
     assert!(profile.get("permission_preset").is_none(), "profile: {profile}");
 
     let opencode_agents = body["opencode_agents"]
@@ -1260,13 +1323,49 @@ async fn file_project_agent_appears_in_list_and_dedupes_opencode_list() {
         !opencode_agents
             .iter()
             .any(|a| entry_id(a).as_deref() == Some("project-reviewer")),
-        "file-defined slug should be de-duplicated out of the opencode list, got: {opencode_agents:?}"
+        "the mirrored slug should be de-duplicated out of the opencode list, got: {opencode_agents:?}"
     );
     assert!(
         opencode_agents
             .iter()
             .any(|a| entry_id(a).as_deref() == Some("deep-reviewer")),
         "global agents should remain in the opencode list, got: {opencode_agents:?}"
+    );
+
+    // File fallback: once the catalog no longer defines project-reviewer, the
+    // `.opencode/agents` scan supplies it (with the file's fields) and the
+    // catalog-only-less file-only agent as well.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.project_agents
+            .retain(|(_, entry)| entry["id"] != json!("project-reviewer"));
+    }
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let profile = agent_by_slug(&body, "project-reviewer")
+        .unwrap_or_else(|| panic!("project-reviewer should fall back to its file, got: {body}"));
+    assert_eq!(
+        profile["description"],
+        json!("File-defined reviewer"),
+        "without a catalog entry the file's description must be used, profile: {profile}"
+    );
+    assert_eq!(
+        profile["mode"],
+        json!("primary"),
+        "without a catalog entry the file's mode must be used, profile: {profile}"
+    );
+    assert_eq!(
+        profile["provider_id"],
+        json!("anthropic"),
+        "without a catalog entry the file's provider must be used, profile: {profile}"
+    );
+    assert_eq!(
+        profile["model_id"],
+        json!("claude-sonnet-5"),
+        "without a catalog entry the file's model must be used, profile: {profile}"
+    );
+    assert!(
+        agent_by_slug(&body, "file-only").is_some(),
+        "a file-defined agent the catalog does not define must be listed by the fallback, got: {body}"
     );
 
     // The former import endpoint is a 410 stub.
@@ -1278,6 +1377,70 @@ async fn file_project_agent_appears_in_list_and_dedupes_opencode_list() {
     )
     .await;
     assert_eq!(status, StatusCode::GONE, "import should be 410, got: {body}");
+}
+
+/// The LISTING path is catalog-first even when the project directory is
+/// visible on disk: GET /agents must sync the directory-scoped catalog's
+/// project-local agent. Before ticket d1089349 increment 4 the listing used the
+/// file-first precedence, so with a visible `.opencode/agents` directory a
+/// catalog-only project agent never reached the board row list.
+#[tokio::test]
+async fn list_agents_prefers_scoped_catalog_over_visible_agent_files() {
+    let root = temp_project_root();
+    let dir = project_dir(&root, "delta");
+    let s = setup_project_in(root, dir.clone(), "Delta").await;
+
+    // The project directory IS visible, with a file-defined agent...
+    let agents_dir = dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(
+        agents_dir.join("file-only.md"),
+        "---\ndescription: File only\nmode: subagent\n---\n\nFile only.\n",
+    )
+    .expect("agent file should be writable");
+
+    // ...and the scoped catalog also returns a project-local agent with no
+    // file on disk and no global counterpart.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.project_agents.push((
+            dir.display().to_string(),
+            json!({
+                "id": "project-only",
+                "name": "Project Only",
+                "mode": "subagent",
+                "description": "Defined only in the scoped catalog",
+            }),
+        ));
+    }
+
+    // Plain listing (not the explicit POST /agents/sync endpoint).
+    let listing = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let project_only = agent_by_slug(&listing, "project-only").unwrap_or_else(|| {
+        panic!(
+            "the scoped catalog's project-local agent must be listed even though the \
+             project directory is visible, got: {listing}"
+        )
+    });
+    assert_eq!(project_only["name"], json!("Project Only"), "agent: {project_only}");
+    assert_eq!(
+        project_only["description"],
+        json!("Defined only in the scoped catalog"),
+        "agent: {project_only}"
+    );
+
+    // Mirroring the catalog entry into a board row also de-duplicates it out
+    // of the import list.
+    let opencode_agents = listing["opencode_agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("body.opencode_agents should be an array, got: {listing}"));
+    assert!(
+        !opencode_agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("project-only")),
+        "the mirrored catalog slug should be de-duplicated out of the opencode list, \
+         got: {opencode_agents:?}"
+    );
 }
 
 /// Project-local agents belong to one project only: a second project sees the
@@ -1784,6 +1947,28 @@ async fn chat_assign_global_slug_materializes() {
 #[tokio::test]
 async fn opencode_down_still_lists_db_agents() {
     let s = setup().await;
+
+    // A real host returns file-defined agents in the directory-scoped catalog,
+    // and the listing is catalog-first: register fast-coder there so its row is
+    // materialized from the catalog (the `.opencode/agents` scan is only a
+    // fallback when the catalog is unavailable or lists nothing project-local).
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.project_agents.push((
+            s.dir.display().to_string(),
+            json!({
+                "id": "fast-coder",
+                "name": "Fast Coder",
+                "mode": "primary",
+                "description": "Fast coder",
+                "model": {
+                    "id": "deepseek-v4.1-flash",
+                    "providerID": "opencode-go",
+                    "variant": "high"
+                }
+            }),
+        ));
+    }
 
     // A DB profile exists (created locally, no upstream needed).
     let _created = create_agent_ok(
