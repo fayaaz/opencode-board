@@ -79,6 +79,19 @@ async fn serve_style_css() -> axum::response::Response {
     serve_asset("style.css", "text/css; charset=utf-8")
 }
 
+fn env_u64_any(names: &[&str], default: u64) -> u64 {
+    for name in names {
+        if let Ok(raw) = std::env::var(name) {
+            if let Ok(parsed) = raw.trim().parse::<u64>() {
+                if parsed > 0 {
+                    return parsed;
+                }
+            }
+        }
+    }
+    default
+}
+
 pub struct Config {
     pub database_url: String,
     pub opencode_url: String,
@@ -105,6 +118,19 @@ pub struct Config {
     /// of truth for landing; there is no per-project board-side
     /// landing configuration.
     pub landing_test_command: String,
+    /// Host-side workflow command timeouts (seconds). Workflow shell
+    /// commands are dispatched to host OpenCode sessions rather than run
+    /// in the board container; these bound how long the board waits for
+    /// the authenticated structured callback before abandoning the run.
+    pub pre_worktree_command_timeout_secs: u64,
+    pub pre_landing_command_timeout_secs: u64,
+    pub post_landing_command_timeout_secs: u64,
+    pub custom_landing_command_timeout_secs: u64,
+    pub landing_test_command_timeout_secs: u64,
+    /// Optional public board URL override used in workflow prompts for the
+    /// callback URL. When `None`, build_app falls back to BOARD_URL /
+    /// BOARD_PUBLIC_URL / http://127.0.0.1:$PORT as before.
+    pub board_url: Option<String>,
     /// AI review reviewer-session *idle/no-progress* timeout (env
     /// `REVIEW_TIMEOUT_SECS`, default 300): resets whenever the reviewer
     /// transcript makes progress (assistant texts/parts/tool progress),
@@ -131,6 +157,27 @@ impl Config {
             acceptance_grace_secs: 60,
             chat_reply_timeout_secs: 60,
             landing_test_command: "true".to_owned(),
+            pre_worktree_command_timeout_secs: env_u64_any(
+                &["PRE_WORKTREE_COMMAND_TIMEOUT_SECS", "WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS"],
+                PRE_WORKTREE_COMMAND_TIMEOUT_SECS,
+            ),
+            pre_landing_command_timeout_secs: env_u64_any(
+                &["PRE_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_PRE_LANDING_TIMEOUT_SECS"],
+                PRE_LANDING_COMMAND_TIMEOUT_SECS,
+            ),
+            post_landing_command_timeout_secs: env_u64_any(
+                &["POST_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_POST_LANDING_TIMEOUT_SECS"],
+                POST_LANDING_COMMAND_TIMEOUT_SECS,
+            ),
+            custom_landing_command_timeout_secs: env_u64_any(
+                &["CUSTOM_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_CUSTOM_LANDING_TIMEOUT_SECS"],
+                CUSTOM_LANDING_COMMAND_TIMEOUT_SECS,
+            ),
+            landing_test_command_timeout_secs: env_u64_any(
+                &["LANDING_TEST_COMMAND_TIMEOUT_SECS", "WORKFLOW_TEST_COMMAND_TIMEOUT_SECS"],
+                LANDING_TEST_COMMAND_TIMEOUT_SECS,
+            ),
+            board_url: None,
             review_timeout_secs: 300,
             review_poll_interval_ms: 200,
         }
@@ -159,6 +206,13 @@ struct AppState {
     board_url: String,
     tx: broadcast::Sender<String>,
     landing_test_command: String,
+    pre_worktree_command_timeout_secs: u64,
+    pre_landing_command_timeout_secs: u64,
+    post_landing_command_timeout_secs: u64,
+    custom_landing_command_timeout_secs: u64,
+    landing_test_command_timeout_secs: u64,
+    /// In-process waiters for host workflow command callbacks, keyed by run id.
+    workflow_waiters: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>>,
     landing_lock: Arc<tokio::sync::Mutex<()>>,
     review_timeout_secs: u64,
     review_poll_interval_ms: u64,
@@ -1637,17 +1691,17 @@ struct LandingSettingsConfig {
     conflict_policy: Option<String>,
     require_clean_worktree: bool,
     require_commits_ahead: bool,
-    /// Freeform shell run via `sh -c` in the main checkout when a card
-    /// is approved and the landing job runs, before landing preflight
+    /// Freeform shell command dispatched to a host OpenCode session in the
+    /// main checkout when a card is approved and the landing job runs, before landing preflight
     /// (e.g. `git pull --ff-only`). Empty (default) runs nothing. This
     /// is approval prep, not part of the landing plan itself, so it
     /// does not make `is_plan_configured` true.
     pre_landing_command: String,
-    /// Optional freeform shell run via `sh -c` in the main checkout after
-    /// a successful landing (after fast-forward/commit or custom strategy
-    /// command). Empty (default) runs nothing. Failure is logged in the
-    /// landing outcome comment but never undoes an already-completed
-    /// landing.
+    /// Optional freeform shell command dispatched to a host OpenCode session
+    /// in the main checkout after a successful landing (after fast-forward/
+    /// commit or custom strategy command). Empty (default) runs nothing.
+    /// Failure is logged in the landing outcome comment but never undoes an
+    /// already-completed landing.
     post_landing_command: String,
     /// Optional working directory for landing test/check commands.
     /// Empty / `landing` / `worktree` (default) runs them in the isolated
@@ -9182,31 +9236,594 @@ async fn ensure_ticket_branch(worktree: &str, branch: &str) -> Result<(), String
     }
 }
 
-/// Keep the last ~2000 characters of combined hook output (the tail), so a
-/// failure `last_error` stays bounded while the actionable final lines —
-/// including any trailing marker — survive truncation.
-fn pre_worktree_output_tail(combined: &str) -> String {
-    const MAX_TAIL_CHARS: usize = 2000;
-    let trimmed = combined.trim();
-    let char_count = trimmed.chars().count();
-    if char_count <= MAX_TAIL_CHARS {
-        return trimmed.to_owned();
-    }
-    let tail: String = trimmed.chars().skip(char_count - MAX_TAIL_CHARS).collect();
+/// Result of one host-side workflow command run reported through the
+/// authenticated per-run callback. `status` is a human-readable exit/timeout
+/// summary (e.g. `exit status: 7` or `timed out after 120 second(s)`).
+#[derive(Clone, Debug)]
+struct WorkflowCommandResult {
+    status: String,
+    success: bool,
+    timed_out: bool,
+    output_tail: String,
+    session_id: Option<String>,
+}
+
+struct WorkflowCommandRequest {
+    card_id: Option<String>,
+    project_id: String,
+    purpose: &'static str,
+    command: String,
+    cwd: String,
+    env: Vec<(String, String)>,
+    timeout_secs: u64,
+}
+
+/// Keep the last ~2000 characters of workflow command output, stripping
+/// control characters (other than newline/tab) so stored tails/comments stay
+/// bounded and safe to render.
+fn sanitize_workflow_output(combined: &str) -> String {
+    let cleaned: String = combined
+        .chars()
+        .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    let total = trimmed.chars().count();
+    let tail: String = if total <= WORKFLOW_OUTPUT_TAIL_CHARS {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().skip(total - WORKFLOW_OUTPUT_TAIL_CHARS).collect()
+    };
     tail.trim().to_owned()
 }
 
+const WORKFLOW_OUTPUT_TAIL_CHARS: usize = 2000;
+
+fn workflow_command_prompt(
+    run_id: &str,
+    token: &str,
+    board_url: &str,
+    callback_url: &str,
+    req: &WorkflowCommandRequest,
+) -> String {
+    let mut env_obj = serde_json::Map::new();
+    for (key, value) in &req.env {
+        env_obj.insert(key.clone(), Value::String(value.clone()));
+    }
+    let env_value = Value::Object(env_obj);
+    let env_lines = if req.env.is_empty() {
+        "(none beyond the host shell environment)".to_owned()
+    } else {
+        req.env
+            .iter()
+            .map(|(k, v)| format!("export {k}={v:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let block = json!({
+        "kind": "workflow-command",
+        "run_id": run_id,
+        "token": token,
+        "url": board_url,
+        "callback_url": callback_url,
+        "card_id": req.card_id,
+        "project_id": req.project_id,
+        "purpose": req.purpose,
+        "command": req.command,
+        "cwd": req.cwd,
+        "env": env_value,
+        "timeout_seconds": req.timeout_secs,
+    });
+    format!(
+        "OpenCode Board host workflow command (run {run_id}, purpose: {purpose}).\n\n\
+         Execute this exact shell command on the HOST, in the given working directory, \
+         with the given environment variables. Do not modify, shorten, or re-quote the \
+         command, and do not do any other work before reporting the result.\n\n\
+         Command:\n```sh\n{command}\n```\n\n\
+         Working directory: {cwd}\n\
+         Environment:\n{env_lines}\n\
+         Timeout: {timeout_secs} seconds\n\n\
+         Run it with your host shell tool and then call `board_report_workflow_command` \
+         with run_id, exit_code, stdout, stderr, duration_ms and timed_out; or call \
+         `board_run_workflow_command` with {{\"run_id\":\"{run_id}\"}} and it will execute \
+         exactly this command on the host and report the structured result for you. \
+         The board accepts only the authenticated structured callback for this run \
+         (per-run token below); plain assistant text is ignored.\n\n\
+         ```board-workflow\n{block}\n```\n",
+        purpose = req.purpose,
+        command = req.command,
+        cwd = req.cwd,
+        env_lines = env_lines,
+        timeout_secs = req.timeout_secs,
+        run_id = run_id,
+        block = block,
+    )
+}
+
+async fn cleanup_workflow_session(state: &AppState, session_id: &str) {
+    let _ = state
+        .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
+        .await;
+    if state
+        .oc_delete_value(&format!("/api/session/{session_id}"))
+        .await
+        .is_err()
+    {
+        let archived_ms = Utc::now().timestamp_millis();
+        let _ = state
+            .oc_patch(
+                &format!("/session/{session_id}"),
+                &json!({ "time": { "archived": archived_ms } }),
+            )
+            .await;
+    }
+}
+
+async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<String, String> {
+    let resp = state
+        .oc_post("/api/session", &json!({ "location": { "directory": cwd } }))
+        .await
+        .map_err(|err| {
+            format!(
+                "could not create host OpenCode session for workflow command: {err} \
+                 (ensure the host OpenCode service is reachable and the opencode-board \
+                 plugin with workflow command support is installed)"
+            )
+        })?;
+    let session_id = opencode_session_id_from_value(&resp).ok_or_else(|| {
+        "host OpenCode session response missing id while dispatching a workflow command"
+            .to_owned()
+    })?;
+    if let Err(err) = state
+        .oc_post(
+            &format!("/api/session/{session_id}/agent"),
+            &json!({ "agent": "build" }),
+        )
+        .await
+    {
+        cleanup_workflow_session(state, &session_id).await;
+        return Err(format!(
+            "could not assign the built-in build agent to host workflow session \
+             {session_id}: {err}"
+        ));
+    }
+    Ok(session_id)
+}
+
+async fn mark_workflow_run_failed(pool: &SqlitePool, run_id: &str) {
+    let now = Utc::now().to_rfc3339();
+    let _ = sqlx::query(
+        "UPDATE workflow_command_runs SET status = 'failed', timed_out = 1, \
+         consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
+    )
+    .bind(&now)
+    .bind(run_id)
+    .execute(pool)
+    .await;
+}
+
+/// Dispatch one workflow shell command to a host OpenCode session in `cwd`
+/// and wait for the authenticated structured callback. The board itself
+/// never spawns `sh`; a timeout marks the run timed out, invalidates the
+/// one-time callback, and interrupts/removes the host session before
+/// returning (so the serialized landing lock is always released).
+async fn run_host_workflow_command(
+    state: &AppState,
+    req: WorkflowCommandRequest,
+) -> Result<WorkflowCommandResult, String> {
+    let timeout_secs = req.timeout_secs.max(1);
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let token = hex_encode(&random_bytes::<32>());
+    let token_hash = sha256_hex(token.as_bytes());
+    let now_dt = Utc::now();
+    let now = now_dt.to_rfc3339();
+    let expires_at = (now_dt + Duration::seconds(timeout_secs as i64 + 60)).to_rfc3339();
+    let env_json = {
+        let mut obj = serde_json::Map::new();
+        for (key, value) in &req.env {
+            obj.insert(key.clone(), Value::String(value.clone()));
+        }
+        Value::Object(obj).to_string()
+    };
+    sqlx::query(
+        "INSERT INTO workflow_command_runs \
+         (id, token_hash, card_id, project_id, purpose, command, cwd, env_json, \
+          timeout_secs, status, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+    )
+    .bind(&run_id)
+    .bind(&token_hash)
+    .bind(req.card_id.as_deref())
+    .bind(&req.project_id)
+    .bind(req.purpose)
+    .bind(&req.command)
+    .bind(&req.cwd)
+    .bind(&env_json)
+    .bind(timeout_secs as i64)
+    .bind(&now)
+    .bind(&expires_at)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| format!("could not record workflow command run: {err}"))?;
+
+    let session_id = match create_workflow_host_session(state, &req.cwd).await {
+        Ok(session_id) => session_id,
+        Err(err) => {
+            mark_workflow_run_failed(&state.pool, &run_id).await;
+            return Err(err);
+        }
+    };
+    let _ = sqlx::query("UPDATE workflow_command_runs SET session_id = ? WHERE id = ?")
+        .bind(&session_id)
+        .bind(&run_id)
+        .execute(&state.pool)
+        .await;
+
+    // Register the in-process waiter BEFORE prompting so an immediate
+    // callback cannot race ahead of the wait loop.
+    let (tx, mut rx) = tokio::sync::watch::channel(());
+    {
+        let mut waiters = state.workflow_waiters.lock().await;
+        waiters.insert(run_id.clone(), tx);
+    }
+
+    let board_url = state.board_url.trim_end_matches('/');
+    let callback_url = format!("{board_url}/api/workflow-commands/{run_id}/complete");
+    let prompt = workflow_command_prompt(&run_id, &token, board_url, &callback_url, &req);
+    if let Err(err) = state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt }),
+        )
+        .await
+    {
+        let mut waiters = state.workflow_waiters.lock().await;
+        waiters.remove(&run_id);
+        drop(waiters);
+        mark_workflow_run_failed(&state.pool, &run_id).await;
+        cleanup_workflow_session(state, &session_id).await;
+        return Err(format!(
+            "could not send workflow command to host OpenCode session {session_id}: \
+             {err} (ensure the opencode-board plugin with workflow command support is \
+             installed and active in the host OpenCode service)"
+        ));
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let mut final_row: Option<(String, Option<i64>, String, i64, Option<i64>)> = None;
+    loop {
+        match sqlx::query(
+            "SELECT status, exit_code, output_tail, timed_out, duration_ms \
+             FROM workflow_command_runs WHERE id = ?",
+        )
+        .bind(&run_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some(row)) => {
+                let status: String = row.get("status");
+                let exit_code: Option<i64> = row.try_get("exit_code").ok().flatten();
+                let output_tail: String = row.try_get("output_tail").unwrap_or_default();
+                let timed_out_flag: i64 = row.try_get("timed_out").unwrap_or(0);
+                let duration_ms: Option<i64> = row.try_get("duration_ms").ok().flatten();
+                if status != "pending" {
+                    final_row = Some((status, exit_code, output_tail, timed_out_flag, duration_ms));
+                    break;
+                }
+            }
+            Ok(None) => {
+                final_row = Some(("missing".to_owned(), None, String::new(), 0, None));
+                break;
+            }
+            Err(err) => {
+                tracing::error!("workflow command run {run_id}: status query failed: {err}");
+            }
+        }
+        let now_instant = tokio::time::Instant::now();
+        if now_instant >= deadline {
+            timed_out = true;
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now_instant);
+        let sleep_for = remaining.min(std::time::Duration::from_millis(100));
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = rx.changed() => {}
+        }
+    }
+    {
+        let mut waiters = state.workflow_waiters.lock().await;
+        waiters.remove(&run_id);
+    }
+
+    if timed_out {
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "UPDATE workflow_command_runs SET status = 'timed_out', timed_out = 1, \
+             output_tail = '', consumed_at = ? \
+             WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
+        )
+        .bind(&now)
+        .bind(&run_id)
+        .execute(&state.pool)
+        .await;
+        cleanup_workflow_session(state, &session_id).await;
+        return Ok(WorkflowCommandResult {
+            status: format!("timed out after {timeout_secs} second(s)"),
+            success: false,
+            timed_out: true,
+            output_tail: String::new(),
+            session_id: Some(session_id),
+        });
+    }
+
+    cleanup_workflow_session(state, &session_id).await;
+    let Some((status, exit_code, output_tail, timed_out_flag, _duration_ms)) = final_row else {
+        return Err(format!(
+            "host workflow command run {run_id} ended without a result; ensure the \
+             opencode-board plugin with workflow command support is installed and can \
+             reach the board callback URL {callback_url}"
+        ));
+    };
+    match status.as_str() {
+        "completed" => {
+            let exit_code_i32 = exit_code.map(|code| code as i32);
+            let reported_timed_out = timed_out_flag != 0;
+            let success = !reported_timed_out && exit_code_i32 == Some(0);
+            let status_text = if reported_timed_out {
+                format!("timed out after {timeout_secs} second(s)")
+            } else {
+                format!("exit status: {}", exit_code_i32.unwrap_or(1))
+            };
+            Ok(WorkflowCommandResult {
+                status: status_text,
+                success,
+                timed_out: reported_timed_out,
+                output_tail,
+                session_id: Some(session_id),
+            })
+        }
+        "timed_out" => Ok(WorkflowCommandResult {
+            status: format!("timed out after {timeout_secs} second(s)"),
+            success: false,
+            timed_out: true,
+            output_tail: String::new(),
+            session_id: Some(session_id),
+        }),
+        other => Err(format!(
+            "host workflow command run {run_id} did not complete ({other}); ensure the \
+             opencode-board plugin with workflow command support is installed and can \
+             reach the board callback URL {callback_url}"
+        )),
+    }
+}
+
+/// Authenticated per-run callback endpoint:
+/// `POST /api/workflow-commands/{run_id}/complete` (also aliased under
+/// `/api/workflow-runs/...`). Authorization is the one-time run token from
+/// the workflow prompt; the body carries the structured result and may echo
+/// run/card/project/command/cwd for scope verification.
+async fn workflow_command_callback(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(raw_token) = bearer_token_from_headers(&headers).filter(|t| !t.is_empty()) else {
+        return Err(unauthorized());
+    };
+    let row = sqlx::query(
+        "SELECT token_hash, card_id, project_id, command, cwd, timeout_secs, status, \
+         consumed_at, expires_at FROM workflow_command_runs WHERE id = ?",
+    )
+    .bind(&run_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_error)?
+    .ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "workflow command run not found" })),
+        )
+    })?;
+    let expected_hash: String = row.get("token_hash");
+    let actual_hash = sha256_hex(raw_token.as_bytes());
+    if actual_hash != expected_hash {
+        return Err(unauthorized());
+    }
+    let status: String = row.get("status");
+    let consumed_at: Option<String> = row.try_get("consumed_at").ok().flatten();
+    if status != "pending" || consumed_at.is_some() {
+        let message = match status.as_str() {
+            "completed" => "duplicate callback: workflow command result already received",
+            "timed_out" => "workflow command run already timed out",
+            "expired" => "workflow command run expired",
+            "abandoned" => "workflow command run was abandoned by a board restart",
+            "failed" => "workflow command run already failed",
+            _ => "workflow command run is no longer pending",
+        };
+        let code = if status == "expired" {
+            StatusCode::GONE
+        } else {
+            StatusCode::CONFLICT
+        };
+        return Err((code, Json(json!({ "error": message }))));
+    }
+    let now = Utc::now().to_rfc3339();
+    let expires_at: String = row.get("expires_at");
+    if expires_at <= now {
+        let _ = sqlx::query(
+            "UPDATE workflow_command_runs SET status = 'expired', timed_out = 1, \
+             consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
+        )
+        .bind(&now)
+        .bind(&run_id)
+        .execute(&state.pool)
+        .await;
+        return Err((
+            StatusCode::GONE,
+            Json(json!({ "error": "workflow command run expired" })),
+        ));
+    }
+
+    let row_card_id: Option<String> = row.try_get("card_id").ok().flatten();
+    let row_project_id: String = row.get("project_id");
+    let expected_command: String = row.get("command");
+    let expected_cwd: String = row.get("cwd");
+    let timeout_secs: i64 = row.get("timeout_secs");
+    let mut mismatch: Option<&'static str> = None;
+    if let Some(value) = body.get("run_id").filter(|v| !v.is_null()) {
+        if value.as_str() != Some(run_id.as_str()) {
+            mismatch = Some("run_id");
+        }
+    }
+    if mismatch.is_none() {
+        if let Some(value) = body.get("card_id").filter(|v| !v.is_null()) {
+            let ok = match (&row_card_id, value.as_str()) {
+                (Some(expected), Some(got)) => expected == got,
+                _ => false,
+            };
+            if !ok {
+                mismatch = Some("card_id");
+            }
+        }
+    }
+    if mismatch.is_none() {
+        if let Some(value) = body.get("project_id").filter(|v| !v.is_null()) {
+            if value.as_str() != Some(row_project_id.as_str()) {
+                mismatch = Some("project_id");
+            }
+        }
+    }
+    if mismatch.is_none() {
+        if let Some(value) = body.get("command").filter(|v| !v.is_null()) {
+            if value.as_str() != Some(expected_command.as_str()) {
+                mismatch = Some("command");
+            }
+        }
+    }
+    if mismatch.is_none() {
+        if let Some(value) = body.get("cwd").filter(|v| !v.is_null()) {
+            if value.as_str() != Some(expected_cwd.as_str()) {
+                mismatch = Some("cwd");
+            }
+        }
+    }
+    if let Some(field) = mismatch {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("callback {field} does not match the workflow command run scope")
+            })),
+        ));
+    }
+
+    let timed_out = match body.get("timed_out") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(bad_request("timed_out must be a boolean")),
+    };
+    let exit_code: Option<i64> = match body.get("exit_code") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(code) => Some(code),
+            None => return Err(bad_request("exit_code must be an integer")),
+        },
+    };
+    if exit_code.is_none() && !timed_out {
+        return Err(bad_request(
+            "exit_code is required unless timed_out is true",
+        ));
+    }
+    let stdout = match body.get("stdout") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(bad_request("stdout must be a string")),
+    };
+    let stderr = match body.get("stderr") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(bad_request("stderr must be a string")),
+    };
+    let duration_ms: Option<i64> = match body.get("duration_ms") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(ms) if ms >= 0 => Some(ms),
+            _ => return Err(bad_request("duration_ms must be a non-negative integer")),
+        },
+    };
+    let mut combined = stdout;
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    let output_tail = sanitize_workflow_output(&combined);
+
+    let completed_at = Utc::now().to_rfc3339();
+    let result = sqlx::query(
+        "UPDATE workflow_command_runs SET status = 'completed', exit_code = ?, \
+         output_tail = ?, timed_out = ?, duration_ms = ?, completed_at = ?, \
+         consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
+    )
+    .bind(exit_code)
+    .bind(&output_tail)
+    .bind(if timed_out { 1_i64 } else { 0_i64 })
+    .bind(duration_ms)
+    .bind(&completed_at)
+    .bind(&completed_at)
+    .bind(&run_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if result.rows_affected() == 0 {
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM workflow_command_runs WHERE id = ?",
+        )
+        .bind(&run_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+        let message = match current.as_deref() {
+            Some("completed") => "duplicate callback: workflow command result already received",
+            Some("timed_out") => "workflow command run already timed out",
+            Some("expired") => "workflow command run expired",
+            Some("abandoned") => "workflow command run was abandoned by a board restart",
+            _ => "workflow command run is no longer pending",
+        };
+        return Err((StatusCode::CONFLICT, Json(json!({ "error": message }))));
+    }
+    if let Some(tx) = state.workflow_waiters.lock().await.get(&run_id) {
+        let _ = tx.send(());
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "run_id": run_id,
+        "status": "completed",
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "timeout_seconds": timeout_secs,
+        "output_tail_chars": output_tail.chars().count(),
+    })))
+}
+
 /// Run the optional per-project `ticket_start.pre_worktree_command` hook in
-/// the project main checkout before any worktree/session is created. Runs in
-/// both worktree modes (`opencode` and `none`) and regardless of git-ness.
-/// Empty/unset command is a no-op (current behaviour). On success a
-/// human-facing Coordinator comment records the command; on non-zero exit,
-/// spawn failure or timeout this returns `Err` (whose message carries the
-/// command, exit status and truncated output tail) and the caller fails
-/// dispatch into Blocked (retryable) without creating a worktree.
+/// the project main checkout before any worktree/session is created. The
+/// command is dispatched to a dedicated host OpenCode setup session in the
+/// main checkout (never run by the board container) and the structured
+/// result arrives through the authenticated per-run callback. Runs in both
+/// worktree modes (`opencode` and `none`) and regardless of git-ness.
+/// Empty/unset command is a no-op. On success a human-facing Coordinator
+/// comment records the command; on non-zero exit, dispatch/session failure or
+/// timeout this returns `Err` (whose message carries the command, exit
+/// status and truncated output tail) and the caller fails dispatch into
+/// Blocked (retryable) without creating a worktree.
 async fn run_pre_worktree_command(
     state: &AppState,
     card_id: &str,
+    project_id: &str,
     project_directory: &str,
     ticket_start: &TicketStartSettings,
 ) -> Result<(), String> {
@@ -9218,56 +9835,55 @@ async fn run_pre_worktree_command(
     else {
         return Ok(());
     };
-
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(project_directory)
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(PRE_WORKTREE_COMMAND_TIMEOUT_SECS),
-        cmd.output(),
+    let timeout_secs = state.pre_worktree_command_timeout_secs;
+    let envs = landing_command_env(card_id, "", project_directory, "");
+    let result = run_host_workflow_command(
+        state,
+        WorkflowCommandRequest {
+            card_id: Some(card_id.to_owned()),
+            project_id: project_id.to_owned(),
+            purpose: "pre-worktree",
+            command: command.to_owned(),
+            cwd: project_directory.to_owned(),
+            env: envs,
+            timeout_secs,
+        },
     )
     .await;
 
-    match output {
-        Err(_) => Err(format!(
-            "pre-worktree command timed out after {PRE_WORKTREE_COMMAND_TIMEOUT_SECS} seconds: `{command}`"
-        )),
-        Ok(Err(err)) => Err(format!(
+    match result {
+        Err(err) => Err(format!(
             "pre-worktree command could not run: `{command}`: {err}"
         )),
-        Ok(Ok(output)) => {
-            // stdout then stderr, so the last printed line ends up at the
-            // end of the combined text and survives tail truncation.
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr);
+        Ok(outcome) if outcome.timed_out => Err(format!(
+            "pre-worktree command timed out after {timeout_secs} seconds: `{command}` \
+             (host OpenCode session {sid} did not report a result; ensure the \
+             opencode-board plugin with workflow command support is installed and can \
+             reach the board callback URL)",
+            sid = outcome.session_id.as_deref().unwrap_or("?")
+        )),
+        Ok(outcome) if outcome.success => {
+            let tail = outcome.output_tail;
+            let mut body =
+                format!("Pre-worktree command succeeded: `{command}` (exit 0)");
+            if !tail.is_empty() {
+                body.push_str("\n\nOutput tail:\n");
+                body.push_str(&tail);
             }
-            let tail = pre_worktree_output_tail(&combined);
-            if output.status.success() {
-                let mut body =
-                    format!("Pre-worktree command succeeded: `{command}` (exit 0)");
-                if !tail.is_empty() {
-                    body.push_str("\n\nOutput tail:\n");
-                    body.push_str(&tail);
-                }
-                post_landing_outcome_comment(&state.pool, card_id, &body).await;
-                Ok(())
-            } else if tail.is_empty() {
+            post_landing_outcome_comment(&state.pool, card_id, &body).await;
+            Ok(())
+        }
+        Ok(outcome) => {
+            let tail = outcome.output_tail;
+            if tail.is_empty() {
                 Err(format!(
                     "pre-worktree command failed: `{command}` ({})",
-                    output.status
+                    outcome.status
                 ))
             } else {
                 Err(format!(
                     "pre-worktree command failed: `{command}` ({}): {tail}",
-                    output.status
+                    outcome.status
                 ))
             }
         }
@@ -9278,6 +9894,7 @@ async fn run_pre_worktree_command(
 async fn dispatch_to_opencode(
     state: &AppState,
     card_id: &str,
+    project_id: &str,
     candidate: &DispatchCandidate,
     opencode_project_id: &Option<String>,
     project_directory: &str,
@@ -9288,7 +9905,7 @@ async fn dispatch_to_opencode(
     // Optional project hook: runs in the main checkout before any worktree
     // (in either worktree mode). A failure aborts dispatch here, before
     // POST /api/worktree, and the caller marks the card Blocked/retryable.
-    run_pre_worktree_command(state, card_id, project_directory, ticket_start).await?;
+    run_pre_worktree_command(state, card_id, project_id, project_directory, ticket_start).await?;
 
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
@@ -12330,6 +12947,7 @@ async fn coordinator_tick_inner(
         let attempt = dispatch_to_opencode(
             state,
             card_id,
+            &project_id,
             &candidate,
             &opencode_project_id,
             &project_directory,
@@ -15911,74 +16529,34 @@ const PRE_LANDING_COMMAND_TIMEOUT_SECS: u64 = 120;
 const POST_LANDING_COMMAND_TIMEOUT_SECS: u64 = 120;
 /// Timeout for a custom / PR-only landing command sequence.
 const CUSTOM_LANDING_COMMAND_TIMEOUT_SECS: u64 = 300;
-/// How much of a hook command's combined output tail is kept for the
-/// card outcome comment.
-const PRE_LANDING_OUTPUT_TAIL_CHARS: usize = 2000;
-
-fn output_tail(text: &str, max_chars: usize) -> String {
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    text.chars().skip(total - max_chars).collect()
-}
-
-struct PreLandingCommandOutcome {
-    /// Human-readable exit status, e.g. `exit status: 3`, or
-    /// `timed out after 120 second(s)`.
-    status: String,
-    success: bool,
-    timed_out: bool,
-    output_tail: String,
-}
-
-/// Run a shell command via `sh -c` in `dir`, capturing combined
-/// stdout+stderr. The child is killed on timeout (`kill_on_drop`), so a
-/// hanging hook cannot wedge the serialized landing lock forever.
-async fn run_shell_command(
-    dir: &str,
-    command: &str,
-    timeout: std::time::Duration,
-    envs: &[(&str, String)],
-) -> Result<PreLandingCommandOutcome, std::io::Error> {
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(dir)
-        .kill_on_drop(true);
-    for (key, value) in envs {
-        cmd.env(key, value);
-    }
-    let child = cmd.spawn()?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-            Ok(PreLandingCommandOutcome {
-                status: output.status.to_string(),
-                success: output.status.success(),
-                timed_out: false,
-                output_tail: output_tail(combined.trim(), PRE_LANDING_OUTPUT_TAIL_CHARS),
-            })
-        }
-        Ok(Err(err)) => Err(err),
-        Err(_) => Ok(PreLandingCommandOutcome {
-            status: format!("timed out after {} second(s)", timeout.as_secs()),
-            success: false,
-            timed_out: true,
-            output_tail: String::new(),
-        }),
-    }
-}
-
-/// Run the configured pre-landing hook via `sh -c` in the main
-/// checkout, capturing combined stdout+stderr.
+/// Timeout for a landing test-gate command run by a host OpenCode session.
+const LANDING_TEST_COMMAND_TIMEOUT_SECS: u64 = 1800;
+/// Run the configured pre-landing hook through a host OpenCode session in
+/// the main checkout (never via a board-side `sh -c`).
+#[allow(clippy::too_many_arguments)]
 async fn run_pre_landing_command(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
     main_dir: &str,
+    worktree: &str,
     command: &str,
-    timeout: std::time::Duration,
-) -> Result<PreLandingCommandOutcome, std::io::Error> {
-    run_shell_command(main_dir, command, timeout, &[]).await
+    timeout_secs: u64,
+) -> Result<WorkflowCommandResult, String> {
+    let envs = landing_command_env(card_id, "", main_dir, worktree);
+    run_host_workflow_command(
+        state,
+        WorkflowCommandRequest {
+            card_id: Some(card_id.to_owned()),
+            project_id: project_id.to_owned(),
+            purpose: "pre-landing",
+            command: command.to_owned(),
+            cwd: main_dir.to_owned(),
+            env: envs,
+            timeout_secs,
+        },
+    )
+    .await
 }
 
 /// Default PR-only command sequence: push the ticket branch and create a
@@ -16010,10 +16588,15 @@ fn effective_custom_landing_command(instr: &LandingInstructions) -> Option<Strin
 /// Append the post-landing hook outcome as a logged step. The landing has
 /// already completed (main moved / custom command succeeded) when this
 /// runs, so failure/timeout is reported in the outcome comment with the
-/// output tail and remedy but never rolls back or fails the landing.
+/// output tail and remedy but never rolls back or fails the landing. The
+/// hook runs via a host OpenCode session in the main checkout.
+#[allow(clippy::too_many_arguments)]
 async fn append_post_landing_command_step(
+    state: &AppState,
     settings: &ProjectSettings,
+    project_id: &str,
     main_dir: &str,
+    worktree: &str,
     card_id: &str,
     branch: &str,
     steps: &mut Vec<String>,
@@ -16022,9 +16605,22 @@ async fn append_post_landing_command_step(
     if command.is_empty() {
         return;
     }
-    let timeout = std::time::Duration::from_secs(POST_LANDING_COMMAND_TIMEOUT_SECS);
-    let envs = landing_command_env(card_id, branch, main_dir, "");
-    match run_shell_command(main_dir, command, timeout, &envs).await {
+    let timeout_secs = state.post_landing_command_timeout_secs;
+    let envs = landing_command_env(card_id, branch, main_dir, worktree);
+    let result = run_host_workflow_command(
+        state,
+        WorkflowCommandRequest {
+            card_id: Some(card_id.to_owned()),
+            project_id: project_id.to_owned(),
+            purpose: "post-landing",
+            command: command.to_owned(),
+            cwd: main_dir.to_owned(),
+            env: envs,
+            timeout_secs,
+        },
+    )
+    .await;
+    match result {
         Ok(outcome) if outcome.success => {
             let tail = if outcome.output_tail.is_empty() {
                 String::new()
@@ -16056,8 +16652,8 @@ async fn append_post_landing_command_step(
             steps.push(format!(
                 "post-landing-command: `landing.post_landing_command` `{command}` could not \
                  run in the main checkout: {err}; the landing itself already completed and \
-                 stays landed (remedy: make the command runnable with `sh -c` in the main \
-                 checkout)"
+                 stays landed (remedy: make the command runnable by the host OpenCode \
+                 session/plugin shell and ensure the opencode-board plugin is installed)"
             ));
         }
     }
@@ -16068,14 +16664,14 @@ fn landing_command_env(
     branch: &str,
     main_dir: &str,
     worktree_dir: &str,
-) -> Vec<(&'static str, String)> {
+) -> Vec<(String, String)> {
     vec![
-        ("BOARD_CARD_ID", card_id.to_owned()),
-        ("BOARD_CARD_ID8", card_id8(card_id)),
-        ("BOARD_LANDING_BRANCH", branch.to_owned()),
-        ("BOARD_TICKET_BRANCH", branch.to_owned()),
-        ("BOARD_MAIN_DIR", main_dir.to_owned()),
-        ("BOARD_TICKET_WORKTREE", worktree_dir.to_owned()),
+        ("BOARD_CARD_ID".to_owned(), card_id.to_owned()),
+        ("BOARD_CARD_ID8".to_owned(), card_id8(card_id)),
+        ("BOARD_LANDING_BRANCH".to_owned(), branch.to_owned()),
+        ("BOARD_TICKET_BRANCH".to_owned(), branch.to_owned()),
+        ("BOARD_MAIN_DIR".to_owned(), main_dir.to_owned()),
+        ("BOARD_TICKET_WORKTREE".to_owned(), worktree_dir.to_owned()),
     ]
 }
 
@@ -16816,23 +17412,32 @@ async fn run_landing(state: AppState, card_id: String) {
 
     // Per-project freeform pre-landing hook (`landing.pre_landing_command`
     // in `projects.settings_json`, human/coordinator-editable board
-    // storage — never a ticket worktree or card-scoped token): run via
-    // `sh -c` in the MAIN checkout after discovery and BEFORE any
-    // landing preflight, so prep such as `git pull --ff-only` updates
-    // the base main HEAD this landing then uses. It runs for every
+    // storage — never a ticket worktree or card-scoped token): dispatched
+    // to a host OpenCode session in the MAIN checkout after discovery and
+    // BEFORE any landing preflight, so prep such as `git pull --ff-only`
+    // updates the base main HEAD this landing then uses. It runs for every
     // executing strategy incl. `mark-done-only` (approval prep; the
     // "main HEAD unchanged" success line is relative to the post-hook
     // HEAD). Cards with no worktree never start this job (immediate
     // Done in `approve_card`), so the hook is skipped for them. Empty
     // (the default) preserves the previous behaviour exactly. A
-    // non-zero exit, spawn failure or timeout aborts landing before
+    // non-zero exit, dispatch failure or timeout aborts landing before
     // anything is merged: the card stays in Review `failed` and the
     // landing is safely retryable.
     let pre_landing_command = project_settings.landing.pre_landing_command.trim().to_owned();
     if !pre_landing_command.is_empty() {
-        let hook_timeout =
-            std::time::Duration::from_secs(PRE_LANDING_COMMAND_TIMEOUT_SECS);
-        match run_pre_landing_command(&main_dir, &pre_landing_command, hook_timeout).await {
+        let hook_timeout_secs = state.pre_landing_command_timeout_secs;
+        match run_pre_landing_command(
+            &state,
+            &card_id,
+            &project_id,
+            &main_dir,
+            &worktree,
+            &pre_landing_command,
+            hook_timeout_secs,
+        )
+        .await
+        {
             Ok(outcome) if outcome.success => {
                 let tail = if outcome.output_tail.is_empty() {
                     String::new()
@@ -16891,9 +17496,10 @@ async fn run_landing(state: AppState, card_id: String) {
                          `{pre_landing_command}` could not run in the main checkout: {err}"
                     ),
                     "check the command configured as `landing.pre_landing_command` in the \
-                     project settings is runnable with `sh -c` in the main checkout (or \
-                     clear it), then approve again; landing is safely retryable and \
-                     nothing was merged",
+                     project settings is runnable by a host OpenCode session in the main \
+                     checkout (ensure the opencode-board plugin with workflow command \
+                     support is installed, or clear it), then approve again; landing is \
+                     safely retryable and nothing was merged",
                     &steps,
                     Some(&instructions),
                 )
@@ -17176,8 +17782,11 @@ async fn run_landing(state: AppState, card_id: String) {
         }
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
         append_post_landing_command_step(
+            &state,
             &project_settings,
+            &project_id,
             &main_dir,
+            &worktree,
             &card_id,
             &branch,
             &mut steps,
@@ -17365,9 +17974,22 @@ async fn run_landing(state: AppState, card_id: String) {
         } else {
             None
         };
-        let timeout = std::time::Duration::from_secs(CUSTOM_LANDING_COMMAND_TIMEOUT_SECS);
+        let timeout_secs = state.custom_landing_command_timeout_secs;
         let envs = landing_command_env(&card_id, &branch, &main_dir, &worktree);
-        match run_shell_command(&main_dir, &command, timeout, &envs).await {
+        match run_host_workflow_command(
+            &state,
+            WorkflowCommandRequest {
+                card_id: Some(card_id.clone()),
+                project_id: project_id.clone(),
+                purpose: "custom-landing",
+                command: command.clone(),
+                cwd: main_dir.clone(),
+                env: envs,
+                timeout_secs,
+            },
+        )
+        .await
+        {
             Ok(outcome) if outcome.success => {
                 let tail = if outcome.output_tail.is_empty() {
                     String::new()
@@ -17414,9 +18036,10 @@ async fn run_landing(state: AppState, card_id: String) {
                         "custom landing command `{command}` could not run in the main \
                          checkout: {err}"
                     ),
-                    "check the configured custom/pr landing command is runnable with \
-                     `sh -c` in the main checkout, then approve again; landing is safely \
-                     retryable",
+                    "check the configured custom/pr landing command is runnable by a \
+                     host OpenCode session in the main checkout (ensure the \
+                     opencode-board plugin with workflow command support is installed), \
+                     then approve again; landing is safely retryable",
                     &steps,
                     Some(&instructions),
                 )
@@ -17486,8 +18109,11 @@ async fn run_landing(state: AppState, card_id: String) {
         }
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
         append_post_landing_command_step(
+            &state,
             &project_settings,
+            &project_id,
             &main_dir,
+            &worktree,
             &card_id,
             &branch,
             &mut steps,
@@ -17707,36 +18333,48 @@ async fn run_landing(state: AppState, card_id: String) {
     }
 
     // Gate on the AGENTS.md test command(s), in order, in the landing
-    // worktree. Each command that runs is a logged step.
+    // worktree (or configured test_working_directory), each through a
+    // host OpenCode session with a bounded timeout so an agent-side hang
+    // cannot wedge the serialized landing lock. Each command that runs is
+    // a logged step.
     for command in &effective_test_commands {
-        let test_output = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(&test_working_dir)
-            .output()
-            .await;
-        match test_output {
-            Ok(output) if output.status.success() => {
+        let envs = landing_command_env(&card_id, &branch, &main_dir, &worktree);
+        let test_result = run_host_workflow_command(
+            &state,
+            WorkflowCommandRequest {
+                card_id: Some(card_id.clone()),
+                project_id: project_id.clone(),
+                purpose: "landing-test",
+                command: command.clone(),
+                cwd: test_working_dir.clone(),
+                env: envs,
+                timeout_secs: state.landing_test_command_timeout_secs,
+            },
+        )
+        .await;
+        match test_result {
+            Ok(outcome) if outcome.success => {
                 steps.push(format!(
                     "test: `{command}` passed (working directory: {test_working_dir})"
                 ));
             }
-            Ok(output) => {
+            Ok(outcome) => {
                 let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
                 cleanup_landing_worktree(&main_dir, &landing_dir).await;
-                let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-                combined.push_str(&String::from_utf8_lossy(&output.stderr));
-                let snippet: String = combined.chars().take(2000).collect();
+                let detail = if outcome.output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", outcome.output_tail)
+                };
                 fail_landing_step(
                     &state,
                     &card_id,
                     &project_id,
                     "test",
                     &format!(
-                        "landing test command failed: `{command}` (test exit {} in \
-                         working directory {test_working_dir}): {}",
-                        output.status,
-                        snippet.trim()
+                        "landing test command failed: `{command}` (test {} in \
+                         working directory {test_working_dir}){detail}",
+                        outcome.status
                     ),
                     "fix the failure on the ticket branch so the AGENTS.md \
                      test-command passes in the configured landing test working \
@@ -17760,8 +18398,9 @@ async fn run_landing(state: AppState, card_id: String) {
                          directory {test_working_dir}): {err}"
                     ),
                     "check the AGENTS.md test-command and configured landing test \
-                     working directory are runnable with `sh -c`, then approve again; \
-                     main was not touched",
+                     working directory are runnable by a host OpenCode session (ensure \
+                     the opencode-board plugin with workflow command support is \
+                     installed), then approve again; main was not touched",
                     &steps,
                     Some(&instructions),
                 )
@@ -17935,8 +18574,11 @@ async fn run_landing(state: AppState, card_id: String) {
     // Main now points at the merge commit; the landing worktree is done.
     cleanup_landing_worktree(&main_dir, &landing_dir).await;
     append_post_landing_command_step(
+        &state,
         &project_settings,
+        &project_id,
         &main_dir,
+        &worktree,
         &card_id,
         &branch,
         &mut steps,
@@ -26022,9 +26664,17 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     // URL advertised to dispatched agents for the `board` CLI. The board's
     // own listen port is only known to `main`, which sets BOARD_URL from
     // PORT when unset; honour an explicit public URL otherwise.
-    let board_url = std::env::var("BOARD_URL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+    let board_url = config
+        .board_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("BOARD_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .or_else(|| {
             std::env::var("BOARD_PUBLIC_URL")
                 .ok()
@@ -26061,8 +26711,25 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         board_url,
         tx,
         landing_test_command: config.landing_test_command,
+        pre_worktree_command_timeout_secs: config.pre_worktree_command_timeout_secs,
+        pre_landing_command_timeout_secs: config.pre_landing_command_timeout_secs,
+        post_landing_command_timeout_secs: config.post_landing_command_timeout_secs,
+        custom_landing_command_timeout_secs: config.custom_landing_command_timeout_secs,
+        landing_test_command_timeout_secs: config.landing_test_command_timeout_secs,
+        workflow_waiters: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         landing_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
+
+    // Any workflow command run still pending from before a restart has no
+    // live landing/dispatch waiter: abandon it so a late callback is
+    // rejected/ignored instead of lingering forever.
+    let _ = sqlx::query(
+        "UPDATE workflow_command_runs SET status = 'abandoned', timed_out = 1, consumed_at = ? \
+         WHERE status = 'pending' AND consumed_at IS NULL",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .execute(&state.pool)
+    .await;
 
     {
         let relay_state = state.clone();
@@ -26097,6 +26764,14 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/app.js", get(serve_app_js))
         .route("/style.css", get(serve_style_css))
         .route("/healthz", get(healthz))
+        .route(
+            "/api/workflow-commands/{run_id}/complete",
+            post(workflow_command_callback),
+        )
+        .route(
+            "/api/workflow-runs/{run_id}/complete",
+            post(workflow_command_callback),
+        )
         .route("/api/ws", get(ws_handler))
         .route("/api/auth/setup-status", get(setup_status))
         .route("/api/auth/bootstrap", post(bootstrap))
@@ -26880,29 +27555,12 @@ mod landing_instructions_tests {
     }
 
     #[test]
-    fn pre_landing_output_tail_keeps_the_end() {
-        assert_eq!(output_tail("short", 2000), "short");
-        let long = "a".repeat(50) + &"b".repeat(50);
-        let tail = output_tail(&long, 10);
-        assert_eq!(tail, "b".repeat(10));
-    }
-
-    #[test]
-    fn pre_landing_command_times_out() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let outcome = runtime
-            .block_on(run_pre_landing_command(
-                ".",
-                "sleep 5",
-                std::time::Duration::from_millis(50),
-            ))
-            .expect("hook runs");
-        assert!(outcome.timed_out, "status: {}", outcome.status);
-        assert!(!outcome.success);
-        assert!(outcome.status.contains("timed out"), "{}", outcome.status);
+    fn workflow_output_tail_is_bounded_and_keeps_the_end() {
+        let long = "a".repeat(5000) + "tail-marker";
+        let tail = sanitize_workflow_output(&long);
+        assert!(tail.chars().count() <= WORKFLOW_OUTPUT_TAIL_CHARS);
+        assert!(tail.ends_with("tail-marker"), "{tail}");
+        assert!(!tail.contains('\u{0}'));
     }
 
     #[test]

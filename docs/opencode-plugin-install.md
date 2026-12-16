@@ -4,9 +4,17 @@ The `opencode-board` plugin is an optional **V2 server plugin** for OpenCode
 (package `@fayaaz/opencode-board`, source in [`plugin/`](../plugin/README.md)).
 It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_create_card`, `board_update_card`, `board_move_card`,
-`board_comment_card`, `board_assign_card`, `board_status`), a read-only
-`/board` command, and an embedded `opencode-board` skill — over the same HTTP
-API and per-card token the `board` CLI already uses. Packaging, versioning,
+`board_comment_card`, `board_assign_card`, `board_status`), host workflow
+tools (`board_run_workflow_command`, `board_report_workflow_command`), a
+read-only `/board` command, and an embedded `opencode-board` skill — over the
+same HTTP API and per-card token the `board` CLI already uses. The host
+workflow tools are required for project workflow shell commands
+(`pre_worktree_command`, `pre_landing_command`, `post_landing_command`,
+landing `test_commands`, `custom_command`/`pr_command`): the board dispatches
+those commands to a host OpenCode session and waits for the authenticated
+structured callback instead of running `sh -c` in its container. Without the
+plugin (or with an older plugin lacking these tools) those commands fail
+closed with an actionable error. Packaging, versioning,
 and scope are designed in [`docs/opencode-plugin.md`](opencode-plugin.md);
 this page is the install/verify/update/troubleshoot procedure. An agent or
 human following only this page should succeed on the first try.
@@ -55,6 +63,12 @@ the fallback for shell calls.
    `http://127.0.0.1:8787`). With the default Compose setup the board binds
    the host port directly (host networking, no port mapping), so loopback
    works on the host.
+4. **Host shell environment for workflow commands:** the OpenCode process
+   environment supplies the host user's `$HOME`, `SSH_AUTH_SOCK`, git
+   credentials and login-shell `PATH`/toolchains to workflow commands. Make
+   sure the OpenCode service is started in an environment where your SSH
+   agent and dev toolchains are visible (avoid mounting `~/.ssh` into the
+   board container). The board does not run workflow commands itself.
 
 ## Install
 
@@ -117,7 +131,9 @@ Work through these in order; each step has an expected result.
    `@fayaaz/opencode-board`) appears. If it is absent, the spec is not in
    the config OpenCode loaded (global vs project — see above), OpenCode was
    not restarted after installing, or you are on V1 — see
-   [Troubleshooting](#troubleshooting).
+   [Troubleshooting](#troubleshooting). Confirm a session/agent can see
+   `board_run_workflow_command` / `board_report_workflow_command` (used by
+   project workflow shell commands).
 2. **Board server is up (separately).** On the host, the board health check
    answers, e.g. `curl -fs http://127.0.0.1:8787/healthz` (use your
    `BOARD_PORT` if you changed it), or `docker compose ps` shows the
@@ -163,6 +179,9 @@ Work through these in order; each step has an expected result.
   working exactly as before.
 
 ## Troubleshooting
+
+
+**Workflow command fails with "host workflow command ... plugin ..."**: update/reinstall the `opencode-board` plugin so it includes `board_run_workflow_command` and `board_report_workflow_command`, restart OpenCode, confirm `BOARD_URL` is reachable from the host (host networking), and check that the agent's host shell can see your SSH agent/toolchain environment. There is no container `sh -c` fallback; the board fails closed rather than running with the wrong environment.
 
 ### Plugin not loading
 
