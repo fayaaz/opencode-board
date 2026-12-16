@@ -430,6 +430,15 @@ input[type="checkbox"] { width: auto; }
 .chat-activity-indicator.is-refreshing { color: var(--muted); }
 .chat-activity-indicator.is-stalled { color: var(--warn); border: 1px dashed var(--warn); border-radius: 6px; }
 .coordinator-chat-activity { border-top: 1px solid var(--border); }
+/* The activity/typing rows tick their elapsed counter every second: keep
+   them on one line so a growing label can never reflow the transcript above
+   them or shove the latest user message around while a turn is live. */
+.coordinator-chat-typing,
+.chat-activity-indicator {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .chat-queued-label { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--warn); }
 .coordinator-chat-messages-wrap { position: relative; }
 .chat-jump-latest { position: absolute; right: 12px; bottom: 12px; z-index: 5; width: auto; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--accent); background: var(--panel-3); color: var(--text); font-size: 12px; cursor: pointer; box-shadow: 0 6px 20px rgba(0, 0, 0, .45); }

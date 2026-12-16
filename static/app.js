@@ -3647,6 +3647,7 @@ function handleSessionStreamEvent(data) {
         data,
         coordinatorStreamState
       );
+      noteCoordinatorLiveTurnMessage(chatStreamPartIds(data).messageId);
       renderSessionTranscript(
         coordinatorTranscriptMessages,
         $("coordinator-chat-messages"),
@@ -4034,6 +4035,7 @@ function appendOptimisticChatMessage(messageText, key) {
   listEl.appendChild(el);
   fadeInNewChatMessages(listEl, ".coordinator-chat-message-user");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
+  positionCoordinatorOptimisticBubble(listEl);
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return typing;
 }
@@ -4060,6 +4062,7 @@ function removeCoordinatorChatOptimistic(key) {
 
 function clearCoordinatorChatProvisional() {
   const listEl = $("coordinator-chat-messages");
+  clearCoordinatorLiveTurnMessages();
   if (!listEl) return;
   listEl
     .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic, .coordinator-chat-live-transcript")
@@ -4076,6 +4079,105 @@ function clearCoordinatorChatLiveHolders(listEl) {
   if (!el) return;
   el.querySelectorAll(":scope > .coordinator-chat-live-transcript")
     .forEach((holder) => holder.remove());
+}
+
+// Messages that streamed into the coordinator transcript during the pending
+// turn (per-part session events and live partials). They belong to the
+// assistant side of the turn, i.e. BELOW the optimistic user bubble.
+const coordinatorLiveTurnMessageKeys = new Set();
+
+function noteCoordinatorLiveTurnMessage(messageId) {
+  const id = String(messageId || "");
+  if (id) coordinatorLiveTurnMessageKeys.add("s:" + id);
+}
+
+function clearCoordinatorLiveTurnMessages() {
+  coordinatorLiveTurnMessageKeys.clear();
+}
+
+// Content fingerprint of a live/durable transcript message: type + text +
+// tool lifecycle fields only, so the same upstream progress compares equal
+// across the two delivery channels (chat_partial items vs merged session
+// events) even though their raw JSON shape differs.
+function chatLiveContentFingerprint(message) {
+  const parts = Array.isArray(message && message.content)
+    ? message.content
+    : Array.isArray(message && message.parts) ? message.parts : null;
+  if (!parts) return chatSigOf(sessionTextOf(message));
+  return parts
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (!part || typeof part !== "object") return String(part || "");
+      const state = part.state && typeof part.state === "object" ? part.state : {};
+      const type = String(part.type || "");
+      // Reasoning's transient "thinking" marker is a render hint, not
+      // content: the live item and the merged event copy differ only there.
+      const status = type === "tool" ? String(state.status || part.status || "") : "";
+      return [
+        type,
+        String(part.text || ""),
+        String(part.tool || part.name || ""),
+        status,
+        typeof state.input === "string" ? state.input : chatSigOf(state.input),
+        typeof state.output === "string" ? state.output : chatSigOf(state.output),
+      ].join("\u0001");
+    })
+    .join("\u0002");
+}
+
+// Is this live item already rendered in the main coordinator transcript with
+// the same content? Rendering it again in the live holder would duplicate the
+// assistant rows and then flash them away on the next session event.
+function chatLiveItemRepresented(item) {
+  const key = sessionMessageKey(item);
+  if (!key) return false;
+  const fingerprint = chatLiveContentFingerprint(item);
+  return (coordinatorTranscriptMessages || []).some(
+    (message) =>
+      sessionMessageKey(message) === key &&
+      chatLiveContentFingerprint(message) === fingerprint
+  );
+}
+
+// Keep the pending turn's optimistic user bubble above every row that belongs
+// to the assistant/progress side of that turn: streamed live messages, the
+// live-transcript holder, the typing row and the coordinator turn status.
+// The existing node is only moved (never re-created), so its DOM identity is
+// preserved and no enter animation can replay; nothing moves when the order
+// is already right.
+function positionCoordinatorOptimisticBubble(listEl) {
+  const el = listEl || $("coordinator-chat-messages");
+  if (!el || !el.children) return;
+  const optimisticNodes = Array.from(
+    el.querySelectorAll(":scope > .coordinator-chat-optimistic")
+  );
+  if (!optimisticNodes.length) return;
+  let anchor = null;
+  for (const child of Array.from(el.children)) {
+    if (!child || optimisticNodes.indexOf(child) >= 0) continue;
+    const cls = child.classList;
+    if (
+      cls &&
+      (cls.contains("coordinator-chat-live-transcript") ||
+        cls.contains("coordinator-chat-typing") ||
+        cls.contains("coordinator-chat-turn"))
+    ) {
+      anchor = child;
+      break;
+    }
+    const key = child.dataset ? String(child.dataset.chatKey || "") : "";
+    if (key && coordinatorLiveTurnMessageKeys.has(key)) {
+      anchor = child;
+      break;
+    }
+  }
+  if (!anchor) return;
+  const children = Array.from(el.children);
+  for (const optimistic of optimisticNodes) {
+    if (children.indexOf(anchor) < children.indexOf(optimistic)) {
+      el.insertBefore(optimistic, anchor);
+    }
+  }
 }
 
 // Attach the board-added system context returned by the coordinator-chat
@@ -4190,6 +4292,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
   if (isCurrentTarget()) {
     setCoordinatorChatInterruptVisible(true);
     setCoordinatorChatStatus(true);
+    clearCoordinatorLiveTurnMessages();
     appendOptimisticChatMessage(message, optimisticKey);
   }
   let turnId = "";
@@ -4538,6 +4641,9 @@ function handleCoordinatorChatPartial(data) {
   const liveItems = Array.isArray(data.messages) && data.messages.length ? data.messages : null;
   const liveParts = Array.isArray(data.parts) && data.parts.length ? data.parts : null;
   if (liveItems || liveParts) {
+    if (liveItems) {
+      liveItems.forEach((item) => noteCoordinatorLiveTurnMessage(item && item.id));
+    }
     const stickToBottom = updateChatNearBottom(listEl);
     listEl
       .querySelectorAll(":scope > .coordinator-chat-typing")
@@ -4550,13 +4656,26 @@ function handleCoordinatorChatPartial(data) {
       liveEl.dataset.liveCoordinatorTranscript = "true";
       listEl.appendChild(liveEl);
     }
-    const items = liveItems || [{ id: "live-partial", type: "assistant", content: liveParts }];
+    let items = liveItems || [{ id: "live-partial", type: "assistant", content: liveParts }];
+    if (liveItems) {
+      items = liveItems.filter((item) => !chatLiveItemRepresented(item));
+      if (!items.length) {
+        // Everything the partial carries is already on screen in the main
+        // transcript: keep the holder out instead of duplicating it for one
+        // frame and yanking it away on the next event.
+        listEl
+          .querySelectorAll(":scope > .coordinator-chat-live-transcript")
+          .forEach((holder) => holder.remove());
+        return;
+      }
+    }
     renderChatMessages(items, liveEl, { surface: "coordinator" });
     const liveActivityParts = [];
     items.forEach((item) => {
       (transcriptMessageParts(item) || []).forEach((part) => liveActivityParts.push(part));
     });
     setCoordinatorChatStatus(true, chatActivityLabelFromParts(liveActivityParts));
+    positionCoordinatorOptimisticBubble(listEl);
     if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
     return;
   }
@@ -4593,6 +4712,7 @@ function handleCoordinatorChatMessageEvent(data) {
       coordinatorChatPendingTurn = false;
       coordinatorChatSendInFlight = false;
       coordinatorChatPendingTurnId = null;
+      clearCoordinatorLiveTurnMessages();
     }
     await loadCoordinatorChat(pid).catch(() => {});
     if (wasPending) {
@@ -4625,6 +4745,7 @@ function restoreCoordinatorChatTurnState(turns, userTexts) {
   if (!pending.length) {
     // No durable pending turn: only clear state this function owns (never
     // a live in-flight POST, whose finally handler settles it).
+    clearCoordinatorLiveTurnMessages();
     if (!coordinatorChatSendInFlight) {
       coordinatorChatPendingTurn = false;
       coordinatorChatPendingTurnId = null;
@@ -4652,6 +4773,7 @@ function restoreCoordinatorChatTurnState(turns, userTexts) {
   // The stored/transcript echo may already represent this text: drop the
   // restored bubble in that case (same rule as a live optimistic node).
   dropCoordinatorChatOptimisticIfRepresented($("coordinator-chat-messages"), userTexts || []);
+  positionCoordinatorOptimisticBubble($("coordinator-chat-messages"));
 }
 
 // Render the additive `turns` array returned by the messages endpoint:
@@ -4713,6 +4835,7 @@ function renderCoordinatorChatTurns(listEl, pid, turns) {
     if (anchor) listEl.insertBefore(el, anchor);
     else listEl.appendChild(el);
   }
+  positionCoordinatorOptimisticBubble(listEl);
 }
 
 function coordinatorInboxActiveItems() {
@@ -5239,6 +5362,7 @@ async function loadCoordinatorChat(projectId) {
         jumpButtonId: "coordinator-chat-jump-latest",
         enterClass: "chat-enter",
       });
+      positionCoordinatorOptimisticBubble(listEl);
     }
   }
   if (!isCurrent()) return;
@@ -10844,6 +10968,9 @@ function renderSessionTranscript(messages, container, card) {
   for (const child of patched.changed) rebindChatCopy(child);
   restoreChatFind(el, findSnapshot);
   restoreOpenDetails(el, openDetails);
+  if (isCoordinator && !isLiveCoordinatorHolder) {
+    positionCoordinatorOptimisticBubble(el);
+  }
 }
 
 function sessionMessagesRunning(messages) {
