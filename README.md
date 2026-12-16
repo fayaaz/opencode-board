@@ -23,25 +23,25 @@ left to right, project settings in the sidebar, filters above the board.*
 +--------------------------------------------------------------------------+
 | Host                                                                     |
 |                                                                          |
-|  docker container: opencode-board                                        |
+|  docker container: opencode-board (mountless control plane)              |
 |  +------------------------------+       +----------------------------+   |
 |  | opencode-board (Axum, :8787) |       | volume board-data:/data    |   |
 |  |  - embedded static UI        |------>|  board.db (SQLite + WAL)   |   |
 |  |  - coordinator loop          |       +----------------------------+   |
-|  |  - reads OPENCODE_PASSWORD_FILE                                      |
+|  |  - reads OPENCODE_PASSWORD_FILE / OPENCODE_PASSWORD secret           |
 |  +---------------+--------------+                                        |
-|                  | HTTP + basic auth (password from /run/opencode/        |
-|                  | service.json, mounted read-only)                       |
+|                  | HTTP + basic auth (OPENCODE_PASSWORD Docker secret)    |
 |                  v                                                        |
 |        127.0.0.1:<port>  (loopback on host, via host networking)          |
 |  +---------------+--------------+                                        |
 |  | OpenCode service (host)    |  e.g. http://127.0.0.1:49374              |
-|  |  /api/worktree /api/session|                                          |
+|  |  /api/worktree /api/session|  + opencode-board plugin (host-side      |
+|  |  + host workflow/bridge    |    workflow commands + host file/git ops) |
 |  +---------------+--------------+                                        |
-|                  | creates worktrees/sessions in project dirs             |
+|                  | host-side worktrees/sessions/commands                  |
 |                  v                                                        |
-|  bind mount (rw, identity path):  ~/Documents  == container ~/Documents  |
-|    <project>/.opencode/agents/<slug>.md   (read-only; never written)    |
+|  host project trees, worktrees, SSH agent, git and toolchains            |
+|  stay on the host — NOTHING from the host is bind-mounted into container |
 +--------------------------------------------------------------------------+
 ```
 
@@ -50,11 +50,20 @@ host OpenCode service (`OPENCODE_URL`) for project sync, agent/model/provider
 lists, sessions, diffs, permission replies and the host OpenCode V2 **file
 API** routes (`GET /api/fs/read/{path}?location[directory]=...` and
 `POST /api/experimental/fs/write?location[directory]=...&path=...`) used for
-landing guidance, and authenticates with the password from the host's
-`service.json`. The host OpenCode V2 service must expose those file API
-routes for landing discovery, preview and persistence; landing guidance does
-not require a project-directory mount in the board container (project paths
-and git worktree/landing operations work as before).
+landing guidance, and authenticates with the credential injected via the
+`opencode_password` Docker secret or `OPENCODE_PASSWORD` environment variable.
+The host OpenCode V2 service must expose those file API routes for landing
+discovery, preview and persistence; landing guidance does not require a
+project-directory mount in the board container (project paths and git
+worktree/landing operations work as before).
+
+The container is a **mountless control plane**: the only persisted state is
+the `board-data:/data` volume (SQLite + WAL). There are **no project,
+worktree, or `service.json` bind mounts**. Host-side workflow commands and
+host file/git bridge operations run through the host OpenCode service and its
+`opencode-board` plugin (which has the host user's `$HOME`, `SSH_AUTH_SOCK`,
+git credentials, and toolchains); project files, SSH, and toolchains stay on
+the host.
 
 The board container uses **host networking** (`network_mode: host` in
 `docker-compose.yml`) so it can reach the host OpenCode service, which binds
@@ -66,13 +75,19 @@ and reaches OpenCode at `http://127.0.0.1:<port>`.
 
 ## Quickstart
 
-Prerequisites: Docker with Compose v2, and the OpenCode host service running
+Prerequisites: Docker with Compose v2, the OpenCode host service running
 (`opencode service status` prints its URL, e.g. `http://127.0.0.1:49374` — the
-port is dynamic and may change when the service restarts).
+port is dynamic and may change when the service restarts), and the
+`opencode-board` host plugin installed with its host workflow/bridge
+capabilities (see [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md)).
 
 ```sh
 # If the OpenCode port is not the compose default (49374), set it first:
 export OPENCODE_URL=http://127.0.0.1:$(opencode service status | sed 's/.*://;s|/||')
+
+# Inject OpenCode auth as an environment/Docker secret (never a host bind
+# mount). JSON {"password": "..."} from service.json or a raw password both work:
+export OPENCODE_PASSWORD='{"password":"<your-opencode-password>"}'
 
 docker compose up --build -d
 docker compose ps            # wait until the container is healthy
@@ -187,18 +202,17 @@ OpenCode on port 49374) — override them on any other host.
 | --- | --- | --- |
 | `BOARD_PORT` | `8787` | Host port the board listens on. With host networking there is no port mapping: compose passes it to the app as `PORT=${BOARD_PORT:-8787}` and the app binds that host port directly. |
 | `OPENCODE_URL` | `http://127.0.0.1:49374` | URL of the host OpenCode service. The port is dynamic: run `opencode service status` on the host (it prints e.g. `http://127.0.0.1:49374`), take that port, and set `OPENCODE_URL=http://127.0.0.1:<port>`. After an OpenCode restart changes the port, update this and recreate the container (`docker compose up -d`). Host networking is required here: OpenCode binds loopback only, so the board must share the host network namespace to reach `127.0.0.1`. |
-| `OPENCODE_SERVICE_JSON` | `/home/fayaaz/.config/opencode/service.json` | Host path of the OpenCode service password file (`{"password": "..."}`). Mounted read-only into the container at `/run/opencode/service.json`; the board reads it via `OPENCODE_PASSWORD_FILE` (fixed in compose) at startup for HTTP basic auth. Restart/recreate the container after rotating it. |
-| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host directories the board may sync/create projects under. Projects whose canonical directory is outside every root are skipped/rejected. |
-| `PROJECTS_DIR` | `/home/fayaaz/Documents` | Host directory bind-mounted read-write into the container. **Identity-mount requirement:** the compose volume is `"${PROJECTS_DIR}:${PROJECTS_DIR}:rw"` — source and target must be the same absolute path, and `BOARD_PROJECT_ROOTS` must use that same host path. Project directories are stored and passed to OpenCode as host absolute paths, so a remapped container path would break sync, agent-file writes and worktree sessions. |
-| `OPENCODE_WORKTREE_DIR` | `/home/fayaaz/.local/share/opencode/worktree` | Host directory where OpenCode creates git worktrees, bind-mounted identity read-write (`"${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw"`) so the container can copy project agent files (`.opencode/agents/*.md`) into host-created worktrees at dispatch. |
+| `OPENCODE_PASSWORD` | — (required for compose auth) | OpenCode Basic-auth credential injected into the container from the host environment and mounted by Compose as the `opencode_password` Docker secret at `/run/secrets/opencode_password` (`OPENCODE_PASSWORD_FILE` reads it at startup). Accepts a JSON `{"password": "..."}` object (e.g. the contents of `service.json`) or a raw password. **No host file is bind-mounted.** To rotate: update `OPENCODE_PASSWORD` in the host environment / `.env`, then recreate the container (`docker compose up -d --force-recreate`); the board reads credentials once at startup. |
+| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host project directories (host absolute paths reported by OpenCode) the board may sync/create. No host directory is mounted into the container; project tree/worktree access is host-side through OpenCode/plugin. Projects whose canonical directory is outside every root are skipped/rejected. |
+| `PROJECTS_DIR` / `OPENCODE_WORKTREE_DIR` | — (removed) | There are **no host project/worktree bind mounts** anymore. Compose mounts only `board-data:/data`; host project files, worktrees, SSH, and toolchains stay on the host and are accessed via OpenCode or the host plugin. |
 | `COORDINATOR_ENABLED` | `true` | Enables the background coordinator loop that dispatches Ready cards and reconciles In Progress ones. Set `false` to disable (cards can still be triggered manually with "Tick now"). |
 | `COORDINATOR_INTERVAL_SECS` | `30` | Coordinator poll interval in seconds (minimum 1). |
 | `ACCEPTANCE_TIMEOUT_SECS` | `900` | How long a dispatched session may take to become active before the coordinator treats the dispatch as not accepted (see the acceptance probe in [How the coordinator works](#how-the-coordinator-works)). |
 | `ACCEPTANCE_GRACE_SECS` | `60` | Shorter grace period for a *provably dead* dispatch (session never active and no assistant output): surface it as **Blocked** after this many seconds instead of waiting out the full acceptance timeout. |
 | `CHAT_REPLY_TIMEOUT_SECS` | `60` | Coordinator-chat reply capture *idle* timeout: it resets whenever the upstream turn makes progress (new steps, completed tool calls, streamed parts), up to an overall cap of 10×, so long tool-using turns are captured whole. |
 | `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. Set `true` when serving over HTTPS. Not set by the default compose file. |
-| `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — | Binary-only alternatives to the compose password mount: a JSON `{"password": …}` file path (wins) or a raw password value, used for HTTP Basic auth to OpenCode when running via `cargo run`. |
-| `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (ticket/landing worktrees and the agent files copied into them) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
+| `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — | Credential for HTTP Basic auth to OpenCode: a JSON `{"password": …}` / raw file path (wins, set in compose to the Docker secret `/run/secrets/opencode_password`) or a raw password value. For `cargo run` set `OPENCODE_PASSWORD_FILE` to `service.json` or `OPENCODE_PASSWORD` directly. Rotation requires recreating the container in compose (credentials are read once at startup). |
+| `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`), which owns only the `/data` volume. No host project ownership is needed anymore (host files stay on the host). Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
 | `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved canonical project landing settings in `projects.settings_json`, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd)); landing guidance is read/written through the host OpenCode V2 file API, not container-side file reads. Optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
 | `PRE_WORKTREE_COMMAND_TIMEOUT_SECS` / `PRE_LANDING_COMMAND_TIMEOUT_SECS` / `POST_LANDING_COMMAND_TIMEOUT_SECS` / `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS` / `LANDING_TEST_COMMAND_TIMEOUT_SECS` | `300` / `120` / `120` / `300` / `1800` | Per-run wait limits (seconds) for workflow commands dispatched to host OpenCode sessions (`WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS` etc. are accepted aliases). A timeout invalidates the run's one-time callback, interrupts/removes the host session and releases the landing lock; post-landing timeout is logged but non-fatal. |
@@ -1475,7 +1489,7 @@ can branch on it:
 | `124` | `--timeout` elapsed first |
 | `1` | error (including `401` expired/revoked token, `403`, network) |
 
-## OpenCode plugin (optional)
+## OpenCode plugin (host capabilities)
 
 An OpenCode V2 plugin exposes native `board_*` tools
 (`board_list_cards`, `board_get_card`, `board_create_card`,
@@ -1488,16 +1502,25 @@ embedded `opencode-board` skill for cards dispatched by the board. It is a
 thin client for the existing HTTP API (source in `plugin/`): it reuses the
 per-card token already in the dispatch prompt — there is deliberately no
 token/password config option — and it does **not** launch, stop, or manage
-the board server. The board and `board` CLI work unchanged without the
-plugin, and the CLI remains the fallback. **Project workflow shell commands**
-(`pre_worktree_command`, `pre_landing_command`, `post_landing_command`,
-landing `test_commands`, `custom_command` / `pr_command`) require this
-plugin (with workflow-command support) installed and active in the host
-OpenCode service: the board dispatches each command to a host OpenCode
-session and waits for the plugin/agent's authenticated structured callback.
-Without the plugin/tool the command fails closed with an actionable error —
-there is no container `sh -c` fallback. All other board and `board` CLI
-features work unchanged without the plugin.
+the board server. The board and `board` CLI work unchanged without the plugin
+for card metadata, and the CLI remains the fallback.
+
+**Required plugin/version for the mountless deployment:** project workflow
+shell commands (`pre_worktree_command`, `pre_landing_command`,
+`post_landing_command`, `test_commands`, `custom_command` /
+`pr_command`) and host-side file/git bridge operations require an
+`opencode-board` plugin build with host-workflow and host-bridge capabilities
+installed and active in the host OpenCode service. Use the current `#main`
+canary or the pinned `plugin-v0.1.0` release (or newer; `opencode plugin
+update` moves pinned installs), and verify `opencode plugin list` shows
+`opencode-board`. The board dispatches each command/operation to a host
+OpenCode session/plugin tool and waits for the authenticated structured
+callback (duplicate/late/expired/abandoned callbacks are rejected, timeouts
+interrupt/clean up the host session and release the landing lock); there is
+**no container `sh -c` or filesystem/git fallback**. Without the plugin or
+capability the board fails closed with an actionable error naming the plugin
+remedy. All other board and `board` CLI features work unchanged without the
+plugin.
 
 Two modes: **plugin + a separately running board server** (required — the
 server stays a Docker Compose / `cargo run` task, and native tools work in
@@ -1542,22 +1565,35 @@ maintainer release process, and scope are specified in
 - **First-user bootstrap is first-come-first-served.** Until an admin exists,
   any unauthenticated visitor can claim the board. Bootstrap right after
   `docker compose up`.
-- **Password file is mounted read-only** (`:ro`) and never copied into the
-  image (it is not even part of the build context; `.dockerignore` keeps
-  local artifacts out). Keep `OPENCODE_SERVICE_JSON` pointing at the real
-  host file and file permissions tight on the host.
+- **OpenCode credential via Docker secret/env, not a bind mount.** Compose
+  injects `OPENCODE_PASSWORD` as the `opencode_password` secret at
+  `/run/secrets/opencode_password`; it is never copied into the image or
+  written to the board database. Keep the host environment/`.env` permissions
+  tight and rotate by updating `OPENCODE_PASSWORD` and recreating the
+  container (`docker compose up -d --force-recreate`). A raw `service.json`
+  JSON payload (`{"password":"..."}`) or a raw password are both accepted.
+- **Mountless, control-plane container.** The only mount is the `/data`
+  named volume (`board-data`); there are **no project, worktree, or service
+  file bind mounts**. Project files, worktrees, `~/.ssh`, SSH agents, git and
+  developer toolchains stay on the host. Host workflow commands and host
+  file/git bridge operations run through the host OpenCode plugin/session
+  with the host user's environment and one-time per-run callback tokens
+  (OPENCO-144); the board container never executes project shell commands
+  with `sh -c` and never needs read-write access to project trees. The host
+  plugin is trusted code in the host OpenCode process: install it from this
+  repository, keep it current, and treat its host shell/filesystem access as
+  equivalent to the OpenCode user's own account.
 - **Project roots allowlist.** Sync and manual project creation are limited
-  to canonical directories under `BOARD_PROJECT_ROOTS`; keep this as narrow
-  as practical. Note the trade-off: the container has **read-write** access
-  to the whole `PROJECTS_DIR` tree, because worktrees (with copies of the
-  project's agent files) are created there.
+  to project directories under `BOARD_PROJECT_ROOTS`; keep this as narrow as
+  practical. The board stores opaque host paths and sends them to the host
+  OpenCode API/plugin rather than opening project files itself.
 - **Host networking trade-off.** The container uses `network_mode: host`, so
   it shares the host network namespace (required to reach the loopback-bound
   OpenCode service at `127.0.0.1`): there is no network isolation between
   container and host, and the board binds its `PORT` directly on the host.
-  This is mitigated by the other controls: the container still runs as a
-  non-root user, the OpenCode password file is mounted read-only, and
-  project access remains limited by the `BOARD_PROJECT_ROOTS` allowlist.
+  This is mitigated by the other controls: the container runs as a non-root
+  user with only the `/data` volume writable, OpenCode credentials arrive via
+  a secret/env, and host project/worktree operations stay off the container.
 - **Agent API tokens are short-lived and single-project.** Tokens minted
   at dispatch for the `board` CLI are stored hashed, expire after 24h,
   are reused by follow-ups while still valid (re-minted only when expired,
@@ -1575,9 +1611,10 @@ maintainer release process, and scope are specified in
   is revoked when the review ends.
 - **Non-root container user.** The image runs the board as `appuser`
   (uid/gid from `APP_UID`/`APP_GID`, default 1002) via a `gosu` entrypoint —
-  root is used only briefly to `chown /data`. This keeps host files created
-  through the bind mount owned by your host user instead of root. Make sure
-  `APP_UID`/`APP_GID` match the owner of `PROJECTS_DIR`.
+  root is used only briefly to `chown /data`. Only the `/data` volume is
+  owned by the container user; no host project ownership is needed. Keep
+  `/data` on the persistent `board-data` volume (or point `DATABASE_URL` at
+  a documented external SQLite database if you choose that option).
 
 ## Development
 
@@ -1636,10 +1673,25 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
      wrong/missing; no response means `OPENCODE_URL` is wrong (with host
      networking the board shares the host loopback, so `127.0.0.1` must reach
      the loopback-bound OpenCode service).
-  3. `OPENCODE_SERVICE_JSON` exists on the host and is the current file
-     (`{"password": ...}`). The board reads it once at startup — recreate the
-     container after fixing/rotating it.
-  4. `docker compose logs board` for the upstream error text.
+  3. `OPENCODE_PASSWORD` in the host environment/`.env` matches the current
+     host OpenCode credential (JSON `{"password": ...}` copied from
+     `service.json`, or the raw password). Compose injects it as the
+     `opencode_password` Docker secret at `/run/secrets/opencode_password`;
+     the board reads it once at startup — rotate by updating the env and
+     recreating (`docker compose up -d --force-recreate`).
+  4. The host `opencode-board` plugin is installed and current, with host
+     workflow/bridge capabilities (`opencode plugin list`, then
+     `opencode plugin update` / restart OpenCode if stale). See
+     [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md#troubleshooting).
+  5. `docker compose logs board` for the upstream error text.
+- **Host workflow command or host bridge operation fails ("host workflow
+  command ... plugin ...").** The container is mountless and has no fallback:
+  update/reinstall the `opencode-board` host plugin so
+  `board_run_workflow_command`/`board_report_workflow_command` and the host
+  bridge tools are present, restart OpenCode, confirm `BOARD_URL` is reachable
+  from the host, and check the host OpenCode process sees your `$HOME`,
+  `SSH_AUTH_SOCK`, git credentials and toolchain `PATH`. Retry the action
+  (landing is safely retryable; failed cards stay in Review).
 - **Coordinator chat shows a reply but its board-actions do not apply.**
   Check the message's action chips first. A `capture_timeout` chip means
   the capture ended before the upstream turn finished (no progress for
@@ -1664,13 +1716,17 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
   `docker compose exec board curl -fs http://127.0.0.1:8787/healthz`
   (use your `BOARD_PORT`/`PORT` value if you changed it from the default 8787).
   If the host port is taken, start with e.g. `BOARD_PORT=8788 docker compose up -d`.
-- **Sync Projects imports nothing.** The OpenCode project directories must be
-  under `BOARD_PROJECT_ROOTS` *and* mounted with the identity path
-  (`PROJECTS_DIR` source == target == the path in `BOARD_PROJECT_ROOTS`).
-- **Creating an agent fails (500 / permission).** The project directory must
-  be writable by the container user: check ownership on the host
-  (`ls -ld <project>`) against `APP_UID`/`APP_GID` (default 1002/1002); if it
-  differs, rebuild with the host owner's ids: `docker compose up --build -d`.
+- **Sync Projects imports nothing.** The OpenCode project paths must be under
+  `BOARD_PROJECT_ROOTS`. No host directory is mounted into the container;
+  projects are discovered from the host OpenCode API and host paths are
+  passed back opaquely. Check `opencode service status` and the host project
+  paths reported by `GET /api/project`.
+- **Agent sync/creation looks empty or lacks an agent.** Agent definitions
+  live only in `<project>/.opencode/agents/<slug>.md` on the host and are
+  read host-side; the container has no project mount and the Agents tab is a
+  read-only directory. Create/edit the `.md` file on the host where OpenCode
+  runs, then click **Sync agents**; no container permission or
+  `APP_UID`/`APP_GID` change is needed.
 - **Card stuck in Ready.** Coordinator disabled (`COORDINATOR_ENABLED`),
   OpenCode unreachable at dispatch time, or every dispatch candidate the
   card could use is at its `max_concurrent` cap (a card whose explicit pin

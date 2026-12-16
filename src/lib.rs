@@ -898,10 +898,13 @@ impl AppState {
         if let Some(password) = &self.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
+        let response = request.send().await.map_err(|err| {
+            format!(
+                "opencode request failed: {err}; remedy: check OPENCODE_URL points at the \
+                 running host OpenCode service (`opencode service status`) and that the \
+                 opencode-board host plugin/version with workflow/bridge support is installed"
+            )
+        })?;
         let status = response.status();
         let text = response
             .text()
@@ -917,13 +920,29 @@ impl AppState {
         let (status, text) = self.oc_send(request).await?;
         if !status.is_success() {
             let truncated: String = text.chars().take(500).collect();
-            return Err(format!("opencode {status}: {truncated}"));
+            let remedy = if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                "check OPENCODE_PASSWORD / the opencode_password secret matches the host \
+                 OpenCode service and recreate the container after rotating it"
+            } else {
+                "check the host OpenCode service is running at OPENCODE_URL, the board version \
+                 matches the host opencode-board plugin capabilities, and the plugin is current"
+            };
+            return Err(format!(
+                "opencode {status}: {truncated}; remedy: {remedy}"
+            ));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str::<Value>(&text)
-            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+        serde_json::from_str::<Value>(&text).map_err(|err| {
+            format!(
+                "opencode returned invalid JSON: {err}; remedy: verify OPENCODE_URL points at \
+                 the host OpenCode service and that its plugin/host bridge is not returning an \
+                 unexpected response"
+            )
+        })
     }
 
     async fn oc_get_value(&self, path: &str) -> Result<Value, String> {
@@ -16886,10 +16905,12 @@ const LOCAL_LANDING_REL_PATH: &str = ".opencode/landing.md";
 /// Display path of the local landing config in the main checkout (used in
 /// messages/evidence only — no container filesystem access).
 fn local_landing_display(main_dir: &str) -> String {
-    Path::new(main_dir)
-        .join(LOCAL_LANDING_REL_PATH)
-        .display()
-        .to_string()
+    let base = main_dir.trim_end_matches('/');
+    if base.is_empty() {
+        LOCAL_LANDING_REL_PATH.to_owned()
+    } else {
+        format!("{base}/{LOCAL_LANDING_REL_PATH}")
+    }
 }
 
 /// Outcome of landing discovery (see `discover_landing`).
@@ -17040,9 +17061,13 @@ async fn discover_landing(
     // the host file API. The ticket-worktree copy is only a fallback when
     // the main checkout has none.
     let main_agents_source = Path::new(main_dir).join("AGENTS.md");
-    let worktree_agents_source = Path::new(worktree).join("AGENTS.md");
-    let mut agents_candidates = vec![(main_dir.to_owned(), main_agents_source.clone())];
     let worktree_trimmed = worktree.trim();
+    let worktree_agents_source = if worktree_trimmed.is_empty() {
+        PathBuf::from("(no ticket worktree)")
+    } else {
+        Path::new(worktree_trimmed).join("AGENTS.md")
+    };
+    let mut agents_candidates = vec![(main_dir.to_owned(), main_agents_source.clone())];
     if !worktree_trimmed.is_empty() {
         agents_candidates.push((
             worktree_trimmed.to_owned(),
@@ -18925,7 +18950,9 @@ async fn run_landing(state: AppState, card_id: String) {
             &state,
             &card_id,
             &project_id,
-            "Landing failed: worktree missing (card has no worktree_dir)",
+            "Landing failed: worktree missing (card has no worktree_dir). \
+             Remedy: dispatch the card (or move it back to Ready so a worktree is \
+             created) and approve again; nothing was merged and landing is retryable.",
         )
         .await;
         return;
@@ -18935,7 +18962,10 @@ async fn run_landing(state: AppState, card_id: String) {
             &state,
             &card_id,
             &project_id,
-            "Landing failed: worktree missing (worktree directory does not exist)",
+            "Landing failed: worktree missing (worktree directory does not exist). \
+             Remedy: restore the ticket worktree on the host or move the card back to \
+             Ready to create a fresh worktree, then approve again; nothing was merged \
+             and landing is retryable.",
         )
         .await;
         return;

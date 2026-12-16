@@ -37,6 +37,31 @@ stays a Docker Compose / `cargo run` operator task. Without a running server
 the tools simply surface the HTTP/connection error (see
 [Troubleshooting](#troubleshooting)).
 
+### Required host capabilities, version, and security model
+
+The board container is a **mountless control plane** (only the `/data` volume;
+no project, worktree, or `service.json` bind mounts). Host workflow commands
+and host-side file/git bridge operations therefore require an
+`opencode-board` plugin build with **host workflow** + **host bridge**
+capabilities installed and active in the host OpenCode service. The current
+`#main` canary or a pinned `plugin-v0.1.0` release or newer is required; if
+you pinned an older build without `board_run_workflow_command` /
+`board_report_workflow_command`, update it (`opencode plugin update`, or
+remove/re-add the spec) and restart OpenCode. Without those capabilities the
+board fails closed with an actionable plugin/capability error — there is no
+container `sh -c`, filesystem, or git fallback.
+
+**Security model:** the plugin runs in the host OpenCode process with the
+host user's `$HOME`, `SSH_AUTH_SOCK`, git credentials, and toolchain `PATH`,
+so project files, SSH access, git operations, and developer toolchains stay
+on the host instead of being mounted into the container. It reuses the
+per-card dispatch token (no token/password plugin config), and workflow/host
+operations report through authenticated one-time per-run callbacks scoped to
+run id, card/project, command, cwd, and TTL; duplicate/late/expired/abandoned
+callbacks are rejected, output is bounded, and server-side timeouts interrupt
+and clean up the host session and release the landing lock (OPENCO-144).
+Treat the installed plugin as trusted host code and keep it current.
+
 ### Why the tools need a dispatched session
 
 Native `board_*` tools only work in sessions dispatched by OpenCode Board,
@@ -184,7 +209,7 @@ Work through these in order; each step has an expected result.
 ## Troubleshooting
 
 
-**Workflow command fails with "host workflow command ... plugin ..."**: update/reinstall the `opencode-board` plugin so it includes `board_run_workflow_command` and `board_report_workflow_command`, restart OpenCode, confirm `BOARD_URL` is reachable from the host (host networking), and check that the agent's host shell can see your SSH agent/toolchain environment. There is no container `sh -c` fallback; the board fails closed rather than running with the wrong environment.
+**Workflow command or host bridge operation fails with "host workflow command ... plugin ..."**: update/reinstall the `opencode-board` plugin so it includes the host workflow/bridge capabilities (`board_run_workflow_command`, `board_report_workflow_command`, and current host bridge tools), restart OpenCode, confirm `BOARD_URL` is reachable from the host (host networking), and check that the OpenCode host process can see your `$HOME`, SSH agent (`SSH_AUTH_SOCK`), git credentials, and toolchain `PATH`. The board container has no project bind mounts and no `sh -c`/filesystem fallback; it fails closed rather than running with the wrong environment. After fixing the plugin/host environment, retry the card action (landing is safely retryable and failed cards stay in Review).
 
 ### Plugin not loading
 
