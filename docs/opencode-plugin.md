@@ -117,7 +117,7 @@ GitHub install work from a Rust-first repository.
 Server part only, loaded into OpenCode. It is a thin integration over the
 existing board API:
 
-1. **Native `board_*` tools.** The plugin registers eight tools with the
+1. **Native `board_*` tools.** The plugin registers twelve tools with the
    stable `board_` prefix (they are not namespaced dynamically):
    - `board_list_cards` — list cards in the token's project, optional
      `list_kind`.
@@ -139,6 +139,14 @@ existing board API:
      returning the CLI exit-code semantics as structured data.
    - `board_status` — board URL, reachability (`GET /healthz`), token validity
      (`GET /api/projects`).
+   - `board_run_workflow_command` — execute the pending host workflow command
+     (exact command/cwd/env from the prompt's ```board-workflow``` context) in
+     the host shell and report the structured exit code/output to the board's
+     authenticated per-run callback.
+   - `board_report_workflow_command` — report the structured result of a
+     pending host workflow command after the agent runs it with its host
+     shell tool (`run_id`, `exit_code`, `stdout`, `stderr`, `duration_ms`,
+     `timed_out`).
 2. **`/board` command (read-only).** Shows a read-only snapshot of the
    token's project as JSON (all cards, or one list kind with
    `/board in-progress`). It never mutates the board; mutations are tools.
@@ -149,7 +157,9 @@ existing board API:
    it).
 4. **Prompt hook for credentials.** `session.hook("prompt")` recognizes the
    board's dispatch context block (with the dispatch prefix as fallback) and
-   remembers the per-card token for that session.
+   remembers the per-card token for that session. It also records the
+   one-time per-run context from the board's fenced ```board-workflow``` block
+   used for host workflow commands.
 
 ### Authentication: borrow the dispatch token, add no new auth
 
@@ -195,6 +205,54 @@ cookie login, and no admin credentials. If a session has no board token, tools
 return an actionable error and `/board` explains that native tools only work in
 a session dispatched by OpenCode Board; the existing `board` CLI remains
 available for token-prefixed shell calls.
+
+### Host workflow commands (`board-workflow` context)
+
+Project workflow shell commands (`ticket_start.pre_worktree_command`,
+`landing.pre_landing_command`, `landing.test_commands`,
+`landing.custom_command`/`pr_command`, `landing.post_landing_command`) are
+never executed by the board container. The board creates a short-lived host
+OpenCode session in the command's working directory and sends a prompt
+containing the exact command/cwd/env plus a fenced one-time context:
+
+````text
+```board-workflow
+{"kind":"workflow-command","run_id":"<uuid>","token":"<64-hex>","url":"http://127.0.0.1:8787","callback_url":"http://127.0.0.1:8787/api/workflow-commands/<uuid>/complete","card_id":"<id>","project_id":"<id>","purpose":"landing-test","command":"cargo test","cwd":"<absolute path>","env":{"BOARD_CARD_ID":"<id>","BOARD_CARD_ID2":"…"},"timeout_seconds":1800}
+```
+````
+
+`pre_worktree_command` runs in ONE new card-start host session created with
+the card's selected implementer agent/model in the main checkout; on success
+the board keeps that same session id, creates the ticket worktree, moves/
+repoints the session to the worktree and sends the implementer task prompt
+to it (no second implementer session). On failure/timeout the session is
+cleaned up and no worktree or implementer prompt is created. Approval/landing
+commands (`pre_landing_command`, `test_commands`, `custom_command`/
+`pr_command`, `post_landing_command`) reuse the implementer's existing card
+session when it still exists and is usable (waiting briefly if busy/running
+or waiting on a permission/question, falling back to a new short-lived
+session in the project main checkout when archived/deleted/busy, and logging
+which session kind ran the step plus any fallback reason); post-landing uses
+the same routing, preferring the implementer session again if it is usable
+by then. Each prompt carries an explicit per-command `cwd`
+(the implementer session's own directory is the ticket worktree, while
+landing hooks/tests may target main or the landing worktree) and the
+callback uses the per-run token, so it keeps working after Done revokes the
+card token. Short-lived sessions are cleaned up, not counted as card
+attempts, and every landing step logs the executing session id.
+
+The agent either calls `board_run_workflow_command` (the plugin executes the
+exact command through the host shell with `$HOME`, `SSH_AUTH_SOCK`, git
+credentials and `PATH` from the OpenCode process and posts the structured
+result) or runs it with its own host shell tool and reports through
+`board_report_workflow_command`. The callback endpoint validates the
+one-time token hash, run id, card/project scope, command, cwd and TTL, rejects
+duplicates/expired/abandoned runs, truncates the stored output tail (~2000
+chars) and wakes the waiting dispatch/landing job. On server-side timeout the
+board invalidates the run, interrupts and removes the host session and
+releases the landing lock; post-landing failures are logged non-fatally.
+Without the plugin/workflow tool the command fails closed with an actionable
+error (no container `sh -c` fallback).
 
 ### Non-goals (explicit)
 
@@ -325,9 +383,9 @@ Behavioral contract for the implementation:
 | **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
 | **Identity mounts** | Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
-| **Embedded static/migrations** | No changes to `static/`, `migrations/`, `src/lib.rs` routes, or the schema. The plugin only calls existing routes the card token is already allowed to use. |
+| **Embedded static/migrations** | Board changes for host workflow commands are the additive `migrations/0030_workflow_command_runs.sql` migration and the per-run `/api/workflow-commands/{run_id}/complete` callback; card tools still only call existing card-token routes. |
 | **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
-| **Backward compatibility** | The board and `board` CLI work exactly as before when the plugin is absent. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
+| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands now require the plugin's host workflow tools and fail closed with an actionable error without them. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 
 The prompt contract is pinned by tests (`tests/board_cli.rs`,
 `tests/coordinator_cli.rs`) — they parse the fenced `board-context` JSON
