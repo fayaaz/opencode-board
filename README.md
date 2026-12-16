@@ -161,7 +161,7 @@ OpenCode on port 49374) — override them on any other host.
 | `BOARD_PORT` | `8787` | Host port the board listens on. With host networking there is no port mapping: compose passes it to the app as `PORT=${BOARD_PORT:-8787}` and the app binds that host port directly. |
 | `OPENCODE_URL` | `http://127.0.0.1:49374` | URL of the host OpenCode service. The port is dynamic: run `opencode service status` on the host (it prints e.g. `http://127.0.0.1:49374`), take that port, and set `OPENCODE_URL=http://127.0.0.1:<port>`. After an OpenCode restart changes the port, update this and recreate the container (`docker compose up -d`). Host networking is required here: OpenCode binds loopback only, so the board must share the host network namespace to reach `127.0.0.1`. |
 | `OPENCODE_SERVICE_JSON` | `/home/fayaaz/.config/opencode/service.json` | Host path of the OpenCode service password file (`{"password": "..."}`). Mounted read-only into the container at `/run/opencode/service.json`; the board reads it via `OPENCODE_PASSWORD_FILE` (fixed in compose) at startup for HTTP basic auth. Restart/recreate the container after rotating it. |
-| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host directories the board may sync/create projects under. Projects whose canonical directory is outside every root are skipped/rejected. |
+| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host directories the board may sync/create projects under. Paths are normalized lexically (no symlink or filesystem resolution) and OpenCode's canonical project metadata is authoritative, since the container cannot resolve host paths; projects whose normalized directory is outside every root are skipped/rejected. |
 | `PROJECTS_DIR` | `/home/fayaaz/Documents` | Host directory bind-mounted read-write into the container. **Identity-mount requirement:** the compose volume is `"${PROJECTS_DIR}:${PROJECTS_DIR}:rw"` — source and target must be the same absolute path, and `BOARD_PROJECT_ROOTS` must use that same host path. Project directories are stored and passed to OpenCode as host absolute paths, so a remapped container path would break sync, agent-file writes and worktree sessions. |
 | `OPENCODE_WORKTREE_DIR` | `/home/fayaaz/.local/share/opencode/worktree` | Host directory where OpenCode creates git worktrees, bind-mounted identity read-write (`"${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw"`) so the container can copy project agent files (`.opencode/agents/*.md`) into host-created worktrees at dispatch. |
 | `COORDINATOR_ENABLED` | `true` | Enables the background coordinator loop that dispatches Ready cards and reconciles In Progress ones. Set `false` to disable (cards can still be triggered manually with "Tick now"). |
@@ -1492,7 +1492,9 @@ maintainer release process, and scope are specified in
   local artifacts out). Keep `OPENCODE_SERVICE_JSON` pointing at the real
   host file and file permissions tight on the host.
 - **Project roots allowlist.** Sync and manual project creation are limited
-  to canonical directories under `BOARD_PROJECT_ROOTS`; keep this as narrow
+  to lexically normalized directories under `BOARD_PROJECT_ROOTS` (the board
+  never resolves host paths against the container filesystem; OpenCode's
+  canonical project metadata is authoritative); keep this as narrow
   as practical. Note the trade-off: the container has **read-write** access
   to the whole `PROJECTS_DIR` tree, because worktrees (with copies of the
   project's agent files) are created there.

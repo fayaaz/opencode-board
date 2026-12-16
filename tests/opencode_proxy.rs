@@ -47,6 +47,10 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
 struct FakeState {
     root: String,
     expected_auth: String,
+    /// Entries returned by `GET /api/project`. Tests that need a custom
+    /// project list (e.g. a symlinked project inside the root) spawn the
+    /// fake with their own entries.
+    projects: Vec<Value>,
 }
 
 fn require_auth(
@@ -80,12 +84,7 @@ async fn fake_projects(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers, &state)?;
-    let root = state.root.trim_end_matches('/');
-    Ok(Json(json!([
-        { "id": "oc-1", "canonical": format!("{root}/alpha") },
-        { "id": "oc-2", "canonical": format!("{root}/beta") },
-        { "id": "oc-3", "canonical": "/etc/outside" },
-    ])))
+    Ok(Json(Value::Array(state.projects.clone())))
 }
 
 async fn fake_agent(
@@ -120,9 +119,24 @@ async fn fake_provider(
 }
 
 async fn spawn_fake_opencode(root: &Path) -> String {
+    let root_str = root.display().to_string();
+    let trimmed = root_str.trim_end_matches('/');
+    spawn_fake_opencode_with_projects(
+        root,
+        vec![
+            json!({ "id": "oc-1", "canonical": format!("{trimmed}/alpha") }),
+            json!({ "id": "oc-2", "canonical": format!("{trimmed}/beta") }),
+            json!({ "id": "oc-3", "canonical": "/etc/outside" }),
+        ],
+    )
+    .await
+}
+
+async fn spawn_fake_opencode_with_projects(root: &Path, projects: Vec<Value>) -> String {
     let state = FakeState {
         root: root.display().to_string(),
         expected_auth: EXPECTED_AUTH.to_owned(),
+        projects,
     };
     let app = Router::new()
         .route("/api/info", get(fake_info))
@@ -420,6 +434,55 @@ async fn sync_imports_alpha_beta_skips_outside_idempotent_and_seeds_board() {
         .as_array()
         .unwrap_or_else(|| panic!("board.lists should be an array, got: {board}"));
     assert_eq!(lists.len(), 6, "synced project board should have 6 lists, got: {board}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sync_trusts_opencode_canonical_for_symlinked_project_inside_root() {
+    let root = temp_project_root();
+
+    // A directory OUTSIDE the configured root, and `<root>/linked` pointing
+    // at it. OpenCode reports the project as `<root>/linked`, which is what
+    // the board must trust instead of resolving the symlink itself.
+    let outside = std::env::temp_dir().join(format!(
+        "opencode-board-proxy-outside-{}",
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&outside).expect("outside dir should be creatable");
+    let outside = std::fs::canonicalize(&outside).expect("outside dir should canonicalize");
+    let linked = root.join("linked");
+    std::os::unix::fs::symlink(&outside, &linked).expect("symlink should be creatable");
+
+    let fake_url = spawn_fake_opencode_with_projects(
+        &root,
+        vec![json!({ "id": "oc-link", "canonical": linked.display().to_string() })],
+    )
+    .await;
+    let db_url = temp_database_url();
+    let app = app_with(&db_url, &fake_url, Some("testpw"), &root).await;
+    let cookie = bootstrap_cookie(app.clone()).await;
+
+    let body = sync_ok(app.clone(), &cookie).await;
+    assert_eq!(
+        body["synced"],
+        json!(1),
+        "OpenCode project at the symlink path inside the root should sync, got: {body}"
+    );
+    assert_eq!(
+        body["skipped"],
+        json!(0),
+        "OpenCode project at the symlink path inside the root should not be skipped, got: {body}"
+    );
+
+    let projects = list_projects(app, &cookie).await;
+    assert!(
+        projects
+            .iter()
+            .any(|p| directory_of(p) == linked.display().to_string()),
+        "project directory must be exactly {:?} (OpenCode's canonical, not the symlink target {:?}), got: {projects:?}",
+        linked.display().to_string(),
+        outside.display().to_string()
+    );
 }
 
 #[tokio::test]

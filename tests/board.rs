@@ -308,6 +308,55 @@ async fn create_project_directory_outside_roots_returns_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn create_project_accepts_symlink_inside_root_lexically_and_rejects_relative_directory() {
+    let (app, cookie, root) = setup().await;
+
+    // `<root>/linked` is a symlink to a directory outside the root. The board
+    // container must validate the lexical path only, not resolve the symlink.
+    let outside = outside_dir();
+    let linked = root.join("linked");
+    std::os::unix::fs::symlink(&outside, &linked).expect("symlink should be creatable");
+
+    let (status, _h, body) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Linked", "directory": linked.display().to_string() }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "symlink inside the project root should be accepted lexically, got body: {body}"
+    );
+    assert_eq!(
+        body["directory"],
+        linked.display().to_string(),
+        "created project directory must be the lexical path {:?}, not the symlink target {:?}, got: {body}",
+        linked.display().to_string(),
+        outside.display().to_string()
+    );
+
+    let (status, _h, body) = post_json(
+        app,
+        "/api/projects",
+        &json!({ "name": "Relative", "directory": "relative/path" }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "relative directory should be rejected, got body: {body}"
+    );
+    assert!(
+        body.to_string().to_lowercase().contains("absolute"),
+        "relative-directory error should mention that an absolute path is required, got: {body}"
+    );
+}
+
 #[tokio::test]
 async fn create_project_empty_name_returns_400() {
     let (app, cookie, root) = setup().await;

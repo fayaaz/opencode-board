@@ -1595,8 +1595,21 @@ fn normalize_absolute_path(path: &Path) -> PathBuf {
     out
 }
 
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_absolute_path(path))
+/// Lexically normalize `path` and return it when it lies under one of the
+/// configured project roots, else `None`.
+///
+/// The board runs in a container that cannot resolve host paths reliably, so
+/// this never touches the filesystem: `.`/`..`/trailing slashes are folded
+/// textually and `Path::starts_with` compares whole components (a root
+/// `/a/b` never matches `/a/bc`). OpenCode's canonical project metadata is
+/// authoritative for sync, so a symlink under a root is accepted by its
+/// lexical path rather than resolved.
+fn normalize_under_project_roots(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_absolute_path(path);
+    roots
+        .iter()
+        .any(|root| normalized.starts_with(normalize_absolute_path(root)))
+        .then_some(normalized)
 }
 
 fn is_git_dir(directory: &str) -> bool {
@@ -6126,14 +6139,14 @@ async fn create_project(
         return Err(bad_request("directory is required"));
     }
 
-    let canonical_dir = canonicalize_or_normalize(Path::new(&directory_raw));
-    let under_root = state
-        .project_roots
-        .iter()
-        .any(|root| canonical_dir.starts_with(canonicalize_or_normalize(root)));
-    if !under_root {
-        return Err(bad_request("directory is outside project roots"));
+    if !Path::new(&directory_raw).is_absolute() {
+        return Err(bad_request("directory must be an absolute path"));
     }
+    let Some(canonical_dir) =
+        normalize_under_project_roots(&state.project_roots, Path::new(&directory_raw))
+    else {
+        return Err(bad_request("directory is outside project roots"));
+    };
     let directory = canonical_dir.display().to_string();
 
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE directory = ?")
@@ -7790,15 +7803,12 @@ async fn sync_projects(
             skipped += 1;
             continue;
         };
-        let canonical_path = canonicalize_or_normalize(Path::new(canonical_raw));
-        let under_root = state
-            .project_roots
-            .iter()
-            .any(|root| canonical_path.starts_with(canonicalize_or_normalize(root)));
-        if !under_root {
+        let Some(canonical_path) =
+            normalize_under_project_roots(&state.project_roots, Path::new(canonical_raw))
+        else {
             skipped += 1;
             continue;
-        }
+        };
         let directory = canonical_path.display().to_string();
         let name = canonical_path
             .file_name()
