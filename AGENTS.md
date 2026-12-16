@@ -52,6 +52,18 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
 | OpenCode plugin (host) | `plugin/` | Optional V2 server plugin (`@fayaaz/opencode-board`, id `opencode-board`) loaded into the **host OpenCode process**, not the board container: native `board_*` tools, read-only `/board`, embedded skill; a thin client reusing the per-card dispatch token (no token/password config option, never launches the board server). Agent-facing install/verify/update/troubleshooting instructions: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md) (design: `docs/opencode-plugin.md`). |
 | Deployment | `Dockerfile`, `docker-compose.yml` | Multi-stage Rust build (`rust:1-bookworm` builder → runtime, non-root `appuser` via `gosu` entrypoint). Compose uses **host networking** because OpenCode binds loopback only; there is no port mapping — the app binds `$PORT` (from `BOARD_PORT`, default 8787) directly on the host. |
 
+**Host-side landing plumbing:** landing git/filesystem plumbing (preflight
+status/branch/merge-base/commits, isolated worktree lifecycle, merge/squash/
+rebase-ff, conflict inspection/abort, commit, dirty-main stash/clean,
+ff-only, landing file read/write and cleanup) is executed host-side through
+the `opencode-board` plugin's deterministic host-operation bridge
+(`board_run_host_operation`, fixed operations with structured callback
+results). The board stores/uses host-returned path strings and never runs
+container-side `run_git`/`std::fs`/`Path` operations on project paths; if
+host OpenCode or the plugin with host-operation support is unavailable,
+landing/choice/approval fails closed with an actionable error and no
+container fallback.
+
 ### Card lifecycle (the core flow)
 
 List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
@@ -621,7 +633,12 @@ can also write or edit `.opencode/landing.md` by hand (or ask the
 coordinator to) and approve again. A genuinely conflicting instruction
 is always surfaced and asked, never resolved by guessing.
 
-How landing runs, step by step (each step named in the outcome comment):
+How landing runs, step by step (each step named in the outcome comment).
+All git/filesystem plumbing in these steps is executed host-side via the
+`opencode-board` plugin deterministic host-operation bridge
+(`board_run_host_operation`); the board uses host-returned path strings and
+fails closed with an actionable error if the host/plugin is unavailable (no
+container git/fs fallback):
 
 1. **Discover** the plan in the precedence order above (local
    `.opencode/landing.md` in main, structured AGENTS.md, inference,

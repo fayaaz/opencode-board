@@ -923,8 +923,17 @@ showing the prompt never auto-approves anything.
 ### Landing follows the project's settings and AGENTS.md
 
 Approving a card with a worktree does not run a hardcoded board recipe.
-The serialized landing job discovers the landing plan in this precedence
-order:
+Landing git/filesystem plumbing (discovery/preview reads, preflight
+status/branch/merge-base/commits, isolated worktree add/remove,
+merge/squash/rebase-ff, conflict inspection/abort, commit, dirty-main
+stash/clean, fast-forward, landing file reads/writes and cleanup) runs
+host-side via the `opencode-board` plugin's deterministic host-operation
+bridge (`board_run_host_operation`): the board uses host-returned path
+strings, never runs git or filesystem operations on project paths in its
+container, and fails closed with an actionable error if host OpenCode or the
+plugin with host-operation support is unavailable (see
+[`docs/opencode-plugin.md`](docs/opencode-plugin.md)). The serialized landing
+job discovers the landing plan in this precedence order:
 
 1. **Per-project landing settings in the board** (`projects.settings_json`,
    edited via the API/UI or the coordinator action above). These take
@@ -1424,7 +1433,16 @@ support) installed and active in the host OpenCode service: the board
 dispatches each command to a host OpenCode session and waits for the
 plugin/agent's authenticated structured callback. Without the plugin/tool the
 command fails closed with an actionable error — there is no container `sh -c`
-fallback. All other board and `board` CLI features work unchanged without the
+fallback. Landing git/filesystem plumbing (preflight status/branch/merge-base
+and commit counts, isolated worktree add/remove, merge/squash/rebase-ff,
+conflict inspection/abort, commit, dirty-main stash/clean, fast-forward, and
+landing file reads/writes) also runs host-side through the plugin's
+deterministic host-operation bridge (`board_run_host_operation`): the board
+uses host-returned path strings, never runs git or filesystem operations on
+project paths in the container, and fails closed with an actionable error if
+host OpenCode or the plugin/host-operation support is unavailable (see
+[`docs/opencode-plugin.md`](docs/opencode-plugin.md)). All other board and
+`board` CLI features work unchanged without the
 plugin.
 
 Two modes: **plugin + a separately running board server** (required — the

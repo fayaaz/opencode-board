@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBoardClientResolver } from "../src/board-client.ts";
@@ -155,5 +155,213 @@ describe("host workflow command tools", () => {
     await expect(
       byName.get("board_run_workflow_command")!.execute({ run_id: "nope" }, { sessionID: "ses-none" }),
     ).rejects.toThrow(/no host workflow command context/);
+  });
+});
+
+function hostOperationPrompt(
+  callbackUrl: string,
+  runId: string,
+  operation: string,
+  args: Record<string, unknown>,
+): string {
+  const block = {
+    kind: "host-operation",
+    run_id: runId,
+    token: RUN_TOKEN,
+    url: callbackUrl,
+    callback_url: `${callbackUrl}/api/workflow-commands/${runId}/complete`,
+    card_id: "card-1",
+    project_id: "proj-1",
+    purpose: "landing-host-operation",
+    operation,
+    args,
+    timeout_seconds: 30,
+  };
+  return `Run the host operation.\n\n\`\`\`board-workflow\n${JSON.stringify(block)}\n\`\`\`\n`;
+}
+
+function hostOperationTool(workflowCache: SessionWorkflowContextCache) {
+  const cache = new SessionCredentialCache();
+  const tools = createBoardTools(createBoardClientResolver({ cache }), {
+    resolveWorkflowContext: async (sessionID) => workflowCache.get(sessionID),
+  });
+  return new Map(tools.map((t) => [t.name, t])).get("board_run_host_operation")!;
+}
+
+describe("host operation bridge tool", () => {
+  test("parseWorkflowContext accepts host-operation blocks without command/cwd and caches them", async () => {
+    callback = startCallbackServer();
+    const text = hostOperationPrompt(callback.url, "run-host-parse", "fs_stat", { path: "/tmp/x" });
+    const parsed = parseWorkflowContext(text) as any;
+    expect(parsed?.kind).toBe("host-operation");
+    expect(parsed?.run_id).toBe("run-host-parse");
+    expect(parsed?.token).toBe(RUN_TOKEN);
+    expect(parsed?.operation).toBe("fs_stat");
+    expect(parsed?.args).toEqual({ path: "/tmp/x" });
+    expect(parsed?.callback_url).toBe(
+      `${callback.url}/api/workflow-commands/run-host-parse/complete`,
+    );
+
+    const credentialCache = new SessionCredentialCache();
+    const workflowCache = new SessionWorkflowContextCache();
+    const hook = createPromptHook(credentialCache, undefined, workflowCache);
+    hook({ sessionID: "ses-host", prompt: { text } });
+    const cached = workflowCache.get("ses-host") as any;
+    expect(cached?.kind).toBe("host-operation");
+    expect(cached?.operation).toBe("fs_stat");
+    expect(cached?.args).toEqual({ path: "/tmp/x" });
+  });
+
+  test("board_run_host_operation executes fs_write_text and posts the authenticated callback", async () => {
+    callback = startCallbackServer();
+    const dir = mkdtempSync(join(tmpdir(), "board-host-op-write-"));
+    const target = join(dir, "nested", "dir", "marker.txt");
+    const workflowCache = new SessionWorkflowContextCache();
+    const hook = createPromptHook(new SessionCredentialCache(), undefined, workflowCache);
+    hook({
+      sessionID: "ses-host-write",
+      prompt: {
+        text: hostOperationPrompt(callback.url, "run-write", "fs_write_text", {
+          path: target,
+          content: "host-op-content",
+        }),
+      },
+    });
+    const tool = hostOperationTool(workflowCache);
+    const result = await tool.execute({ run_id: "run-write" }, { sessionID: "ses-host-write" });
+    const parsed = JSON.parse(result.content);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.path).toBe(target);
+    expect(readFileSync(target, "utf8")).toBe("host-op-content");
+    expect(result.content).not.toContain(RUN_TOKEN);
+
+    expect(callback.requests).toHaveLength(1);
+    const call = callback.requests[0];
+    expect(call.path).toBe("/api/workflow-commands/run-write/complete");
+    expect(call.auth).toBe(`Bearer ${RUN_TOKEN}`);
+    expect(call.body).toMatchObject({
+      run_id: "run-write",
+      card_id: "card-1",
+      project_id: "proj-1",
+      operation: "fs_write_text",
+      args: { path: target, content: "host-op-content" },
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      timed_out: false,
+    });
+    expect(typeof call.body.duration_ms).toBe("number");
+    expect(call.body.result).toMatchObject({ ok: true, path: target });
+  });
+
+  test("board_run_host_operation executes fs_stat and landing_layout locally", async () => {
+    callback = startCallbackServer();
+    const dir = mkdtempSync(join(tmpdir(), "board-host-op-stat-"));
+    const existing = join(dir, "existing.txt");
+    writeFileSync(existing, "hello");
+    const workflowCache = new SessionWorkflowContextCache();
+    const hook = createPromptHook(new SessionCredentialCache(), undefined, workflowCache);
+    hook({
+      sessionID: "ses-host-stat",
+      prompt: {
+        text: hostOperationPrompt(callback.url, "run-stat", "fs_stat", { path: existing }),
+      },
+    });
+    const tool = hostOperationTool(workflowCache);
+    const statResult = await tool.execute({ run_id: "run-stat" }, { sessionID: "ses-host-stat" });
+    expect(JSON.parse(statResult.content)).toEqual({
+      ok: true,
+      exists: true,
+      is_dir: false,
+      is_file: true,
+    });
+    expect(callback.requests).toHaveLength(1);
+    expect(callback.requests[0].body).toMatchObject({
+      run_id: "run-stat",
+      operation: "fs_stat",
+      args: { path: existing },
+      exit_code: 0,
+      result: { ok: true, exists: true, is_dir: false, is_file: true },
+    });
+
+    const mainDir = join(dir, "repo");
+    const worktree = join(dir, "wt", "task-1");
+    hook({
+      sessionID: "ses-host-layout",
+      prompt: {
+        text: hostOperationPrompt(callback.url, "run-layout", "landing_layout", {
+          main_dir: mainDir,
+          worktree,
+          id8: "abcd1234",
+        }),
+      },
+    });
+    const layoutResult = await tool.execute({ run_id: "run-layout" }, { sessionID: "ses-host-layout" });
+    expect(JSON.parse(layoutResult.content)).toEqual({
+      ok: true,
+      landing_dir: join(dir, ".board-landings", "repo-abcd1234"),
+      local_landing: join(mainDir, ".opencode", "landing.md"),
+      main_agents: join(mainDir, "AGENTS.md"),
+      worktree_agents: join(worktree, "AGENTS.md"),
+      releasing_docs: join(mainDir, "docs", "releasing.md"),
+      memory: join(mainDir, ".opencode", "memory.md"),
+    });
+    expect(callback.requests).toHaveLength(2);
+    expect(callback.requests[1].body).toMatchObject({
+      run_id: "run-layout",
+      card_id: "card-1",
+      project_id: "proj-1",
+      operation: "landing_layout",
+      exit_code: 0,
+      result: {
+        ok: true,
+        landing_dir: join(dir, ".board-landings", "repo-abcd1234"),
+      },
+    });
+    expect(callback.requests[1].auth).toBe(`Bearer ${RUN_TOKEN}`);
+  });
+
+  test("board_run_host_operation rejects mismatched run_id, shell contexts and missing context without leaking tokens", async () => {
+    callback = startCallbackServer();
+    const credentialCache = new SessionCredentialCache();
+    const workflowCache = new SessionWorkflowContextCache();
+    const hook = createPromptHook(credentialCache, undefined, workflowCache);
+    hook({
+      sessionID: "ses-host-reject",
+      prompt: { text: hostOperationPrompt(callback.url, "run-host", "fs_stat", { path: "/tmp/x" }) },
+    });
+    hook({
+      sessionID: "ses-shell-reject",
+      prompt: { text: workflowPrompt(callback.url, "run-shell", "true", "/tmp", {}) },
+    });
+    const tool = hostOperationTool(workflowCache);
+
+    const captureError = async (
+      promise: Promise<unknown>,
+      pattern: RegExp,
+    ): Promise<Error> => {
+      const err = (await promise.then(
+        () => undefined,
+        (e: unknown) => e,
+      )) as Error | undefined;
+      expect(err).toBeInstanceOf(Error);
+      expect(err!.message).toMatch(pattern);
+      expect(err!.message).not.toContain(RUN_TOKEN);
+      return err!;
+    };
+
+    await captureError(
+      tool.execute({ run_id: "wrong-run" }, { sessionID: "ses-host-reject" }),
+      /run_id/,
+    );
+    await captureError(
+      tool.execute({ run_id: "run-shell" }, { sessionID: "ses-shell-reject" }),
+      /host[- ]operation|workflow-command|shell/i,
+    );
+    await captureError(
+      tool.execute({ run_id: "run-none" }, { sessionID: "ses-host-missing" }),
+      /no host (operation|workflow command) context/i,
+    );
+    expect(callback.requests).toHaveLength(0);
   });
 });
