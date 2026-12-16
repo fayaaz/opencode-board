@@ -517,6 +517,14 @@ body.chat-modal-open { overflow: hidden; }
 .card-session-jump-btn { padding: 2px 8px; font-size: 11.5px; border-color: var(--accent); color: var(--text); }
 .coordinator-chat-header h2 { margin: 0; }
 .coordinator-chat-session-select { max-width: 260px; }
+.chat-session-management { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chat-session-filter { width: 150px; max-width: 220px; }
+.chat-session-management button { padding: 3px 8px; font-size: 12px; }
+.sv-session-info { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-family: var(--font-mono); font-size: 11.5px; }
+.sv-session-info[hidden] { display: none; }
+.sv-session-info-row { display: flex; gap: 8px; }
+.sv-session-info-label { color: var(--faint); min-width: 64px; }
+#session-viewer-info-btn { padding: 3px 8px; font-size: 12px; }
 /* Resizable frame: the shell keeps a constant height and the transcript
    scrolls inside it, so long conversations never push the board down. The
    height can be changed by dragging the resize handle at the bottom edge
@@ -672,6 +680,38 @@ body.chat-modal-open { overflow: hidden; }
 pre.sv-code { position: relative; }
 .sv-code-copy-btn { position: absolute; top: 6px; right: 6px; }
 pre.sv-code:hover .sv-code-copy-btn, .sv-code-copy-btn:focus-visible { opacity: 1; }
+
+.chat-message-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.chat-fork-btn, .chat-revert-btn {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .12s ease, color .12s ease, border-color .12s ease;
+}
+.sv-user:hover .chat-message-actions .chat-fork-btn,
+.sv-user:hover .chat-message-actions .chat-revert-btn,
+.sv-assistant:hover .chat-message-actions .chat-fork-btn,
+.sv-assistant:hover .chat-message-actions .chat-revert-btn,
+.chat-fork-btn:focus-visible, .chat-revert-btn:focus-visible {
+  opacity: 1;
+}
+.chat-fork-btn:hover, .chat-revert-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
 
 .chat-find-bar {
   display: flex;

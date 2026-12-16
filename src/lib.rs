@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -830,6 +830,33 @@ fn bad_gateway(message: String) -> (StatusCode, Json<Value>) {
 }
 
 impl AppState {
+    /// Send an authenticated request to the host OpenCode service and decode
+    /// its JSON body: non-2xx statuses become a truncated error string (callers
+    /// map them to `bad_gateway`), empty bodies become `Value::Null`.
+    async fn oc_request(&self, mut request: reqwest::RequestBuilder) -> Result<Value, String> {
+        if let Some(password) = &self.opencode_password {
+            request = request.basic_auth("opencode", Some(password.as_str()));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|err| format!("opencode request failed: {err}"))?;
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+    }
+
     async fn oc_get_value(&self, path: &str) -> Result<Value, String> {
         self.oc_get_value_in_directory(path, None).await
     }
@@ -844,84 +871,34 @@ impl AppState {
         path: &str,
         directory: Option<&str>,
     ) -> Result<Value, String> {
-        let url = format!("{}{}", self.opencode_url, path);
-        let mut request = self.oc_client.get(&url);
+        let mut request = self.oc_client.get(format!("{}{}", self.opencode_url, path));
         if let Some(directory) = directory {
             request = request.header("x-opencode-directory", directory);
         }
-        if let Some(password) = &self.opencode_password {
-            request = request.basic_auth("opencode", Some(password.as_str()));
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
-        if !status.is_success() {
-            let truncated: String = text.chars().take(500).collect();
-            return Err(format!("opencode {status}: {truncated}"));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str::<Value>(&text)
-            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+        self.oc_request(request).await
     }
 
     async fn oc_post(&self, path: &str, body: &Value) -> Result<Value, String> {
-        let url = format!("{}{}", self.opencode_url, path);
-        let mut request = self.oc_client.post(&url).json(body);
-        if let Some(password) = &self.opencode_password {
-            request = request.basic_auth("opencode", Some(password.as_str()));
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
-        if !status.is_success() {
-            let truncated: String = text.chars().take(500).collect();
-            return Err(format!("opencode {status}: {truncated}"));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str::<Value>(&text)
-            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+        let request = self
+            .oc_client
+            .post(format!("{}{}", self.opencode_url, path))
+            .json(body);
+        self.oc_request(request).await
+    }
+
+    async fn oc_patch(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let request = self
+            .oc_client
+            .patch(format!("{}{}", self.opencode_url, path))
+            .json(body);
+        self.oc_request(request).await
     }
 
     async fn oc_delete_value(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}{}", self.opencode_url, path);
-        let mut request = self.oc_client.delete(&url);
-        if let Some(password) = &self.opencode_password {
-            request = request.basic_auth("opencode", Some(password.as_str()));
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
-        if !status.is_success() {
-            let truncated: String = text.chars().take(500).collect();
-            return Err(format!("opencode {status}: {truncated}"));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str::<Value>(&text)
-            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+        let request = self
+            .oc_client
+            .delete(format!("{}{}", self.opencode_url, path));
+        self.oc_request(request).await
     }
 
     async fn oc_get(&self, path: &str) -> Result<Value, (StatusCode, Json<Value>)> {
@@ -12889,6 +12866,77 @@ async fn post_card_session_command(
     Ok(Json(result))
 }
 
+/// Resolve a card and its upstream session for a message action
+/// (fork/revert): `(card_id, project_id, session_id)`.
+async fn card_message_action_target(
+    state: &AppState,
+    card_id: &str,
+) -> Result<(String, String, String), (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let card_id: String = row.get("id");
+    let project_id: String = row.get("project_id");
+    let session_id = row
+        .get::<Option<String>, _>("session_id")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad_request("card has no session"))?;
+    Ok((card_id, project_id, session_id))
+}
+
+async fn post_card_session_revert(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (card_id, project_id, session_id) = card_message_action_target(&state, &card_id).await?;
+    let message_id = parse_message_action_id(&payload)?;
+    upstream_revert_session_to_message(&state, &session_id, &message_id).await?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(json!({
+        "status": "reverted",
+        "card_id": card_id,
+        "session_id": session_id,
+        "message_id": message_id,
+    })))
+}
+
+async fn post_card_session_fork(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (card_id, project_id, previous_session_id) =
+        card_message_action_target(&state, &card_id).await?;
+    let message_id = parse_message_action_id(&payload)?;
+    let (new_session_id, title) =
+        upstream_fork_session_from_message(&state, &previous_session_id, &message_id).await?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET session_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+    )
+    .bind(&new_session_id)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(json!({
+        "status": "forked",
+        "card_id": card_id,
+        "session_id": new_session_id,
+        "previous_session_id": previous_session_id,
+        "title": title,
+    })))
+}
+
 /// Slash commands for the coordinator composer (WebUI parity): the twin
 /// of `post_card_session_command`, resolved against the project's active
 /// coordinator session (created upstream on first use, like the first
@@ -21146,11 +21194,37 @@ struct CoordinatorSessionInfo {
     is_active: bool,
     created_at: String,
     updated_at: String,
+    archived_at: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct CoordinatorChatSessionQuery {
     coordinator_session_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CoordinatorSessionsQuery {
+    include_archived: Option<String>,
+    q: Option<String>,
+}
+
+impl CoordinatorSessionsQuery {
+    fn includes_archived(&self) -> bool {
+        self.include_archived
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SessionInfoQuery {
+    session_id: Option<String>,
 }
 
 fn truncate_session_label(text: &str, max_chars: usize) -> String {
@@ -21199,11 +21273,14 @@ fn coordinator_session_info_from_row(row: &sqlx::sqlite::SqliteRow) -> Coordinat
         is_active: row.get::<i64, _>("is_active") != 0,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
+        archived_at: row
+            .get::<Option<String>, _>("archived_at")
+            .filter(|s| !s.trim().is_empty()),
     }
 }
 
 const COORDINATOR_SESSION_COLUMNS: &str =
-    "id, session_id, title, is_active, created_at, updated_at";
+    "id, session_id, title, is_active, created_at, updated_at, archived_at";
 
 async fn fetch_coordinator_session(
     state: &AppState,
@@ -21228,7 +21305,7 @@ async fn active_coordinator_session(
 ) -> Result<Option<CoordinatorSessionInfo>, (StatusCode, Json<Value>)> {
     let row = sqlx::query(&format!(
         "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
-         WHERE project_id = ? AND is_active <> 0 \
+         WHERE project_id = ? AND is_active <> 0 AND archived_at IS NULL \
          ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT 1"
     ))
     .bind(project_id)
@@ -21311,6 +21388,7 @@ async fn insert_coordinator_session(
         is_active: true,
         created_at: now.clone(),
         updated_at: now,
+        archived_at: None,
     })
 }
 
@@ -21339,7 +21417,7 @@ async fn ensure_active_coordinator_session(
     if let Some(upstream) = pointer {
         let by_upstream = sqlx::query(&format!(
             "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
-             WHERE project_id = ? AND session_id = ? \
+             WHERE project_id = ? AND session_id = ? AND archived_at IS NULL \
              ORDER BY created_at DESC, rowid DESC LIMIT 1"
         ))
         .bind(project_id)
@@ -21359,7 +21437,8 @@ async fn ensure_active_coordinator_session(
     }
     let latest = sqlx::query(&format!(
         "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
-         WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+         WHERE project_id = ? AND archived_at IS NULL \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1"
     ))
     .bind(project_id)
     .fetch_optional(&state.pool)
@@ -21424,7 +21503,7 @@ async fn create_new_coordinator_session(
     .fetch_one(&state.pool)
     .await
     .map_err(internal_error)?;
-    if count == 0 {
+    if count == 0 && active.session_id.is_none() {
         return Ok((active, false));
     }
     sqlx::query(
@@ -21443,10 +21522,23 @@ async fn list_coordinator_sessions(
     state: &AppState,
     project_id: &str,
 ) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    list_coordinator_sessions_filtered(state, project_id, false, None).await
+}
+
+async fn list_coordinator_sessions_filtered(
+    state: &AppState,
+    project_id: &str,
+    include_archived: bool,
+    search: Option<&str>,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let search = search
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
     let rows = sqlx::query(
         "SELECT ccs.id AS id, ccs.session_id AS session_id, ccs.title AS title, \
          ccs.is_active AS is_active, ccs.created_at AS created_at, \
-         ccs.updated_at AS updated_at, \
+         ccs.updated_at AS updated_at, ccs.archived_at AS archived_at, \
          (SELECT COUNT(*) FROM chat_messages cm \
            WHERE cm.coordinator_session_id = ccs.id) AS message_count, \
          (SELECT body FROM chat_messages cm \
@@ -21465,6 +21557,9 @@ async fn list_coordinator_sessions(
     let mut sessions = Vec::with_capacity(rows.len());
     for row in &rows {
         let info = coordinator_session_info_from_row(row);
+        if !include_archived && info.archived_at.is_some() {
+            continue;
+        }
         let first_message: Option<String> = row.get("first_message");
         let last_message: Option<String> = row.get("last_message");
         let label = coordinator_session_label(
@@ -21473,6 +21568,23 @@ async fn list_coordinator_sessions(
             info.is_active,
             &info.created_at,
         );
+        let preview = last_message
+            .as_deref()
+            .map(|text| truncate_session_label(text, 80));
+        if let Some(term) = &search {
+            let matches = [
+                info.title.as_deref(),
+                Some(label.as_str()),
+                preview.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| value.to_lowercase().contains(term));
+            if !matches {
+                continue;
+            }
+        }
+        let archived = info.archived_at.is_some();
         sessions.push(json!({
             "id": info.id,
             "session_id": info.session_id,
@@ -21480,11 +21592,11 @@ async fn list_coordinator_sessions(
             "label": label,
             "is_active": info.is_active,
             "message_count": row.get::<i64, _>("message_count"),
-            "preview": last_message
-                .as_deref()
-                .map(|text| truncate_session_label(text, 80)),
+            "preview": preview,
             "created_at": info.created_at,
             "updated_at": info.updated_at,
+            "archived": archived,
+            "archived_at": info.archived_at,
         }));
     }
     Ok(sessions)
@@ -21495,7 +21607,7 @@ async fn coordinator_session_value(
     project_id: &str,
     local_id: &str,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
-    let sessions = list_coordinator_sessions(state, project_id).await?;
+    let sessions = list_coordinator_sessions_filtered(state, project_id, true, None).await?;
     Ok(sessions
         .iter()
         .find(|s| s.get("id").and_then(Value::as_str) == Some(local_id))
@@ -21514,12 +21626,19 @@ async fn get_coordinator_chat_sessions(
     State(state): State<AppState>,
     _user: AuthUser,
     AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<CoordinatorSessionsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
     let active = ensure_active_coordinator_session(&state, &project_id).await?;
-    let sessions = list_coordinator_sessions(&state, &project_id).await?;
+    let sessions = list_coordinator_sessions_filtered(
+        &state,
+        &project_id,
+        query.includes_archived(),
+        query.q.as_deref(),
+    )
+    .await?;
     Ok(Json(json!({
         "sessions": sessions,
         "active_coordinator_session_id": active.id,
@@ -21573,11 +21692,11 @@ async fn post_activate_coordinator_chat_session(
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
-    if fetch_coordinator_session(&state, &project_id, &local_id)
-        .await?
-        .is_none()
-    {
+    let Some(target) = fetch_coordinator_session(&state, &project_id, &local_id).await? else {
         return Err(not_found());
+    };
+    if target.archived_at.is_some() {
+        return Err(conflict("archived session cannot be activated"));
     }
     let info = activate_coordinator_session(&state, &project_id, &local_id).await?;
     publish_json(
@@ -21597,6 +21716,392 @@ async fn post_activate_coordinator_chat_session(
         "session_id": upstream_session_value(&info),
         "session": session,
     })))
+}
+
+async fn patch_coordinator_chat_session(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, local_id)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let Some(session) = fetch_coordinator_session(&state, &project_id, &local_id).await? else {
+        return Err(not_found());
+    };
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if title.is_empty() {
+        return Err(bad_request("session title cannot be empty"));
+    }
+    if title.chars().count() > 200 {
+        return Err(bad_request("session title is too long"));
+    }
+    let mut upstream_synced = false;
+    let mut upstream_note: Option<String> = None;
+    if let Some(upstream_id) = session.session_id.as_deref() {
+        match state
+            .oc_patch(
+                &format!("/session/{}", encode_path_segment(upstream_id)),
+                &json!({ "title": title }),
+            )
+            .await
+        {
+            Ok(_) => upstream_synced = true,
+            Err(err) if upstream_endpoint_missing(&err) => {
+                upstream_note = Some(
+                    "upstream does not support session rename; local title updated, \
+                     upstream title not synced"
+                        .to_owned(),
+                );
+            }
+            Err(err) => return Err(bad_gateway(err)),
+        }
+    } else {
+        upstream_note =
+            Some("no upstream session; local title updated, upstream title not synced".to_owned());
+    }
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE coordinator_chat_sessions SET title = ?, updated_at = ? \
+         WHERE project_id = ? AND id = ?",
+    )
+    .bind(title)
+    .bind(&now)
+    .bind(&project_id)
+    .bind(&local_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let session_value = coordinator_session_value(&state, &project_id, &local_id).await?;
+    let session_upstream_id = session_value
+        .get("session_id")
+        .cloned()
+        .unwrap_or(Value::Null);
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(json!({
+        "status": "renamed",
+        "coordinator_session_id": local_id,
+        "session_id": session_upstream_id,
+        "title": title,
+        "upstream_synced": upstream_synced,
+        "upstream_note": upstream_note,
+        "session": session_value,
+    })))
+}
+
+async fn delete_coordinator_chat_session(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, local_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let Some(session) = fetch_coordinator_session(&state, &project_id, &local_id).await? else {
+        return Err(not_found());
+    };
+    let now_dt = Utc::now();
+    let now = now_dt.to_rfc3339();
+    let archived_ms = now_dt.timestamp_millis();
+    let mut upstream_synced = false;
+    let mut upstream_note: Option<String> = None;
+    if let Some(upstream_id) = session.session_id.as_deref() {
+        match state
+            .oc_patch(
+                &format!("/session/{}", encode_path_segment(upstream_id)),
+                &json!({ "time": { "archived": archived_ms } }),
+            )
+            .await
+        {
+            Ok(_) => upstream_synced = true,
+            Err(err) if upstream_endpoint_missing(&err) => {
+                upstream_note = Some(
+                    "upstream does not support session archiving; archived locally, \
+                     upstream not synced"
+                        .to_owned(),
+                );
+            }
+            Err(err) => {
+                upstream_note = Some(format!(
+                    "upstream archive failed to sync ({err}); archived locally, upstream not synced"
+                ));
+            }
+        }
+    } else {
+        upstream_note =
+            Some("no upstream session; archived locally, upstream not synced".to_owned());
+    }
+    let was_active = session.is_active;
+    sqlx::query(
+        "UPDATE coordinator_chat_sessions SET archived_at = ?, updated_at = ?, is_active = 0 \
+         WHERE project_id = ? AND id = ?",
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(&project_id)
+    .bind(&local_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let active_id = if was_active {
+        let latest = sqlx::query(&format!(
+            "SELECT {COORDINATOR_SESSION_COLUMNS} FROM coordinator_chat_sessions \
+             WHERE project_id = ? AND archived_at IS NULL \
+             ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT 1"
+        ))
+        .bind(&project_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        if let Some(row) = &latest {
+            let info = coordinator_session_info_from_row(row);
+            activate_coordinator_session(&state, &project_id, &info.id)
+                .await?
+                .id
+        } else {
+            let info = insert_coordinator_session(&state, &project_id, None).await?;
+            sync_coordinator_active_pointer(&state, &project_id, None).await?;
+            info.id
+        }
+    } else {
+        active_coordinator_session(&state, &project_id)
+            .await?
+            .map(|info| info.id)
+            .unwrap_or_default()
+    };
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": Value::Null,
+            "coordinator_session_id": active_id,
+        }),
+    );
+    publish_board_changed(&state, &project_id, None);
+    let session_value = coordinator_session_value(&state, &project_id, &local_id).await?;
+    Ok(Json(json!({
+        "status": "archived",
+        "coordinator_session_id": local_id,
+        "archived": true,
+        "upstream_synced": upstream_synced,
+        "upstream_note": upstream_note,
+        "active_coordinator_session_id": active_id,
+        "session": session_value,
+    })))
+}
+
+fn parse_message_action_id(payload: &Value) -> Result<String, (StatusCode, Json<Value>)> {
+    for key in ["message_id", "messageID", "messageId"] {
+        if let Some(value) = payload.get(key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_owned());
+            }
+        }
+    }
+    Err(bad_request("message_id is required"))
+}
+
+fn upstream_unsupported(message: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({ "error": message, "message": message })),
+    )
+}
+
+/// V2 revert is stage-then-commit: stage the target message, then commit.
+/// A 404/405 from either call means the upstream lacks the capability; that
+/// is surfaced as 501 and the commit is never called after a rejected stage.
+async fn upstream_revert_session_to_message(
+    state: &AppState,
+    upstream_session_id: &str,
+    message_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let session_path = format!("/api/session/{}", encode_path_segment(upstream_session_id));
+    state
+        .oc_post(
+            &format!("{session_path}/revert/stage"),
+            &json!({ "messageID": message_id }),
+        )
+        .await
+        .map_err(|err| {
+            if upstream_endpoint_missing(&err) {
+                upstream_unsupported(
+                    "upstream OpenCode does not support reverting a session from a message",
+                )
+            } else {
+                bad_gateway(err)
+            }
+        })?;
+    state
+        .oc_post(&format!("{session_path}/revert/commit"), &json!({}))
+        .await
+        .map_err(|err| {
+            if upstream_endpoint_missing(&err) {
+                upstream_unsupported(
+                    "upstream OpenCode does not support committing a session revert",
+                )
+            } else {
+                bad_gateway(err)
+            }
+        })?;
+    Ok(())
+}
+
+fn upstream_value_text(value: &Value, key: &str) -> Option<String> {
+    for obj in [Some(value), value.get("data")].into_iter().flatten() {
+        if let Some(text) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Legacy fork endpoint: `POST /session/{id}/fork` with `{"messageID": ...}`.
+/// Tolerates a bare Session object or a `{data: {...}}` wrapper.
+async fn upstream_fork_session_from_message(
+    state: &AppState,
+    upstream_session_id: &str,
+    message_id: &str,
+) -> Result<(String, Option<String>), (StatusCode, Json<Value>)> {
+    let value = state
+        .oc_post(
+            &format!("/session/{}/fork", encode_path_segment(upstream_session_id)),
+            &json!({ "messageID": message_id }),
+        )
+        .await
+        .map_err(|err| {
+            if upstream_endpoint_missing(&err) {
+                upstream_unsupported(
+                    "upstream OpenCode does not support forking a session from a message",
+                )
+            } else {
+                bad_gateway(err)
+            }
+        })?;
+    let Some(session_id) = upstream_value_text(&value, "id") else {
+        return Err(bad_gateway(
+            "upstream fork response did not include a session id".to_owned(),
+        ));
+    };
+    let title = upstream_value_text(&value, "title");
+    Ok((session_id, title))
+}
+
+fn truncate_fork_session_title(title: String) -> String {
+    if title.chars().count() > 200 {
+        title.chars().take(200).collect()
+    } else {
+        title
+    }
+}
+
+async fn post_coordinator_chat_session_revert(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, local_id)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let Some(session) = fetch_coordinator_session(&state, &project_id, &local_id).await? else {
+        return Err(not_found());
+    };
+    let Some(upstream_id) = session.session_id else {
+        return Err(bad_request("coordinator session has no upstream session"));
+    };
+    let message_id = parse_message_action_id(&payload)?;
+    upstream_revert_session_to_message(&state, &upstream_id, &message_id).await?;
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": upstream_id,
+            "coordinator_session_id": local_id,
+        }),
+    );
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(json!({
+        "status": "reverted",
+        "coordinator_session_id": local_id,
+        "session_id": upstream_id,
+        "message_id": message_id,
+    })))
+}
+
+async fn post_coordinator_chat_session_fork(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath((project_id, local_id)): AxumPath<(String, String)>,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let Some(session) = fetch_coordinator_session(&state, &project_id, &local_id).await? else {
+        return Err(not_found());
+    };
+    let Some(upstream_id) = session.session_id.clone() else {
+        return Err(bad_request("coordinator session has no upstream session"));
+    };
+    let message_id = parse_message_action_id(&payload)?;
+    let (new_upstream_id, upstream_title) =
+        upstream_fork_session_from_message(&state, &upstream_id, &message_id).await?;
+    let title = upstream_title
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            let source = session
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("session");
+            format!("Fork of {source}")
+        });
+    let title = truncate_fork_session_title(title);
+    let inserted = insert_coordinator_session(&state, &project_id, Some(&new_upstream_id)).await?;
+    sqlx::query("UPDATE coordinator_chat_sessions SET title = ? WHERE project_id = ? AND id = ?")
+        .bind(&title)
+        .bind(&project_id)
+        .bind(&inserted.id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let info = activate_coordinator_session(&state, &project_id, &inserted.id).await?;
+    let new_local_id = info.id;
+    publish_json(
+        &state,
+        json!({
+            "type": "chat_message",
+            "project_id": project_id,
+            "session_id": new_upstream_id,
+            "coordinator_session_id": new_local_id,
+        }),
+    );
+    publish_board_changed(&state, &project_id, None);
+    let session_value = coordinator_session_value(&state, &project_id, &new_local_id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "status": "forked",
+            "coordinator_session_id": new_local_id,
+            "session_id": new_upstream_id,
+            "created": true,
+            "session": session_value,
+        })),
+    ))
 }
 
 async fn get_coordinator_chat_messages(
@@ -21843,6 +22348,187 @@ fn encode_path_segment(raw: &str) -> String {
         }
     }
     out
+}
+
+fn normalize_session_timestamp(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+        Some(Value::Number(number)) => {
+            let raw = number
+                .as_i64()
+                .or_else(|| number.as_f64().map(|f| f as i64))?;
+            let dt = if raw.abs() >= 10_000_000_000 {
+                DateTime::<Utc>::from_timestamp_millis(raw)
+            } else {
+                DateTime::<Utc>::from_timestamp(raw, 0)
+            }?;
+            Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        }
+        _ => None,
+    }
+}
+
+fn session_string_field(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// Normalize an upstream V2 session payload (`{"data": {...}}` or a raw
+/// session object) into the additive board session-info shape. Never
+/// fabricates data: missing upstream fields stay null.
+fn normalize_session_info(session_id: &str, value: &Value) -> Value {
+    let session = value
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(value);
+    let id = session_string_field(session, &["id", "sessionID", "session_id"])
+        .unwrap_or_else(|| session_id.to_owned());
+    let model_raw = session.get("model");
+    let model_obj = model_raw.filter(|model| model.is_object());
+    // A model field can live on the nested `model` object or flat on the
+    // session; the nested form wins when both are present.
+    let model_field = |keys: &[&str]| {
+        model_obj
+            .and_then(|model| session_string_field(model, keys))
+            .or_else(|| session_string_field(session, keys))
+    };
+    let provider_id = model_field(&["providerID", "provider_id", "provider"]);
+    let model_id = model_field(&["id", "modelID", "model_id"]).or_else(|| {
+        model_raw
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let variant = model_field(&["variant"]);
+    let model = if let Some(model) = model_obj {
+        model.clone()
+    } else if model_id.is_some() {
+        let mut map = serde_json::Map::new();
+        if let Some(id) = &model_id {
+            map.insert("id".to_owned(), json!(id));
+        }
+        if let Some(provider) = &provider_id {
+            map.insert("providerID".to_owned(), json!(provider));
+        }
+        if let Some(variant) = &variant {
+            map.insert("variant".to_owned(), json!(variant));
+        }
+        Value::Object(map)
+    } else {
+        Value::Null
+    };
+    let agent = match session.get("agent") {
+        Some(agent @ Value::String(_)) => agent.clone(),
+        Some(agent) if agent.is_object() => session_string_field(agent, &["slug", "id", "name"])
+            .map(Value::String)
+            .unwrap_or_else(|| agent.clone()),
+        _ => Value::Null,
+    };
+    let time = session.get("time").filter(|time| time.is_object());
+    let time_field = |key: &str| time.and_then(|time| time.get(key));
+    let created_at = normalize_session_timestamp(time_field("created"))
+        .or_else(|| normalize_session_timestamp(session.get("created_at")));
+    let updated_at = normalize_session_timestamp(time_field("updated"))
+        .or_else(|| normalize_session_timestamp(session.get("updated_at")));
+    let archived_at = normalize_session_timestamp(time_field("archived"))
+        .or_else(|| normalize_session_timestamp(session.get("archived_at")));
+    let archived = archived_at.is_some()
+        || session
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    json!({
+        "id": id,
+        "title": session.get("title").cloned().unwrap_or(Value::Null),
+        "agent": agent,
+        "model": model,
+        "provider_id": provider_id,
+        "model_id": model_id,
+        "variant": variant,
+        "cost": session.get("cost").cloned().unwrap_or(Value::Null),
+        "tokens": session.get("tokens").cloned().unwrap_or(Value::Null),
+        "time": time.cloned().unwrap_or(Value::Null),
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "archived_at": archived_at,
+        "archived": archived,
+        "raw": session,
+    })
+}
+
+async fn fetch_upstream_session_info(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let path = format!("/api/session/{}", encode_path_segment(session_id));
+    match state.oc_get_value(&path).await {
+        Ok(value) => Ok(normalize_session_info(session_id, &value)),
+        Err(err) if upstream_endpoint_missing(&err) => Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "error": "upstream does not support session info",
+                "message": "session info is unsupported by this upstream OpenCode version",
+            })),
+        )),
+        Err(err) => Err(bad_gateway(err)),
+    }
+}
+
+async fn get_session_info(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(session_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(bad_request("session id is required"));
+    }
+    fetch_upstream_session_info(&state, session_id)
+        .await
+        .map(Json)
+}
+
+async fn get_card_session_info(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Query(query): Query<SessionInfoQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = sqlx::query("SELECT session_id, project_id FROM cards WHERE id = ?")
+        .bind(&card_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
+    let card_session_id: Option<String> = row.get("session_id");
+    let session_id = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            card_session_id
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+        });
+    let Some(session_id) = session_id else {
+        return Err(bad_request("card has no session"));
+    };
+    fetch_upstream_session_info(&state, &session_id)
+        .await
+        .map(Json)
 }
 
 async fn get_coordinator_chat_inbox(
@@ -24075,8 +24761,20 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             get(get_coordinator_chat_sessions).post(post_new_coordinator_chat_session),
         )
         .route(
+            "/api/projects/{id}/coordinator-chat/sessions/{sessionId}",
+            patch(patch_coordinator_chat_session).delete(delete_coordinator_chat_session),
+        )
+        .route(
             "/api/projects/{id}/coordinator-chat/sessions/{sessionId}/activate",
             post(post_activate_coordinator_chat_session),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/sessions/{sessionId}/revert",
+            post(post_coordinator_chat_session_revert),
+        )
+        .route(
+            "/api/projects/{id}/coordinator-chat/sessions/{sessionId}/fork",
+            post(post_coordinator_chat_session_fork),
         )
         .route(
             "/api/projects/{id}/coordinator-chat/turns/{turnId}/retry",
@@ -24167,6 +24865,11 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             post(post_card_session_command),
         )
         .route(
+            "/api/cards/{id}/session-revert",
+            post(post_card_session_revert),
+        )
+        .route("/api/cards/{id}/session-fork", post(post_card_session_fork))
+        .route(
             "/api/cards/{id}/session-interrupt",
             post(interrupt_card_session),
         )
@@ -24212,6 +24915,8 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             post(post_card_create_task_from_session),
         )
         .route("/api/cards/{id}/session-diff", get(get_card_session_diff))
+        .route("/api/cards/{id}/session-info", get(get_card_session_info))
+        .route("/api/sessions/{sessionID}/info", get(get_session_info))
         .route("/api/opencode/permissions", get(list_opencode_permissions))
         .route(
             "/api/opencode/permissions/{sessionID}/{requestID}/reply",

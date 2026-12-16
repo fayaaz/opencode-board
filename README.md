@@ -338,13 +338,40 @@ command** copies `opencode --session <session-id> [directory]` for a terminal
 directory when known), and **Copy session ID** copies the bare id for the
 Desktop command palette or TUI session lookup.
 
+The session viewer's **Info** button shows what the upstream session
+reports about itself: title, agent, model and created/updated times.
+`GET /api/sessions/{sessionID}/info` proxies upstream `GET
+/api/session/{sessionID}` and normalizes it (millisecond `time.*` fields
+become RFC3339, cost/tokens are passed through), and `GET
+/api/cards/{id}/session-info` does the same for a card's session
+(`?session_id=` overrides the stored id). Fields the upstream does not
+expose stay empty, and an upstream without the endpoint answers with an
+explicit "session info is unsupported" explanation instead of
+fabricated values.
+
+User and assistant messages in both chat surfaces also offer per-message
+**Fork** and **Revert** actions, each guarded by a confirmation:
+**Fork** starts a new session from that message while keeping the
+original (coordinator chat creates and activates a new local session; a
+card session updates the card's session id), and **Revert** rolls the
+session back to that message. They post `{"message_id": …}` to
+`POST /api/projects/{id}/coordinator-chat/sessions/{sessionId}/fork|revert`
+or `POST /api/cards/{id}/session-fork|session-revert`. When the upstream
+OpenCode API does not support the operation the board answers with an
+explicit `501` explanation and changes nothing — success is never faked
+(an upstream error is a `502`, and a rejected revert stage never commits).
+Child-session views do not show the actions, since they would target the
+card's own session rather than the transcript being viewed.
+
 Chat parity with the OpenCode v2 desktop/WebUI chat is audited in
 [`docs/coordinator-chat-parity.md`](docs/coordinator-chat-parity.md):
 the prioritized checklist maps every gap to an automated test or follow-up
 ticket, and the shared OpenCode v2 transcript/event-stream fixtures are
 replayed automatically by `tests/chat_parity_audit.rs` (see
 `tests/fixtures/opencode_v2_chat_transcript.json` and
-`tests/fixtures/opencode_v2_event_stream.json`).
+`tests/fixtures/opencode_v2_event_stream.json`). Message fork/revert
+actions are covered by `tests/message_actions.rs` and
+`tests/message_actions_ui.rs`.
 
 ### Coordinator chat sessions
 
@@ -356,13 +383,26 @@ session's upstream OpenCode session. The former **Clear chat** button is
 now **New session**: it archives the current conversation (nothing is
 deleted — it stays in the selector) and starts a fresh, empty one.
 
+The header also has a **Filter sessions** box (matches title, label or
+last-message preview case-insensitively), **Rename** and **Archive**
+buttons for the active session. Archiving is a soft delete: the
+conversation is hidden from the default list but kept, and archiving the
+active session switches to another live session (or starts a fresh empty
+one). Archived sessions cannot be activated.
+
 Under the hood (`/api/projects/{id}/coordinator-chat/...`): `GET
 …/sessions` lists a project's sessions (newest activity first, with
-title/label and message counts); `POST …/sessions` starts a new session
-(a no-op while the active session is still empty); `POST
-…/sessions/{sessionId}/activate` switches the active session; and
-`DELETE …/coordinator-chat` is kept as an alias for starting a new
-session. `GET …/messages` and `GET …/transcript` accept an optional
+title/label and message counts; `?include_archived=1` also returns
+archived ones and `?q=<term>` filters by title/label/preview); `POST
+…/sessions` starts a new session (a no-op while the active session is
+still empty); `POST …/sessions/{sessionId}/activate` switches the active
+session; `PATCH …/sessions/{sessionId}` with `{"title": …}` renames it
+(mirroring the title to the upstream OpenCode session when that legacy
+endpoint exists, reporting `upstream_synced`/`upstream_note` either way);
+`DELETE …/sessions/{sessionId}` archives it (same upstream mirroring for
+the archive timestamp); and `DELETE …/coordinator-chat` is kept as an
+alias for starting a new session. `GET …/messages` and `GET
+…/transcript` accept an optional
 `?coordinator_session_id=` to read a non-active session, and `POST
 …/coordinator-chat` accepts an optional `coordinator_session_id` in the
 body to post into (activating) that session. Model/agent settings remain
