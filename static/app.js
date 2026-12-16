@@ -4101,6 +4101,19 @@ function normalizeChatMatchText(value) {
   return String(value || "").replace(/\s+/g, " ").trim();
 }
 
+// Normalized texts of the optimistic user bubbles matching `selector`
+// under `container`, extracted with `textOf`. Failed-send nodes are
+// skipped: their retry UI owns them. Shared by both chat surfaces so a
+// durable echo never replays the enter animation for text the user has
+// already watched appear.
+function optimisticUserTexts(container, selector, textOf) {
+  if (!container || !selector) return [];
+  return Array.from(container.querySelectorAll(selector))
+    .filter((node) => !node.hasAttribute("data-chat-failed"))
+    .map((node) => normalizeChatMatchText(textOf(node)))
+    .filter(Boolean);
+}
+
 // Drop the optimistic user bubble only once a rendered user node already
 // carries its text — before the server echo arrives it stays (the
 // keep-optimistic pending-turn behaviour), after it goes so the same
@@ -4126,13 +4139,10 @@ function dropCoordinatorChatOptimisticIfRepresented(listEl, userTexts) {
 // dropCoordinatorChatOptimisticIfRepresented.
 function coordinatorOptimisticUserTexts(listEl) {
   const el = listEl || $("coordinator-chat-messages");
-  if (!el) return [];
-  return Array.from(el.querySelectorAll(":scope > .coordinator-chat-optimistic"))
-    .map((node) => {
-      const body = node.querySelector(".coordinator-chat-body");
-      return normalizeChatMatchText(body ? body.textContent : node.textContent);
-    })
-    .filter(Boolean);
+  return optimisticUserTexts(el, ":scope > .coordinator-chat-optimistic", (node) => {
+    const body = node.querySelector(".coordinator-chat-body");
+    return body ? body.textContent : node.textContent;
+  });
 }
 
 function setCoordinatorChatInterruptVisible(visible) {
@@ -10329,6 +10339,9 @@ async function openSessionById(sessionId, options) {
   document.body.classList.add("chat-modal-open");
   stopSessionViewerAutoRefresh();
   resetChatStreamCaches("session");
+  // Leaving the card transcript for a standalone session: no optimistic
+  // bubble from the card chat may remain in the shared body.
+  clearSessionChatOptimistic();
   const loadGeneration = ++sessionLoadGeneration;
   if (from && from !== target) sessionViewStack.push(from);
   viewedSessionId = target;
@@ -10582,6 +10595,27 @@ function dropSessionChatOptimisticIfRepresented(container, messages) {
   }
 }
 
+// Optimistic user bubbles belong to the transcript that produced them: a
+// card/session switch must not leave a phantom bubble behind (the
+// coordinator surface clears its provisional nodes the same way).
+function clearSessionChatOptimistic() {
+  const el = $("session-viewer-body");
+  if (!el) return;
+  el.querySelectorAll("[data-chat-optimistic]").forEach((node) => node.remove());
+}
+
+// Normalized text of card-session optimistic user bubbles currently on
+// screen. Their durable echoes must reconcile without replaying the enter
+// animation (no blink), mirroring coordinatorOptimisticUserTexts.
+function sessionOptimisticUserTexts(container) {
+  const el = container || $("session-viewer-body");
+  return optimisticUserTexts(el, "[data-chat-optimistic]", (node) => {
+    const recorded = node.dataset && node.dataset.optimisticText;
+    const bubble = node.querySelector ? node.querySelector(".sv-user-bubble") : null;
+    return recorded || (bubble ? bubble.textContent : node.textContent);
+  });
+}
+
 function renderSessionTranscript(messages, container, card) {
   let el = null;
   if (typeof container === "string") el = $(container);
@@ -10609,10 +10643,9 @@ function renderSessionTranscript(messages, container, card) {
   const isCoordinator = el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder;
   // Optimistic user bubbles already on screen: their durable echoes must
   // reconcile without replaying the enter animation (no blink).
-  const optimisticUserTexts =
-    isCoordinator && !isLiveCoordinatorHolder
-      ? coordinatorOptimisticUserTexts(el)
-      : [];
+  let visibleOptimisticTexts = [];
+  if (!isCoordinator) visibleOptimisticTexts = sessionOptimisticUserTexts(el);
+  else if (!isLiveCoordinatorHolder) visibleOptimisticTexts = coordinatorOptimisticUserTexts(el);
   const existingByKey = new Map();
   for (const child of Array.from(el.children)) {
     const key = child.dataset ? child.dataset.chatKey : "";
@@ -10629,7 +10662,7 @@ function renderSessionTranscript(messages, container, card) {
       nodes.push(existing);
       continue;
     }
-    const node = sessionMessageElement(msg, effectiveCard, optimisticUserTexts);
+    const node = sessionMessageElement(msg, effectiveCard, visibleOptimisticTexts);
     if (node) {
       // Surface-specific key attributes (parity 3/6 incremental patching).
       if (node.dataset && node.dataset.chatKey) {
@@ -10903,6 +10936,7 @@ function updateSessionChatStatus(state) {
 function appendOptimisticSessionMessage(text, files) {
   const bodyEl = $("session-viewer-body");
   if (!bodyEl) return null;
+  const stickToBottom = chatShellNearBottom(bodyEl);
   const key = "optimistic-" + Date.now();
   const msg = {
     type: "user",
@@ -10913,10 +10947,11 @@ function appendOptimisticSessionMessage(text, files) {
   const el = sessionMessageElement(msg, currentCard);
   if (!el) return null;
   el.setAttribute("data-chat-optimistic", "true");
+  el.setAttribute("data-chat-preserve", "true");
   el.dataset.chatKey = key;
   el.dataset.optimisticText = String(text || "");
   bodyEl.appendChild(el);
-  chatShellScrollToBottom(bodyEl);
+  if (stickToBottom) chatShellScrollToBottom(bodyEl);
   return el;
 }
 
@@ -11052,7 +11087,7 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
     clearChatDraft(sessionDraftKey(cardId));
     await loadSessionMessages(cardId);
     const bodyEl = $("session-viewer-body");
-    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+    if (bodyEl && chatShellNearBottom(bodyEl)) chatShellScrollToBottom(bodyEl);
   } catch (e) {
     // Failed sends restore the draft (text + attachments), replace the
     // optimistic bubble with an inline failed-send row + Retry, and show
@@ -11240,6 +11275,9 @@ async function loadSessionMessages(cardId, options) {
   const sessionChanged =
     !!cardChanged || targetSessionId !== previousStateSessionId;
   if (sessionChanged) {
+    // The previous card/session's optimistic bubbles must not leak into
+    // this transcript (patchChatMessageList never removes preserve nodes).
+    clearSessionChatOptimistic();
     const resetState = cardChanged
       ? chatStreamStateInit("", "")
       : sessionStreamState;
