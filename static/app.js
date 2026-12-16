@@ -2237,19 +2237,13 @@ function populateProjectDefaultAgentSelect(agents, selected) {
 }
 
 async function loadProjectSettings(projectId) {
-  const section = $("project-settings-section");
-  if (!section) return;
   const pid = projectId || currentProjectId;
-  if (!pid || isAllProjectsView) {
-    section.hidden = true;
-    return;
-  }
+  if (!pid || isAllProjectsView) return;
   let settings;
   try {
     settings = await fetchJson(`/api/projects/${pid}/settings`);
   } catch (e) {
     if (String(currentProjectId || "") === String(pid)) {
-      section.hidden = false;
       setProjectSettingsStatus("Failed to load project settings: " + e.message);
     }
     return;
@@ -2257,7 +2251,6 @@ async function loadProjectSettings(projectId) {
   if (String(currentProjectId || "") !== String(pid) || isAllProjectsView) return;
   const agentsForDefault = await loadProjectAgentsForSettings(pid);
   if (String(currentProjectId || "") !== String(pid) || isAllProjectsView) return;
-  section.hidden = false;
   const ticket = (settings && (settings.ticket_start || (settings.settings && settings.settings.ticket_start))) || {};
   const landing = (settings && (settings.landing || (settings.settings && settings.settings.landing))) || {};
   const review = (settings && (settings.review || (settings.settings && settings.settings.review))) || {};
@@ -2381,6 +2374,56 @@ async function saveProjectSettings(event) {
     setProjectSettingsStatus("Project settings saved.");
   } catch (e) {
     setProjectSettingsStatus("Failed to save project settings: " + e.message);
+  }
+}
+
+function openProjectSettingsModal() {
+  const modal = $("project-settings-modal");
+  if (!modal) return;
+  if (!currentProjectId || isAllProjectsView) {
+    setMessage("Select a project first.");
+    return;
+  }
+  modal.hidden = false;
+  const firstField = $("project-ticket-worktree");
+  const title = $("project-settings-title");
+  if (firstField) firstField.focus();
+  else if (title) title.focus();
+}
+
+function closeProjectSettingsModal() {
+  const modal = $("project-settings-modal");
+  const wasOpen = !!(modal && !modal.hidden);
+  if (modal) modal.hidden = true;
+  if (wasOpen) {
+    const cog = $("project-settings-cog-btn");
+    if (cog) cog.focus();
+  }
+}
+
+function handleProjectSettingsModalKeydown(event) {
+  const modal = $("project-settings-modal");
+  if (!modal || modal.hidden) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeProjectSettingsModal();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    modal.querySelectorAll(
+      'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => !el.hidden && el.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
   }
 }
 
@@ -6646,8 +6689,7 @@ async function selectAllProjects() {
   closeDrawer();
   const agentsPanel = $("agents-panel");
   if (agentsPanel) agentsPanel.hidden = true;
-  const projectSettingsSection = $("project-settings-section");
-  if (projectSettingsSection) projectSettingsSection.hidden = true;
+  closeProjectSettingsModal();
   await loadAllProjectsBoard();
 }
 
@@ -13372,16 +13414,21 @@ function wireEvents() {
   if (projectSettingsForm) {
     projectSettingsForm.addEventListener("submit", saveProjectSettings);
   }
+  const projectSettingsCogBtn = $("project-settings-cog-btn");
+  if (projectSettingsCogBtn) {
+    projectSettingsCogBtn.addEventListener("click", openProjectSettingsModal);
+  }
+  const projectSettingsCloseBtn = $("project-settings-close-btn");
+  if (projectSettingsCloseBtn) {
+    projectSettingsCloseBtn.addEventListener("click", closeProjectSettingsModal);
+  }
+  const projectSettingsBackdrop = $("project-settings-backdrop");
+  if (projectSettingsBackdrop) {
+    projectSettingsBackdrop.addEventListener("click", closeProjectSettingsModal);
+  }
   const workflowSetupConfigureBtn = $("workflow-setup-configure-btn");
   if (workflowSetupConfigureBtn) {
-    workflowSetupConfigureBtn.addEventListener("click", () => {
-      const section = $("project-settings-section");
-      if (section) {
-        section.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-      const firstField = $("project-ticket-worktree");
-      if (firstField) firstField.focus();
-    });
+    workflowSetupConfigureBtn.addEventListener("click", openProjectSettingsModal);
   }
   const workflowSetupDefaultsBtn = $("workflow-setup-defaults-btn");
   if (workflowSetupDefaultsBtn) {
@@ -14317,6 +14364,7 @@ function wireEvents() {
   }
   document.addEventListener("keydown", handleSessionModalKeydown);
   document.addEventListener("keydown", handleCardDrawerKeydown);
+  document.addEventListener("keydown", handleProjectSettingsModalKeydown);
 
   const sessionJumpBtn = $("session-viewer-jump-latest");
   if (sessionJumpBtn) {

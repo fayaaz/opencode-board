@@ -55,147 +55,6 @@
         <button type="submit">Create project</button>
       </form>
 
-      <section id="project-settings-section" hidden>
-        <h2>Project settings</h2>
-        <p class="muted">Per-project ticket start, review, and landing behavior. Defaults are permissive: no forced branch/commit workflow or automatic git changes, and human review gates every finished ticket.</p>
-        <form id="project-settings-form">
-          <h3>Ticket start</h3>
-          <label>Worktree
-            <select id="project-ticket-worktree">
-              <option value="opencode">OpenCode worktree (default)</option>
-              <option value="none">None — run in project directory</option>
-            </select>
-          </label>
-          <label>Ticket branch
-            <select id="project-ticket-branch">
-              <option value="none">None (default)</option>
-              <option value="ticket">Create / checkout ticket branch at dispatch</option>
-            </select>
-          </label>
-          <label>Branch template
-            <input id="project-ticket-branch-template" type="text" placeholder="board/{card_id8}">
-          </label>
-          <label>Dispatch prompt instructions
-            <select id="project-ticket-prompt">
-              <option value="none">None (default)</option>
-              <option value="commit">Instruct agent to commit / leave clean</option>
-            </select>
-          </label>
-          <label>Auto-finalize at reconcile
-            <select id="project-ticket-auto-finalize">
-              <option value="none">None (default)</option>
-              <option value="commit">Attach ticket branch + commit dirty work</option>
-            </select>
-          </label>
-          <label>Default agent (new cards / unpinned dispatch)
-            <select id="project-ticket-default-agent">
-              <option value="build">build (built-in default)</option>
-            </select>
-          </label>
-          <label>Auto-commit message
-            <input id="project-ticket-commit-message" type="text" placeholder="optional template">
-          </label>
-          <label>Pre-worktree command (runs in main checkout before dispatch)
-            <textarea id="project-ticket-pre-worktree-command" rows="2" placeholder="e.g. git pull --ff-only"></textarea>
-          </label>
-          <h3>Landing</h3>
-          <label>Strategy
-            <select id="project-landing-strategy">
-              <option value="">Discover from files (default)</option>
-              <option value="merge">Merge commit</option>
-              <option value="squash">Squash</option>
-              <option value="rebase-ff">Rebase + fast-forward</option>
-              <option value="mark-done-only">Mark done only (no merge, no tests)</option>
-              <option value="custom">Custom command sequence (no merge)</option>
-              <option value="pr-only">PR only (push + create PR, no merge)</option>
-            </select>
-          </label>
-          <label>Test commands (one per line)
-            <textarea id="project-landing-test-commands" rows="2" placeholder="cargo test"></textarea>
-          </label>
-          <label>Test/check working directory (optional; blank = isolated landing worktree, <code>main</code> = main checkout)
-            <input id="project-landing-test-workdir" type="text" placeholder="landing (default) or main or relative/path">
-          </label>
-          <label>Conflict policy
-            <input id="project-landing-conflict-policy" type="text" placeholder="e.g. union for additive changes">
-          </label>
-          <label>Pre-landing command (optional, runs in the main checkout on approval before landing)
-            <textarea id="project-landing-pre-command" rows="2" placeholder="git pull --ff-only"></textarea>
-          </label>
-          <label>Post-landing command (optional, runs in the main checkout after a successful landing)
-            <textarea id="project-landing-post-command" rows="2" placeholder="e.g. deploy or notify"></textarea>
-          </label>
-          <label>Post-landing agent follow-up prompt (optional; sent via the host OpenCode service after a successful landing)
-            <textarea id="project-landing-post-prompt" rows="2" placeholder="e.g. run the release follow-up (create the GitHub release, post the changelog)"></textarea>
-          </label>
-          <label>Post-landing agent session
-            <select id="project-landing-post-session">
-              <option value="existing">Continue the implementation agent's existing session (default)</option>
-              <option value="fresh">Explicitly start a fresh OpenCode session</option>
-            </select>
-          </label>
-          <label>Custom landing command (used by custom strategy)
-            <textarea id="project-landing-custom-command" rows="2" placeholder="e.g. ./scripts/custom-landing.sh"></textarea>
-          </label>
-          <label>PR command (used by pr-only strategy; blank = default git push + gh pr create)
-            <textarea id="project-landing-pr-command" rows="2" placeholder="git push -u origin &quot;$BOARD_LANDING_BRANCH&quot; &amp;&amp; gh pr create --fill"></textarea>
-          </label>
-          <label>Dirty main checkout policy (overlapping dirty files before fast-forward)
-            <select id="project-landing-dirty-policy">
-              <option value="block">Block landing (default, safest)</option>
-              <option value="stash">Auto-stash overlapping dirty files</option>
-              <option value="clean">Auto-clean (discard) overlapping dirty files</option>
-            </select>
-          </label>
-          <label class="checkbox-label"><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
-          <label class="checkbox-label"><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
-          <h3>Review workflow</h3>
-          <p class="muted">Default is the human review gate. AI modes run a reviewer when a card reaches Review; human approval, Request changes and Interrupt always remain available.</p>
-          <label>Review mode
-            <select id="project-review-mode">
-              <option value="human">Human review (default)</option>
-              <option value="ai">AI review (AI verdict can replace human approval per policy)</option>
-              <option value="hybrid">Hybrid (AI reviews first; final human approval required)</option>
-            </select>
-          </label>
-          <label>Reviewer agent slug
-            <input id="project-review-agent" type="text" placeholder="e.g. reviewer (default: build)">
-          </label>
-          <label>Reviewer provider id
-            <input id="project-review-provider" type="text" placeholder="optional, e.g. anthropic">
-          </label>
-          <label>Reviewer model
-            <input id="project-review-model" type="text" placeholder="optional, e.g. claude-sonnet-5 (or provider/model#variant)">
-          </label>
-          <label>Reviewer variant
-            <input id="project-review-variant" type="text" placeholder="optional">
-          </label>
-          <label>Reviewer context
-            <select id="project-review-context">
-              <option value="transcript">Read card transcript + diff + test context</option>
-              <option value="fresh">Fresh session with title/description + prompt only</option>
-            </select>
-          </label>
-          <label>Review prompt template (optional)
-            <textarea id="project-review-prompt" rows="2" placeholder="Use {{title}}, {{description}}, {{transcript}}, {{diff}}, {{files}}, {{test_context}}, {{verdict_instructions}}"></textarea>
-          </label>
-          <label>On request changes
-            <select id="project-review-on-request-changes">
-              <option value="auto">Auto-send feedback to card session and return to In Progress</option>
-              <option value="human">Leave in Review for a human</option>
-            </select>
-          </label>
-          <label>Max review rounds
-            <input id="project-review-max-rounds" type="number" min="0" max="100" step="1" value="3">
-          </label>
-          <label class="checkbox-label"><input id="project-review-auto-approve" type="checkbox" checked> AI approve starts landing automatically (AI mode; hybrid always waits for human)</label>
-          <div class="settings-actions">
-            <button type="submit">Save project settings</button>
-            <button id="project-settings-defaults-btn" type="button">Use defaults</button>
-          </div>
-        </form>
-        <p id="project-settings-status" class="muted" role="status"></p>
-      </section>
 
       <section>
         <h2>Coordinator</h2>
@@ -233,6 +92,7 @@
       <div class="board-toolbar">
         <h2 id="board-title">Board</h2>
         <div class="board-toolbar-actions">
+          <button id="project-settings-cog-btn" type="button" aria-label="Project settings" title="Project settings">⚙</button>
           <button id="project-landing-settings-btn" type="button">Landing settings</button>
           <button id="toggle-agents-btn" type="button">Agents</button>
         </div>
@@ -281,6 +141,153 @@
             <button id="landing-setup-defaults-btn" type="button">Use discovered defaults</button>
             <button id="landing-setup-cancel-btn" type="button">Cancel</button>
           </div>
+        </div>
+      </div>
+      <div id="project-settings-modal" class="project-settings-modal" hidden>
+        <div id="project-settings-backdrop" class="project-settings-backdrop"></div>
+        <div class="project-settings-dialog" role="dialog" aria-modal="true" aria-labelledby="project-settings-title">
+          <div class="project-settings-header">
+            <h2 id="project-settings-title" tabindex="-1">Project settings</h2>
+            <button id="project-settings-close-btn" type="button" aria-label="Close project settings">×</button>
+          </div>
+          <p class="muted">Per-project ticket start, review, and landing behavior. Defaults are permissive: no forced branch/commit workflow or automatic git changes, and human review gates every finished ticket.</p>
+          <form id="project-settings-form">
+            <h3>Ticket start</h3>
+            <label>Worktree
+              <select id="project-ticket-worktree">
+                <option value="opencode">OpenCode worktree (default)</option>
+                <option value="none">None — run in project directory</option>
+              </select>
+            </label>
+            <label>Ticket branch
+              <select id="project-ticket-branch">
+                <option value="none">None (default)</option>
+                <option value="ticket">Create / checkout ticket branch at dispatch</option>
+              </select>
+            </label>
+            <label>Branch template
+              <input id="project-ticket-branch-template" type="text" placeholder="board/{card_id8}">
+            </label>
+            <label>Dispatch prompt instructions
+              <select id="project-ticket-prompt">
+                <option value="none">None (default)</option>
+                <option value="commit">Instruct agent to commit / leave clean</option>
+              </select>
+            </label>
+            <label>Auto-finalize at reconcile
+              <select id="project-ticket-auto-finalize">
+                <option value="none">None (default)</option>
+                <option value="commit">Attach ticket branch + commit dirty work</option>
+              </select>
+            </label>
+            <label>Default agent (new cards / unpinned dispatch)
+              <select id="project-ticket-default-agent">
+                <option value="build">build (built-in default)</option>
+              </select>
+            </label>
+            <label>Auto-commit message
+              <input id="project-ticket-commit-message" type="text" placeholder="optional template">
+            </label>
+            <label>Pre-worktree command (runs in main checkout before dispatch)
+              <textarea id="project-ticket-pre-worktree-command" rows="2" placeholder="e.g. git pull --ff-only"></textarea>
+            </label>
+            <h3>Landing</h3>
+            <label>Strategy
+              <select id="project-landing-strategy">
+                <option value="">Discover from files (default)</option>
+                <option value="merge">Merge commit</option>
+                <option value="squash">Squash</option>
+                <option value="rebase-ff">Rebase + fast-forward</option>
+                <option value="mark-done-only">Mark done only (no merge, no tests)</option>
+                <option value="custom">Custom command sequence (no merge)</option>
+                <option value="pr-only">PR only (push + create PR, no merge)</option>
+              </select>
+            </label>
+            <label>Test commands (one per line)
+              <textarea id="project-landing-test-commands" rows="2" placeholder="cargo test"></textarea>
+            </label>
+            <label>Test/check working directory (optional; blank = isolated landing worktree, <code>main</code> = main checkout)
+              <input id="project-landing-test-workdir" type="text" placeholder="landing (default) or main or relative/path">
+            </label>
+            <label>Conflict policy
+              <input id="project-landing-conflict-policy" type="text" placeholder="e.g. union for additive changes">
+            </label>
+            <label>Pre-landing command (optional, runs in the main checkout on approval before landing)
+              <textarea id="project-landing-pre-command" rows="2" placeholder="git pull --ff-only"></textarea>
+            </label>
+            <label>Post-landing command (optional, runs in the main checkout after a successful landing)
+              <textarea id="project-landing-post-command" rows="2" placeholder="e.g. deploy or notify"></textarea>
+            </label>
+            <label>Post-landing agent follow-up prompt (optional; sent via the host OpenCode service after a successful landing)
+              <textarea id="project-landing-post-prompt" rows="2" placeholder="e.g. run the release follow-up (create the GitHub release, post the changelog)"></textarea>
+            </label>
+            <label>Post-landing agent session
+              <select id="project-landing-post-session">
+                <option value="existing">Continue the implementation agent's existing session (default)</option>
+                <option value="fresh">Explicitly start a fresh OpenCode session</option>
+              </select>
+            </label>
+            <label>Custom landing command (used by custom strategy)
+              <textarea id="project-landing-custom-command" rows="2" placeholder="e.g. ./scripts/custom-landing.sh"></textarea>
+            </label>
+            <label>PR command (used by pr-only strategy; blank = default git push + gh pr create)
+              <textarea id="project-landing-pr-command" rows="2" placeholder="git push -u origin &quot;$BOARD_LANDING_BRANCH&quot; &amp;&amp; gh pr create --fill"></textarea>
+            </label>
+            <label>Dirty main checkout policy (overlapping dirty files before fast-forward)
+              <select id="project-landing-dirty-policy">
+                <option value="block">Block landing (default, safest)</option>
+                <option value="stash">Auto-stash overlapping dirty files</option>
+                <option value="clean">Auto-clean (discard) overlapping dirty files</option>
+              </select>
+            </label>
+            <label class="checkbox-label"><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
+            <label class="checkbox-label"><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
+            <h3>Review workflow</h3>
+            <p class="muted">Default is the human review gate. AI modes run a reviewer when a card reaches Review; human approval, Request changes and Interrupt always remain available.</p>
+            <label>Review mode
+              <select id="project-review-mode">
+                <option value="human">Human review (default)</option>
+                <option value="ai">AI review (AI verdict can replace human approval per policy)</option>
+                <option value="hybrid">Hybrid (AI reviews first; final human approval required)</option>
+              </select>
+            </label>
+            <label>Reviewer agent slug
+              <input id="project-review-agent" type="text" placeholder="e.g. reviewer (default: build)">
+            </label>
+            <label>Reviewer provider id
+              <input id="project-review-provider" type="text" placeholder="optional, e.g. anthropic">
+            </label>
+            <label>Reviewer model
+              <input id="project-review-model" type="text" placeholder="optional, e.g. claude-sonnet-5 (or provider/model#variant)">
+            </label>
+            <label>Reviewer variant
+              <input id="project-review-variant" type="text" placeholder="optional">
+            </label>
+            <label>Reviewer context
+              <select id="project-review-context">
+                <option value="transcript">Read card transcript + diff + test context</option>
+                <option value="fresh">Fresh session with title/description + prompt only</option>
+              </select>
+            </label>
+            <label>Review prompt template (optional)
+              <textarea id="project-review-prompt" rows="2" placeholder="Use {{title}}, {{description}}, {{transcript}}, {{diff}}, {{files}}, {{test_context}}, {{verdict_instructions}}"></textarea>
+            </label>
+            <label>On request changes
+              <select id="project-review-on-request-changes">
+                <option value="auto">Auto-send feedback to card session and return to In Progress</option>
+                <option value="human">Leave in Review for a human</option>
+              </select>
+            </label>
+            <label>Max review rounds
+              <input id="project-review-max-rounds" type="number" min="0" max="100" step="1" value="3">
+            </label>
+            <label class="checkbox-label"><input id="project-review-auto-approve" type="checkbox" checked> AI approve starts landing automatically (AI mode; hybrid always waits for human)</label>
+            <div class="settings-actions">
+              <button type="submit">Save project settings</button>
+              <button id="project-settings-defaults-btn" type="button">Use defaults</button>
+            </div>
+          </form>
+          <p id="project-settings-status" class="muted" role="status"></p>
         </div>
       </div>
       <section id="coordinator-chat-section" class="chat-shell">

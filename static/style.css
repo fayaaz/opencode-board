@@ -968,6 +968,53 @@ summary:focus-visible, .chat-shell-transcript:focus-visible { outline: 1px solid
   gap: 0.5rem;
 }
 
+/* Project settings modal */
+.project-settings-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 115;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.project-settings-modal[hidden] {
+  display: none;
+}
+
+.project-settings-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.project-settings-dialog {
+  position: relative;
+  z-index: 1;
+  width: min(720px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1rem;
+  border: 1px solid var(--border, #333);
+  border-radius: 10px;
+  background: var(--panel, #181818);
+  color: inherit;
+}
+
+.project-settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.project-settings-header h2 {
+  margin: 0;
+}
+
 /* First-run landing setup / project landing settings modal */
 .landing-setup-modal {
   position: fixed;
@@ -997,7 +1044,8 @@ summary:focus-visible, .chat-shell-transcript:focus-visible { outline: 1px solid
   color: inherit;
 }
 
-.landing-setup-dialog label:not(.checkbox-label) {
+.landing-setup-dialog label:not(.checkbox-label),
+.project-settings-dialog label:not(.checkbox-label) {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
