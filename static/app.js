@@ -8576,8 +8576,8 @@ async function loadComments(card) {
     item.appendChild(meta);
 
     const body = document.createElement("div");
-    body.className = "drawer-comment-body";
-    body.textContent = comment.body || "";
+    body.className = "drawer-comment-body markdown-lite";
+    body.innerHTML = markdownLite(comment.body || "");
     item.appendChild(body);
 
     const actions = document.createElement("div");
