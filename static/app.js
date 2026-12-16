@@ -7098,6 +7098,11 @@ async function openDrawer(card) {
   // Conditional action buttons based on the card's list kind.
   $("drawer-approve-btn").hidden = currentCardKind !== "review";
   $("drawer-request-changes-btn").hidden = currentCardKind !== "review";
+  // "Include unsent comments" only applies to Request changes.
+  const includeCommentsLabel = $("drawer-include-comments")
+    ? $("drawer-include-comments").closest("label")
+    : null;
+  if (includeCommentsLabel) includeCommentsLabel.hidden = currentCardKind !== "review";
   const retryBtnEl = $("drawer-retry-btn");
   retryBtnEl.hidden = !(
     currentCardKind === "blocked" || pendingAcceptance
@@ -9810,6 +9815,7 @@ function renderSessionPermissions(list, cardId) {
     for (const [label, reply] of replies) {
       const btn = document.createElement("button");
       btn.type = "button";
+      if (reply === "reject") btn.className = "danger";
       btn.textContent = label;
       btn.addEventListener("click", async () => {
         try {
@@ -11014,6 +11020,7 @@ function renderPermission(perm) {
   for (const [label, reply] of replies) {
     const btn = document.createElement("button");
     btn.type = "button";
+    if (reply === "reject") btn.className = "danger";
     btn.textContent = label;
     btn.addEventListener("click", async () => {
       try {
