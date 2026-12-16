@@ -4672,6 +4672,206 @@ fn resolve_card_model(
     }
 }
 
+/// One persisted live-child entry (legacy id string or the rich node object
+/// written by the coordinator) normalized to `(id, node)`. The node keeps the
+/// session id, parent link, role and agent/model identity the quick view
+/// renders; legacy string entries get null metadata with a running default.
+fn live_child_entry(entry: &Value) -> Option<(String, Value)> {
+    match entry {
+        Value::String(raw) => {
+            let id = raw.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some((
+                id.to_owned(),
+                json!({
+                    "id": id,
+                    "parent_id": Value::Null,
+                    "role": "subagent",
+                    "agent": Value::Null,
+                    "provider_id": Value::Null,
+                    "model_id": Value::Null,
+                    "variant": Value::Null,
+                    "running": true,
+                }),
+            ))
+        }
+        Value::Object(map) => {
+            let id = map
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("session_id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?
+                .to_owned();
+            let mut node = map.clone();
+            node.entry("id").or_insert(Value::String(id.clone()));
+            node.entry("parent_id").or_insert(Value::Null);
+            node.entry("role").or_insert(json!("subagent"));
+            node.entry("agent").or_insert(Value::Null);
+            node.entry("provider_id").or_insert(Value::Null);
+            node.entry("model_id").or_insert(Value::Null);
+            node.entry("variant").or_insert(Value::Null);
+            node.entry("running").or_insert(json!(true));
+            Some((id, Value::Object(node)))
+        }
+        _ => None,
+    }
+}
+
+/// Nest flat live-session nodes under `root_id` by their `parent_id` links.
+/// Nodes whose parent is not part of the live set (an idle intermediate
+/// session, a transcript-only link) attach to the root instead of vanishing.
+fn nest_live_session_nodes(root_id: &str, nodes: &[Value]) -> Vec<Value> {
+    let ids: HashSet<&str> = nodes
+        .iter()
+        .filter_map(|node| node.get("id").and_then(Value::as_str))
+        .collect();
+    let mut children_of: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    for node in nodes {
+        let Some(id) = node.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let parent = node
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .filter(|parent| *parent != id && ids.contains(parent))
+            .unwrap_or(root_id)
+            .to_owned();
+        children_of.entry(parent).or_default().push(node.clone());
+    }
+    fn build(
+        parent: &str,
+        children_of: &mut std::collections::HashMap<String, Vec<Value>>,
+    ) -> Vec<Value> {
+        let mut children = children_of.remove(parent).unwrap_or_default();
+        children.sort_by(|a, b| {
+            a.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+        });
+        for node in children.iter_mut() {
+            let Some(id) = node.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let nested = build(&id, children_of);
+            if let Some(obj) = node.as_object_mut() {
+                obj.insert("children".to_owned(), Value::Array(nested));
+            }
+        }
+        children
+    }
+    build(root_id, &mut children_of)
+}
+
+fn quick_view_opt(value: Option<&str>) -> Value {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| Value::String(value.to_owned()))
+        .unwrap_or(Value::Null)
+}
+
+fn quick_view_role_node(
+    role: &str,
+    session_id: Option<&str>,
+    agent: Option<&str>,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    variant: Option<&str>,
+    running: bool,
+) -> Value {
+    json!({
+        "id": quick_view_opt(session_id),
+        "session_id": quick_view_opt(session_id),
+        "parent_id": Value::Null,
+        "role": role,
+        "agent": quick_view_opt(agent),
+        "provider_id": quick_view_opt(provider_id),
+        "model_id": quick_view_opt(model_id),
+        "variant": quick_view_opt(variant),
+        "running": running,
+        "status": if running { "running" } else { "idle" },
+    })
+}
+
+/// Additive quick-view payload for the "Now" strip: ticket key, the
+/// implementer and reviewer roles with their session/agent/model identity,
+/// the nested subagent tree and a roll-up `running` flag. Derived from board
+/// storage only (no OpenCode call on the board path).
+fn build_quick_view(card: &Value, session_running: bool, model: &CardModelSelection) -> Value {
+    let implementer_session = card.get("session_id").and_then(Value::as_str);
+    let implementer_agent = card.get("agent_slug").and_then(Value::as_str);
+    let implementer = quick_view_role_node(
+        "implementer",
+        implementer_session,
+        implementer_agent,
+        model.provider_id.as_deref(),
+        model.model_id.as_deref(),
+        model.variant.as_deref(),
+        session_running,
+    );
+
+    let reviewer_session = card.get("review_session_id").and_then(Value::as_str);
+    let reviewer_agent = card.get("review_agent").and_then(Value::as_str);
+    let reviewer_status = card.get("review_status").and_then(Value::as_str);
+    let reviewer_provider = card.get("review_provider_id").and_then(Value::as_str);
+    let reviewer_model = card.get("review_model").and_then(Value::as_str);
+    let reviewer_variant = card.get("review_variant").and_then(Value::as_str);
+    let reviewer_round = card.get("review_rounds").cloned().unwrap_or(json!(0));
+    let reviewer_verdict = card
+        .get("review_verdict")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let reviewer_running = reviewer_status == Some("reviewing");
+    let reviewer_present =
+        reviewer_session.is_some() || reviewer_agent.is_some() || reviewer_status.is_some();
+    let reviewer = if reviewer_present {
+        let mut node = quick_view_role_node(
+            "reviewer",
+            reviewer_session,
+            reviewer_agent,
+            reviewer_provider,
+            reviewer_model,
+            reviewer_variant,
+            reviewer_running,
+        );
+        if let Some(obj) = node.as_object_mut() {
+            obj.insert("status".to_owned(), quick_view_opt(reviewer_status));
+            obj.insert("verdict".to_owned(), reviewer_verdict);
+            obj.insert("round".to_owned(), reviewer_round);
+        }
+        node
+    } else {
+        Value::Null
+    };
+
+    let live_nodes: Vec<Value> = card
+        .get("live_session_tree")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let subagents_running = live_nodes
+        .iter()
+        .any(|node| node.get("running").and_then(Value::as_bool).unwrap_or(true));
+    let root_id = implementer_session.unwrap_or_default();
+    let children = nest_live_session_nodes(root_id, &live_nodes);
+    let mut implementer_root = implementer.clone();
+    if let Some(obj) = implementer_root.as_object_mut() {
+        obj.insert("children".to_owned(), Value::Array(children));
+    }
+    json!({
+        "ticket_key": card.get("ticket_key").cloned().unwrap_or(Value::Null),
+        "running": session_running || reviewer_running || subagents_running,
+        "implementer": implementer,
+        "reviewer": reviewer,
+        "tree": [implementer_root],
+    })
+}
+
 fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let labels_text: String = row.get::<String, _>("labels");
     let labels: Value = serde_json::from_str(&labels_text).unwrap_or_else(|_| json!([]));
@@ -4852,16 +5052,31 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         // running (session assigned + In Progress list).
         obj.insert("session_running".to_owned(), json!(false));
         // Live descendant (subagent child) sessions, as last observed by
-        // the coordinator tick's transitive-liveness gate. Additive and
-        // always present; `try_get` keeps rows from partial SELECTs safe.
-        let live_children: Value = row
+        // the coordinator tick's transitive-liveness gate. Stored entries
+        // may be legacy id strings or rich node objects; the id list stays
+        // an array of strings for existing API/UI consumers while
+        // `live_session_tree` carries the additive role/agent/model
+        // metadata. Always present; `try_get` keeps rows from partial
+        // SELECTs safe.
+        let live_entries: Vec<Value> = row
             .try_get::<Option<String>, _>("live_child_sessions")
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]));
-        obj.insert("live_child_session_ids".to_owned(), live_children);
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        let mut live_ids: Vec<String> = Vec::new();
+        let mut live_nodes: Vec<Value> = Vec::new();
+        for entry in &live_entries {
+            if let Some((id, node)) = live_child_entry(entry) {
+                if !live_ids.contains(&id) {
+                    live_ids.push(id);
+                    live_nodes.push(node);
+                }
+            }
+        }
+        obj.insert("live_child_session_ids".to_owned(), json!(live_ids));
+        obj.insert("live_session_tree".to_owned(), Value::Array(live_nodes));
         let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
         obj.insert("provider_id".to_owned(), opt(&ticket_model_provider_id));
         obj.insert(
@@ -5100,12 +5315,14 @@ async fn card_json_with_agent(
             opt_string(&pinned_agent_model.variant),
         );
     }
+    let quick_view = build_quick_view(&value, session_running, &effective);
     let landing_preview = if list_kind_row.as_deref() == Some("review") {
         build_landing_preview(state, row).await
     } else {
         Value::Null
     };
     if let Some(obj) = value.as_object_mut() {
+        obj.insert("quick_view".to_owned(), quick_view);
         obj.insert("landing_preview".to_owned(), landing_preview);
     }
     Ok(value)
@@ -10902,9 +11119,43 @@ fn transcript_has_unfinished_step(value: &Value) -> bool {
 /// `{"data": [{id, parentID?, ...}]}`; tolerant of a bare array, a
 /// `data` object keyed by session id, and `parentId`/`parent_id`/
 /// `parent` spellings — the OPENCO-69 discovery shapes).
+/// Agent/model identity of one upstream session, as far as the session list
+/// exposes it. Tolerant like the other upstream parsers: absent fields stay
+/// `None` and the UI falls back to a generic subagent badge.
+#[derive(Clone, Default)]
+struct SessionMeta {
+    agent: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+}
+
 #[derive(Clone)]
 struct SessionListInfo {
     parent_of: std::collections::HashMap<String, String>,
+    meta_of: std::collections::HashMap<String, SessionMeta>,
+}
+
+fn session_meta(item: &Value) -> SessionMeta {
+    let (model_provider, model_id, model_variant) = parse_agent_model(item);
+    SessionMeta {
+        agent: session_string(
+            item,
+            &[
+                "agent",
+                "agentID",
+                "agentId",
+                "agent_id",
+                "agentSlug",
+                "agent_slug",
+            ],
+        ),
+        provider_id: model_provider
+            .or_else(|| session_string(item, &["providerID", "providerId", "provider_id"])),
+        model_id: model_id
+            .or_else(|| session_string(item, &["modelID", "modelId", "model_id"])),
+        variant: model_variant.or_else(|| session_string(item, &["variant"])),
+    }
 }
 
 fn parse_session_list_info(value: &Value) -> SessionListInfo {
@@ -10922,6 +11173,7 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
         },
     }
     let mut parent_of = std::collections::HashMap::new();
+    let mut meta_of = std::collections::HashMap::new();
     for (key_id, item) in entries {
         let Some(id) = session_string(item, &["id", "sessionID", "sessionId", "session_id"])
             .or(key_id)
@@ -10932,11 +11184,19 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
             session_string(item, &["parentID", "parentId", "parent_id", "parent"])
         {
             if parent != id {
-                parent_of.insert(id, parent);
+                parent_of.insert(id.clone(), parent);
             }
         }
+        let meta = session_meta(item);
+        if meta.agent.is_some()
+            || meta.provider_id.is_some()
+            || meta.model_id.is_some()
+            || meta.variant.is_some()
+        {
+            meta_of.insert(id, meta);
+        }
     }
-    SessionListInfo { parent_of }
+    SessionListInfo { parent_of, meta_of }
 }
 
 /// Fetch the session list for descendant discovery. Best-effort: a
@@ -13260,7 +13520,35 @@ async fn coordinator_tick_inner(
                         .await
                         .map_err(internal_error)?;
                     }
-                    let live_json = serde_json::to_string(&known_live_children)
+                    // Persist the live children as rich nodes (id, parent
+                    // link, agent/model identity from the session list) so
+                    // the quick view can render the subagent tree without an
+                    // upstream call on the board path. `live_child_session_ids`
+                    // is derived from these entries at read time.
+                    let live_nodes: Vec<Value> = known_live_children
+                        .iter()
+                        .map(|child| {
+                            let meta = list_info
+                                .as_ref()
+                                .and_then(|info| info.meta_of.get(child));
+                            let parent = list_info
+                                .as_ref()
+                                .and_then(|info| info.parent_of.get(child))
+                                .cloned()
+                                .unwrap_or_else(|| session_id.clone());
+                            json!({
+                                "id": child,
+                                "parent_id": parent,
+                                "role": "subagent",
+                                "agent": meta.and_then(|m| m.agent.clone()),
+                                "provider_id": meta.and_then(|m| m.provider_id.clone()),
+                                "model_id": meta.and_then(|m| m.model_id.clone()),
+                                "variant": meta.and_then(|m| m.variant.clone()),
+                                "running": true,
+                            })
+                        })
+                        .collect();
+                    let live_json = serde_json::to_string(&live_nodes)
                         .unwrap_or_else(|_| "[]".to_owned());
                     sqlx::query(
                         "UPDATE cards SET live_child_sessions = ?, updated_at = ? WHERE id = ?",
