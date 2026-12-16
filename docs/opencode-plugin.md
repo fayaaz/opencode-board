@@ -30,6 +30,11 @@ unchanged when it is absent.Research baseline: OpenCode **v2.4.5** (V2 API), `@o
   opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
   ```
 
+- The plugin currently exposes host workflow-command tools only; it does
+  **not** yet provide a host file/git bridge. Host project/worktree
+  filesystem and git operations stay in the board process with the identity
+  mounts + `git` runtime until that bridge migration (OPENCO-150/151/152/153)
+  lands.
 - The plugin is a **thin client/integration**, not a second board server:
   - it **connects** to the already-running board over HTTP;
   - it exposes native `board_*` tools, a read-only `/board` command, and an
@@ -256,28 +261,13 @@ releases the landing lock; post-landing failures are logged non-fatally.
 Without the plugin/workflow tool the command fails closed with an actionable
 error (no container `sh -c` fallback).
 
-The same OPENCO-144 one-time callback, auth, scope, TTL, duplicate-rejection
-and timeout-cleanup safety carries over to host file/git bridge capabilities
-used by the mountless container. Required plugin capabilities are the host
-workflow tools plus host bridge tools (current `#main` or pinned
-`plugin-v0.1.0` or newer); update/reinstall and restart OpenCode if the board
-reports a missing plugin/capability. **Security model:** the plugin is
-trusted host code running with the OpenCode user's `$HOME`, `SSH_AUTH_SOCK`,
-git credentials and toolchain `PATH`. Project files, worktrees, SSH, git and
-toolchains stay on the host — no project or `service.json` bind mounts are
-needed by the container (only `/data`). The board never runs project commands
-with `sh -c` and fails closed with an actionable remedy when the host
-bridge/plugin is unavailable.
-
 ### Non-goals (explicit)
 
 - It does **not launch**, stop, restart, or configure the board server. Board
   server lifecycle remains Docker Compose / `cargo run`, where host networking,
-  loopback OpenCode access, and the `opencode_password` Docker secret/env are
-  operator concerns. The container is mountless: no project, worktree, or
-  service bind mounts are required (and no identity mounts remain). A plugin
-  that spawned Docker would duplicate those invariants and risk breaking
-  them.
+  loopback OpenCode access, and identity mounts are operator concerns. A
+  plugin that spawned Docker would duplicate those invariants and risk
+  breaking them.
 - It does not change the coordinator, landing job, worktrees, agent
   definitions, board schema, or web UI.
 - It does not replace the `board` CLI. The CLI remains the fallback for every
@@ -399,10 +389,9 @@ Behavioral contract for the implementation:
 | --- | --- |
 | **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
-| **Mountless container** | Compose mounts only `board-data:/data`; there are no host project, worktree, or `service.json` bind mounts. The host plugin has the host user's SSH agent, git credentials, and toolchains; project files stay on the host. |
-| **Identity mounts** | No identity mounts are required anymore. Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
+| **Identity mounts** | Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
 | **Embedded static/migrations** | Board changes for host workflow commands are the additive `migrations/0030_workflow_command_runs.sql` migration and the per-run `/api/workflow-commands/{run_id}/complete` callback; card tools still only call existing card-token routes. |
-| **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. Host workflow/bridge operations use one-time per-run tokens scoped to command/cwd/run TTL with duplicate/late/timeout rejection and fail closed when the plugin is unavailable. |
+| **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
 | **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands now require the plugin's host workflow tools and fail closed with an actionable error without them. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 
 The prompt contract is pinned by tests (`tests/board_cli.rs`,

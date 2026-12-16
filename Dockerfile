@@ -23,23 +23,27 @@ RUN cargo build --release --locked
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
-# Slim runtime only: no compiler, package manager, or VCS toolchains. Project
-# files/worktrees, SSH agents, git and toolchains stay on the host OpenCode side.
-FROM debian:bookworm-slim
+FROM rust:1-bookworm
 
 # curl: HEALTHCHECK (and debugging). ca-certificates: TLS roots.
 # gosu: entrypoint starts as root only to fix /data ownership, then drops
 # privileges to appuser before exec'ing the board.
-# The runtime is a control plane: project files, worktrees, SSH agents and
-# developer toolchains stay on the host and are reached through the host
-# OpenCode service + plugin. Only the /data volume is persisted here.
+# git + cargo: the landing job merges ticket branches and runs the
+# test-command(s) from each project's AGENTS.md `## Landing` section
+# (`LANDING_TEST_COMMAND`, default `cargo test`, is only the fallback
+# when a project lists none) in an isolated landing worktree.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gosu \
+    && apt-get install -y --no-install-recommends ca-certificates curl git gosu \
     && rm -rf /var/lib/apt/lists/*
 
-# The non-root user only owns the /data volume (SQLite + WAL). Override with
-# --build-arg APP_UID=... / APP_GID=... (docker compose passes them through,
-# defaulting to 1002).
+# Cargo cache on the persistent volume (writable by appuser via entrypoint chown).
+ENV CARGO_HOME=/data/cargo
+
+# The container user must match the host uid/gid that owns the bind-mounted
+# project directories: the board writes .opencode/agents/*.md (and worktrees
+# live under the project tree) there, and root-owned files on the host would
+# be a mess. Override with --build-arg APP_UID=... / APP_GID=... (docker
+# compose passes them through, defaulting to 1002).
 ARG APP_UID=1002
 ARG APP_GID=1002
 RUN groupadd --gid "${APP_GID}" appgroup \
