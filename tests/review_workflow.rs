@@ -32,10 +32,7 @@ fn temp_database_url() -> String {
 }
 
 fn temp_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-review-root-{}",
-        Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("opencode-board-review-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("temp root creatable");
     std::fs::canonicalize(&root).expect("temp root canonicalizes")
 }
@@ -76,6 +73,7 @@ struct FakeState {
     reviewer_script: ReviewerScript,
     reviewer_prompt_at: Option<std::time::Instant>,
     reviewer_fetch_counter: u64,
+    shell_counter: usize,
 }
 
 fn reviewer_progress_item(counter: u64) -> Value {
@@ -250,7 +248,10 @@ fn parse_workflow_block(text: &str) -> Option<Value> {
     let marker = "```board-workflow";
     let start = text.find(marker)? + marker.len();
     let rest = &text[start..];
-    let rest = rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n")).unwrap_or(rest);
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .unwrap_or(rest);
     let end = rest.find("```")?;
     serde_json::from_str(rest[..end].trim()).ok()
 }
@@ -264,7 +265,10 @@ fn spawn_fake_host_workflow(block: Value) {
         let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
         let timeout_secs = block["timeout_seconds"].as_u64().unwrap_or(300).max(1);
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(&command).current_dir(&cwd).kill_on_drop(true);
+        cmd.arg("-c")
+            .arg(&command)
+            .current_dir(&cwd)
+            .kill_on_drop(true);
         if let Some(env) = block.get("env").and_then(Value::as_object) {
             for (key, value) in env {
                 if let Some(value) = value.as_str() {
@@ -273,21 +277,19 @@ fn spawn_fake_host_workflow(block: Value) {
             }
         }
         let started = std::time::Instant::now();
-        let (exit_code, stdout, stderr, timed_out) = match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            cmd.output(),
-        )
-        .await
-        {
-            Ok(Ok(output)) => (
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-                false,
-            ),
-            Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
-            Err(_) => (None, String::new(), String::new(), true),
-        };
+        let (exit_code, stdout, stderr, timed_out) =
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+                .await
+            {
+                Ok(Ok(output)) => (
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                    false,
+                ),
+                Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
+                Err(_) => (None, String::new(), String::new(), true),
+            };
         let duration_ms = started.elapsed().as_millis() as u64;
         let client = reqwest::Client::new();
         let _ = client
@@ -308,6 +310,78 @@ fn spawn_fake_host_workflow(block: Value) {
             .send()
             .await;
     });
+}
+
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let cwd = value
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let env = value.get("env").cloned().unwrap_or_else(|| json!({}));
+    let timeout_secs = value
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(300)
+        .max(1);
+    let shell_id = {
+        let mut st = state.lock().expect("fake state lock");
+        st.shell_counter += 1;
+        format!("sh_{}", st.shell_counter)
+    };
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(&command)
+        .current_dir(&cwd)
+        .kill_on_drop(true);
+    if let Some(env_map) = env.as_object() {
+        for (key, value) in env_map {
+            if let Some(value) = value.as_str() {
+                cmd.env(key, value);
+            }
+        }
+    }
+    let started = std::time::Instant::now();
+    let (exit_code, stdout, stderr, timed_out) = match tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            false,
+        ),
+        Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
+        Err(_) => (None, String::new(), String::new(), true),
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+    Ok(Json(json!({
+        "data": {
+            "id": shell_id,
+            "status": if timed_out { "timed_out" } else { "completed" },
+            "exit_code": exit_code,
+            "output": stdout,
+            "stderr": stderr,
+            "timed_out": timed_out,
+            "duration_ms": duration_ms,
+        }
+    })))
 }
 
 async fn fake_session_prompt(
@@ -406,7 +480,11 @@ async fn fake_session_messages(
                 "time": { "created": 1000.0 + index as f64 },
             });
             if role == "assistant" {
-                item["finish"] = json!(if index + 1 == total { "stop" } else { "tool-calls" });
+                item["finish"] = json!(if index + 1 == total {
+                    "stop"
+                } else {
+                    "tool-calls"
+                });
             }
             item
         })
@@ -458,11 +536,15 @@ async fn fake_session_list(headers: HeaderMap) -> Result<Json<Value>, (StatusCod
 async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState::default()));
     let app = Router::new()
-        .route("/api/session", post(fake_create_session).get(fake_session_list))
+        .route(
+            "/api/session",
+            post(fake_create_session).get(fake_session_list),
+        )
         .route("/api/session/active", get(fake_active))
         .route("/api/session/{id}/agent", post(fake_session_agent))
         .route("/api/session/{id}/model", post(fake_session_model))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
         .route("/api/session/{id}/message", get(fake_session_messages))
         .route("/api/session/{id}/diff", get(fake_session_diff))
         .route("/api/session/{id}/interrupt", post(fake_interrupt))
@@ -532,15 +614,30 @@ async fn get_json(app: Router, uri: &str, cookie: &str) -> (StatusCode, HeaderMa
     request_json(app, "GET", uri, Some(cookie), None).await
 }
 
-async fn post_json(app: Router, uri: &str, payload: &Value, cookie: &str) -> (StatusCode, HeaderMap, Value) {
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: &str,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "POST", uri, Some(cookie), Some(payload)).await
 }
 
-async fn put_json(app: Router, uri: &str, payload: &Value, cookie: &str) -> (StatusCode, HeaderMap, Value) {
+async fn put_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: &str,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PUT", uri, Some(cookie), Some(payload)).await
 }
 
-async fn patch_json(app: Router, uri: &str, payload: &Value, cookie: &str) -> (StatusCode, HeaderMap, Value) {
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: &str,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PATCH", uri, Some(cookie), Some(payload)).await
 }
 
@@ -552,10 +649,7 @@ struct Setup {
     root: PathBuf,
 }
 
-async fn bootstrap_with_config(
-    root: PathBuf,
-    config_edit: impl FnOnce(&mut Config),
-) -> Setup {
+async fn bootstrap_with_config(root: PathBuf, config_edit: impl FnOnce(&mut Config)) -> Setup {
     let db_url = temp_database_url();
     let (fake_url, fake) = spawn_fake_opencode().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -661,12 +755,8 @@ async fn tick(s: &Setup) {
 }
 
 async fn fetch_card(s: &Setup, card_id: &str) -> Value {
-    let (status, _h, body) = get_json(
-        s.app.clone(),
-        &format!("/api/cards/{card_id}"),
-        &s.cookie,
-    )
-    .await;
+    let (status, _h, body) =
+        get_json(s.app.clone(), &format!("/api/cards/{card_id}"), &s.cookie).await;
     assert_eq!(status, StatusCode::OK, "get card: {body}");
     body
 }
@@ -1184,10 +1274,7 @@ fn init_git_env(root: &Path) -> GitEnv {
     std::fs::write(worktree.join("feature.txt"), "hello\n").expect("write feature");
     git_ok(&worktree, &["add", "feature.txt"]);
     git_ok(&worktree, &["commit", "-m", "add feature"]);
-    GitEnv {
-        main_dir,
-        worktree,
-    }
+    GitEnv { main_dir, worktree }
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,22 +1366,14 @@ async fn review_settings_persist_patch_and_reset() {
 
     // Null section resets too.
     let _ = put_settings(&s, &project_id, &json!({ "review": { "mode": "ai" } })).await;
-    let (status, _h, reset_null) = put_settings_allow_error(
-        &s,
-        &project_id,
-        &json!({ "review": null }),
-    )
-    .await;
+    let (status, _h, reset_null) =
+        put_settings_allow_error(&s, &project_id, &json!({ "review": null })).await;
     assert_eq!(status, StatusCode::OK, "null reset review: {reset_null}");
     assert_eq!(reset_null["review"]["mode"], json!("human"));
 
     // Invalid values are rejected (and leave settings intact).
-    let (status, _h, bad) = put_settings_allow_error(
-        &s,
-        &project_id,
-        &json!({ "review": { "mode": "bogus" } }),
-    )
-    .await;
+    let (status, _h, bad) =
+        put_settings_allow_error(&s, &project_id, &json!({ "review": { "mode": "bogus" } })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "bad mode: {bad}");
     let (status, _h, persisted) = get_json(
         s.app.clone(),
@@ -1306,7 +1385,11 @@ async fn review_settings_persist_patch_and_reset() {
     assert_eq!(persisted["review"]["mode"], json!("human"));
 }
 
-async fn put_settings_allow_error(s: &Setup, project_id: &str, payload: &Value) -> (StatusCode, HeaderMap, Value) {
+async fn put_settings_allow_error(
+    s: &Setup,
+    project_id: &str,
+    payload: &Value,
+) -> (StatusCode, HeaderMap, Value) {
     put_json(
         s.app.clone(),
         &format!("/api/projects/{project_id}/settings"),
@@ -1377,7 +1460,10 @@ async fn ai_review_approve_starts_landing_and_records_audit() {
         st.card_messages = vec!["Implemented feature.txt and ran the tests.".to_owned()];
         st.diff = json!([{ "file": "feature.txt", "diff": "+hello" }]);
     }
-    queue_replies(&s, vec!["REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Looks good and tests pass."]);
+    queue_replies(
+        &s,
+        vec!["REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Looks good and tests pass."],
+    );
 
     tick(&s).await;
     let card = wait_for_card(
@@ -1472,7 +1558,10 @@ async fn ai_approve_respects_landing_preflight_and_test_gate() {
         Some(git.worktree.to_str().expect("worktree utf8")),
     )
     .await;
-    queue_replies(&s, vec!["REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: looks fine"]);
+    queue_replies(
+        &s,
+        vec!["REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: looks fine"],
+    );
 
     tick(&s).await;
     let card = wait_for_card(
@@ -1482,7 +1571,11 @@ async fn ai_approve_respects_landing_preflight_and_test_gate() {
         "landing test gate failure",
     )
     .await;
-    assert_eq!(card["list_kind"], json!("review"), "card stays in review: {card}");
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card stays in review: {card}"
+    );
     assert_eq!(card["review_verdict"], json!("approve"));
     assert!(
         !git.main_dir.join("feature.txt").exists(),
@@ -1508,7 +1601,10 @@ async fn ai_review_approve_without_auto_approve_waits_for_human() {
     .await;
     let card_id = create_review_card(&s, &project_id, "AI approve awaiting human").await;
     set_card_session(&s, &card_id, "card_ses_1", None).await;
-    queue_replies(&s, vec!["{\"verdict\":\"approve\",\"feedback\":\"Ready to land\"}"]);
+    queue_replies(
+        &s,
+        vec!["{\"verdict\":\"approve\",\"feedback\":\"Ready to land\"}"],
+    );
 
     tick(&s).await;
     let card = wait_for_card(
@@ -1580,9 +1676,10 @@ async fn ai_request_changes_auto_sends_feedback_and_stops_at_max_rounds() {
     );
     let comments = list_comments(&s, &card_id).await;
     assert!(
-        comments
-            .iter()
-            .any(|c| c["body"].as_str().unwrap_or("").contains("AI review verdict: request_changes")),
+        comments.iter().any(|c| c["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AI review verdict: request_changes")),
         "verdict comment posted: {comments:?}"
     );
 
@@ -1618,10 +1715,9 @@ async fn ai_request_changes_auto_sends_feedback_and_stops_at_max_rounds() {
     );
     let comments = list_comments(&s, &card_id).await;
     assert!(
-        comments.iter().any(|c| c["body"]
-            .as_str()
-            .unwrap_or("")
-            .contains("round limit")),
+        comments
+            .iter()
+            .any(|c| c["body"].as_str().unwrap_or("").contains("round limit")),
         "comments should explain the round limit: {comments:?}"
     );
 }
@@ -1728,7 +1824,10 @@ async fn hybrid_mode_never_auto_lands_and_keeps_human_approval() {
     .await;
     let card_id = create_review_card(&s, &project_id, "Hybrid review card").await;
     set_card_session(&s, &card_id, "card_ses_1", None).await;
-    queue_replies(&s, vec!["REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Advisory approval."]);
+    queue_replies(
+        &s,
+        vec!["REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Advisory approval."],
+    );
 
     tick(&s).await;
     let card = wait_for_card(
@@ -1738,9 +1837,17 @@ async fn hybrid_mode_never_auto_lands_and_keeps_human_approval() {
         "hybrid advisory approval",
     )
     .await;
-    assert_eq!(card["list_kind"], json!("review"), "card stays for human: {card}");
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card stays for human: {card}"
+    );
     assert_eq!(card["review_verdict"], json!("approve"));
-    assert_eq!(card["landing_status"], Value::Null, "hybrid must not auto-land");
+    assert_eq!(
+        card["landing_status"],
+        Value::Null,
+        "hybrid must not auto-land"
+    );
     let comments = list_comments(&s, &card_id).await;
     assert!(
         comments.iter().any(|c| c["body"]
@@ -1758,7 +1865,11 @@ async fn hybrid_mode_never_auto_lands_and_keeps_human_approval() {
         &s.cookie,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "human approve in hybrid: {approved}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "human approve in hybrid: {approved}"
+    );
     assert_eq!(approved["list_kind"], json!("done"));
 }
 
@@ -1794,7 +1905,11 @@ async fn reviewer_timeout_marks_failed_needs_human_and_leaves_review() {
         "reviewer timeout failure",
     )
     .await;
-    assert_eq!(card["list_kind"], json!("review"), "card stays in review: {card}");
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card stays in review: {card}"
+    );
     assert_eq!(card["review_verdict"], json!("needs_human"));
     assert!(
         card["review_error"]

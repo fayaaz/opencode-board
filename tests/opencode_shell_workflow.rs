@@ -1,0 +1,1673 @@
+//! RED-phase contract for OpenCode API workflow shell execution.
+//!
+//! Board workflow shell commands (`ticket_start.pre_worktree_command`,
+//! `landing.pre_landing_command`, landing `test_commands`,
+//! `landing.custom_command`/`pr_command`, `landing.post_landing_command`) must
+//! be executed through the host OpenCode chat/session shell API:
+//!
+//!   POST /api/session/{sessionID}/shell
+//!   {
+//!     "command": "<exact shell command>",
+//!     "cwd": "<explicit working directory>",
+//!     "env": { "BOARD_CARD_ID": "...", ... },
+//!     "timeout_seconds": <configured timeout>
+//!   }
+//!
+//! The fake OpenCode responds with the structured result shape:
+//!
+//!   { "data": { "id": "sh_N", "status": "completed",
+//!               "exit_code": 0, "output": "...", "stderr": "...",
+//!               "timed_out": false, "duration_ms": 12 } }
+//!
+//! The shell call is made inside the selected OpenCode session and therefore
+//! runs under that session agent's shell permissions: a 403 permission denial
+//! from the shell endpoint must be honored and surfaced as an actionable
+//! permission error naming the command and the agent/permission setting to
+//! update (never bypassed via a subagent, Code Mode, plugin host shell, or
+//! model-workaround prompt). The board container must never run `sh -c` for
+//! workflow commands, and the normal path must not depend on the legacy
+//! `board-workflow` LLM prompt or plugin workflow tools/callback tokens.
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use opencode_board::{build_app, Config};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const EMAIL: &str = "admin@example.com";
+const NAME: &str = "Admin User";
+const PASSWORD: &str = "correct-horse-battery";
+const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
+
+fn temp_database_url() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "opencode-board-shell-workflow-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    format!("sqlite://{}?mode=rwc", path.display())
+}
+
+fn temp_root() -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "opencode-board-shell-workflow-root-{}",
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("temp root");
+    std::fs::canonicalize(&root).expect("canonicalize root")
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}\n{}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn write_commit(dir: &Path, file: &str, content: &str, message: &str) {
+    std::fs::write(dir.join(file), content).expect("write file");
+    git_ok(dir, &["add", file]);
+    git_ok(dir, &["commit", "-m", message]);
+}
+
+#[derive(Clone, Debug)]
+struct ShellCall {
+    session_id: String,
+    agent: String,
+    command: String,
+    cwd: String,
+    env: Value,
+    timeout_seconds: Value,
+    raw: String,
+}
+
+#[derive(Default)]
+struct FakeState {
+    calls: Vec<String>,
+    prompts: Vec<(String, String)>,
+    shell_calls: Vec<ShellCall>,
+    session_agents: HashMap<String, String>,
+    session_counter: usize,
+    shell_counter: usize,
+    active: HashSet<String>,
+    created_session_directories: Vec<String>,
+    worktree_dir: String,
+    worktree_calls: usize,
+    project_list: Value,
+    session_list: Value,
+    moved_sessions: Vec<(String, String)>,
+    interrupted: Vec<String>,
+    deleted: Vec<String>,
+    /// Simulate an older host OpenCode that lacks the session shell endpoint.
+    shell_route_missing: bool,
+    /// Simulate the OpenCode session agent's shell permissions denying the
+    /// command for this agent slug (HTTP 403 permission denial).
+    permission_denied_agent: Option<String>,
+    /// `(command substring, exit_code, stdout, stderr)` overrides.
+    exit_overrides: Vec<(String, i64, String, String)>,
+}
+
+fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let got = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if got == EXPECTED_AUTH {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
+    }
+}
+
+fn body_text(body: &Bytes) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+async fn fake_create_session(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let directory = value
+        .get("location")
+        .and_then(|loc| loc.get("directory"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("directory").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    let mut st = state.lock().expect("fake lock");
+    st.calls.push(format!("POST /api/session {raw}"));
+    st.session_counter += 1;
+    let id = format!("wf_ses_{}", st.session_counter);
+    st.created_session_directories.push(directory);
+    st.active.insert(id.clone());
+    Ok(Json(json!({ "data": { "id": id } })))
+}
+
+async fn fake_session_agent(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let agent = value
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut st = state.lock().expect("fake lock");
+    st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
+    if !agent.is_empty() {
+        st.session_agents.insert(id, agent);
+    }
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_model(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    state
+        .lock()
+        .expect("fake lock")
+        .calls
+        .push(format!("POST /api/session/{id}/model {raw}"));
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let cwd = value
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let env = value.get("env").cloned().unwrap_or_else(|| json!({}));
+    let timeout_seconds = value.get("timeout_seconds").cloned().unwrap_or(Value::Null);
+
+    let mut st = state.lock().expect("fake lock");
+    let agent = st.session_agents.get(&id).cloned().unwrap_or_default();
+    st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
+    st.shell_calls.push(ShellCall {
+        session_id: id.clone(),
+        agent: agent.clone(),
+        command: command.clone(),
+        cwd,
+        env,
+        timeout_seconds,
+        raw,
+    });
+    st.shell_counter += 1;
+    let shell_id = format!("sh_{}", st.shell_counter);
+
+    if st.shell_route_missing {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "shell endpoint not found" })),
+        ));
+    }
+    if st.permission_denied_agent.as_deref() == Some(agent.as_str()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "permission denied: shell",
+                "permission": "shell",
+                "command": command,
+                "agent": agent,
+                "resource": command,
+            })),
+        ));
+    }
+
+    let mut exit_code = 0_i64;
+    let mut output = "shell command succeeded".to_owned();
+    let mut stderr = String::new();
+    for (needle, code, out, err) in &st.exit_overrides {
+        if command.contains(needle) {
+            exit_code = *code;
+            output = out.clone();
+            stderr = err.clone();
+            break;
+        }
+    }
+    Ok(Json(json!({
+        "data": {
+            "id": shell_id,
+            "status": "completed",
+            "exit_code": exit_code,
+            "output": output,
+            "stderr": stderr,
+            "timed_out": false,
+            "duration_ms": 12,
+        }
+    })))
+}
+
+async fn fake_session_prompt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut st = state.lock().expect("fake lock");
+    st.calls
+        .push(format!("POST /api/session/{id}/prompt {raw}"));
+    st.prompts.push((id, text));
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_move(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let directory = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("directory")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut st = state.lock().expect("fake lock");
+    st.calls.push(format!("POST /api/session/{id}/move {raw}"));
+    st.moved_sessions.push((id, directory));
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_interrupt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake lock");
+    st.calls.push(format!("POST /api/session/{id}/interrupt"));
+    st.active.remove(&id);
+    st.interrupted.push(id);
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_delete_session(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake lock");
+    st.calls.push(format!("DELETE /api/session/{id}"));
+    st.active.remove(&id);
+    st.deleted.push(id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fake_worktree(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake lock");
+    st.calls.push("POST /api/worktree".to_owned());
+    st.worktree_calls += 1;
+    let dir = st.worktree_dir.clone();
+    Ok(Json(json!({ "directory": dir })))
+}
+
+async fn fake_active(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake lock");
+    let mut map = serde_json::Map::new();
+    for id in &st.active {
+        map.insert(id.clone(), json!({ "type": "running" }));
+    }
+    Ok(Json(json!({ "data": Value::Object(map) })))
+}
+
+async fn fake_session_list(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake lock");
+    Ok(Json(st.session_list.clone()))
+}
+
+async fn fake_project(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake lock");
+    Ok(Json(st.project_list.clone()))
+}
+
+async fn fake_empty_data(
+    State(_state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState>>) {
+    let state = Arc::new(Mutex::new(FakeState {
+        worktree_dir: worktree_dir.to_owned(),
+        project_list: json!([]),
+        session_list: json!({ "data": [] }),
+        ..Default::default()
+    }));
+    let app = Router::new()
+        .route("/api/worktree", post(fake_worktree))
+        .route("/api/session", post(fake_create_session))
+        .route("/api/session", get(fake_session_list))
+        .route("/api/session/active", get(fake_active))
+        .route(
+            "/api/session/{id}",
+            axum::routing::delete(fake_delete_session),
+        )
+        .route("/api/session/{id}/agent", post(fake_session_agent))
+        .route("/api/session/{id}/model", post(fake_session_model))
+        .route("/api/session/{id}/move", post(fake_session_move))
+        .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
+        .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
+        .route("/api/session/{id}/form", get(fake_empty_data))
+        .route("/api/session/{id}/permission", get(fake_empty_data))
+        .route("/api/project", get(fake_project))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+struct Setup {
+    app: Router,
+    cookie: String,
+    fake: Arc<Mutex<FakeState>>,
+}
+
+async fn bootstrap(root: PathBuf, worktree_dir: String, edit: impl FnOnce(&mut Config)) -> Setup {
+    let (fake_url, fake) = spawn_fake_opencode(&worktree_dir).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind board");
+    let board_addr = listener.local_addr().expect("board addr");
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![root.clone()];
+    config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
+    // Keep legacy-prompt waits short so RED failures surface immediately
+    // instead of hanging on an old callback that never arrives.
+    config.pre_worktree_command_timeout_secs = 1;
+    config.pre_landing_command_timeout_secs = 1;
+    config.post_landing_command_timeout_secs = 1;
+    config.custom_landing_command_timeout_secs = 1;
+    config.landing_test_command_timeout_secs = 1;
+    edit(&mut config);
+    let app = build_app(config).await.expect("build app");
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "bootstrap: {body}");
+    let cookie = session_cookie_pair(&headers);
+    Setup { app, cookie, fake }
+}
+
+async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app.oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn session_cookie_pair(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(header::SET_COOKIE)
+        .expect("cookie")
+        .to_str()
+        .expect("utf8");
+    raw.split(';')
+        .map(str::trim)
+        .find(|p| p.starts_with("session="))
+        .expect("session cookie")
+        .to_owned()
+}
+
+async fn request_json(
+    app: Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    payload: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if payload.is_some() {
+        b = b.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    let body = match payload {
+        Some(p) => Body::from(serde_json::to_string(p).expect("json")),
+        None => Body::empty(),
+    };
+    let (status, headers, bytes) = send(app, b.body(body).expect("request")).await;
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, v)
+}
+
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "POST", uri, cookie, Some(payload)).await
+}
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "GET", uri, cookie, None).await
+}
+async fn put_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "PUT", uri, cookie, Some(payload)).await
+}
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "PATCH", uri, cookie, Some(payload)).await
+}
+
+async fn create_synced_project(s: &Setup, dir: &Path) -> String {
+    {
+        let mut st = s.fake.lock().expect("fake lock");
+        st.project_list = json!([{ "id": "oc-wf", "canonical": dir.display().to_string() }]);
+    }
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/projects/sync",
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "sync: {body}");
+    let (status, _h, projects) = get_json(s.app.clone(), "/api/projects", Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    projects
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|p| p["directory"].as_str() == Some(dir.display().to_string().as_str()))
+        .unwrap_or_else(|| panic!("project missing: {projects}"))["id"]
+        .as_str()
+        .expect("project id")
+        .to_owned()
+}
+
+async fn create_card(s: &Setup, project_id: &str, title: &str) -> String {
+    let (status, _h, card) = post_json(
+        s.app.clone(),
+        "/api/cards",
+        &json!({ "project_id": project_id, "title": title, "description": "test" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create card: {card}");
+    card["id"].as_str().expect("card id").to_owned()
+}
+
+async fn move_card_ready(s: &Setup, card_id: &str) {
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_kind": "ready" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "move ready: {body}");
+}
+
+async fn pin_card(s: &Setup, card_id: &str, agent_id: &str) {
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "pinned_agent_id": agent_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pin card: {body}");
+}
+
+/// Write a file-defined project agent and sync it via the agents list,
+/// returning its stable board id.
+async fn create_project_agent(
+    s: &Setup,
+    project_dir: &Path,
+    project_id: &str,
+    slug: &str,
+    permissions_yaml: &str,
+) -> String {
+    let agents_dir = project_dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir");
+    let md = format!(
+        "---\n\
+         description: {slug} workflow shell test agent\n\
+         mode: primary\n\
+         model: opencode-go/deepseek-v4.1-flash\n\
+         {permissions_yaml}\n\
+         ---\n\n\
+         Workflow shell test agent for {slug}.\n"
+    );
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("write agent file");
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list agents: {body}");
+    body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["slug"].as_str() == Some(slug))
+        .unwrap_or_else(|| panic!("agent {slug} missing: {body}"))["id"]
+        .as_str()
+        .expect("agent id")
+        .to_owned()
+}
+
+async fn put_project_settings(s: &Setup, project_id: &str, payload: &Value) {
+    let (status, _h, body) = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        payload,
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "settings: {body}");
+}
+
+async fn tick(s: &Setup) -> Value {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/coordinator/tick",
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "tick: {body}");
+    body
+}
+
+async fn fetch_card(s: &Setup, card_id: &str) -> Value {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "get card: {body}");
+    body
+}
+
+async fn comments_text(s: &Setup, card_id: &str) -> String {
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/comments"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body.as_array()
+        .expect("comments")
+        .iter()
+        .filter_map(|c| c["body"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
+fn shell_calls(fake: &Arc<Mutex<FakeState>>) -> Vec<ShellCall> {
+    fake.lock().expect("fake lock").shell_calls.clone()
+}
+
+fn prompts(fake: &Arc<Mutex<FakeState>>) -> Vec<(String, String)> {
+    fake.lock().expect("fake lock").prompts.clone()
+}
+
+async fn approve_card(s: &Setup, card_id: &str) {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/approve"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "approve: {body}");
+}
+
+async fn wait_landing_terminal(s: &Setup, card_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let card = fetch_card(s, card_id).await;
+        match card["landing_status"].as_str() {
+            Some("landed") | Some("failed") | Some("needs-input") => return card,
+            _ => {}
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "landing did not reach a terminal status: {card}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn prepare_landing_card_with_db(
+    label: &str,
+    card_session: Option<&str>,
+    session_list: Value,
+    settings: Value,
+) -> (Setup, PathBuf, PathBuf, String, String, String) {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    let worktree = root.join("wt").join(format!("task-{label}"));
+    std::fs::create_dir_all(worktree.parent().unwrap()).expect("wt parent");
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &worktree.display().to_string(),
+        ],
+    );
+
+    let (fake_url, fake) = spawn_fake_opencode(&worktree.display().to_string()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind board");
+    let board_addr = listener.local_addr().expect("board addr");
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![root.clone()];
+    config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
+    config.pre_worktree_command_timeout_secs = 1;
+    config.pre_landing_command_timeout_secs = 1;
+    config.post_landing_command_timeout_secs = 1;
+    config.custom_landing_command_timeout_secs = 1;
+    config.landing_test_command_timeout_secs = 1;
+    let app = build_app(config).await.expect("build app");
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+    {
+        let mut st = fake.lock().expect("fake lock");
+        st.session_list = session_list;
+    }
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "bootstrap: {body}");
+    let cookie = session_cookie_pair(&headers);
+    let s = Setup { app, cookie, fake };
+    let project_id = create_synced_project(&s, &main).await;
+    let card_id = create_card(&s, &project_id, label).await;
+    git_ok(
+        &worktree,
+        &["checkout", "-b", &format!("board/{}", &card_id[..8])],
+    );
+    write_commit(&worktree, "feature.txt", "feature\n", "feature");
+    {
+        let pool = sqlx::SqlitePool::connect(&db_url)
+            .await
+            .expect("db connect");
+        sqlx::query("UPDATE cards SET worktree_dir = ?, session_id = ? WHERE id = ?")
+            .bind(worktree.display().to_string())
+            .bind(card_session)
+            .bind(&card_id)
+            .execute(&pool)
+            .await
+            .expect("set card session/worktree");
+        pool.close().await;
+    }
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_kind": "review" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "move review: {body}");
+    put_project_settings(&s, &project_id, &settings).await;
+    (s, main, worktree, project_id, card_id, db_url)
+}
+
+#[tokio::test]
+async fn pre_worktree_command_uses_opencode_session_shell_api_and_reuses_same_session() {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    let worktree = root.join("wt").join("task-work");
+    std::fs::create_dir_all(worktree.parent().unwrap()).expect("wt parent");
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &worktree.display().to_string(),
+        ],
+    );
+    let worktree_str = worktree.display().to_string();
+
+    let s = bootstrap(root.clone(), worktree_str.clone(), |_| {}).await;
+    let project_id = create_synced_project(&s, &main).await;
+    let agent_id = create_project_agent(
+        &s,
+        &main,
+        &project_id,
+        "workflow-shell-ok",
+        "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n  - action: shell\n    resource: \"git pull --ff-only\"\n    effect: allow",
+    )
+    .await;
+    let card_id = create_card(&s, &project_id, "Pre worktree shell API").await;
+    pin_card(&s, &card_id, &agent_id).await;
+    move_card_ready(&s, &card_id).await;
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "worktree": "opencode",
+                "pre_worktree_command": "git pull --ff-only"
+            }
+        }),
+    )
+    .await;
+
+    let tick_body = tick(&s).await;
+    let calls = shell_calls(&s.fake);
+    assert_eq!(
+        calls.len(),
+        1,
+        "pre_worktree_command must be dispatched through the OpenCode session shell API \
+         (POST /api/session/{{id}}/shell), not a legacy board-workflow prompt; \
+         tick={tick_body} prompts={:?}",
+        prompts(&s.fake)
+    );
+    let call = &calls[0];
+    assert_eq!(
+        call.command, "git pull --ff-only",
+        "raw shell request: {}",
+        call.raw
+    );
+    assert_eq!(
+        call.cwd,
+        main.display().to_string(),
+        "shell cwd must be the project main checkout"
+    );
+    assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
+    assert_eq!(
+        call.env["BOARD_MAIN_DIR"],
+        json!(main.display().to_string())
+    );
+    assert_eq!(
+        call.timeout_seconds,
+        json!(1),
+        "shell timeout must match configured pre-worktree timeout"
+    );
+    assert_eq!(
+        call.agent, "workflow-shell-ok",
+        "shell call must run on the card-start session's selected implementer agent"
+    );
+    assert_eq!(tick_body["dispatched"], json!(1), "tick: {tick_body}");
+
+    let card = fetch_card(&s, &card_id).await;
+    let session_id = card["session_id"].as_str().expect("card session id");
+    assert_eq!(
+        session_id, call.session_id,
+        "the pre-worktree shell must run on the card-start session that becomes card.session_id"
+    );
+    {
+        let st = s.fake.lock().expect("fake lock");
+        assert_eq!(
+            st.session_counter, 1,
+            "only one card-start/implementer session may be created"
+        );
+        assert_eq!(
+            st.created_session_directories,
+            vec![main.display().to_string()],
+            "card-start session must be created in the project main checkout"
+        );
+        assert_eq!(
+        st.moved_sessions,
+        vec![(session_id.to_owned(), worktree_str.clone())],
+        "the same card-start session must be moved to the ticket worktree after the shell succeeds"
+    );
+        assert_eq!(
+            st.prompts.len(),
+            1,
+            "only the implementer task prompt may be sent after the shell succeeds; got {:?}",
+            st.prompts
+        );
+        assert_eq!(
+            st.prompts[0].0, session_id,
+            "implementer prompt must go to the same session"
+        );
+        assert!(
+            st.prompts[0].1.contains("Pre worktree shell API"),
+            "implementer prompt should carry the card task"
+        );
+        for banned in [
+            "board-workflow",
+            "board_run_workflow_command",
+            "board_report_workflow_command",
+            "workflow-command",
+        ] {
+            assert!(
+            !st.prompts[0].1.contains(banned),
+            "implementer prompt must not carry legacy workflow tool/callback instructions ({banned}): {}",
+            st.prompts[0].1
+        );
+        }
+        let shell_pos = st
+            .calls
+            .iter()
+            .position(|c| c.starts_with(&format!("POST /api/session/{session_id}/shell")))
+            .expect("shell call recorded");
+        let worktree_pos = st
+            .calls
+            .iter()
+            .position(|c| c.starts_with("POST /api/worktree"))
+            .expect("worktree call recorded");
+        let move_pos = st
+            .calls
+            .iter()
+            .position(|c| c.contains(&format!("/api/session/{session_id}/move")))
+            .expect("move call recorded");
+        let prompt_pos = st
+            .calls
+            .iter()
+            .position(|c| c.starts_with(&format!("POST /api/session/{session_id}/prompt")))
+            .expect("prompt call recorded");
+        assert!(
+            shell_pos < worktree_pos,
+            "pre_worktree shell must run before worktree creation: {:?}",
+            st.calls
+        );
+        assert!(
+            worktree_pos < move_pos,
+            "worktree must be created before moving session: {:?}",
+            st.calls
+        );
+        assert!(
+            move_pos < prompt_pos,
+            "session must be moved before implementer prompt: {:?}",
+            st.calls
+        );
+    }
+
+    let comments = comments_text(&s, &card_id).await;
+    assert!(
+        comments.contains("Pre-worktree command succeeded"),
+        "{comments}"
+    );
+    assert!(
+        comments.contains(&format!("host session {session_id}")),
+        "pre-worktree log should name the card-start/implementer session: {comments}"
+    );
+    assert!(
+        comments.contains("sh_1"),
+        "pre-worktree log should name the OpenCode session shell id: {comments}"
+    );
+    assert!(
+        comments.contains("shell command succeeded"),
+        "pre-worktree log should surface the structured shell output: {comments}"
+    );
+}
+
+#[tokio::test]
+async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable_error() {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    let worktree = root.join("wt").join("task-restricted");
+    let worktree_str = worktree.display().to_string();
+
+    let s = bootstrap(root.clone(), worktree_str.clone(), |_| {}).await;
+    s.fake.lock().expect("fake lock").permission_denied_agent =
+        Some("tdd-go-orchestrator".to_owned());
+    let project_id = create_synced_project(&s, &main).await;
+    let agent_id = create_project_agent(
+        &s,
+        &main,
+        &project_id,
+        "tdd-go-orchestrator",
+        "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n  - action: edit\n    resource: \"*\"\n    effect: deny\n  - action: shell\n    resource: \"*\"\n    effect: deny\n  - action: shell\n    resource: \"git status *\"\n    effect: allow",
+    )
+    .await;
+    let card_id = create_card(&s, &project_id, "Restricted agent permission denial").await;
+    pin_card(&s, &card_id, &agent_id).await;
+    move_card_ready(&s, &card_id).await;
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "worktree": "opencode",
+                "pre_worktree_command": "git pull --ff-only"
+            }
+        }),
+    )
+    .await;
+
+    let tick_body = tick(&s).await;
+    let calls = shell_calls(&s.fake);
+    assert_eq!(
+        calls.len(),
+        1,
+        "pre_worktree_command must be attempted via the OpenCode session shell API so the \
+         session agent's shell permissions are honored (never bypassed through subagents, \
+         Code Mode, plugin host shells or a model workaround prompt); tick={tick_body} \
+         prompts={:?}",
+        prompts(&s.fake)
+    );
+    assert_eq!(calls[0].command, "git pull --ff-only");
+    assert_eq!(calls[0].agent, "tdd-go-orchestrator");
+    assert_eq!(calls[0].cwd, main.display().to_string());
+    assert_eq!(calls[0].timeout_seconds, json!(1));
+    assert_eq!(tick_body["failed"], json!(1), "tick: {tick_body}");
+    assert_eq!(tick_body["dispatched"], json!(0), "tick: {tick_body}");
+
+    let card = fetch_card(&s, &card_id).await;
+    assert_eq!(card["list_kind"], json!("blocked"), "card: {card}");
+    assert_eq!(
+        card["attempts"],
+        json!(0),
+        "permission-denied card-start setup failure must not count an attempt: {card}"
+    );
+    assert!(
+        card["session_id"].is_null(),
+        "failed card-start must not record a session: {card}"
+    );
+    let err = card["last_error"].as_str().unwrap_or("").to_owned();
+    let err_lower = err.to_lowercase();
+    assert!(
+        err.contains("git pull --ff-only"),
+        "permission error must name the denied command: {err}"
+    );
+    assert!(
+        err_lower.contains("permission"),
+        "permission error must explain the shell permission denial: {err}"
+    );
+    assert!(
+        err.contains("tdd-go-orchestrator"),
+        "permission error must name the agent whose permissions denied the command: {err}"
+    );
+    assert!(
+        err_lower.contains("permission")
+            && (err_lower.contains("setting") || err_lower.contains("allow")),
+        "permission error must be actionable about the agent/permission setting to update: {err}"
+    );
+    assert!(
+        !err_lower.contains("board_run_workflow_command")
+            && !err_lower.contains("board_report_workflow_command")
+            && !err_lower.contains("opencode-board plugin"),
+        "permission error must not blame or ask for plugin workflow tools: {err}"
+    );
+
+    let st = s.fake.lock().expect("fake lock");
+    assert_eq!(
+        st.session_counter, 1,
+        "permission denial must not spawn a general subagent or second session to bypass permissions"
+    );
+    assert!(
+        st.prompts.is_empty(),
+        "no implementer prompt and no model-workaround/plugin workflow prompt may be sent on permission denial; got {:?}",
+        st.prompts
+    );
+    assert_eq!(
+        st.worktree_calls, 0,
+        "worktree must not be created after a pre-worktree permission denial"
+    );
+    assert!(
+        st.deleted.contains(&calls[0].session_id) || st.interrupted.contains(&calls[0].session_id),
+        "the card-start session must be cleaned up/abandoned on permission denial: deleted={:?} interrupted={:?}",
+        st.deleted,
+        st.interrupted
+    );
+}
+
+#[tokio::test]
+async fn landing_commands_use_opencode_session_shell_api_with_explicit_cwd_env_timeout() {
+    let existing = "implementer_shell_reuse";
+    let (s, main, worktree, _project_id, card_id, _db) = prepare_landing_card_with_db(
+        "reuse-shell",
+        Some(existing),
+        json!({ "data": [{ "id": existing, "title": "Implementer", "archived": false }] }),
+        json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["printf test"],
+                "pre_landing_command": "printf pre",
+                "post_landing_command": "printf post"
+            }
+        }),
+    )
+    .await;
+
+    approve_card(&s, &card_id).await;
+    let card = wait_landing_terminal(&s, &card_id).await;
+    let calls = shell_calls(&s.fake);
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected pre_landing_command, landing test command and post_landing_command via \
+         POST /api/session/{{id}}/shell; card={card} comments={}",
+        comments_text(&s, &card_id).await
+    );
+    assert_eq!(card["landing_status"], json!("landed"), "card: {card}");
+    assert_eq!(card["list_kind"], json!("done"), "card: {card}");
+
+    for (index, expected_command) in ["printf pre", "printf test", "printf post"]
+        .iter()
+        .enumerate()
+    {
+        let call = &calls[index];
+        assert_eq!(
+            &call.command, expected_command,
+            "call {index}: {}",
+            call.raw
+        );
+        assert_eq!(
+            call.session_id, existing,
+            "landing commands must reuse the usable implementer session (call {index})"
+        );
+        assert_eq!(
+            call.timeout_seconds,
+            json!(1),
+            "shell timeout must match the configured landing timeout (call {index})"
+        );
+        assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
+        assert_eq!(
+            call.env["BOARD_MAIN_DIR"],
+            json!(main.display().to_string())
+        );
+    }
+    assert_eq!(
+        calls[0].cwd,
+        main.display().to_string(),
+        "pre_landing_command shell cwd must be the project main checkout"
+    );
+    assert!(
+        calls[1].cwd.contains(".board-landings"),
+        "landing test command shell cwd must be the isolated landing worktree: {}",
+        calls[1].cwd
+    );
+    assert_eq!(
+        calls[2].cwd,
+        main.display().to_string(),
+        "post_landing_command shell cwd must be the project main checkout"
+    );
+    assert_eq!(
+        calls[0].env["BOARD_TICKET_WORKTREE"],
+        json!(worktree.display().to_string())
+    );
+    assert_eq!(
+        calls[2].env["BOARD_LANDING_STRATEGY"],
+        json!("merge"),
+        "post_landing_command env must carry BOARD_LANDING_STRATEGY"
+    );
+    assert!(
+        calls[2].env["BOARD_LANDING_COMMIT"]
+            .as_str()
+            .is_some_and(|commit| !commit.is_empty()),
+        "post_landing_command env must carry BOARD_LANDING_COMMIT: {:?}",
+        calls[2].env
+    );
+
+    {
+        let st = s.fake.lock().expect("fake lock");
+        assert!(
+            st.prompts.is_empty(),
+            "no legacy board-workflow/LLM workflow prompts may be sent for landing commands: {:?}",
+            st.prompts
+        );
+        assert_eq!(
+            st.session_counter, 0,
+            "no short-lived session should be created when reusing the implementer session"
+        );
+        assert!(
+            !st.deleted.contains(&existing.to_string())
+                && !st.interrupted.contains(&existing.to_string()),
+            "reused implementer session must not be cleaned up: deleted={:?} interrupted={:?}",
+            st.deleted,
+            st.interrupted
+        );
+    }
+
+    let comments = comments_text(&s, &card_id).await;
+    for shell_id in ["sh_1", "sh_2", "sh_3"] {
+        assert!(
+            comments.contains(shell_id),
+            "landing outcome comment must log each OpenCode session shell id ({shell_id}): {comments}"
+        );
+    }
+    assert!(
+        comments.contains(&format!("host session {existing} (implementer session)")),
+        "landing outcome comment must log the implementer session and kind: {comments}"
+    );
+}
+
+#[tokio::test]
+async fn landing_shell_failure_uses_short_lived_fallback_cleans_up_and_reports_structured_exit() {
+    let (s, main, _worktree, _project_id, card_id, _db) = prepare_landing_card_with_db(
+        "fallback-shell",
+        Some("impl_gone"),
+        json!({ "data": [] }),
+        json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["failing landing test"]
+            }
+        }),
+    )
+    .await;
+    s.fake.lock().expect("fake lock").exit_overrides.push((
+        "failing landing test".to_owned(),
+        7,
+        "test-output-marker".to_owned(),
+        String::new(),
+    ));
+
+    approve_card(&s, &card_id).await;
+    let card = wait_landing_terminal(&s, &card_id).await;
+    let calls = shell_calls(&s.fake);
+    assert_eq!(
+        calls.len(),
+        1,
+        "landing test command must run through the OpenCode session shell API; card={card} \
+         comments={}",
+        comments_text(&s, &card_id).await
+    );
+    let call = &calls[0];
+    assert_ne!(
+        call.session_id, "impl_gone",
+        "unusable implementer session must not be reused"
+    );
+    assert_eq!(
+        call.agent, "build",
+        "a short-lived fallback session must be assigned the configured shell-capable agent"
+    );
+    assert_eq!(call.command, "failing landing test");
+    assert!(
+        call.cwd.contains(".board-landings"),
+        "test command cwd must be the isolated landing worktree: {}",
+        call.cwd
+    );
+    assert_eq!(call.timeout_seconds, json!(1));
+    assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
+    assert_eq!(card["list_kind"], json!("review"), "card: {card}");
+    assert_eq!(card["landing_status"], json!("failed"), "card: {card}");
+
+    let comments = comments_text(&s, &card_id).await;
+    assert!(
+        comments.contains("exit status: 7"),
+        "structured shell exit code must be honored in the landing failure: {comments}"
+    );
+    assert!(
+        comments.contains("test-output-marker"),
+        "structured shell output must appear in the landing failure tail: {comments}"
+    );
+    assert!(
+        comments.contains(&call.session_id),
+        "landing failure comment must log the executing host session id {}: {comments}",
+        call.session_id
+    );
+    assert!(
+        comments.contains("short-lived session"),
+        "landing comment must say the command ran on a short-lived fallback session: {comments}"
+    );
+    assert!(
+        comments.contains("sh_1"),
+        "landing failure comment must log the OpenCode shell id: {comments}"
+    );
+
+    let st = s.fake.lock().expect("fake lock");
+    assert_eq!(
+        st.session_counter, 1,
+        "expected one short-lived fallback session"
+    );
+    assert!(
+        st.deleted.contains(&call.session_id) || st.interrupted.contains(&call.session_id),
+        "short-lived fallback session must be cleaned up: deleted={:?} interrupted={:?}",
+        st.deleted,
+        st.interrupted
+    );
+    assert!(
+        st.prompts.is_empty(),
+        "no legacy workflow prompt may be sent when using the shell API: {:?}",
+        st.prompts
+    );
+    assert_eq!(
+        st.created_session_directories,
+        vec![main.display().to_string()],
+        "short-lived fallback session must be created in the project main checkout"
+    );
+}
+
+#[tokio::test]
+async fn post_landing_command_failure_via_shell_api_is_non_fatal() {
+    let existing = "implementer_post";
+    let (s, main, _worktree, _project_id, card_id, _db) = prepare_landing_card_with_db(
+        "post-shell",
+        Some(existing),
+        json!({ "data": [{ "id": existing, "title": "Implementer", "archived": false }] }),
+        json!({
+            "landing": {
+                "strategy": "mark-done-only",
+                "post_landing_command": "post-fail-cmd"
+            }
+        }),
+    )
+    .await;
+    s.fake.lock().expect("fake lock").exit_overrides.push((
+        "post-fail-cmd".to_owned(),
+        5,
+        "post-output-marker".to_owned(),
+        "post-stderr-marker".to_owned(),
+    ));
+
+    approve_card(&s, &card_id).await;
+    let card = wait_landing_terminal(&s, &card_id).await;
+    let calls = shell_calls(&s.fake);
+    assert_eq!(
+        calls.len(),
+        1,
+        "post_landing_command must run through the OpenCode session shell API; card={card} \
+         comments={}",
+        comments_text(&s, &card_id).await
+    );
+    let call = &calls[0];
+    assert_eq!(call.command, "post-fail-cmd");
+    assert_eq!(call.session_id, existing);
+    assert_eq!(call.cwd, main.display().to_string());
+    assert_eq!(call.timeout_seconds, json!(1));
+    assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
+    assert_eq!(call.env["BOARD_LANDING_STRATEGY"], json!("mark-done-only"));
+    assert_eq!(
+        card["list_kind"],
+        json!("done"),
+        "post-landing failure must be non-fatal and keep the card landed: {card}"
+    );
+    assert_eq!(card["landing_status"], json!("landed"), "card: {card}");
+
+    let comments = comments_text(&s, &card_id).await;
+    assert!(
+        comments.contains("post-landing-command"),
+        "post failure must be logged as a post-landing-command step: {comments}"
+    );
+    assert!(
+        comments.contains("exit status: 5"),
+        "post failure must log the structured shell exit code: {comments}"
+    );
+    assert!(
+        comments.contains("post-output-marker") || comments.contains("post-stderr-marker"),
+        "post failure must log the structured shell output tail: {comments}"
+    );
+    assert!(
+        comments.contains(existing),
+        "post-landing log must name the executing session: {comments}"
+    );
+    assert!(
+        comments.contains("sh_1"),
+        "post-landing log must name the OpenCode shell id: {comments}"
+    );
+    let st = s.fake.lock().expect("fake lock");
+    assert!(
+        st.prompts.is_empty(),
+        "no legacy workflow prompt may be sent for post_landing_command: {:?}",
+        st.prompts
+    );
+}
+
+#[tokio::test]
+async fn missing_opencode_shell_api_fails_closed_with_actionable_shell_api_version_error() {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+
+    let s = bootstrap(root.clone(), main.display().to_string(), |_| {}).await;
+    s.fake.lock().expect("fake lock").shell_route_missing = true;
+    let project_id = create_synced_project(&s, &main).await;
+    let card_id = create_card(&s, &project_id, "Missing shell API").await;
+    move_card_ready(&s, &card_id).await;
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "worktree": "none",
+                "pre_worktree_command": "git pull --ff-only"
+            }
+        }),
+    )
+    .await;
+
+    let tick_body = tick(&s).await;
+    let calls = shell_calls(&s.fake);
+    assert_eq!(
+        calls.len(),
+        1,
+        "the board must call the OpenCode session shell API even when it is missing, and \
+         fail closed if the endpoint is unavailable; tick={tick_body} prompts={:?}",
+        prompts(&s.fake)
+    );
+    assert_eq!(tick_body["failed"], json!(1), "tick: {tick_body}");
+    let card = fetch_card(&s, &card_id).await;
+    assert_eq!(card["list_kind"], json!("blocked"), "card: {card}");
+    assert_eq!(
+        card["attempts"],
+        json!(0),
+        "missing-API setup failure must not count an attempt: {card}"
+    );
+    let err = card["last_error"].as_str().unwrap_or("").to_owned();
+    let err_lower = err.to_lowercase();
+    assert!(
+        err.contains("git pull --ff-only"),
+        "error must name the command: {err}"
+    );
+    assert!(
+        err_lower.contains("shell api")
+            || err_lower.contains("/shell")
+            || (err_lower.contains("opencode") && err_lower.contains("shell")),
+        "missing-API error must name the OpenCode shell API: {err}"
+    );
+    assert!(
+        err_lower.contains("version") || err_lower.contains("opencode"),
+        "missing-API error must be actionable about the OpenCode version/shell API capability: {err}"
+    );
+    assert!(
+        !err_lower.contains("board_run_workflow_command")
+            && !err_lower.contains("board_report_workflow_command"),
+        "missing shell API error must not ask for plugin workflow tools: {err}"
+    );
+    let st = s.fake.lock().expect("fake lock");
+    assert_eq!(
+        st.worktree_calls, 0,
+        "no worktree may be created after shell API failure"
+    );
+    assert!(
+        st.prompts.is_empty(),
+        "no model workaround prompt or legacy workflow prompt may be sent: {:?}",
+        st.prompts
+    );
+}
+
+#[test]
+fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_tools() {
+    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+        .expect("src/lib.rs readable");
+    assert!(
+        source.contains("/shell"),
+        "workflow command execution must call the OpenCode session shell API in src/lib.rs"
+    );
+    for stale in [
+        "board_run_workflow_command",
+        "board_report_workflow_command",
+        "fn workflow_command_prompt",
+        "```board-workflow",
+    ] {
+        assert!(
+            !source.contains(stale),
+            "board workflow path must not depend on legacy workflow prompt/plugin tool marker `{stale}`"
+        );
+    }
+    assert!(
+        !source.contains("Command::new(\"sh\")"),
+        "workflow commands must never be executed with sh -c in the board container"
+    );
+}
+
+fn read_repo_file(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+    let content = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{name} must exist at {}: {e}", path.display()));
+    assert!(!content.trim().is_empty(), "{name} must not be empty");
+    content
+}
+
+fn normalized_lower(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+#[test]
+fn docs_document_agent_shell_permissions_and_opencode_shell_api_requirement() {
+    for doc in [
+        "README.md",
+        "AGENTS.md",
+        "docs/opencode-plugin.md",
+        "docs/opencode-plugin-install.md",
+    ] {
+        let content = read_repo_file(doc);
+        let lower = normalized_lower(&content);
+        assert!(
+            lower.contains("permission"),
+            "{doc} must document workflow agent shell-permission requirements"
+        );
+        assert!(
+            lower.contains("git pull --ff-only"),
+            "{doc} must include the `git pull --ff-only` permission/example"
+        );
+        assert!(
+            lower.contains("/shell")
+                || lower.contains("shell api")
+                || (lower.contains("/api/session") && lower.contains("shell")),
+            "{doc} must document workflow command execution through the OpenCode session/shell API"
+        );
+        assert!(
+            lower.contains("version") || lower.contains("v2"),
+            "{doc} must document the OpenCode version/API requirement for session shell execution"
+        );
+    }
+
+    let readme = normalized_lower(&read_repo_file("README.md"));
+    for stale in [
+        "require this plugin (with workflow-command support)",
+        "waits for the plugin/agent's authenticated structured callback",
+    ] {
+        assert!(
+            !readme.contains(stale),
+            "README.md must not claim workflow commands require the plugin/authenticated callback: {stale}"
+        );
+    }
+
+    let install = normalized_lower(&read_repo_file("docs/opencode-plugin-install.md"));
+    for stale in [
+        "host workflow tools are required for project workflow shell commands",
+        "update/reinstall the `opencode-board` plugin so it includes `board_run_workflow_command`",
+    ] {
+        assert!(
+            !install.contains(stale),
+            "docs/opencode-plugin-install.md must not require plugin workflow tools: {stale}"
+        );
+    }
+
+    let plugin_note = normalized_lower(&read_repo_file("docs/opencode-plugin.md"));
+    for stale in [
+        "the agent either calls `board_run_workflow_command`",
+        "project workflow shell commands now require the plugin's host workflow tools",
+    ] {
+        assert!(
+            !plugin_note.contains(stale),
+            "docs/opencode-plugin.md must not require plugin workflow tools/callback flow: {stale}"
+        );
+    }
+}
+
+#[test]
+fn orchestrator_agent_definition_allows_workflow_shell_commands() {
+    // `.opencode/` is gitignored/local-only (see tests/gitignore.rs), so the
+    // local orchestrator definition is absent on a clean checkout, in CI and
+    // in an isolated landing worktree. The tracked docs are the authoritative
+    // guard; the local definition is validated too whenever it is present.
+    let docs = read_repo_file("docs/opencode-plugin.md");
+    for command in ["git pull --ff-only", "cargo test"] {
+        assert!(
+            docs.contains(command),
+            "docs/opencode-plugin.md must document the workflow shell permission `{command}`"
+        );
+    }
+
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".opencode/agents/tdd-go-orchestrator.md");
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    assert!(
+        !content.trim().is_empty(),
+        "{} must not be empty",
+        path.display()
+    );
+    for command in ["git pull --ff-only", "cargo test"] {
+        assert!(
+            content.contains(command),
+            ".opencode/agents/tdd-go-orchestrator.md must allow workflow shell command `{command}`"
+        );
+    }
+    let pull_pos = content.find("git pull --ff-only").expect("git pull entry");
+    let window = &content[pull_pos.saturating_sub(120)..(pull_pos + 160).min(content.len())];
+    assert!(
+        window.contains("effect: allow"),
+        "git pull --ff-only permission entry must be an allow rule, context: {window}"
+    );
+    let test_pos = content.find("cargo test").expect("cargo test entry");
+    let window = &content[test_pos.saturating_sub(120)..(test_pos + 160).min(content.len())];
+    assert!(
+        window.contains("effect: allow"),
+        "cargo test permission entry must be an allow rule, context: {window}"
+    );
+}

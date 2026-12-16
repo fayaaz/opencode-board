@@ -6,18 +6,20 @@ It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_create_card`, `board_update_card`, `board_move_card`,
 `board_comment_card`, `board_assign_card`, `board_list_attachments`,
 `board_upload_attachment`, `board_download_attachment`, `board_wait`,
-`board_download_attachment`, `board_wait`, `board_review_verdict`,
-`board_status`), host workflow tools (`board_run_workflow_command`,
-`board_report_workflow_command`), a read-only `/board` command, and an
+`board_review_verdict`, `board_status`), a read-only `/board` command, and an
 embedded `opencode-board` skill — over the same HTTP API and per-card token
-the `board` CLI already uses. The host workflow tools are required for
-project workflow shell commands (`pre_worktree_command`,
+the `board` CLI already uses. The plugin is optional and is **not** required
+for project workflow shell commands (`pre_worktree_command`,
 `pre_landing_command`, `post_landing_command`, landing `test_commands`,
-`custom_command`/`pr_command`): the board dispatches those commands to a host
-OpenCode session and waits for the authenticated structured callback instead
-of running `sh -c` in its container. Without the plugin (or with an older
-plugin lacking these tools) those commands fail closed with an actionable
-error. Packaging, versioning,
+`custom_command`/`pr_command`): the board executes those through the host
+OpenCode session shell API (`POST /api/session/{sessionID}/shell`) inside the
+OpenCode session, under that session agent's shell permissions, with
+explicit cwd/env/timeout and a structured result. This requires a host
+OpenCode V2 version with the session shell API and agent shell permissions
+that allow the configured commands (for example `git pull --ff-only` and
+`cargo test *`); a denied permission or missing shell API fails closed with
+an actionable error, never container `sh -c`, and does not require plugin
+workflow tools or callbacks. Packaging, versioning,
 and scope are designed in [`docs/opencode-plugin.md`](opencode-plugin.md);
 this page is the install/verify/update/troubleshoot procedure. An agent or
 human following only this page should succeed on the first try.
@@ -72,6 +74,14 @@ the fallback for shell calls.
    sure the OpenCode service is started in an environment where your SSH
    agent and dev toolchains are visible (avoid mounting `~/.ssh` into the
    board container). The board does not run workflow commands itself.
+5. **OpenCode session shell API and agent shell permissions:** workflow
+   commands run via `POST /api/session/{sessionID}/shell`, so the host must
+   be a V2 OpenCode version that exposes the session shell API. The agent
+   used for card-start/implementation/landing must allow the configured
+   workflow commands in its file permissions, for example `action: shell`,
+   `resource: "git pull --ff-only"`, `effect: allow` and an allow rule for
+   `cargo test *`. A permission denial fails closed with an actionable
+   permission error naming the command and agent setting to update.
 
 ## Install
 
@@ -134,9 +144,9 @@ Work through these in order; each step has an expected result.
    `@fayaaz/opencode-board`) appears. If it is absent, the spec is not in
    the config OpenCode loaded (global vs project — see above), OpenCode was
    not restarted after installing, or you are on V1 — see
-   [Troubleshooting](#troubleshooting). Confirm a session/agent can see
-   `board_run_workflow_command` / `board_report_workflow_command` (used by
-   project workflow shell commands).
+   [Troubleshooting](#troubleshooting). (Project workflow shell commands
+   use OpenCode's own session shell API `/shell`, not plugin tools; check the
+   V2 version and agent shell permissions if those fail.)
 2. **Board server is up (separately).** On the host, the board health check
    answers, e.g. `curl -fs http://127.0.0.1:8787/healthz` (use your
    `BOARD_PORT` if you changed it), or `docker compose ps` shows the
@@ -184,7 +194,27 @@ Work through these in order; each step has an expected result.
 ## Troubleshooting
 
 
-**Workflow command fails with "host workflow command ... plugin ..."**: update/reinstall the `opencode-board` plugin so it includes `board_run_workflow_command` and `board_report_workflow_command`, restart OpenCode, confirm `BOARD_URL` is reachable from the host (host networking), and check that the agent's host shell can see your SSH agent/toolchain environment. There is no container `sh -c` fallback; the board fails closed rather than running with the wrong environment.
+### Workflow shell commands fail
+
+Workflow commands run through OpenCode's session shell API (`POST
+/api/session/{sessionID}/shell`) under the session agent's shell permissions —
+the `opencode-board` plugin is not required for them.
+
+- **Permission denied (`opencode 403`, "permission denied: shell")**: the
+  agent's shell permission setting denied the command. Add an allow rule to
+  the agent file, e.g. `action: shell`, `resource: "git pull --ff-only"`,
+  `effect: allow` (and similarly for `cargo test *` or your configured
+  `pre_worktree_command` / landing hooks), restart/reload OpenCode, and retry.
+  The board error names the command and agent; do not work around it with a
+  subagent, Code Mode, plugin host shell, or container `sh -c`.
+- **Shell API unavailable (`404`/`405` or "shell API is unavailable")**: the
+  host OpenCode version does not expose the session shell API. Upgrade to a
+  V2 OpenCode version with `/api/session/{sessionID}/shell` support, then
+  retry. There is no container `sh -c` fallback; the board fails closed
+  rather than running with the wrong environment.
+- **Environment/PATH issues**: make sure the OpenCode host service can see
+  your SSH agent and toolchains (host networking/credentials); the board
+  container never runs these commands.
 
 ### Plugin not loading
 

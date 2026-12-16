@@ -119,17 +119,17 @@ pub struct Config {
     /// landing configuration.
     pub landing_test_command: String,
     /// Host-side workflow command timeouts (seconds). Workflow shell
-    /// commands are dispatched to host OpenCode sessions rather than run
-    /// in the board container; these bound how long the board waits for
-    /// the authenticated structured callback before abandoning the run.
+    /// commands are executed inside host OpenCode sessions rather than run
+    /// in the board container; these bound how long the board waits for the
+    /// session shell result before treating the run as timed out.
     pub pre_worktree_command_timeout_secs: u64,
     pub pre_landing_command_timeout_secs: u64,
     pub post_landing_command_timeout_secs: u64,
     pub custom_landing_command_timeout_secs: u64,
     pub landing_test_command_timeout_secs: u64,
-    /// Optional public board URL override used in workflow prompts for the
-    /// callback URL. When `None`, build_app falls back to BOARD_URL /
-    /// BOARD_PUBLIC_URL / http://127.0.0.1:$PORT as before.
+    /// Optional public board URL override advertised to dispatched agents in
+    /// their board CLI instructions. When `None`, build_app falls back to
+    /// BOARD_URL / BOARD_PUBLIC_URL / http://127.0.0.1:$PORT as before.
     pub board_url: Option<String>,
     /// AI review reviewer-session *idle/no-progress* timeout (env
     /// `REVIEW_TIMEOUT_SECS`, default 300): resets whenever the reviewer
@@ -211,8 +211,6 @@ struct AppState {
     post_landing_command_timeout_secs: u64,
     custom_landing_command_timeout_secs: u64,
     landing_test_command_timeout_secs: u64,
-    /// In-process waiters for host workflow command callbacks, keyed by run id.
-    workflow_waiters: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>>,
     landing_lock: Arc<tokio::sync::Mutex<()>>,
     review_timeout_secs: u64,
     review_poll_interval_ms: u64,
@@ -888,10 +886,12 @@ fn bad_gateway(message: String) -> (StatusCode, Json<Value>) {
 }
 
 impl AppState {
-    /// Send an authenticated request to the host OpenCode service and decode
-    /// its JSON body: non-2xx statuses become a truncated error string (callers
-    /// map them to `bad_gateway`), empty bodies become `Value::Null`.
-    async fn oc_request(&self, mut request: reqwest::RequestBuilder) -> Result<Value, String> {
+    /// Send an authenticated request to the host OpenCode service and return
+    /// its status and raw body text.
+    async fn oc_send(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         if let Some(password) = &self.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
@@ -904,6 +904,14 @@ impl AppState {
             .text()
             .await
             .map_err(|err| format!("opencode request failed: {err}"))?;
+        Ok((status, text))
+    }
+
+    /// Send an authenticated request to the host OpenCode service and decode
+    /// its JSON body: non-2xx statuses become a truncated error string (callers
+    /// map them to `bad_gateway`), empty bodies become `Value::Null`.
+    async fn oc_request(&self, request: reqwest::RequestBuilder) -> Result<Value, String> {
+        let (status, text) = self.oc_send(request).await?;
         if !status.is_success() {
             let truncated: String = text.chars().take(500).collect();
             return Err(format!("opencode {status}: {truncated}"));
@@ -950,6 +958,19 @@ impl AppState {
             .patch(format!("{}{}", self.opencode_url, path))
             .json(body);
         self.oc_request(request).await
+    }
+
+    /// Send an authenticated POST without mapping the response status into an
+    /// error string, so callers that must distinguish API capability errors
+    /// (e.g. 403 permission denied / 404 shell endpoint missing) can inspect
+    /// the status and structured body directly.
+    async fn oc_post_raw(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        let request = self
+            .oc_client
+            .post(format!("{}{}", self.opencode_url, path))
+            .json(body);
+        let (status, text) = self.oc_send(request).await?;
+        Ok((status.as_u16(), text))
     }
 
     async fn oc_delete_value(&self, path: &str) -> Result<Value, String> {
@@ -1799,8 +1820,9 @@ struct LandingSettingsConfig {
     pr_command: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DirtyMainPolicy {
+    #[default]
     Block,
     Stash,
     Clean,
@@ -1813,12 +1835,6 @@ impl DirtyMainPolicy {
             DirtyMainPolicy::Stash => "stash",
             DirtyMainPolicy::Clean => "clean",
         }
-    }
-}
-
-impl Default for DirtyMainPolicy {
-    fn default() -> Self {
-        Self::Block
     }
 }
 
@@ -2901,8 +2917,7 @@ fn parse_dirty_main_policy_setting(value: &Value) -> Result<DirtyMainPolicy, Str
             let norm = text
                 .trim()
                 .to_ascii_lowercase()
-                .replace('_', "-")
-                .replace(' ', "-");
+                .replace(['_', ' '], "-");
             match norm.as_str() {
                 "" | "block" | "fail" | "refuse" | "error" | "none" | "default" => {
                     Ok(DirtyMainPolicy::Block)
@@ -6601,7 +6616,7 @@ async fn all_projects_board_response(
 
     let mut flat_cards: Vec<Value> = Vec::new();
     for card_row in &card_rows {
-        let mut card = card_json_with_agent(&state, card_row).await?;
+        let mut card = card_json_with_agent(state, card_row).await?;
         let project_name: Option<String> = card_row.try_get("project_name").ok().flatten();
         let list_kind: Option<String> = card_row.try_get("list_kind").ok().flatten();
         if let Some(obj) = card.as_object_mut() {
@@ -8570,7 +8585,7 @@ async fn updated_card_json(
     let Some(row) = row else {
         return Err(not_found());
     };
-    card_json_with_agent(&state, &row).await
+    card_json_with_agent(state, &row).await
 }
 
 /// Tolerate both real permission shapes: a bare array and
@@ -9414,8 +9429,8 @@ async fn ensure_ticket_branch(worktree: &str, branch: &str) -> Result<(), String
     }
 }
 
-/// Result of one host-side workflow command run reported through the
-/// authenticated per-run callback. `status` is a human-readable exit/timeout
+/// Result of one host-side workflow command run reported structurally by
+/// the OpenCode session shell API. `status` is a human-readable exit/timeout
 /// summary (e.g. `exit status: 7` or `timed out after 120 second(s)`).
 #[derive(Clone, Debug)]
 struct WorkflowCommandResult {
@@ -9426,18 +9441,24 @@ struct WorkflowCommandResult {
     session_id: Option<String>,
     session_kind: String,
     fallback_reason: Option<String>,
+    /// OpenCode session shell id returned by `POST /api/session/{id}/shell`.
+    shell_id: Option<String>,
 }
 
 /// Human-readable audit suffix naming the host session that ran a workflow
-/// command and whether it was the implementer session, a card-start session,
-/// or a short-lived fallback (plus why a fallback was needed).
+/// command (implementer/card-start vs short-lived fallback, plus fallback
+/// reason) and the OpenCode shell execution id.
 fn workflow_session_label(outcome: &WorkflowCommandResult) -> String {
     let sid = outcome.session_id.as_deref().unwrap_or("?");
-    match outcome.fallback_reason.as_deref() {
+    let base = match outcome.fallback_reason.as_deref() {
         Some(reason) if !reason.is_empty() => {
             format!("host session {sid} ({}; {reason})", outcome.session_kind)
         }
         _ => format!("host session {sid} ({})", outcome.session_kind),
+    };
+    match outcome.shell_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(shell_id) => format!("{base}, OpenCode shell {shell_id}"),
+        None => base,
     }
 }
 
@@ -9454,8 +9475,6 @@ enum WorkflowSessionTarget {
 }
 
 struct WorkflowCommandRequest {
-    card_id: Option<String>,
-    project_id: String,
     purpose: &'static str,
     command: String,
     cwd: String,
@@ -9465,6 +9484,9 @@ struct WorkflowCommandRequest {
     /// main checkout); the command's own cwd is passed explicitly in `cwd`.
     session_directory: String,
     session_target: WorkflowSessionTarget,
+    /// Agent slug expected to own the target session, used for actionable
+    /// permission-denial errors when the shell API response does not name it.
+    agent_hint: Option<String>,
 }
 
 /// Keep the last ~2000 characters of workflow command output, stripping
@@ -9487,65 +9509,154 @@ fn sanitize_workflow_output(combined: &str) -> String {
 
 const WORKFLOW_OUTPUT_TAIL_CHARS: usize = 2000;
 
-fn workflow_command_prompt(
-    run_id: &str,
-    token: &str,
-    board_url: &str,
-    callback_url: &str,
-    req: &WorkflowCommandRequest,
+fn shell_json_string(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn shell_json_error_text(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .map(|value| {
+            let data = value.get("data").unwrap_or(&value);
+            for key in ["error", "message", "detail"] {
+                if let Some(text) = data.get(key).and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        return text.trim().to_owned();
+                    }
+                }
+            }
+            let truncated: String = body.trim().chars().take(500).collect();
+            truncated
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| body.trim().chars().take(500).collect())
+}
+
+fn shell_agent_from_body(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let data = value.get("data").unwrap_or(&value);
+    ["agent", "agent_slug", "agentSlug"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty())
+        .map(str::to_owned)
+}
+
+fn shell_permission_denied_error(
+    command: &str,
+    session_id: &str,
+    agent_hint: Option<&str>,
+    status: u16,
+    body: &str,
 ) -> String {
-    let mut env_obj = serde_json::Map::new();
-    for (key, value) in &req.env {
-        env_obj.insert(key.clone(), Value::String(value.clone()));
-    }
-    let env_value = Value::Object(env_obj);
-    let env_lines = if req.env.is_empty() {
-        "(none beyond the host shell environment)".to_owned()
-    } else {
-        req.env
-            .iter()
-            .map(|(k, v)| format!("export {k}={v:?}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let block = json!({
-        "kind": "workflow-command",
-        "run_id": run_id,
-        "token": token,
-        "url": board_url,
-        "callback_url": callback_url,
-        "card_id": req.card_id,
-        "project_id": req.project_id,
-        "purpose": req.purpose,
-        "command": req.command,
-        "cwd": req.cwd,
-        "env": env_value,
-        "timeout_seconds": req.timeout_secs,
-    });
+    let detail = shell_json_error_text(body);
+    let agent = shell_agent_from_body(body)
+        .or_else(|| agent_hint.map(str::to_owned))
+        .unwrap_or_else(|| "the session's configured agent".to_owned());
     format!(
-        "OpenCode Board host workflow command (run {run_id}, purpose: {purpose}).\n\n\
-         Execute this exact shell command on the HOST, in the given working directory, \
-         with the given environment variables. Do not modify, shorten, or re-quote the \
-         command, and do not do any other work before reporting the result.\n\n\
-         Command:\n```sh\n{command}\n```\n\n\
-         Working directory: {cwd}\n\
-         Environment:\n{env_lines}\n\
-         Timeout: {timeout_secs} seconds\n\n\
-         Run it with your host shell tool and then call `board_report_workflow_command` \
-         with run_id, exit_code, stdout, stderr, duration_ms and timed_out; or call \
-         `board_run_workflow_command` with {{\"run_id\":\"{run_id}\"}} and it will execute \
-         exactly this command on the host and report the structured result for you. \
-         The board accepts only the authenticated structured callback for this run \
-         (per-run token below); plain assistant text is ignored.\n\n\
-         ```board-workflow\n{block}\n```\n",
-        purpose = req.purpose,
-        command = req.command,
-        cwd = req.cwd,
-        env_lines = env_lines,
-        timeout_secs = req.timeout_secs,
-        run_id = run_id,
-        block = block,
+        "OpenCode session shell permission denied for command `{command}` on session \
+         {session_id} (HTTP {status}): {detail}. Agent `{agent}` denied the shell \
+         permission for this command; update that agent's shell permission setting to allow \
+         it (for example add a permission entry with action: shell, resource: \"{command}\", \
+         effect: allow) or configure an agent permitted to run workflow shell commands, then \
+         retry. The command was not run; the action is safely retryable."
     )
+}
+
+fn shell_api_unavailable_error(command: &str, session_id: &str, status: u16, body: &str) -> String {
+    let detail = shell_json_error_text(body);
+    format!(
+        "OpenCode session shell API is unavailable (POST /api/session/{session_id}/shell \
+         returned HTTP {status}: {detail}); command `{command}` was not run. The host \
+         OpenCode version must support the V2 session shell API (/shell); upgrade OpenCode \
+         to a V2 build exposing the session shell API and retry. There is no container \
+         shell fallback."
+    )
+}
+
+fn parse_shell_json_body(body: &str) -> Result<Value, String> {
+    let text = body.trim();
+    if text.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str::<Value>(text)
+        .map_err(|err| format!("OpenCode session shell API returned invalid JSON: {err}"))
+}
+
+fn parse_workflow_shell_outcome(
+    body: &Value,
+    timeout_secs: u64,
+    session_id: String,
+    session_kind: String,
+    fallback_reason: Option<String>,
+) -> WorkflowCommandResult {
+    let data = body
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(body);
+    let shell_id = ["id", "shell_id", "shellId", "requestID", "requestId"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let status_text = data
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let status_lower = status_text.to_ascii_lowercase();
+    let exit_code = data
+        .get("exit_code")
+        .or_else(|| data.get("exitCode"))
+        .and_then(Value::as_i64);
+    let timed_out = data
+        .get("timed_out")
+        .or_else(|| data.get("timedOut"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || matches!(
+            status_lower.as_str(),
+            "timed_out" | "timed-out" | "timeout" | "timedout"
+        );
+    let stdout = shell_json_string(data, &["output", "stdout"]);
+    let stderr = shell_json_string(data, &["stderr"]);
+    let mut combined = stdout;
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    let output_tail = sanitize_workflow_output(&combined);
+    let failed_status = matches!(
+        status_lower.as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "aborted"
+    );
+    let success = !timed_out && !failed_status && exit_code.unwrap_or(1) == 0;
+    let status = if timed_out {
+        format!("timed out after {timeout_secs} second(s)")
+    } else if let Some(code) = exit_code {
+        format!("exit status: {code}")
+    } else if !status_text.is_empty() {
+        format!("shell status: {status_text}")
+    } else {
+        "exit status: 1".to_owned()
+    };
+    WorkflowCommandResult {
+        status,
+        success,
+        timed_out,
+        output_tail,
+        session_id: Some(session_id),
+        session_kind,
+        fallback_reason,
+        shell_id,
+    }
 }
 
 async fn cleanup_workflow_session(state: &AppState, session_id: &str) {
@@ -9818,8 +9929,8 @@ async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<Str
         .map_err(|err| {
             format!(
                 "could not create host OpenCode session for workflow command: {err} \
-                 (ensure the host OpenCode service is reachable and the opencode-board \
-                 plugin with workflow command support is installed)"
+                 (ensure the host OpenCode V2 service is reachable and supports the \
+                 session shell API)"
             )
         })?;
     let session_id = opencode_session_id_from_value(&resp).ok_or_else(|| {
@@ -9842,278 +9953,52 @@ async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<Str
     Ok(session_id)
 }
 
-async fn mark_workflow_run_failed(pool: &SqlitePool, run_id: &str) {
-    let now = Utc::now().to_rfc3339();
-    let _ = sqlx::query(
-        "UPDATE workflow_command_runs SET status = 'failed', timed_out = 1, \
-         consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
-    )
-    .bind(&now)
-    .bind(run_id)
-    .execute(pool)
-    .await;
-}
-
-/// Dispatch one workflow shell command to a host OpenCode session in `cwd`
-/// and wait for the authenticated structured callback. The board itself
-/// never spawns `sh`; a timeout marks the run timed out, invalidates the
-/// one-time callback, and interrupts/removes the host session before
-/// returning (so the serialized landing lock is always released).
+/// Execute one workflow shell command inside a host OpenCode session via the
+/// OpenCode session shell API (`POST /api/session/{session_id}/shell`). The
+/// command runs under that session agent's shell permissions with explicit
+/// cwd/env/timeout, and the structured shell result (shell id, exit code,
+/// timeout, output/stderr) is trusted directly. The board container never
+/// spawns `sh -c` for workflow commands.
 async fn run_host_workflow_command(
     state: &AppState,
     req: WorkflowCommandRequest,
 ) -> Result<WorkflowCommandResult, String> {
     let timeout_secs = req.timeout_secs.max(1);
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let token = hex_encode(&random_bytes::<32>());
-    let token_hash = sha256_hex(token.as_bytes());
-    let now_dt = Utc::now();
-    let now = now_dt.to_rfc3339();
-    let expires_at = (now_dt + Duration::seconds(timeout_secs as i64 + 60)).to_rfc3339();
-    let env_json = {
-        let mut obj = serde_json::Map::new();
-        for (key, value) in &req.env {
-            obj.insert(key.clone(), Value::String(value.clone()));
-        }
-        Value::Object(obj).to_string()
-    };
-    sqlx::query(
-        "INSERT INTO workflow_command_runs \
-         (id, token_hash, card_id, project_id, purpose, command, cwd, env_json, \
-          timeout_secs, status, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-    )
-    .bind(&run_id)
-    .bind(&token_hash)
-    .bind(req.card_id.as_deref())
-    .bind(&req.project_id)
-    .bind(req.purpose)
-    .bind(&req.command)
-    .bind(&req.cwd)
-    .bind(&env_json)
-    .bind(timeout_secs as i64)
-    .bind(&now)
-    .bind(&expires_at)
-    .execute(&state.pool)
-    .await
-    .map_err(|err| format!("could not record workflow command run: {err}"))?;
+    let resolved = resolve_workflow_target_session(state, &req).await?;
+    let session_id = resolved.session_id;
+    let ephemeral_session = resolved.ephemeral;
+    let session_kind = resolved.session_kind.to_owned();
+    let fallback_reason = resolved.fallback_reason;
+    let agent_hint = req
+        .agent_hint
+        .clone()
+        .or_else(|| ephemeral_session.then(|| "build".to_owned()));
 
-    let resolved = match resolve_workflow_target_session(state, &req).await {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            mark_workflow_run_failed(&state.pool, &run_id).await;
-            return Err(err);
-        }
-    };
-    let mut session_id = resolved.session_id;
-    let mut ephemeral_session = resolved.ephemeral;
-    let mut session_kind = resolved.session_kind.to_owned();
-    let mut fallback_reason = resolved.fallback_reason;
-    let _ = sqlx::query("UPDATE workflow_command_runs SET session_id = ? WHERE id = ?")
-        .bind(&session_id)
-        .bind(&run_id)
-        .execute(&state.pool)
-        .await;
+    let mut env_obj = serde_json::Map::new();
+    for (key, value) in &req.env {
+        env_obj.insert(key.clone(), Value::String(value.clone()));
+    }
+    let request_body = json!({
+        "command": req.command,
+        "cwd": req.cwd,
+        "env": Value::Object(env_obj),
+        "timeout_seconds": timeout_secs,
+    });
+    let path = format!("/api/session/{session_id}/shell");
+    let request_timeout = std::time::Duration::from_secs(timeout_secs.saturating_add(2));
+    let response =
+        tokio::time::timeout(request_timeout, state.oc_post_raw(&path, &request_body)).await;
 
-    // Register the in-process waiter BEFORE prompting so an immediate
-    // callback cannot race ahead of the wait loop.
-    let (tx, mut rx) = tokio::sync::watch::channel(());
-    {
-        let mut waiters = state.workflow_waiters.lock().await;
-        waiters.insert(run_id.clone(), tx);
-    }
-
-    let board_url = state.board_url.trim_end_matches('/');
-    let callback_url = format!("{board_url}/api/workflow-commands/{run_id}/complete");
-    let prompt = workflow_command_prompt(&run_id, &token, board_url, &callback_url, &req);
-    let allow_prompt_fallback = matches!(
-        req.session_target,
-        WorkflowSessionTarget::ReuseOrNew(_)
-    );
-    let mut prompt_result = state
-        .oc_post(
-            &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": prompt }),
-        )
-        .await;
-    if prompt_result.is_err() && !ephemeral_session && allow_prompt_fallback {
-        // The implementer session may have been deleted/archived between the
-        // availability check and prompt; fall back to a fresh short-lived
-        // host session rather than failing the command outright.
-        match create_workflow_host_session(state, &req.session_directory).await {
-            Ok(fresh_session_id) => {
-                tracing::info!(
-                    reused_session_id = %session_id,
-                    fresh_session_id = %fresh_session_id,
-                    purpose = req.purpose,
-                    "could not prompt implementer card session; falling back to a short-lived host workflow session"
-                );
-                session_id = fresh_session_id;
-                ephemeral_session = true;
-                session_kind = "short-lived session".to_owned();
-                fallback_reason = Some(
-                    "implementer session could not be prompted; fell back to a short-lived session"
-                        .to_owned(),
-                );
-                let _ = sqlx::query(
-                    "UPDATE workflow_command_runs SET session_id = ? WHERE id = ?",
-                )
-                .bind(&session_id)
-                .bind(&run_id)
-                .execute(&state.pool)
-                .await;
-                prompt_result = state
-                    .oc_post(
-                        &format!("/api/session/{session_id}/prompt"),
-                        &json!({ "text": prompt }),
-                    )
-                    .await;
-            }
-            Err(fallback_err) => {
-                let original = prompt_result
-                    .err()
-                    .unwrap_or_else(|| "prompt failed".to_owned());
-                prompt_result = Err(format!(
-                    "reused session prompt failed ({original}); fresh session fallback failed: {fallback_err}"
-                ));
-            }
-        }
-    }
-    if let Err(err) = prompt_result {
-        let mut waiters = state.workflow_waiters.lock().await;
-        waiters.remove(&run_id);
-        drop(waiters);
-        mark_workflow_run_failed(&state.pool, &run_id).await;
-        if ephemeral_session {
-            cleanup_workflow_session(state, &session_id).await;
-        }
-        return Err(format!(
-            "could not send workflow command to host OpenCode session {session_id}: \
-             {err} (ensure the opencode-board plugin with workflow command support is \
-             installed and active in the host OpenCode service)"
-        ));
-    }
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    let mut timed_out = false;
-    let mut final_row: Option<(String, Option<i64>, String, i64, Option<i64>)> = None;
-    loop {
-        match sqlx::query(
-            "SELECT status, exit_code, output_tail, timed_out, duration_ms \
-             FROM workflow_command_runs WHERE id = ?",
-        )
-        .bind(&run_id)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some(row)) => {
-                let status: String = row.get("status");
-                let exit_code: Option<i64> = row.try_get("exit_code").ok().flatten();
-                let output_tail: String = row.try_get("output_tail").unwrap_or_default();
-                let timed_out_flag: i64 = row.try_get("timed_out").unwrap_or(0);
-                let duration_ms: Option<i64> = row.try_get("duration_ms").ok().flatten();
-                if status != "pending" {
-                    final_row = Some((status, exit_code, output_tail, timed_out_flag, duration_ms));
-                    break;
-                }
-            }
-            Ok(None) => {
-                final_row = Some(("missing".to_owned(), None, String::new(), 0, None));
-                break;
-            }
-            Err(err) => {
-                tracing::error!("workflow command run {run_id}: status query failed: {err}");
-            }
-        }
-        let now_instant = tokio::time::Instant::now();
-        if now_instant >= deadline {
-            timed_out = true;
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(now_instant);
-        let sleep_for = remaining.min(std::time::Duration::from_millis(100));
-        tokio::select! {
-            _ = tokio::time::sleep(sleep_for) => {}
-            _ = rx.changed() => {}
-        }
-    }
-    {
-        let mut waiters = state.workflow_waiters.lock().await;
-        waiters.remove(&run_id);
-    }
-
-    if timed_out {
-        let now = Utc::now().to_rfc3339();
-        let _ = sqlx::query(
-            "UPDATE workflow_command_runs SET status = 'timed_out', timed_out = 1, \
-             output_tail = '', consumed_at = ? \
-             WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
-        )
-        .bind(&now)
-        .bind(&run_id)
-        .execute(&state.pool)
-        .await;
-        if ephemeral_session {
-            cleanup_workflow_session(state, &session_id).await;
-        } else {
-            let _ = state
-                .oc_post(
-                    &format!("/api/session/{session_id}/interrupt"),
-                    &json!({}),
-                )
-                .await;
-        }
-        return Ok(WorkflowCommandResult {
-            status: format!("timed out after {timeout_secs} second(s)"),
-            success: false,
-            timed_out: true,
-            output_tail: String::new(),
-            session_id: Some(session_id),
-            session_kind,
-            fallback_reason,
-        });
-    }
-
-    if ephemeral_session {
-        cleanup_workflow_session(state, &session_id).await;
-    }
-    let Some((status, exit_code, output_tail, timed_out_flag, _duration_ms)) = final_row else {
-        return Err(format!(
-            "host workflow command run {run_id} ended without a result; ensure the \
-             opencode-board plugin with workflow command support is installed and can \
-             reach the board callback URL {callback_url}"
-        ));
-    };
-    match status.as_str() {
-        "completed" => {
-            let exit_code_i32 = exit_code.map(|code| code as i32);
-            let reported_timed_out = timed_out_flag != 0;
-            let success = !reported_timed_out && exit_code_i32 == Some(0);
-            let status_text = if reported_timed_out {
-                format!("timed out after {timeout_secs} second(s)")
+    let response = match response {
+        Err(_) => {
+            if ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
             } else {
-                format!("exit status: {}", exit_code_i32.unwrap_or(1))
-            };
-            Ok(WorkflowCommandResult {
-                status: status_text,
-                success,
-                timed_out: reported_timed_out,
-                output_tail,
-                session_id: Some(session_id),
-                session_kind,
-                fallback_reason,
-            })
-        }
-        "timed_out" => {
-            if !ephemeral_session {
                 let _ = state
-                    .oc_post(
-                        &format!("/api/session/{session_id}/interrupt"),
-                        &json!({}),
-                    )
+                    .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
                     .await;
             }
-            Ok(WorkflowCommandResult {
+            return Ok(WorkflowCommandResult {
                 status: format!("timed out after {timeout_secs} second(s)"),
                 success: false,
                 timed_out: true,
@@ -10121,232 +10006,95 @@ async fn run_host_workflow_command(
                 session_id: Some(session_id),
                 session_kind,
                 fallback_reason,
-            })
+                shell_id: None,
+            });
         }
-        other => Err(format!(
-            "host workflow command run {run_id} did not complete ({other}); ensure the \
-             opencode-board plugin with workflow command support is installed and can \
-             reach the board callback URL {callback_url}"
-        )),
-    }
-}
-
-/// Authenticated per-run callback endpoint:
-/// `POST /api/workflow-commands/{run_id}/complete` (also aliased under
-/// `/api/workflow-runs/...`). Authorization is the one-time run token from
-/// the workflow prompt; the body carries the structured result and may echo
-/// run/card/project/command/cwd for scope verification.
-async fn workflow_command_callback(
-    State(state): State<AppState>,
-    AxumPath(run_id): AxumPath<String>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let Some(raw_token) = bearer_token_from_headers(&headers).filter(|t| !t.is_empty()) else {
-        return Err(unauthorized());
+        Ok(Err(err)) => {
+            if ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
+            }
+            return Err(format!(
+                "OpenCode session shell API request failed for command `{}` on session \
+                 {session_id} (POST /api/session/{session_id}/shell): {err}; the host OpenCode \
+                 version must support the V2 session shell API and be reachable (there is no \
+                 container shell fallback)",
+                req.command
+            ));
+        }
+        Ok(Ok((status, body))) => (status, body),
     };
-    let row = sqlx::query(
-        "SELECT token_hash, card_id, project_id, command, cwd, timeout_secs, status, \
-         consumed_at, expires_at FROM workflow_command_runs WHERE id = ?",
-    )
-    .bind(&run_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(internal_error)?
-    .ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workflow command run not found" })),
-        )
-    })?;
-    let expected_hash: String = row.get("token_hash");
-    let actual_hash = sha256_hex(raw_token.as_bytes());
-    if actual_hash != expected_hash {
-        return Err(unauthorized());
-    }
-    let status: String = row.get("status");
-    let consumed_at: Option<String> = row.try_get("consumed_at").ok().flatten();
-    if status != "pending" || consumed_at.is_some() {
-        let message = match status.as_str() {
-            "completed" => "duplicate callback: workflow command result already received",
-            "timed_out" => "workflow command run already timed out",
-            "expired" => "workflow command run expired",
-            "abandoned" => "workflow command run was abandoned by a board restart",
-            "failed" => "workflow command run already failed",
-            _ => "workflow command run is no longer pending",
-        };
-        let code = if status == "expired" {
-            StatusCode::GONE
-        } else {
-            StatusCode::CONFLICT
-        };
-        return Err((code, Json(json!({ "error": message }))));
-    }
-    let now = Utc::now().to_rfc3339();
-    let expires_at: String = row.get("expires_at");
-    if expires_at <= now {
-        let _ = sqlx::query(
-            "UPDATE workflow_command_runs SET status = 'expired', timed_out = 1, \
-             consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
-        )
-        .bind(&now)
-        .bind(&run_id)
-        .execute(&state.pool)
-        .await;
-        return Err((
-            StatusCode::GONE,
-            Json(json!({ "error": "workflow command run expired" })),
+    let (status, body) = response;
+    let lower_body = body.to_ascii_lowercase();
+    let permission_denied = status == 403
+        || (!(200..300).contains(&status)
+            && (lower_body.contains("permission denied")
+                || (lower_body.contains("\"permission\"") && lower_body.contains("denied"))));
+    if permission_denied {
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
+        return Err(shell_permission_denied_error(
+            &req.command,
+            &session_id,
+            agent_hint.as_deref(),
+            status,
+            &body,
         ));
     }
-
-    let row_card_id: Option<String> = row.try_get("card_id").ok().flatten();
-    let row_project_id: String = row.get("project_id");
-    let expected_command: String = row.get("command");
-    let expected_cwd: String = row.get("cwd");
-    let timeout_secs: i64 = row.get("timeout_secs");
-    let mut mismatch: Option<&'static str> = None;
-    if let Some(value) = body.get("run_id").filter(|v| !v.is_null()) {
-        if value.as_str() != Some(run_id.as_str()) {
-            mismatch = Some("run_id");
+    if status == 404 || status == 405 {
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
         }
-    }
-    if mismatch.is_none() {
-        if let Some(value) = body.get("card_id").filter(|v| !v.is_null()) {
-            let ok = match (&row_card_id, value.as_str()) {
-                (Some(expected), Some(got)) => expected == got,
-                _ => false,
-            };
-            if !ok {
-                mismatch = Some("card_id");
-            }
-        }
-    }
-    if mismatch.is_none() {
-        if let Some(value) = body.get("project_id").filter(|v| !v.is_null()) {
-            if value.as_str() != Some(row_project_id.as_str()) {
-                mismatch = Some("project_id");
-            }
-        }
-    }
-    if mismatch.is_none() {
-        if let Some(value) = body.get("command").filter(|v| !v.is_null()) {
-            if value.as_str() != Some(expected_command.as_str()) {
-                mismatch = Some("command");
-            }
-        }
-    }
-    if mismatch.is_none() {
-        if let Some(value) = body.get("cwd").filter(|v| !v.is_null()) {
-            if value.as_str() != Some(expected_cwd.as_str()) {
-                mismatch = Some("cwd");
-            }
-        }
-    }
-    if let Some(field) = mismatch {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": format!("callback {field} does not match the workflow command run scope")
-            })),
+        return Err(shell_api_unavailable_error(
+            &req.command,
+            &session_id,
+            status,
+            &body,
         ));
     }
-
-    let timed_out = match body.get("timed_out") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(_) => return Err(bad_request("timed_out must be a boolean")),
-    };
-    let exit_code: Option<i64> = match body.get("exit_code") {
-        None | Some(Value::Null) => None,
-        Some(value) => match value.as_i64() {
-            Some(code) => Some(code),
-            None => return Err(bad_request("exit_code must be an integer")),
-        },
-    };
-    if exit_code.is_none() && !timed_out {
-        return Err(bad_request(
-            "exit_code is required unless timed_out is true",
+    if !(200..300).contains(&status) {
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
+        let detail = shell_json_error_text(&body);
+        return Err(format!(
+            "OpenCode session shell API request failed for command `{}` on session \
+             {session_id} (POST /api/session/{session_id}/shell returned HTTP {status}): \
+             {detail} (ensure the host OpenCode V2 session shell API is available; there is \
+             no container shell fallback)",
+            req.command
         ));
     }
-    let stdout = match body.get("stdout") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(_) => return Err(bad_request("stdout must be a string")),
-    };
-    let stderr = match body.get("stderr") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(_) => return Err(bad_request("stderr must be a string")),
-    };
-    let duration_ms: Option<i64> = match body.get("duration_ms") {
-        None | Some(Value::Null) => None,
-        Some(value) => match value.as_i64() {
-            Some(ms) if ms >= 0 => Some(ms),
-            _ => return Err(bad_request("duration_ms must be a non-negative integer")),
-        },
-    };
-    let mut combined = stdout;
-    if !stderr.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
+    let parsed = match parse_shell_json_body(&body) {
+        Ok(value) => value,
+        Err(err) => {
+            if ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
+            }
+            return Err(format!(
+                "could not parse OpenCode session shell API result for command `{}` on \
+                 session {session_id}: {err}",
+                req.command
+            ));
         }
-        combined.push_str(&stderr);
+    };
+    if ephemeral_session {
+        cleanup_workflow_session(state, &session_id).await;
     }
-    let output_tail = sanitize_workflow_output(&combined);
-
-    let completed_at = Utc::now().to_rfc3339();
-    let result = sqlx::query(
-        "UPDATE workflow_command_runs SET status = 'completed', exit_code = ?, \
-         output_tail = ?, timed_out = ?, duration_ms = ?, completed_at = ?, \
-         consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
-    )
-    .bind(exit_code)
-    .bind(&output_tail)
-    .bind(if timed_out { 1_i64 } else { 0_i64 })
-    .bind(duration_ms)
-    .bind(&completed_at)
-    .bind(&completed_at)
-    .bind(&run_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal_error)?;
-    if result.rows_affected() == 0 {
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM workflow_command_runs WHERE id = ?",
-        )
-        .bind(&run_id)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
-        let message = match current.as_deref() {
-            Some("completed") => "duplicate callback: workflow command result already received",
-            Some("timed_out") => "workflow command run already timed out",
-            Some("expired") => "workflow command run expired",
-            Some("abandoned") => "workflow command run was abandoned by a board restart",
-            _ => "workflow command run is no longer pending",
-        };
-        return Err((StatusCode::CONFLICT, Json(json!({ "error": message }))));
-    }
-    if let Some(tx) = state.workflow_waiters.lock().await.get(&run_id) {
-        let _ = tx.send(());
-    }
-    Ok(Json(json!({
-        "ok": true,
-        "run_id": run_id,
-        "status": "completed",
-        "exit_code": exit_code,
-        "timed_out": timed_out,
-        "timeout_seconds": timeout_secs,
-        "output_tail_chars": output_tail.chars().count(),
-    })))
+    Ok(parse_workflow_shell_outcome(
+        &parsed,
+        timeout_secs,
+        session_id,
+        session_kind,
+        fallback_reason,
+    ))
 }
 
 /// Run the optional per-project `ticket_start.pre_worktree_command` hook in
 /// the project main checkout inside the card-start session that will become
-/// the implementer session. The command is dispatched to that host OpenCode
-/// session in the main checkout (never run by the board container) and the
-/// structured result arrives through the authenticated per-run callback.
+/// the implementer session. The command is executed through the host OpenCode
+/// session shell API in the main checkout (never run by the board container)
+/// and the structured shell result is trusted directly.
 /// Runs in both worktree modes (`opencode` and `none`) and regardless of
 /// git-ness. Empty/unset command is a no-op. On success a human-facing
 /// Coordinator comment records the command; on non-zero exit, dispatch
@@ -10357,10 +10105,10 @@ async fn workflow_command_callback(
 async fn run_pre_worktree_command(
     state: &AppState,
     card_id: &str,
-    project_id: &str,
     project_directory: &str,
     ticket_start: &TicketStartSettings,
     session_id: &str,
+    agent_slug: Option<&str>,
 ) -> Result<(), String> {
     let Some(command) = ticket_start
         .pre_worktree_command
@@ -10375,8 +10123,6 @@ async fn run_pre_worktree_command(
     let result = run_host_workflow_command(
         state,
         WorkflowCommandRequest {
-            card_id: Some(card_id.to_owned()),
-            project_id: project_id.to_owned(),
             purpose: "pre-worktree",
             command: command.to_owned(),
             cwd: project_directory.to_owned(),
@@ -10384,6 +10130,7 @@ async fn run_pre_worktree_command(
             timeout_secs,
             session_directory: project_directory.to_owned(),
             session_target: WorkflowSessionTarget::Existing(session_id.to_owned()),
+            agent_hint: agent_slug.map(str::to_owned),
         },
     )
     .await;
@@ -10394,9 +10141,8 @@ async fn run_pre_worktree_command(
         )),
         Ok(outcome) if outcome.timed_out => Err(format!(
             "pre-worktree command timed out after {timeout_secs} seconds: `{command}` \
-             ({}, cwd {project_directory}, did not report a result; ensure the \
-             opencode-board plugin with workflow command support is installed and can \
-             reach the board callback URL)",
+             ({}, cwd {project_directory}, did not finish via the OpenCode session shell \
+             API; ensure the host OpenCode V2 session shell API is reachable and retry)",
             workflow_session_label(&outcome)
         )),
         Ok(outcome) if outcome.success => {
@@ -10642,7 +10388,6 @@ async fn prepare_dispatch_directory(
 async fn dispatch_to_opencode(
     state: &AppState,
     card_id: &str,
-    project_id: &str,
     candidate: &DispatchCandidate,
     opencode_project_id: &Option<String>,
     project_directory: &str,
@@ -10672,10 +10417,10 @@ async fn dispatch_to_opencode(
         if let Err(err) = run_pre_worktree_command(
             state,
             card_id,
-            project_id,
             project_directory,
             ticket_start,
             &session_id,
+            Some(candidate.slug.as_str()),
         )
         .await
         {
@@ -11160,12 +10905,7 @@ fn collect_review_diff(
                 "file", "path", "filename", "new", "newPath", "new_path", "name",
             ] {
                 if let Some(name) = map.get(key).and_then(Value::as_str) {
-                    if key != "name" || map.get("diff").is_none() && map.get("patch").is_none()
-                    {
-                        push_unique_file(files, name);
-                    } else if key == "name" {
-                        push_unique_file(files, name);
-                    }
+                    push_unique_file(files, name);
                 }
             }
             let mut handled = false;
@@ -11366,10 +11106,10 @@ fn parse_review_verdict_text(text: &str) -> Option<(String, String)> {
                 }
             }
             "review_feedback" | "feedback" | "reason" | "summary" | "comments"
-            | "notes" | "details" => {
-                if !value.is_empty() {
-                    feedback = Some(value);
-                }
+            | "notes" | "details"
+                if !value.is_empty() =>
+            {
+                feedback = Some(value);
             }
             _ => {}
         }
@@ -11543,6 +11283,7 @@ fn ai_review_comment_body(
     body
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ai_review_prompt(
     card_id: &str,
     title: &str,
@@ -11746,14 +11487,9 @@ fn reviewer_reply_is_terminal(value: &Value) -> bool {
     if let Some(finish) = last.get("finish").and_then(Value::as_str) {
         return !matches!(finish, "tool-calls" | "tool_calls" | "tool-call");
     }
-    if last
-        .get("time")
+    last.get("time")
         .and_then(|time| time.get("completed"))
         .is_some()
-    {
-        return true;
-    }
-    false
 }
 
 /// Whether the reviewer's latest assistant reply is still streaming, so a
@@ -13782,7 +13518,6 @@ async fn coordinator_tick_inner(
         let attempt = dispatch_to_opencode(
             state,
             card_id,
-            &project_id,
             &candidate,
             &opencode_project_id,
             &project_directory,
@@ -17385,7 +17120,6 @@ const LANDING_TEST_COMMAND_TIMEOUT_SECS: u64 = 1800;
 async fn run_pre_landing_command(
     state: &AppState,
     card_id: &str,
-    project_id: &str,
     main_dir: &str,
     worktree: &str,
     command: &str,
@@ -17396,8 +17130,6 @@ async fn run_pre_landing_command(
     run_host_workflow_command(
         state,
         WorkflowCommandRequest {
-            card_id: Some(card_id.to_owned()),
-            project_id: project_id.to_owned(),
             purpose: "pre-landing",
             command: command.to_owned(),
             cwd: main_dir.to_owned(),
@@ -17407,6 +17139,7 @@ async fn run_pre_landing_command(
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
+            agent_hint: None,
         },
     )
     .await
@@ -17447,7 +17180,6 @@ fn effective_custom_landing_command(instr: &LandingInstructions) -> Option<Strin
 async fn append_post_landing_command_step(
     state: &AppState,
     settings: &ProjectSettings,
-    project_id: &str,
     main_dir: &str,
     worktree: &str,
     card_id: &str,
@@ -17473,8 +17205,6 @@ async fn append_post_landing_command_step(
     let result = run_host_workflow_command(
         state,
         WorkflowCommandRequest {
-            card_id: Some(card_id.to_owned()),
-            project_id: project_id.to_owned(),
             purpose: "post-landing",
             command: command.to_owned(),
             cwd: main_dir.to_owned(),
@@ -17484,6 +17214,7 @@ async fn append_post_landing_command_step(
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
+            agent_hint: None,
         },
     )
     .await;
@@ -17523,7 +17254,7 @@ async fn append_post_landing_command_step(
                 "post-landing-command: `landing.post_landing_command` `{command}` could not \
                  run in the main checkout: {err}; the landing itself already completed and \
                  stays landed (remedy: make the command runnable by the host OpenCode \
-                 session/plugin shell and ensure the opencode-board plugin is installed)"
+                 session shell API and ensure the agent's shell permissions allow it)"
             ));
         }
     }
@@ -18367,14 +18098,16 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
                             steps.push("commit: rebased ticket commits fast-forward to main".to_owned());
                         }
                         LandingStrategy::Squash => {
-                            steps.push(format!(
+                            steps.push(
                                 "commit: squashed landing commit in isolated landing worktree"
-                            ));
+                                    .to_owned(),
+                            );
                         }
                         _ => {
-                            steps.push(format!(
+                            steps.push(
                                 "commit: merge landing commit in isolated landing worktree"
-                            ));
+                                    .to_owned(),
+                            );
                         }
                     }
                     match project_settings.landing.dirty_main_policy {
@@ -18641,7 +18374,6 @@ async fn run_landing(state: AppState, card_id: String) {
         match run_pre_landing_command(
             &state,
             &card_id,
-            &project_id,
             &main_dir,
             &worktree,
             &pre_landing_command,
@@ -18710,10 +18442,9 @@ async fn run_landing(state: AppState, card_id: String) {
                          `{pre_landing_command}` could not run in the main checkout: {err}"
                     ),
                     "check the command configured as `landing.pre_landing_command` in the \
-                     project settings is runnable by a host OpenCode session in the main \
-                     checkout (ensure the opencode-board plugin with workflow command \
-                     support is installed, or clear it), then approve again; landing is \
-                     safely retryable and nothing was merged",
+                     project settings is runnable via the host OpenCode session shell API \
+                     and permitted by the agent's shell permission setting (or clear it), \
+                     then approve again; landing is safely retryable and nothing was merged",
                     &steps,
                     Some(&instructions),
                 )
@@ -18998,7 +18729,6 @@ async fn run_landing(state: AppState, card_id: String) {
         append_post_landing_command_step(
             &state,
             &project_settings,
-            &project_id,
             &main_dir,
             &worktree,
             &card_id,
@@ -19218,8 +18948,6 @@ async fn run_landing(state: AppState, card_id: String) {
         match run_host_workflow_command(
             &state,
             WorkflowCommandRequest {
-                card_id: Some(card_id.clone()),
-                project_id: project_id.clone(),
                 purpose: "custom-landing",
                 command: command.clone(),
                 cwd: main_dir.clone(),
@@ -19229,6 +18957,7 @@ async fn run_landing(state: AppState, card_id: String) {
                 session_target: WorkflowSessionTarget::ReuseOrNew(
                     card_session_id.clone(),
                 ),
+                agent_hint: None,
             },
         )
         .await
@@ -19281,10 +19010,9 @@ async fn run_landing(state: AppState, card_id: String) {
                         "custom landing command `{command}` could not run in the main \
                          checkout: {err}"
                     ),
-                    "check the configured custom/pr landing command is runnable by a \
-                     host OpenCode session in the main checkout (ensure the \
-                     opencode-board plugin with workflow command support is installed), \
-                     then approve again; landing is safely retryable",
+                    "check the configured custom/pr landing command is runnable via the \
+                     host OpenCode session shell API and permitted by the agent's shell \
+                     permission setting, then approve again; landing is safely retryable",
                     &steps,
                     Some(&instructions),
                 )
@@ -19356,7 +19084,6 @@ async fn run_landing(state: AppState, card_id: String) {
         append_post_landing_command_step(
             &state,
             &project_settings,
-            &project_id,
             &main_dir,
             &worktree,
             &card_id,
@@ -19605,8 +19332,6 @@ async fn run_landing(state: AppState, card_id: String) {
         let test_result = run_host_workflow_command(
             &state,
             WorkflowCommandRequest {
-                card_id: Some(card_id.clone()),
-                project_id: project_id.clone(),
                 purpose: "landing-test",
                 command: command.clone(),
                 cwd: test_working_dir.clone(),
@@ -19616,6 +19341,7 @@ async fn run_landing(state: AppState, card_id: String) {
                 session_target: WorkflowSessionTarget::ReuseOrNew(
                     card_session_id.clone(),
                 ),
+                agent_hint: None,
             },
         )
         .await;
@@ -19667,9 +19393,9 @@ async fn run_landing(state: AppState, card_id: String) {
                          directory {test_working_dir}): {err}"
                     ),
                     "check the AGENTS.md test-command and configured landing test \
-                     working directory are runnable by a host OpenCode session (ensure \
-                     the opencode-board plugin with workflow command support is \
-                     installed), then approve again; main was not touched",
+                     working directory are runnable via the host OpenCode session shell \
+                     API and permitted by the agent's shell permission setting, then \
+                     approve again; main was not touched",
                     &steps,
                     Some(&instructions),
                 )
@@ -19899,7 +19625,6 @@ async fn run_landing(state: AppState, card_id: String) {
     append_post_landing_command_step(
         &state,
         &project_settings,
-        &project_id,
         &main_dir,
         &worktree,
         &card_id,
@@ -28222,20 +27947,8 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         post_landing_command_timeout_secs: config.post_landing_command_timeout_secs,
         custom_landing_command_timeout_secs: config.custom_landing_command_timeout_secs,
         landing_test_command_timeout_secs: config.landing_test_command_timeout_secs,
-        workflow_waiters: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         landing_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
-
-    // Any workflow command run still pending from before a restart has no
-    // live landing/dispatch waiter: abandon it so a late callback is
-    // rejected/ignored instead of lingering forever.
-    let _ = sqlx::query(
-        "UPDATE workflow_command_runs SET status = 'abandoned', timed_out = 1, consumed_at = ? \
-         WHERE status = 'pending' AND consumed_at IS NULL",
-    )
-    .bind(Utc::now().to_rfc3339())
-    .execute(&state.pool)
-    .await;
 
     {
         let relay_state = state.clone();
@@ -28270,14 +27983,6 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route("/app.js", get(serve_app_js))
         .route("/style.css", get(serve_style_css))
         .route("/healthz", get(healthz))
-        .route(
-            "/api/workflow-commands/{run_id}/complete",
-            post(workflow_command_callback),
-        )
-        .route(
-            "/api/workflow-runs/{run_id}/complete",
-            post(workflow_command_callback),
-        )
         .route("/api/ws", get(ws_handler))
         .route("/api/auth/setup-status", get(setup_status))
         .route("/api/auth/bootstrap", post(bootstrap))
