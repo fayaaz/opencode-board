@@ -148,6 +148,30 @@ describe("board attachment tools", () => {
     expect(board.requests).toHaveLength(0);
   });
 
+  test("relative upload and download surface an actionable working-directory error when the session lookup rejects", async () => {
+    await writeFile(join(worktree, "screenshot.png"), PNG);
+    board.addAttachment("card-1", { id: "att-1", filename: "user.png", content_type: "image/png", data: PNG });
+    const tools = setupTools(async () => {
+      throw new Error("session lookup failed");
+    });
+
+    const uploadErr = (await tools
+      .get("board_upload_attachment")!
+      .execute({ card_id: "card-1", path: "screenshot.png" }, ctx)
+      .catch((e: unknown) => e)) as Error;
+    expect(uploadErr.message).toMatch(/working directory/i);
+    expect(uploadErr.message).not.toContain(VALID_TOKEN);
+    expect(board.requests).toHaveLength(0);
+
+    const downloadErr = (await tools
+      .get("board_download_attachment")!
+      .execute({ card_id: "card-1", attachment_id: "att-1", path: "downloaded/user.png" }, ctx)
+      .catch((e: unknown) => e)) as Error;
+    expect(downloadErr.message).toMatch(/working directory/i);
+    expect(downloadErr.message).not.toContain(VALID_TOKEN);
+    expect(board.requests).toHaveLength(0);
+  });
+
   test("upload validates images client-side before any request", async () => {
     await writeFile(join(worktree, "notes.txt"), PNG);
     await writeFile(join(worktree, "mismatch.png"), JPEG);

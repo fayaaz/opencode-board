@@ -1308,14 +1308,14 @@ can branch on it:
 An optional OpenCode V2 plugin exposes native `board_*` tools
 (`board_list_cards`, `board_get_card`, `board_create_card`,
 `board_update_card`, `board_move_card`, `board_comment_card`,
-`board_assign_card`, `board_status`), a read-only `/board` command, and an
-embedded `opencode-board` skill for cards dispatched by the board. It is a
-thin client for the existing HTTP API (source in `plugin/`): it reuses the
-per-card token already in the dispatch prompt — there is deliberately no
-token/password config option — and it does **not** launch, stop, or manage
-the board server. The board and `board` CLI work unchanged without the
-plugin, and the CLI remains the fallback (and the only v1 path for image
-attachments and `board wait`).
+`board_assign_card`, `board_list_attachments`, `board_upload_attachment`,
+`board_download_attachment`, `board_wait`, `board_status`), a read-only
+`/board` command, and an embedded `opencode-board` skill for cards dispatched
+by the board. It is a thin client for the existing HTTP API (source in
+`plugin/`): it reuses the per-card token already in the dispatch prompt —
+there is deliberately no token/password config option — and it does **not**
+launch, stop, or manage the board server. The board and `board` CLI work
+unchanged without the plugin, and the CLI remains the fallback.
 
 Two modes: **plugin + a separately running board server** (required — the
 server stays a Docker Compose / `cargo run` task, and native tools work in
