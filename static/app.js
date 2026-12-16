@@ -348,6 +348,11 @@ function msgEnter(key) {
 }
 
 function chatMessageKey(el, index) {
+  // Prefer a durable key when the node has one (typing indicator,
+  // optimistic bubbles): index-derived keys shift whenever a sibling is
+  // inserted or removed, which would replay the fade on unchanged nodes.
+  const durable = el && el.dataset ? String(el.dataset.chatKey || "") : "";
+  if (durable) return "k:" + durable;
   const cls = String(el.className || "").split(/\s+/)[0] || "";
   const text = String(el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
   return index + "|" + cls + "|" + text;
@@ -3876,7 +3881,7 @@ function appendOptimisticChatMessage(messageText, key) {
   // duplicating the optimistic bubble.
   el.dataset.chatKey = key || "__optimistic__";
   listEl.appendChild(el);
-  fadeInNewChatMessages(listEl, ".coordinator-chat-message");
+  fadeInNewChatMessages(listEl, ".coordinator-chat-message-user");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return typing;
@@ -3967,6 +3972,22 @@ function dropCoordinatorChatOptimisticIfRepresented(listEl, userTexts) {
     normalizeChatMatchText(text).includes(optimisticText)
   );
   if (represented) optimistic.remove();
+}
+
+// Normalized text of the optimistic user bubbles currently on screen.
+// The durable echo that supersedes one of them must not replay its enter
+// animation: the user already watched that message appear, so a second
+// fade reads as a blink. Mirrors the text matching in
+// dropCoordinatorChatOptimisticIfRepresented.
+function coordinatorOptimisticUserTexts(listEl) {
+  const el = listEl || $("coordinator-chat-messages");
+  if (!el) return [];
+  return Array.from(el.querySelectorAll(":scope > .coordinator-chat-optimistic"))
+    .map((node) => {
+      const body = node.querySelector(".coordinator-chat-body");
+      return normalizeChatMatchText(body ? body.textContent : node.textContent);
+    })
+    .filter(Boolean);
 }
 
 function setCoordinatorChatInterruptVisible(visible) {
@@ -9101,7 +9122,7 @@ function sessionMessageKey(msg) {
   return "s:" + kind + ":" + (created || "") + ":" + chatSigOf(sessionTextOf(msg));
 }
 
-function sessionMessageElement(msg, effectiveCard) {
+function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
   if (!msg) return null;
   const kind = sessionMessageKind(msg);
   // Terminal "idle" markers are session plumbing, not conversation.
@@ -9115,7 +9136,14 @@ function sessionMessageElement(msg, effectiveCard) {
     const text = parsedPrompt.userText;
     userSystemContext = parsedPrompt.systemContext;
     copyText = text;
-    html = '<div class="sv-user' + msgEnter(key) + '"><div class="sv-user-bubble"><div class="sv-text">' +
+    // A message whose text is already on screen as an optimistic bubble
+    // must not fade in again when its durable echo replaces it.
+    const normalizedText = normalizeChatMatchText(text);
+    const alreadyVisible =
+      !!normalizedText &&
+      (alreadyVisibleUserTexts || []).some((seen) => normalizedText.includes(seen));
+    if (alreadyVisible) seenMsgIds.add(key);
+    html = '<div class="sv-user' + (alreadyVisible ? "" : msgEnter(key)) + '"><div class="sv-user-bubble"><div class="sv-text">' +
       markdownLite(text) + "</div>";
     const files = sessionFileParts(msg);
     if (files.length > 0) {
@@ -9616,6 +9644,12 @@ function renderSessionTranscript(messages, container, card) {
       ? "coordinator-chat-jump-latest"
       : "session-viewer-jump-latest";
   const isCoordinator = el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder;
+  // Optimistic user bubbles already on screen: their durable echoes must
+  // reconcile without replaying the enter animation (no blink).
+  const optimisticUserTexts =
+    isCoordinator && !isLiveCoordinatorHolder
+      ? coordinatorOptimisticUserTexts(el)
+      : [];
   const existingByKey = new Map();
   for (const child of Array.from(el.children)) {
     const key = child.dataset ? child.dataset.chatKey : "";
@@ -9632,7 +9666,7 @@ function renderSessionTranscript(messages, container, card) {
       nodes.push(existing);
       continue;
     }
-    const node = sessionMessageElement(msg, effectiveCard);
+    const node = sessionMessageElement(msg, effectiveCard, optimisticUserTexts);
     if (node) {
       // Surface-specific key attributes (parity 3/6 incremental patching).
       if (node.dataset && node.dataset.chatKey) {

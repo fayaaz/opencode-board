@@ -24,6 +24,10 @@
 //! 5. A finalizing `chat_message` for a pending turn must not clear the
 //!    provisional/optimistic/live UI before its reload renders the
 //!    persisted turn.
+//! 6. The durable echo of a just-sent message must not replay its enter
+//!    animation (its text was already visible as the optimistic bubble),
+//!    unchanged messages must be reused, and the scroll position must stay
+//!    put for a user reading history.
 //!
 //! Harness: `Config::for_test` + `build_app` driven with
 //! `tower::ServiceExt::oneshot` for the served `/app.js`, plus a node/gjs
@@ -649,9 +653,55 @@ async function scenarioPendingFinalizeNoFlash() {
   };
 }
 
+// 6. The durable echo of a sent message must not replay its enter
+//    animation: its text was already on screen as the optimistic bubble, so
+//    a second fade reads as a blink. Existing nodes must be reused and a
+//    user reading history must keep their scroll position.
+async function scenarioSendEchoNoEnterReplay() {
+  __resetCoordinator({ sessionId: "ses1", seq: 4, transcript: [__msg("m_old", "assistant", 1000, "OLD TEXT", "p_old")] });
+  const list = __list();
+  list.scrollTop = 100; // far from the bottom: sending must not steal the position
+  renderSessionTranscript(coordinatorTranscriptMessages, __list(), { session_id: "ses1" });
+  const oldNodeBefore = __childByKey("s:m_old");
+  const d = __deferred();
+  fetchJson = async (url) => {
+    const u = String(url);
+    if (u.includes("/coordinator-chat/messages")) {
+      return { session_id: "ses1", messages: [], sessions: [], active_coordinator_session_id: "c1", coordinator_session_id: "c1", turns: [] };
+    }
+    if (u.includes("/coordinator-chat/transcript")) return d.promise;
+    if (u.includes("/coordinator-chat/settings")) return {};
+    if (/\/coordinator-chat$/.test(u)) return { turn_id: "turn1", status: "complete", system_context: "" };
+    throw new Error("unexpected fetchJson url: " + u);
+  };
+  globalThis.fetchJson = fetchJson;
+  const sendP = sendCoordinatorChatMessage("ECHO REPLAY USER TEXT", [], { projectId: "p1", coordinatorSessionId: "c1" });
+  await __flushMicro(25);
+  const optimisticMid = !!__list().querySelector(":scope > .coordinator-chat-optimistic");
+  d.resolve([
+    __msg("m_old", "assistant", 1000, "OLD TEXT", "p_old"),
+    __msg("m_echo_user1", "user", 1000, "ECHO REPLAY USER TEXT", "peu1"),
+    __msg("m_echo_reply1", "assistant", 2000, "DONE REPLY", "pea1"),
+  ]);
+  await sendP;
+  await __flushMicro(5);
+  await __runTimers();
+  const children = __list().children;
+  const userNode = children.find((c) => __text(c).includes("ECHO REPLAY USER TEXT"));
+  return {
+    optimisticPresentMid: optimisticMid,
+    optimisticPresentFinal: !!__list().querySelector(":scope > .coordinator-chat-optimistic"),
+    oldNodeSame: oldNodeBefore !== null && oldNodeBefore === __childByKey("s:m_old"),
+    userEchoHasEnter: !!userNode && /(^|\s)(msg-enter|chat-enter)(\s|$)/.test(String(userNode.className || "")),
+    userEchoCount: __count(__text(__list()), "ECHO REPLAY USER TEXT"),
+    scrollTopFinal: __list().scrollTop,
+  };
+}
+
 (async () => {
   await __try("HOLDER_NO_FLASH", scenarioHolderNoFlash);
   await __try("SEND_KEEPS_OPTIMISTIC", scenarioSendKeepsOptimistic);
+  await __try("SEND_ECHO_NO_ENTER_REPLAY", scenarioSendEchoNoEnterReplay);
   await __try("LIVE_EVENT_ORDER", scenarioLiveEventOrder);
   await __try("SESSION_SWITCH_LIVE", scenarioSessionSwitchLiveSurvives);
   await __try("PENDING_FINALIZE_NO_FLASH", scenarioPendingFinalizeNoFlash);
@@ -924,5 +974,47 @@ fn finalizing_chat_message_keeps_pending_provisional_until_reload_renders() {
         bool_field(&v, "optimisticPresentFinal"),
         Some(false),
         "the optimistic bubble must be superseded by the persisted echo: {v}"
+    );
+}
+
+#[test]
+fn send_echo_reconciles_without_replaying_enter_animation_or_scrolling() {
+    let Some(v) = harness_json("SEND_ECHO_NO_ENTER_REPLAY") else {
+        eprintln!("skipping: neither node nor gjs available");
+        return;
+    };
+    assert_true(
+        &v,
+        "optimisticPresentMid",
+        "the optimistic bubble must be visible while the send is in flight",
+    );
+    assert_eq!(
+        bool_field(&v, "userEchoHasEnter"),
+        Some(false),
+        "the persisted echo of a sent message must not replay the enter \
+         animation: its text was already on screen as the optimistic \
+         bubble, so fading it in again makes the message blink",
+    );
+    assert_true(
+        &v,
+        "oldNodeSame",
+        "messages that did not change must keep their DOM identity across \
+         the send reconciliation",
+    );
+    assert_eq!(
+        bool_field(&v, "optimisticPresentFinal"),
+        Some(false),
+        "the optimistic bubble must be superseded once the echo renders: {v}"
+    );
+    assert_eq!(
+        v.get("userEchoCount").and_then(|x| x.as_i64()),
+        Some(1),
+        "the sent user message must render exactly once: {v}"
+    );
+    assert_eq!(
+        v.get("scrollTopFinal").and_then(|x| x.as_i64()),
+        Some(100),
+        "a user reading history must keep their scroll position while the \
+         send reconciles (no scroll reset): {v}"
     );
 }
