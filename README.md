@@ -498,8 +498,19 @@ nested fence, and a single-key nested action shape such as
 `{"op":"create_card",...}` form before applying (the priming prompt also
 shows a concrete flat example). A genuinely malformed/truncated block
 surfaces a `parse_block` chip, and any non-ok action result (including
-an unknown op) surfaces an actionable error chip; both are re-surfaced
-in the next coordinator turn's prompt so the coordinator can re-emit a
+an unknown op) surfaces an actionable error chip. When a completed reply
+carries a `parse_block` failure the board does not wait for a human: it
+records a system retry note in the chat and automatically sends a
+correction prompt to the same upstream coordinator session (re-emit only
+the failed or missing operations as valid JSON with flat
+`{"op":"...",...}` actions, avoiding literal triple backticks inside
+string values). That follow-up is a normal durable turn, so its reply is
+captured, shown in the transcript, and its corrected actions apply
+exactly once. Automatic retries are bounded (two follow-ups); once the
+cap is exhausted a persistent system note says so and the failed reply
+stays visible. Capture timeouts and upstream errors are never
+auto-retried. Other non-ok action error chips are still re-surfaced in
+the next coordinator turn's prompt so the coordinator can re-emit a
 corrected block without applying anything twice.
 
 The pending turn is also the UI's source of truth across reloads. `POST
@@ -1853,8 +1864,12 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
   and the background coordinator tick reconciles the same message when
   the turn completes (nothing needs to be re-sent). A `parse_block`
   chip means the board-actions block was malformed/truncated: any
-  complete actions were salvaged, and the failure is surfaced in the
-  next coordinator turn so it can be re-emitted. Any other error chip
+  complete actions were salvaged, and the board automatically retries
+  the coordinator in the same session (a system retry note plus a
+  correction prompt, no human message needed, up to two follow-ups) so
+  it can re-emit the failed operations. If the retries are exhausted a
+  persistent note says so and the failed reply stays visible: send a
+  message asking for the corrected block. Any other error chip
   (for example `unknown op` — use the flat `{"op":"create_card",...}`
   shape) is likewise surfaced in the next turn so the coordinator can
   re-emit a corrected block. If NO action chips were persisted, the

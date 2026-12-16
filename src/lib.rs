@@ -27567,7 +27567,7 @@ async fn apply_chat_action(
 const COORDINATOR_TURN_COLUMNS: &str =
     "id, project_id, coordinator_session_id, upstream_session_id, \
      user_message_id, baseline_json, status, reply_text, actions_json, error, attempts, \
-     unchanged_polls, last_snapshot, updated_at";
+     unchanged_polls, last_snapshot, updated_at, retry_count";
 
 /// Columns behind the turn JSON shape (`coordinator_turn_json`): shared by
 /// the reload listing and the post-retry response so both expose the same
@@ -27590,6 +27590,7 @@ struct CoordinatorTurn {
     unchanged_polls: i64,
     last_snapshot: Option<String>,
     updated_at: String,
+    retry_count: i64,
 }
 
 fn coordinator_turn_from_row(row: &sqlx::sqlite::SqliteRow) -> CoordinatorTurn {
@@ -27610,6 +27611,7 @@ fn coordinator_turn_from_row(row: &sqlx::sqlite::SqliteRow) -> CoordinatorTurn {
         unchanged_polls: row.get("unchanged_polls"),
         last_snapshot: row.get("last_snapshot"),
         updated_at: row.get("updated_at"),
+        retry_count: row.get("retry_count"),
     }
 }
 
@@ -27704,12 +27706,14 @@ struct FinalizedTurn {
     actions: Vec<Value>,
 }
 
-/// Finalize a turn exactly once. The atomic claim (`status` -> `finalizing`
-/// with a short lease) plus the `(turn_id, action_index)` primary key and
-/// the unique `chat_messages.turn_id` make capture, timeout-reconcile and
-/// retry paths idempotent: only the winning caller applies actions or
-/// upserts the stored coordinator message.
-async fn finalize_coordinator_turn(
+/// Finalize a turn exactly once (the core). Callers go through
+/// `finalize_coordinator_turn` so a board-actions parse failure also starts
+/// the bounded automatic retry follow-up. The atomic claim (`status` ->
+/// `finalizing` with a short lease) plus the `(turn_id, action_index)`
+/// primary key and the unique `chat_messages.turn_id` make capture,
+/// timeout-reconcile and retry paths idempotent: only the winning caller
+/// applies actions or upserts the stored coordinator message.
+async fn finalize_coordinator_turn_core(
     state: &AppState,
     turn_id: &str,
     raw_reply: &str,
@@ -27871,6 +27875,397 @@ async fn finalize_coordinator_turn(
         reply_text,
         actions,
     }))
+}
+
+/// Finalize a turn exactly once and, when the finalized reply carried a
+/// board-actions parse failure, spawn the bounded automatic retry follow-up
+/// on the same upstream session (no human message required).
+async fn finalize_coordinator_turn(
+    state: &AppState,
+    turn_id: &str,
+    raw_reply: &str,
+    complete: bool,
+    parts: &[Value],
+) -> Result<Option<FinalizedTurn>, (StatusCode, Json<Value>)> {
+    let finalized =
+        finalize_coordinator_turn_core(state, turn_id, raw_reply, complete, parts).await?;
+    if complete {
+        if let Some(parse_error) = finalized
+            .as_ref()
+            .and_then(|turn| coordinator_parse_block_error(&turn.actions))
+        {
+            if let Ok(Some(turn)) = fetch_coordinator_turn(state, turn_id).await {
+                spawn_coordinator_auto_retry(state.clone(), turn, parse_error);
+            }
+        }
+    }
+    Ok(finalized)
+}
+
+/// Maximum automatic follow-up prompts sent for one failed turn chain.
+const COORDINATOR_AUTO_RETRY_CAP: i64 = 2;
+
+fn coordinator_parse_block_error(actions: &[Value]) -> Option<String> {
+    actions.iter().find_map(|action| {
+        if action.get("op").and_then(Value::as_str) != Some("parse_block") {
+            return None;
+        }
+        let status = action
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if status == "ok" {
+            return None;
+        }
+        Some(
+            action
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|error| !error.trim().is_empty())
+                .unwrap_or("board-actions block failed to parse")
+                .to_owned(),
+        )
+    })
+}
+
+fn coordinator_auto_retry_prompt(parse_error: &str, attempt: i64, cap: i64) -> String {
+    format!(
+        "System note: the previous coordinator reply had board-actions that did not apply \
+         ({parse_error}). The board is automatically retrying this turn so the failed or \
+         missing operation(s) can be corrected without waiting for the user. Re-emit only \
+         the failed or missing operation(s) (do not repeat actions already reported as ok) \
+         as a single board-actions block containing valid JSON with flat \
+         {{\"op\":\"...\",...}} actions (never a nested {{\"create_card\":{{...}}}} shape); \
+         avoid literal triple backticks inside string values. (Automatic retry {attempt} of {cap}.)"
+    )
+}
+
+fn spawn_coordinator_auto_retry(state: AppState, turn: CoordinatorTurn, parse_error: String) {
+    tokio::spawn(async move {
+        coordinator_auto_retry_chain(state, turn, parse_error).await;
+    });
+}
+
+/// Insert a persistent system note on the coordinator chat; deterministic
+/// ids make reload/reconcile replays idempotent (never duplicated).
+async fn insert_coordinator_auto_retry_note(
+    state: &AppState,
+    note_id: &str,
+    turn: &CoordinatorTurn,
+    body: &str,
+) {
+    let now = Utc::now().to_rfc3339();
+    let inserted = match sqlx::query(
+        "INSERT OR IGNORE INTO chat_messages \
+         (id, project_id, coordinator_session_id, role, author_id, author_name, body, \
+          actions_json, created_at) \
+         VALUES (?, ?, ?, 'system', NULL, 'System', ?, '[]', ?)",
+    )
+    .bind(note_id)
+    .bind(&turn.project_id)
+    .bind(&turn.coordinator_session_id)
+    .bind(body)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    {
+        Ok(result) => result.rows_affected() == 1,
+        Err(err) => {
+            tracing::warn!("coordinator auto-retry note insert failed: {err}");
+            return;
+        }
+    };
+    if !inserted {
+        // Deterministic id already present: a reload/reconcile replay.
+        return;
+    }
+    publish_json(
+        state,
+        json!({
+            "type": "chat_message",
+            "project_id": turn.project_id,
+            "session_id": turn.upstream_session_id,
+            "coordinator_session_id": turn.coordinator_session_id,
+        }),
+    );
+}
+
+/// Durable automatic-retry chain for a finalized turn whose board-actions
+/// failed to parse. Each retry is a fresh durable coordinator_turns row with a
+/// deterministic id (claimed via INSERT OR IGNORE so concurrent paths cannot
+/// double-trigger), reuses the SAME upstream session, records a visible system
+/// retry note, sends the correction prompt, captures/finalizes the retry reply
+/// (applying corrected actions exactly once) and stops at the fixed cap with
+/// a persistent system note.
+async fn coordinator_auto_retry_chain(
+    state: AppState,
+    mut turn: CoordinatorTurn,
+    mut parse_error: String,
+) {
+    loop {
+        if turn.retry_count >= COORDINATOR_AUTO_RETRY_CAP {
+            let note_id = format!("coordinator-auto-retry-exhausted:{}", turn.id);
+            let note_body = format!(
+                "Automatic retries exhausted ({cap}/{cap} retries): the coordinator's board-actions \
+                 block still failed to apply ({parse_error}). Stopped automatic retries; the failed \
+                 reply remains in the transcript. Re-emit the corrected flat {{\"op\":\"...\"}} \
+                 board-actions block with valid JSON manually if the operation is still needed.",
+                cap = COORDINATOR_AUTO_RETRY_CAP,
+            );
+            insert_coordinator_auto_retry_note(&state, &note_id, &turn, &note_body).await;
+            return;
+        }
+        let next_retry = turn.retry_count + 1;
+        let retry_turn_id = format!("coordinator-auto-retry:{}:{next_retry}", turn.id);
+        let Some(baseline) =
+            claim_coordinator_auto_retry_turn(&state, &turn, &retry_turn_id, next_retry).await
+        else {
+            // Baseline unreadable, or another path already claimed this
+            // retry: never prompt or note twice.
+            return;
+        };
+        let note_id = format!("coordinator-auto-retry-note:{retry_turn_id}");
+        let note_body = format!(
+            "Automatic retry {next_retry}/{cap}: the previous coordinator reply had board-actions \
+             that did not apply ({parse_error}); automatically re-engaging the coordinator in this \
+             session to re-emit the failed or missing operation(s) as valid JSON.",
+            cap = COORDINATOR_AUTO_RETRY_CAP,
+        );
+        insert_coordinator_auto_retry_note(&state, &note_id, &turn, &note_body).await;
+
+        let prompt =
+            coordinator_auto_retry_prompt(&parse_error, next_retry, COORDINATOR_AUTO_RETRY_CAP);
+        if !send_coordinator_auto_retry_prompt(&state, &turn, &retry_turn_id, &prompt).await {
+            return;
+        }
+        // Another path may win the finalize of this retry turn and then owns
+        // any further retry: only continue the chain when this one did.
+        let Some(actions) = capture_coordinator_retry_reply(
+            &state,
+            &retry_turn_id,
+            &turn.upstream_session_id,
+            &baseline,
+        )
+        .await
+        else {
+            return;
+        };
+        let Some(next_error) = coordinator_parse_block_error(&actions) else {
+            return;
+        };
+        parse_error = next_error;
+        match fetch_coordinator_turn(&state, &retry_turn_id).await {
+            Ok(Some(next_turn)) => turn = next_turn,
+            _ => return,
+        }
+    }
+}
+
+/// Fetch the pre-prompt baseline for a retry turn (anchored to what the
+/// upstream transcript already contains, so reply capture only sees the retry
+/// reply) and claim its durable turn row with the deterministic id via
+/// `INSERT OR IGNORE`. Returns `None` when the baseline cannot be read or a
+/// concurrent path already claimed the retry.
+async fn claim_coordinator_auto_retry_turn(
+    state: &AppState,
+    turn: &CoordinatorTurn,
+    retry_turn_id: &str,
+    retry_count: i64,
+) -> Option<ReplyBaseline> {
+    let baseline_value = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.oc_get_value(&format!(
+            "/api/session/{}/message",
+            turn.upstream_session_id
+        )),
+    )
+    .await
+    {
+        Ok(Ok(value)) => value,
+        _ => {
+            tracing::warn!(
+                turn_id = %turn.id,
+                session_id = %turn.upstream_session_id,
+                "coordinator auto-retry baseline fetch failed; skipping automatic retry"
+            );
+            return None;
+        }
+    };
+    let baseline = ReplyBaseline::from_value(&baseline_value);
+    let baseline_json =
+        serde_json::to_string(&baseline.to_json()).unwrap_or_else(|_| "{}".to_owned());
+    let now = Utc::now().to_rfc3339();
+    match sqlx::query(
+        "INSERT OR IGNORE INTO coordinator_turns \
+         (id, project_id, coordinator_session_id, upstream_session_id, user_message_id, \
+          baseline_json, status, reply_text, actions_json, error, attempts, unchanged_polls, \
+          last_snapshot, lease_until, created_at, updated_at, completed_at, retry_count) \
+         VALUES (?, ?, ?, ?, NULL, ?, 'pending', '', '[]', NULL, 0, 0, NULL, NULL, ?, ?, NULL, ?)",
+    )
+    .bind(retry_turn_id)
+    .bind(&turn.project_id)
+    .bind(&turn.coordinator_session_id)
+    .bind(&turn.upstream_session_id)
+    .bind(&baseline_json)
+    .bind(&now)
+    .bind(&now)
+    .bind(retry_count)
+    .execute(&state.pool)
+    .await
+    {
+        Ok(result) if result.rows_affected() == 1 => Some(baseline),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!("coordinator auto-retry turn insert failed: {err}");
+            None
+        }
+    }
+}
+
+/// Send the correction prompt for a claimed retry turn and record the upstream
+/// admission id. On failure the turn is marked failed and `false` is returned
+/// so the chain stops.
+async fn send_coordinator_auto_retry_prompt(
+    state: &AppState,
+    turn: &CoordinatorTurn,
+    retry_turn_id: &str,
+    prompt: &str,
+) -> bool {
+    let session_id = &turn.upstream_session_id;
+    let response = match state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt }),
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                turn_id = %retry_turn_id,
+                session_id = %session_id,
+                "coordinator auto-retry prompt failed: {err:?}"
+            );
+            let now = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                "UPDATE coordinator_turns SET status = 'failed', error = ?, updated_at = ? \
+                 WHERE id = ? AND status = 'pending'",
+            )
+            .bind(format!("auto-retry prompt failed: {err:?}"))
+            .bind(&now)
+            .bind(retry_turn_id)
+            .execute(&state.pool)
+            .await;
+            return false;
+        }
+    };
+    let upstream_message_id = coordinator_admission_id(&response);
+    let now = Utc::now().to_rfc3339();
+    if let Err(err) = sqlx::query(
+        "UPDATE coordinator_turns SET \
+           upstream_message_id = COALESCE(upstream_message_id, ?), updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&upstream_message_id)
+    .bind(&now)
+    .bind(retry_turn_id)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!("coordinator auto-retry admission update failed: {err}");
+    }
+    true
+}
+
+/// Poll a retry turn's reply with the bounded idle-timeout deadline and
+/// finalize it exactly once. Returns the finalized action entries when this
+/// chain won the finalize; `None` when another path won, or the capture ended
+/// without a complete reply (the pending turn is then left to the background
+/// reconciler, which continues any further retry itself).
+async fn capture_coordinator_retry_reply(
+    state: &AppState,
+    retry_turn_id: &str,
+    session_id: &str,
+    baseline: &ReplyBaseline,
+) -> Option<Vec<Value>> {
+    let idle_timeout = std::time::Duration::from_secs(state.chat_reply_timeout_secs.max(1));
+    let started = tokio::time::Instant::now();
+    let hard_deadline = started + idle_timeout.saturating_mul(10);
+    let mut deadline = started + idle_timeout;
+    let mut last_text = String::new();
+    let mut last_parts: Vec<Value> = Vec::new();
+    loop {
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.oc_get_value(&format!("/api/session/{session_id}/message")),
+        )
+        .await;
+        if let Ok(Ok(value)) = fetched {
+            let new_texts = assistant_texts_since(&value, baseline);
+            let joined = new_texts.join("\n");
+            let new_parts = assistant_parts_since(&value, baseline);
+            if !new_parts.is_empty() {
+                last_parts = new_parts;
+            }
+            if !joined.trim().is_empty() && joined != last_text {
+                last_text = joined.clone();
+                deadline = (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
+                let progress_now = Utc::now().to_rfc3339();
+                let _ = sqlx::query(
+                    "UPDATE coordinator_turns SET reply_text = ?, updated_at = ? \
+                     WHERE id = ? AND status IN ('pending', 'partial')",
+                )
+                .bind(&joined)
+                .bind(&progress_now)
+                .bind(retry_turn_id)
+                .execute(&state.pool)
+                .await;
+            }
+            if !new_texts.is_empty() && !joined.trim().is_empty() {
+                let active = fetch_active_set(state).await;
+                if coordinator_transcript_terminal(&value, baseline, active.as_ref(), session_id) {
+                    match finalize_coordinator_turn_core(
+                        state,
+                        retry_turn_id,
+                        &joined,
+                        true,
+                        &last_parts,
+                    )
+                    .await
+                    {
+                        Ok(finalized) => return finalized.map(|finalized| finalized.actions),
+                        Err(err) => {
+                            tracing::warn!(
+                                turn_id = %retry_turn_id,
+                                "coordinator auto-retry finalize failed: {err:?}"
+                            );
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if !last_text.trim().is_empty() {
+                if let Err(err) = finalize_coordinator_turn_core(
+                    state,
+                    retry_turn_id,
+                    &last_text,
+                    false,
+                    &last_parts,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        turn_id = %retry_turn_id,
+                        "coordinator auto-retry partial finalize failed: {err:?}"
+                    );
+                }
+            }
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// Whether the upstream transcript shows this turn has reached a terminal
@@ -31741,8 +32136,9 @@ async fn post_coordinator_chat(
         prompt.push_str(&format!(
             "\nSystem note: the previous coordinator reply had board-actions that did not apply \
              ({error}). Only actions reported as ok in that reply were applied; the failed \
-             action(s) were dropped and not retried automatically. If the intended operation is \
-             still needed, re-emit the board-actions block in this reply as valid JSON with flat \
+             action(s) were dropped (board-actions parse failures are retried automatically a \
+             bounded number of times). If the intended operation is still needed, re-emit the \
+             board-actions block in this reply as valid JSON with flat \
              {{\"op\":\"...\",...}} actions (never a nested {{\"create_card\":{{...}}}} shape); \
              avoid literal triple backticks inside string values.\n"
         ));
