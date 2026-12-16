@@ -108,6 +108,8 @@ let sessionChatQueue = [];
 let sessionChatSendDepth = 0;
 let sessionModalReturnFocusEl = null;
 let sessionModalInertEntries = null;
+let cardDrawerReturnFocusEl = null;
+let cardDrawerInertEntries = null;
 let lastSessionDraftCardId = null;
 
 function loadChatDraftsFromStorage() {
@@ -7767,6 +7769,7 @@ async function openDrawer(card) {
   stopLandingPoll();
   cancelCreateTaskFromSession();
   pendingCreateFromSession = null;
+  if ($("card-drawer").hidden) cardDrawerReturnFocusEl = document.activeElement;
   currentCard = card;
   currentCardKind = cardKindOf(card);
   const headingEl = $("drawer-heading");
@@ -7786,8 +7789,7 @@ async function openDrawer(card) {
   if (viewDiffBtnEl) viewDiffBtnEl.hidden = false;
   $("drawer-title").value = card.title || "";
   $("drawer-description").value = card.description || "";
-  setDescriptionEditorMode("write");
-  renderDescriptionPreview();
+  setDescriptionEditorMode("preview");
   const priorityEl = $("drawer-priority");
   if (card.priority) {
     if (!Array.from(priorityEl.options).some((o) => o.value === card.priority)) {
@@ -7948,6 +7950,12 @@ async function openDrawer(card) {
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
+  const drawerBackdrop = $("card-drawer-backdrop");
+  if (drawerBackdrop) drawerBackdrop.hidden = false;
+  setCardDrawerBackgroundInert(true);
+  document.body.classList.add("drawer-modal-open");
+  const drawerFocusEl = $("drawer-close-btn");
+  if (drawerFocusEl) drawerFocusEl.focus();
   updateDrawerLandingRow(card);
   updateDrawerLandingPreview(card);
   if (card.landing_status === "landing") {
@@ -8263,6 +8271,14 @@ function closeDrawer() {
   stopSessionViewerAutoRefresh();
   closeSessionViewer();
   $("card-drawer").hidden = true;
+  const drawerBackdrop = $("card-drawer-backdrop");
+  if (drawerBackdrop) drawerBackdrop.hidden = true;
+  setCardDrawerBackgroundInert(false);
+  document.body.classList.remove("drawer-modal-open");
+  if (cardDrawerReturnFocusEl && document.contains(cardDrawerReturnFocusEl)) {
+    try { cardDrawerReturnFocusEl.focus(); } catch (e) { /* ignore */ }
+  }
+  cardDrawerReturnFocusEl = null;
   currentCard = null;
   currentCardKind = null;
   const headingEl = $("drawer-heading");
@@ -8831,7 +8847,7 @@ function markdownLite(text, options) {
 // ---------------------------------------------------------------------------
 // Description editor: Write / Preview tabs + clickable checklist preview
 
-let descriptionEditorMode = "write";
+let descriptionEditorMode = "preview";
 
 function setDescriptionEditorMode(mode) {
   descriptionEditorMode = mode === "preview" ? "preview" : "write";
@@ -11424,6 +11440,70 @@ function showSessionChatBackdrop() {
   if (backdrop) backdrop.hidden = false;
 }
 
+// While the card drawer modal is open, the rest of #app is inert and hidden
+// from assistive technology; the drawer, its backdrop and the session viewer
+// modal that can layer above it are skipped. Closing restores each element's
+// previous inert/aria-hidden state.
+function setCardDrawerBackgroundInert(inert) {
+  const appEl = $("app");
+  if (!appEl) return;
+  const skipIds = ["card-drawer", "card-drawer-backdrop", "session-chat-modal"];
+  if (inert) {
+    if (cardDrawerInertEntries) return;
+    const entries = [];
+    for (const child of Array.from(appEl.children)) {
+      if (skipIds.includes(child.id)) continue;
+      entries.push({
+        el: child,
+        inert: !!child.inert,
+        ariaHidden: child.getAttribute("aria-hidden"),
+      });
+      child.inert = true;
+      child.setAttribute("aria-hidden", "true");
+    }
+    cardDrawerInertEntries = entries;
+    return;
+  }
+  if (!cardDrawerInertEntries) return;
+  for (const entry of cardDrawerInertEntries) {
+    entry.el.inert = entry.inert;
+    if (entry.ariaHidden === null) entry.el.removeAttribute("aria-hidden");
+    else entry.el.setAttribute("aria-hidden", entry.ariaHidden);
+  }
+  cardDrawerInertEntries = null;
+}
+
+function handleCardDrawerKeydown(event) {
+  const drawer = $("card-drawer");
+  if (!drawer || drawer.hidden) return;
+  // The session viewer can open on top of the drawer and handles its own
+  // keydown first (registered earlier); never close both layers at once.
+  if (event.defaultPrevented) return;
+  const viewer = $("session-viewer");
+  if (viewer && !viewer.hidden) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeDrawer();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    drawer.querySelectorAll(
+      'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => !el.hidden && el.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 // While the session viewer modal is open, everything under #app except
 // the modal container is inert and hidden from assistive technology;
 // closing restores each element's previous inert/aria-hidden state.
@@ -11622,6 +11702,7 @@ function openNewCardForm(prefill) {
 
   $("drawer-title").value = opts.title || "";
   $("drawer-description").value = opts.description || "";
+  setDescriptionEditorMode("preview");
   const priorityEl = $("drawer-priority");
   priorityEl.value = opts.priority || "medium";
   $("drawer-labels").value =
@@ -11698,9 +11779,14 @@ function openNewCardForm(prefill) {
   stopLandingPoll();
   updateDrawerLandingRow(null);
   closeSessionViewer();
+  if ($("card-drawer").hidden) cardDrawerReturnFocusEl = document.activeElement;
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
+  const drawerBackdrop = $("card-drawer-backdrop");
+  if (drawerBackdrop) drawerBackdrop.hidden = false;
+  setCardDrawerBackgroundInert(true);
+  document.body.classList.add("drawer-modal-open");
   resetCreateTaskButton();
   const titleEl = $("drawer-title");
   if (titleEl) titleEl.focus();
@@ -13103,6 +13189,10 @@ function wireEvents() {
   }
   // Drawer buttons.
   $("drawer-close-btn").addEventListener("click", closeDrawer);
+  const cardDrawerBackdrop = $("card-drawer-backdrop");
+  if (cardDrawerBackdrop) {
+    cardDrawerBackdrop.addEventListener("click", closeDrawer);
+  }
 
   // Description editor Write/Preview tabs.
   const descWriteTab = $("drawer-description-write-tab");
@@ -13456,6 +13546,7 @@ function wireEvents() {
     });
   }
   document.addEventListener("keydown", handleSessionModalKeydown);
+  document.addEventListener("keydown", handleCardDrawerKeydown);
 
   const sessionJumpBtn = $("session-viewer-jump-latest");
   if (sessionJumpBtn) {
