@@ -473,7 +473,8 @@
     </aside>
   </div>
 
-  <aside id="card-drawer" class="drawer" hidden>
+  <div id="card-drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="card-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-heading" hidden>
     <div class="drawer-header">
       <h2 id="drawer-heading">Card</h2>
       <button id="drawer-close-btn" type="button">Close</button>
@@ -482,16 +483,16 @@
     <label>Title <input id="drawer-title" type="text"></label>
     <div class="description-editor">
       <div class="description-editor-tabs" role="tablist" aria-label="Description editor">
-        <button id="drawer-description-write-tab" type="button" role="tab" aria-selected="true" class="desc-tab description-tab active" data-description-tab="write">Write</button>
-        <button id="drawer-description-preview-tab" type="button" role="tab" aria-selected="false" class="desc-tab description-tab" data-description-tab="preview">Preview</button>
+        <button id="drawer-description-write-tab" type="button" role="tab" aria-selected="false" class="desc-tab description-tab" data-description-tab="write">Write</button>
+        <button id="drawer-description-preview-tab" type="button" role="tab" aria-selected="true" class="desc-tab description-tab active" data-description-tab="preview">Preview</button>
         <span id="drawer-checklist-progress" class="badge checklist-progress" hidden></span>
       </div>
-      <div id="drawer-description-write-pane" class="description-write-pane">
+      <div id="drawer-description-write-pane" class="description-write-pane" hidden>
         <label>Description
           <textarea id="drawer-description" rows="5" placeholder="- [ ] first step&#10;- [x] done step"></textarea>
         </label>
       </div>
-      <div id="drawer-description-preview-pane" class="description-preview-pane" hidden>
+      <div id="drawer-description-preview-pane" class="description-preview-pane">
         <div id="drawer-description-preview" class="description-preview markdown-lite"></div>
         <p class="muted">Preview — checklist checkboxes are clickable and save back into the Markdown description.</p>
       </div>
