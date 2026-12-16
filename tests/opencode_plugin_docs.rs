@@ -197,3 +197,95 @@ fn plugin_docs_state_the_supported_sdk_window_and_widening_gate() {
     // §8 (open questions) must stay consistent with the same gate.
     assert_contains_ci(markdown_section(&note, "## 8.", "## 9."), "ci coverage");
 }
+
+/// Collapse whitespace and lower-case, so phrases wrapped across Markdown
+/// lines still match. Test-only helper for the coherent-docs guard below.
+fn normalized_lower(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn assert_doc_not_contains_ci(doc_name: &str, content: &str, needle: &str) {
+    assert!(
+        !normalized_lower(content).contains(&normalized_lower(needle)),
+        "{doc_name} must not contain the stale claim `{needle}`"
+    );
+}
+
+#[test]
+fn plugin_docs_document_native_attachment_and_wait_tools_coherently() {
+    let docs: [(&str, String); 4] = [
+        (
+            "docs/opencode-plugin.md",
+            read_repo_file("docs/opencode-plugin.md"),
+        ),
+        (
+            "docs/opencode-plugin-install.md",
+            read_repo_file("docs/opencode-plugin-install.md"),
+        ),
+        ("README.md", read_repo_file("README.md")),
+        ("plugin/README.md", read_repo_file("plugin/README.md")),
+    ];
+
+    // Every shipped-scope doc must mention the native attachment tools and
+    // board_wait (now case-insensitively, via the normalized text).
+    for (doc_name, content) in &docs {
+        for needle in [
+            "board_list_attachments",
+            "board_upload_attachment",
+            "board_download_attachment",
+            "board_wait",
+        ] {
+            assert!(
+                normalized_lower(content).contains(&normalized_lower(needle)),
+                "{doc_name} must mention `{needle}`"
+            );
+        }
+    }
+
+    // The working-directory decision must be documented in the design note
+    // and the package README: relative paths resolve against the session
+    // working directory, never/not the OpenCode server process cwd, and the
+    // CLI remains the fallback.
+    for (doc_name, content) in docs
+        .iter()
+        .filter(|(name, _)| *name == "docs/opencode-plugin.md" || *name == "plugin/README.md")
+    {
+        let normalized = normalized_lower(content);
+        assert!(
+            normalized.contains("session's working directory")
+                || normalized.contains("session working directory"),
+            "{doc_name} must document resolving relative paths against the session working directory"
+        );
+        assert!(
+            (normalized.contains("never") && normalized.contains("opencode server process cwd"))
+                || normalized.contains("not the opencode server process cwd"),
+            "{doc_name} must state paths never resolve against the OpenCode server process cwd"
+        );
+        assert!(
+            normalized.contains("cli remains the fallback"),
+            "{doc_name} must state the CLI remains the fallback"
+        );
+    }
+
+    // Stale claims from before the attachment/wait tools landed must be gone.
+    let note = docs
+        .iter()
+        .find(|(name, _)| *name == "docs/opencode-plugin.md")
+        .map(|(_, content)| content)
+        .expect("design note loaded above");
+    assert_doc_not_contains_ci("docs/opencode-plugin.md", note, "eight tools");
+
+    for stale_doc in ["docs/opencode-plugin-install.md", "README.md"] {
+        let content = docs
+            .iter()
+            .find(|(name, _)| *name == stale_doc)
+            .map(|(_, content)| content)
+            .expect("doc loaded above");
+        assert_doc_not_contains_ci(stale_doc, content, "CLI-only");
+        assert_doc_not_contains_ci(stale_doc, content, "only v1 path");
+    }
+}

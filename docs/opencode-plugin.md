@@ -117,7 +117,7 @@ GitHub install work from a Rust-first repository.
 Server part only, loaded into OpenCode. It is a thin integration over the
 existing board API:
 
-1. **Native `board_*` tools.** The plugin registers eight tools with the
+1. **Native `board_*` tools.** The plugin registers twelve tools with the
    stable `board_` prefix (they are not namespaced dynamically):
    - `board_list_cards` — list cards in the token's project, optional
      `list_kind`.
