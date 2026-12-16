@@ -126,6 +126,21 @@ label must match), and an assigned-agent filter (assigned/pinned agent, or
 board hides cards, starting a drag while filters are active announces and
 clears the filters first, so a drop cannot corrupt card ordering.
 
+**Sorting** is also available in the board toolbar: pick a field
+(**Priority**, **Title**, **Ticket key**, **Created**, **Updated**,
+**Agent**, **Model** or **Position**) to order each column's cards
+client-side, toggle ascending/descending with the direction button
+(priority defaults to descending, the other fields to ascending), and use
+**Clear sort** to return to the default manual/position order. Missing or
+empty values always sort last, ties stay stable, and sorting is
+display-only — it never changes stored card positions, filtering, or
+drag/move behaviour (column left/right reordering is unchanged). The
+active sort is shown in the toolbar status and in each column header,
+and the field + direction persist per user and per project (or the
+All-projects scope) in the browser's `localStorage` under the
+`opencode-board-board-sort` key, so they survive reloads. With no sort
+selected, the default card order is unchanged.
+
 **All projects** (sidebar) aggregates cards from every project into one
 board grouped by list kind, with the project shown on each card. Dragging
 is disabled in that view — open a project to move its cards between lists
