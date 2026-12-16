@@ -591,16 +591,22 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   default, meaning no commands run) naming a command to run in the main
   checkout before dispatch/worktree creation, e.g. `git pull --ff-only`.
   Stored trimmed; whitespace-only or `null` clears it; non-string values
-  are rejected. It is dispatched to a dedicated host OpenCode setup
-  session in the main checkout (never run with `sh -c` in the board
-  container), so the host user's `$HOME`, SSH agent/keys, git credentials
-  and dev toolchain apply. It runs in both worktree modes, with a
-  300-second timeout; success is recorded as a card comment, while a
+  are rejected. At card start the board first creates ONE new host OpenCode
+  session using the card's selected implementer agent/model, runs
+  `pre_worktree_command` in that session with cwd = project main checkout
+  (never with `sh -c` in the board container; the host user's `$HOME`, SSH
+  agent/keys, git credentials and dev toolchain apply), and on success
+  keeps that same session id: it creates the ticket worktree, moves/
+  repoints the session to the worktree, sends the implementer task prompt
+  to it, and stores its id as `card.session_id` (no second implementer
+  session). It runs in both worktree modes, with a 300-second timeout;
+  success is recorded as a card comment (logging the session id), while a
   non-zero exit, timeout or missing host plugin/callback blocks the card
-  with the command, exit status and output tail in `last_error` (fix it
-  and move the card back to Ready to retry). Requires the `opencode-board`
-  OpenCode plugin with workflow-command support (no silent container
-  fallback).
+  with the command, exit status and output tail in `last_error`, cleans up
+  the card-start session, and creates no worktree or implementer prompt
+  (setup failure is not counted as a card attempt; fix it and move the card
+  back to Ready to retry). Requires the `opencode-board` OpenCode plugin
+  with workflow-command support (no silent container fallback).
 
 - `default_agent`: agent slug or id for newly created cards and unpinned
   cards at dispatch; defaults to the built-in `build` agent. `null`, an
@@ -931,12 +937,22 @@ canonical AGENTS.md example):
   `custom_command` / `pr_command` take precedence when saved settings
   configure the plan.
 - `test-command:` may repeat; the commands are dispatched in order to
-  host OpenCode sessions in an isolated landing worktree (or
-  `test_working_directory`) before the merge/squash commit lands (after
-  the rebase, for `rebase-ff`), with the same board env vars as custom
-  commands and a bounded timeout. A plan listing no test-command falls
-  back to the board's `LANDING_TEST_COMMAND` env var (logged as a step on
-  the card).
+  the implementer's existing card session when it still exists and is
+  usable (otherwise a short-lived host OpenCode session) in an isolated
+  landing worktree (or `test_working_directory`) before the merge/squash
+  commit lands (after the rebase, for `rebase-ff`), with the same board
+  env vars as custom commands and a bounded timeout. Approval/landing
+  commands (`pre_landing_command`, test commands, `custom_command`/
+  `pr_command`, and `post_landing_command`) reuse the usable implementer
+  session or fall back to a short-lived session if it is archived/deleted
+  or stays busy; `post_landing_command` runs in the main checkout with the
+  same routing (always preferring the implementer session if it exists by
+  then, never a permanent dedicated post session), keeps non-fatal logged-
+  only failure/timeout behavior, and uses the per-run command token so it
+  works after Done revokes card tokens. Short-lived sessions are cleaned
+  up, each step logs the executing session id, and explicit per-command
+  cwd is preserved. A plan listing no test-command falls back to the
+  board's `LANDING_TEST_COMMAND` env var (logged as a step on the card).
 - `conflict-policy:` is free text quoted on the card when a merge
   conflict aborts landing, alongside the conflicted file list.
 

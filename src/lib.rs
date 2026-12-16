@@ -9248,6 +9248,18 @@ struct WorkflowCommandResult {
     session_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+enum WorkflowSessionTarget {
+    /// Prefer the implementer card session when usable; otherwise create a
+    /// short-lived host session (waiting briefly if busy, falling back when
+    /// archived/deleted/unusable).
+    ReuseOrNew(Option<String>),
+    /// Use an already-created session exactly as given (the new card-start
+    /// session that becomes the implementer session after pre-worktree
+    /// succeeds); never availability-checked or cleaned up by the runner.
+    Existing(String),
+}
+
 struct WorkflowCommandRequest {
     card_id: Option<String>,
     project_id: String,
@@ -9256,6 +9268,7 @@ struct WorkflowCommandRequest {
     cwd: String,
     env: Vec<(String, String)>,
     timeout_secs: u64,
+    session_target: WorkflowSessionTarget,
 }
 
 /// Keep the last ~2000 characters of workflow command output, stripping
@@ -9358,6 +9371,182 @@ async fn cleanup_workflow_session(state: &AppState, session_id: &str) {
     }
 }
 
+/// How long to wait for a busy implementer card session before falling back
+/// to a fresh short-lived host session for a workflow command.
+const WORKFLOW_SESSION_BUSY_WAIT_MS: u64 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkflowSessionAvailability {
+    Usable,
+    Busy,
+    MissingOrArchived,
+    Unknown,
+}
+
+fn workflow_session_list_entries(value: &Value) -> Option<Vec<(Option<String>, Value)>> {
+    let mut entries = Vec::new();
+    match value {
+        Value::Array(items) => {
+            entries.extend(items.iter().cloned().map(|item| (None, item)));
+        }
+        _ => match value.get("data") {
+            Some(Value::Array(items)) => {
+                entries.extend(items.iter().cloned().map(|item| (None, item)));
+            }
+            Some(Value::Object(map)) => {
+                entries.extend(
+                    map.iter()
+                        .map(|(key, item)| (Some(key.clone()), item.clone())),
+                );
+            }
+            _ => return None,
+        },
+    }
+    Some(entries)
+}
+
+fn workflow_session_entry_archived(entry: &Value) -> bool {
+    if entry.get("archived").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if entry.get("deleted").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if entry.get("archived_at").is_some_and(|value| !value.is_null()) {
+        return true;
+    }
+    if entry
+        .get("time")
+        .and_then(|time| time.get("archived"))
+        .is_some_and(|value| !value.is_null())
+    {
+        return true;
+    }
+    matches!(
+        entry.get("status").and_then(Value::as_str),
+        Some("archived" | "deleted")
+    )
+}
+
+/// Check whether an implementer card session can be reused for a host
+/// workflow command. Busy sessions are reported separately so the caller can
+/// wait briefly then fall back; archived/deleted sessions fall back
+/// immediately. When neither the session list nor session info endpoint is
+/// available (`Unknown`) the caller attempts reuse and falls back on prompt
+/// failure.
+async fn check_workflow_session_availability(
+    state: &AppState,
+    session_id: &str,
+) -> WorkflowSessionAvailability {
+    if let Ok(active_value) = state.oc_get_value("/api/session/active").await {
+        if parse_active_sessions(&active_value)
+            .is_some_and(|set| set.contains(session_id))
+        {
+            return WorkflowSessionAvailability::Busy;
+        }
+    }
+    if let Ok(list_value) = state.oc_get_value("/api/session").await {
+        if let Some(entries) = workflow_session_list_entries(&list_value) {
+            let found = entries.into_iter().find(|(key_id, item)| {
+                liveness_string(item, &["id", "sessionID", "sessionId", "session_id"])
+                    .or_else(|| key_id.clone())
+                    .as_deref()
+                    == Some(session_id)
+            });
+            return match found {
+                Some((_, entry)) if workflow_session_entry_archived(&entry) => {
+                    WorkflowSessionAvailability::MissingOrArchived
+                }
+                Some(_) => WorkflowSessionAvailability::Usable,
+                None => WorkflowSessionAvailability::MissingOrArchived,
+            };
+        }
+    }
+    match state
+        .oc_get_value(&format!(
+            "/api/session/{}",
+            encode_path_segment(session_id)
+        ))
+        .await
+    {
+        Ok(raw) => {
+            let normalized = normalize_session_info(session_id, &raw);
+            let archived = normalized
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || normalized
+                    .get("archived_at")
+                    .is_some_and(|value| !value.is_null())
+                || workflow_session_entry_archived(&raw);
+            if archived {
+                WorkflowSessionAvailability::MissingOrArchived
+            } else {
+                WorkflowSessionAvailability::Usable
+            }
+        }
+        Err(err) if upstream_endpoint_missing(&err) => WorkflowSessionAvailability::Unknown,
+        Err(_) => WorkflowSessionAvailability::Unknown,
+    }
+}
+
+/// Resolve the host session for a workflow command: reuse the implementer
+/// card session when usable (waiting briefly if busy, falling back when
+/// archived/deleted), otherwise create a new short-lived host session. The
+/// boolean result is `true` for a newly created short-lived session that must
+/// be cleaned up afterwards.
+async fn resolve_workflow_target_session(
+    state: &AppState,
+    req: &WorkflowCommandRequest,
+) -> Result<(String, bool), String> {
+    match &req.session_target {
+        WorkflowSessionTarget::Existing(session_id) => {
+            return Ok((session_id.clone(), false));
+        }
+        WorkflowSessionTarget::ReuseOrNew(reusable) => {
+            if let Some(reusable) = reusable
+                .as_deref()
+                .map(str::trim)
+                .filter(|session_id| !session_id.is_empty())
+            {
+                let mut availability =
+                    check_workflow_session_availability(state, reusable).await;
+                let started = std::time::Instant::now();
+                while availability == WorkflowSessionAvailability::Busy
+                    && started.elapsed()
+                        < std::time::Duration::from_millis(WORKFLOW_SESSION_BUSY_WAIT_MS)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    availability =
+                        check_workflow_session_availability(state, reusable).await;
+                }
+                match availability {
+                    WorkflowSessionAvailability::Usable
+                    | WorkflowSessionAvailability::Unknown => {
+                        return Ok((reusable.to_owned(), false));
+                    }
+                    WorkflowSessionAvailability::Busy => {
+                        tracing::info!(
+                            session_id = reusable,
+                            purpose = req.purpose,
+                            "implementer card session is busy; falling back to a short-lived host workflow session"
+                        );
+                    }
+                    WorkflowSessionAvailability::MissingOrArchived => {
+                        tracing::info!(
+                            session_id = reusable,
+                            purpose = req.purpose,
+                            "implementer card session is missing or archived; starting a short-lived host workflow session"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let session_id = create_workflow_host_session(state, &req.cwd).await?;
+    Ok((session_id, true))
+}
+
 async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<String, String> {
     let resp = state
         .oc_post("/api/session", &json!({ "location": { "directory": cwd } }))
@@ -9445,13 +9634,14 @@ async fn run_host_workflow_command(
     .await
     .map_err(|err| format!("could not record workflow command run: {err}"))?;
 
-    let session_id = match create_workflow_host_session(state, &req.cwd).await {
-        Ok(session_id) => session_id,
-        Err(err) => {
-            mark_workflow_run_failed(&state.pool, &run_id).await;
-            return Err(err);
-        }
-    };
+    let (mut session_id, mut ephemeral_session) =
+        match resolve_workflow_target_session(state, &req).await {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                mark_workflow_run_failed(&state.pool, &run_id).await;
+                return Err(err);
+            }
+        };
     let _ = sqlx::query("UPDATE workflow_command_runs SET session_id = ? WHERE id = ?")
         .bind(&session_id)
         .bind(&run_id)
@@ -9469,18 +9659,62 @@ async fn run_host_workflow_command(
     let board_url = state.board_url.trim_end_matches('/');
     let callback_url = format!("{board_url}/api/workflow-commands/{run_id}/complete");
     let prompt = workflow_command_prompt(&run_id, &token, board_url, &callback_url, &req);
-    if let Err(err) = state
+    let allow_prompt_fallback = matches!(
+        req.session_target,
+        WorkflowSessionTarget::ReuseOrNew(_)
+    );
+    let mut prompt_result = state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
             &json!({ "text": prompt }),
         )
-        .await
-    {
+        .await;
+    if prompt_result.is_err() && !ephemeral_session && allow_prompt_fallback {
+        // The implementer session may have been deleted/archived between the
+        // availability check and prompt; fall back to a fresh short-lived
+        // host session rather than failing the command outright.
+        match create_workflow_host_session(state, &req.cwd).await {
+            Ok(fresh_session_id) => {
+                tracing::info!(
+                    reused_session_id = %session_id,
+                    fresh_session_id = %fresh_session_id,
+                    purpose = req.purpose,
+                    "could not prompt implementer card session; falling back to a short-lived host workflow session"
+                );
+                session_id = fresh_session_id;
+                ephemeral_session = true;
+                let _ = sqlx::query(
+                    "UPDATE workflow_command_runs SET session_id = ? WHERE id = ?",
+                )
+                .bind(&session_id)
+                .bind(&run_id)
+                .execute(&state.pool)
+                .await;
+                prompt_result = state
+                    .oc_post(
+                        &format!("/api/session/{session_id}/prompt"),
+                        &json!({ "text": prompt }),
+                    )
+                    .await;
+            }
+            Err(fallback_err) => {
+                let original = prompt_result
+                    .err()
+                    .unwrap_or_else(|| "prompt failed".to_owned());
+                prompt_result = Err(format!(
+                    "reused session prompt failed ({original}); fresh session fallback failed: {fallback_err}"
+                ));
+            }
+        }
+    }
+    if let Err(err) = prompt_result {
         let mut waiters = state.workflow_waiters.lock().await;
         waiters.remove(&run_id);
         drop(waiters);
         mark_workflow_run_failed(&state.pool, &run_id).await;
-        cleanup_workflow_session(state, &session_id).await;
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
         return Err(format!(
             "could not send workflow command to host OpenCode session {session_id}: \
              {err} (ensure the opencode-board plugin with workflow command support is \
@@ -9547,7 +9781,9 @@ async fn run_host_workflow_command(
         .bind(&run_id)
         .execute(&state.pool)
         .await;
-        cleanup_workflow_session(state, &session_id).await;
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
         return Ok(WorkflowCommandResult {
             status: format!("timed out after {timeout_secs} second(s)"),
             success: false,
@@ -9557,7 +9793,9 @@ async fn run_host_workflow_command(
         });
     }
 
-    cleanup_workflow_session(state, &session_id).await;
+    if ephemeral_session {
+        cleanup_workflow_session(state, &session_id).await;
+    }
     let Some((status, exit_code, output_tail, timed_out_flag, _duration_ms)) = final_row else {
         return Err(format!(
             "host workflow command run {run_id} ended without a result; ensure the \
@@ -9810,22 +10048,24 @@ async fn workflow_command_callback(
 }
 
 /// Run the optional per-project `ticket_start.pre_worktree_command` hook in
-/// the project main checkout before any worktree/session is created. The
-/// command is dispatched to a dedicated host OpenCode setup session in the
-/// main checkout (never run by the board container) and the structured
-/// result arrives through the authenticated per-run callback. Runs in both
-/// worktree modes (`opencode` and `none`) and regardless of git-ness.
-/// Empty/unset command is a no-op. On success a human-facing Coordinator
-/// comment records the command; on non-zero exit, dispatch/session failure or
-/// timeout this returns `Err` (whose message carries the command, exit
-/// status and truncated output tail) and the caller fails dispatch into
-/// Blocked (retryable) without creating a worktree.
+/// the project main checkout inside the card-start session that will become
+/// the implementer session. The command is dispatched to that host OpenCode
+/// session in the main checkout (never run by the board container) and the
+/// structured result arrives through the authenticated per-run callback.
+/// Runs in both worktree modes (`opencode` and `none`) and regardless of
+/// git-ness. Empty/unset command is a no-op. On success a human-facing
+/// Coordinator comment records the command; on non-zero exit, dispatch
+/// failure or timeout this returns `Err` (whose message carries the command,
+/// exit status and truncated output tail) and the caller cleans up the
+/// card-start session and fails dispatch into Blocked (retryable) without
+/// creating a worktree or implementer prompt.
 async fn run_pre_worktree_command(
     state: &AppState,
     card_id: &str,
     project_id: &str,
     project_directory: &str,
     ticket_start: &TicketStartSettings,
+    session_id: &str,
 ) -> Result<(), String> {
     let Some(command) = ticket_start
         .pre_worktree_command
@@ -9847,6 +10087,7 @@ async fn run_pre_worktree_command(
             cwd: project_directory.to_owned(),
             env: envs,
             timeout_secs,
+            session_target: WorkflowSessionTarget::Existing(session_id.to_owned()),
         },
     )
     .await;
@@ -9864,8 +10105,10 @@ async fn run_pre_worktree_command(
         )),
         Ok(outcome) if outcome.success => {
             let tail = outcome.output_tail;
-            let mut body =
-                format!("Pre-worktree command succeeded: `{command}` (exit 0)");
+            let sid = outcome.session_id.as_deref().unwrap_or("?");
+            let mut body = format!(
+                "Pre-worktree command succeeded: `{command}` (exit 0, host session {sid})"
+            );
             if !tail.is_empty() {
                 body.push_str("\n\nOutput tail:\n");
                 body.push_str(&tail);
@@ -9875,14 +10118,15 @@ async fn run_pre_worktree_command(
         }
         Ok(outcome) => {
             let tail = outcome.output_tail;
+            let sid = outcome.session_id.as_deref().unwrap_or("?");
             if tail.is_empty() {
                 Err(format!(
-                    "pre-worktree command failed: `{command}` ({})",
+                    "pre-worktree command failed: `{command}` ({}, host session {sid})",
                     outcome.status
                 ))
             } else {
                 Err(format!(
-                    "pre-worktree command failed: `{command}` ({}): {tail}",
+                    "pre-worktree command failed: `{command}` ({}, host session {sid}): {tail}",
                     outcome.status
                 ))
             }
@@ -9890,23 +10134,130 @@ async fn run_pre_worktree_command(
     }
 }
 
+/// Create a new host OpenCode session in `directory` and configure it with
+/// the card's selected implementer agent and model. Used both for normal
+/// card dispatch and for the card-start session that runs
+/// `pre_worktree_command` before becoming the implementer session.
+async fn create_implementer_opencode_session(
+    state: &AppState,
+    directory: &str,
+    candidate: &DispatchCandidate,
+) -> Result<String, String> {
+    let session_resp = state
+        .oc_post(
+            "/api/session",
+            &json!({ "location": { "directory": directory } }),
+        )
+        .await?;
+    let session_id = session_resp
+        .get("data")
+        .and_then(|data| data.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| session_resp.get("id").and_then(Value::as_str))
+        .or_else(|| {
+            session_resp
+                .get("data")
+                .and_then(|data| data.get("sessionID"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| session_resp.get("sessionID").and_then(Value::as_str))
+        .or_else(|| session_resp.get("sessionId").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "opencode session response missing id".to_owned())?
+        .to_owned();
+
+    if let Err(err) = configure_implementer_session(state, &session_id, candidate).await {
+        cleanup_workflow_session(state, &session_id).await;
+        return Err(err);
+    }
+    Ok(session_id)
+}
+
+async fn configure_implementer_session(
+    state: &AppState,
+    session_id: &str,
+    candidate: &DispatchCandidate,
+) -> Result<(), String> {
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/agent"),
+            &json!({ "agent": candidate.slug }),
+        )
+        .await?;
+
+    // Apply the effective model whenever one is resolved: a custom
+    // agent's own model, or a model picked for the ticket itself (which
+    // may be set even when the built-in agent runs, i.e. with no custom
+    // `agent_id`). The coordinator substitutes the ticket pick into the
+    // candidate before dispatch, so this stays a single code path.
+    if let (Some(provider_id), Some(model_id)) = (
+        candidate.provider_id.as_deref(),
+        candidate.model_id.as_deref(),
+    ) {
+        if !provider_id.is_empty() && !model_id.is_empty() {
+            let mut body = json!({
+                "model": {
+                    "id": model_id,
+                    "providerID": provider_id,
+                }
+            });
+            if let Some(variant) = candidate.variant.as_deref().filter(|v| !v.is_empty()) {
+                body["model"]["variant"] = json!(variant);
+            }
+            state
+                .oc_post(&format!("/api/session/{session_id}/model"), &body)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Repoint a host session to another project directory (e.g. moving the
+/// card-start session from the main checkout into its ticket worktree).
+async fn move_workflow_session_to_directory(
+    state: &AppState,
+    session_id: &str,
+    directory: &str,
+) -> Result<(), String> {
+    match state
+        .oc_post(
+            &format!("/api/session/{session_id}/move"),
+            &json!({ "directory": directory }),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(move_err) => {
+            // Alternate upstream/fake shape: session update with location.
+            match state
+                .oc_patch(
+                    &format!("/api/session/{session_id}"),
+                    &json!({ "location": { "directory": directory } }),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(patch_err) => Err(format!(
+                    "could not move session {session_id} to {directory}: \
+                     move endpoint failed ({move_err}); location update failed ({patch_err})"
+                )),
+            }
+        }
+    }
+}
+
+/// Prepare the dispatch directory/worktree, ticket branch and copied agent
+/// files, returning `(directory, worktree_dir, branch, warning)`.
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_to_opencode(
+async fn prepare_dispatch_directory(
     state: &AppState,
     card_id: &str,
-    project_id: &str,
     candidate: &DispatchCandidate,
     opencode_project_id: &Option<String>,
     project_directory: &str,
-    prompt: &str,
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
-    // Optional project hook: runs in the main checkout before any worktree
-    // (in either worktree mode). A failure aborts dispatch here, before
-    // POST /api/worktree, and the caller marks the card Blocked/retryable.
-    run_pre_worktree_command(state, card_id, project_id, project_directory, ticket_start).await?;
-
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
     let project_is_git = is_git_dir(project_directory);
@@ -9988,68 +10339,101 @@ async fn dispatch_to_opencode(
             assigned_agent_file_path.as_deref(),
         )?;
     }
+    Ok((directory, worktree_dir, branch, warning))
+}
 
-    let session_resp = state
-        .oc_post(
-            "/api/session",
-            &json!({ "location": { "directory": directory } }),
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_to_opencode(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    candidate: &DispatchCandidate,
+    opencode_project_id: &Option<String>,
+    project_directory: &str,
+    prompt: &str,
+    attempts_before_increment: i64,
+    ticket_start: &TicketStartSettings,
+) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    let pre_worktree_configured = ticket_start
+        .pre_worktree_command
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|command| !command.is_empty());
+    // Card start with a pre-worktree hook: create ONE session using the
+    // card's selected implementer agent/model, run the hook in the project
+    // main checkout first, then keep that same session id — create the
+    // worktree, repoint the session into the worktree, and send the
+    // implementer prompt. Failure cleans up the session before any worktree
+    // or implementer prompt exists (Blocked/retryable, not counted as an
+    // attempt).
+    let mut card_start_session_id: Option<String> = None;
+    if pre_worktree_configured {
+        let session_id = create_implementer_opencode_session(state, project_directory, candidate)
+            .await
+            .map_err(|err| {
+                format!("could not create card-start session for pre-worktree command: {err}")
+            })?;
+        if let Err(err) = run_pre_worktree_command(
+            state,
+            card_id,
+            project_id,
+            project_directory,
+            ticket_start,
+            &session_id,
         )
-        .await?;
-    let session_id = session_resp
-        .get("data")
-        .and_then(|data| data.get("id"))
-        .and_then(Value::as_str)
-        .or_else(|| session_resp.get("id").and_then(Value::as_str))
-        .or_else(|| {
-            session_resp
-                .get("data")
-                .and_then(|data| data.get("sessionID"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| session_resp.get("sessionID").and_then(Value::as_str))
-        .or_else(|| session_resp.get("sessionId").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "opencode session response missing id".to_owned())?
-        .to_owned();
-
-    state
-        .oc_post(
-            &format!("/api/session/{session_id}/agent"),
-            &json!({ "agent": candidate.slug }),
-        )
-        .await?;
-
-    // Apply the effective model whenever one is resolved: a custom
-    // agent's own model, or a model picked for the ticket itself (which
-    // may be set even when the built-in agent runs, i.e. with no custom
-    // `agent_id`). The coordinator substitutes the ticket pick into the
-    // candidate before dispatch, so this stays a single code path.
-    if let (Some(provider_id), Some(model_id)) = (
-        candidate.provider_id.as_deref(),
-        candidate.model_id.as_deref(),
-    ) {
-        if !provider_id.is_empty() && !model_id.is_empty() {
-            let mut body = json!({
-                "model": {
-                    "id": model_id,
-                    "providerID": provider_id,
-                }
-            });
-            if let Some(variant) = candidate.variant.as_deref().filter(|v| !v.is_empty()) {
-                body["model"]["variant"] = json!(variant);
-            }
-            state
-                .oc_post(&format!("/api/session/{session_id}/model"), &body)
-                .await?;
+        .await
+        {
+            cleanup_workflow_session(state, &session_id).await;
+            return Err(err);
         }
+        card_start_session_id = Some(session_id);
     }
 
-    state
+    let (directory, worktree_dir, branch, warning) = match prepare_dispatch_directory(
+        state,
+        card_id,
+        candidate,
+        opencode_project_id,
+        project_directory,
+        attempts_before_increment,
+        ticket_start,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            if let Some(session_id) = card_start_session_id.as_deref() {
+                cleanup_workflow_session(state, session_id).await;
+            }
+            return Err(err);
+        }
+    };
+
+    let session_id = match card_start_session_id {
+        Some(session_id) => {
+            if directory != project_directory {
+                if let Err(err) =
+                    move_workflow_session_to_directory(state, &session_id, &directory).await
+                {
+                    cleanup_workflow_session(state, &session_id).await;
+                    return Err(err);
+                }
+            }
+            session_id
+        }
+        None => create_implementer_opencode_session(state, &directory, candidate).await?,
+    };
+
+    if let Err(err) = state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
             &json!({ "text": prompt }),
         )
-        .await?;
+        .await
+    {
+        cleanup_workflow_session(state, &session_id).await;
+        return Err(err);
+    }
 
     Ok((session_id, worktree_dir, branch, warning))
 }
@@ -16542,6 +16926,7 @@ async fn run_pre_landing_command(
     worktree: &str,
     command: &str,
     timeout_secs: u64,
+    reuse_session_id: Option<&str>,
 ) -> Result<WorkflowCommandResult, String> {
     let envs = landing_command_env(card_id, "", main_dir, worktree);
     run_host_workflow_command(
@@ -16554,6 +16939,9 @@ async fn run_pre_landing_command(
             cwd: main_dir.to_owned(),
             env: envs,
             timeout_secs,
+            session_target: WorkflowSessionTarget::ReuseOrNew(
+                reuse_session_id.map(str::to_owned),
+            ),
         },
     )
     .await
@@ -16599,6 +16987,7 @@ async fn append_post_landing_command_step(
     worktree: &str,
     card_id: &str,
     branch: &str,
+    reuse_session_id: Option<&str>,
     steps: &mut Vec<String>,
 ) {
     let command = settings.landing.post_landing_command.trim();
@@ -16617,6 +17006,9 @@ async fn append_post_landing_command_step(
             cwd: main_dir.to_owned(),
             env: envs,
             timeout_secs,
+            session_target: WorkflowSessionTarget::ReuseOrNew(
+                reuse_session_id.map(str::to_owned),
+            ),
         },
     )
     .await;
@@ -16629,8 +17021,9 @@ async fn append_post_landing_command_step(
             };
             steps.push(format!(
                 "post-landing-command: `landing.post_landing_command` `{command}` passed \
-                 in main checkout ({}){tail}",
-                outcome.status
+                 in main checkout ({}, host session {}){tail}",
+                outcome.status,
+                outcome.session_id.as_deref().unwrap_or("?")
             ));
         }
         Ok(outcome) => {
@@ -16641,11 +17034,13 @@ async fn append_post_landing_command_step(
             };
             steps.push(format!(
                 "post-landing-command: `landing.post_landing_command` `{command}` {} in \
-                 main checkout ({}){tail}; the landing itself already completed and stays \
-                 landed (remedy: fix the command configured as `landing.post_landing_command` \
-                 in project settings and run it manually if needed)",
+                 main checkout ({}, host session {}){tail}; the landing itself already \
+                 completed and stays landed (remedy: fix the command configured as \
+                 `landing.post_landing_command` in project settings and run it manually \
+                 if needed)",
                 if outcome.timed_out { "timed out" } else { "failed" },
-                outcome.status
+                outcome.status,
+                outcome.session_id.as_deref().unwrap_or("?")
             ));
         }
         Err(err) => {
@@ -17262,6 +17657,12 @@ async fn run_landing(state: AppState, card_id: String) {
         .ok()
         .flatten()
         .filter(|s| !s.trim().is_empty());
+    let card_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     if project_id.is_empty() {
         tracing::error!("landing: card {card_id} has no project_id");
         return;
@@ -17435,6 +17836,7 @@ async fn run_landing(state: AppState, card_id: String) {
             &worktree,
             &pre_landing_command,
             hook_timeout_secs,
+            card_session_id.as_deref(),
         )
         .await
         {
@@ -17446,8 +17848,9 @@ async fn run_landing(state: AppState, card_id: String) {
                 };
                 steps.push(format!(
                     "pre-landing-command: `landing.pre_landing_command` `{pre_landing_command}` \
-                     passed in main checkout ({}){tail}",
-                    outcome.status
+                     passed in main checkout ({}, host session {}){tail}",
+                    outcome.status,
+                    outcome.session_id.as_deref().unwrap_or("?")
                 ));
             }
             Ok(outcome) => {
@@ -17456,16 +17859,17 @@ async fn run_landing(state: AppState, card_id: String) {
                 } else {
                     format!("; output tail: {}", outcome.output_tail)
                 };
+                let sid = outcome.session_id.as_deref().unwrap_or("?");
                 let detail = if outcome.timed_out {
                     format!(
                         "pre-landing command `landing.pre_landing_command` `{pre_landing_command}` \
-                         did not finish in the main checkout ({}){tail}",
+                         did not finish in the main checkout ({}, host session {sid}){tail}",
                         outcome.status
                     )
                 } else {
                     format!(
                         "pre-landing command `landing.pre_landing_command` `{pre_landing_command}` \
-                         failed in the main checkout ({}){tail}",
+                         failed in the main checkout ({}, host session {sid}){tail}",
                         outcome.status
                     )
                 };
@@ -17789,6 +18193,7 @@ async fn run_landing(state: AppState, card_id: String) {
             &worktree,
             &card_id,
             &branch,
+            card_session_id.as_deref(),
             &mut steps,
         )
         .await;
@@ -17986,6 +18391,9 @@ async fn run_landing(state: AppState, card_id: String) {
                 cwd: main_dir.clone(),
                 env: envs,
                 timeout_secs,
+                session_target: WorkflowSessionTarget::ReuseOrNew(
+                    card_session_id.clone(),
+                ),
             },
         )
         .await
@@ -17997,8 +18405,9 @@ async fn run_landing(state: AppState, card_id: String) {
                     format!("; output tail: {}", outcome.output_tail)
                 };
                 steps.push(format!(
-                    "custom-landing: `{command}` passed in main checkout ({}){tail}",
-                    outcome.status
+                    "custom-landing: `{command}` passed in main checkout ({}, host session {}){tail}",
+                    outcome.status,
+                    outcome.session_id.as_deref().unwrap_or("?")
                 ));
             }
             Ok(outcome) => {
@@ -18013,9 +18422,10 @@ async fn run_landing(state: AppState, card_id: String) {
                     &project_id,
                     "custom-landing",
                     &format!(
-                        "custom landing command `{command}` {} in the main checkout ({}){tail}",
+                        "custom landing command `{command}` {} in the main checkout ({}, host session {}){tail}",
                         if outcome.timed_out { "timed out" } else { "failed" },
-                        outcome.status
+                        outcome.status,
+                        outcome.session_id.as_deref().unwrap_or("?")
                     ),
                     "fix the cause reported by the custom landing command, then approve \
                      again (the command is re-run on retry; make external side effects such \
@@ -18116,6 +18526,7 @@ async fn run_landing(state: AppState, card_id: String) {
             &worktree,
             &card_id,
             &branch,
+            card_session_id.as_deref(),
             &mut steps,
         )
         .await;
@@ -18349,13 +18760,17 @@ async fn run_landing(state: AppState, card_id: String) {
                 cwd: test_working_dir.clone(),
                 env: envs,
                 timeout_secs: state.landing_test_command_timeout_secs,
+                session_target: WorkflowSessionTarget::ReuseOrNew(
+                    card_session_id.clone(),
+                ),
             },
         )
         .await;
         match test_result {
             Ok(outcome) if outcome.success => {
                 steps.push(format!(
-                    "test: `{command}` passed (working directory: {test_working_dir})"
+                    "test: `{command}` passed (working directory: {test_working_dir}, host session {})",
+                    outcome.session_id.as_deref().unwrap_or("?")
                 ));
             }
             Ok(outcome) => {
@@ -18373,8 +18788,9 @@ async fn run_landing(state: AppState, card_id: String) {
                     "test",
                     &format!(
                         "landing test command failed: `{command}` (test {} in \
-                         working directory {test_working_dir}){detail}",
-                        outcome.status
+                         working directory {test_working_dir}, host session {}){detail}",
+                        outcome.status,
+                        outcome.session_id.as_deref().unwrap_or("?")
                     ),
                     "fix the failure on the ticket branch so the AGENTS.md \
                      test-command passes in the configured landing test working \
@@ -18581,6 +18997,7 @@ async fn run_landing(state: AppState, card_id: String) {
         &worktree,
         &card_id,
         &branch,
+        card_session_id.as_deref(),
         &mut steps,
     )
     .await;

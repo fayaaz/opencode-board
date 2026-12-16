@@ -73,6 +73,7 @@ fn write_commit(dir: &Path, file: &str, content: &str, message: &str) {
 
 #[derive(Clone, Debug)]
 struct WorkflowPrompt {
+    session_id: String,
     run_id: String,
     token: String,
     command: String,
@@ -90,6 +91,7 @@ struct FakeState {
     active: HashSet<String>,
     worktree_dir: String,
     project_list: Value,
+    session_list: Value,
     /// When true, do not auto-execute workflow commands (test drives callback).
     manual_workflow: bool,
     /// When true, report a successful result without running the shell command
@@ -100,6 +102,7 @@ struct FakeState {
     fail_workflow_prompt: bool,
     interrupted: Vec<String>,
     deleted: Vec<String>,
+    moved_sessions: Vec<(String, String)>,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -176,6 +179,7 @@ async fn fake_session_prompt(
         st.prompts.push((id.clone(), text.clone()));
         if let Some(block) = parse_workflow_block(&text) {
             let wp = WorkflowPrompt {
+                session_id: id.clone(),
                 run_id: block["run_id"].as_str().unwrap_or("").to_owned(),
                 token: block["token"].as_str().unwrap_or("").to_owned(),
                 command: block["command"].as_str().unwrap_or("").to_owned(),
@@ -248,6 +252,26 @@ async fn fake_session_prompt(
     Ok(Json(json!({ "data": {} })))
 }
 
+async fn fake_session_move(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let directory = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| value.get("directory").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    state
+        .lock()
+        .expect("fake lock")
+        .moved_sessions
+        .push((id, directory));
+    Ok(Json(json!({ "data": {} })))
+}
+
 async fn fake_session_interrupt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -295,11 +319,11 @@ async fn fake_active(
 }
 
 async fn fake_empty(
-    State(_state): State<Arc<Mutex<FakeState>>>,
+    State(state): State<Arc<Mutex<FakeState>>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    Ok(Json(json!({ "data": [] })))
+    Ok(Json(state.lock().expect("fake lock").session_list.clone()))
 }
 
 async fn fake_project(
@@ -314,6 +338,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
     let state = Arc::new(Mutex::new(FakeState {
         worktree_dir: worktree_dir.to_owned(),
         project_list: json!([]),
+        session_list: json!({ "data": [] }),
         ..Default::default()
     }));
     let app = Router::new()
@@ -323,6 +348,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         .route("/api/session/active", get(fake_active))
         .route("/api/session/{id}", axum::routing::delete(fake_delete_session))
         .route("/api/session/{id}/agent", post(fake_session_agent))
+        .route("/api/session/{id}/move", post(fake_session_move))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
         .route("/api/project", get(fake_project))
@@ -528,6 +554,24 @@ async fn pre_worktree_command_is_sent_to_host_session_not_container_shell() {
     );
     let comments = comments_text(&s, &card_id).await;
     assert!(comments.contains("Pre-worktree command succeeded"), "{comments}");
+    assert!(
+        comments.contains(&format!("host session {}", p.session_id)),
+        "pre-worktree comment should log the dedicated setup session: {comments}"
+    );
+    let card = fetch_card(&s, &card_id).await;
+    let implementer_session = card["session_id"].as_str().expect("implementer session id");
+    assert_eq!(
+        implementer_session, p.session_id,
+        "the pre_worktree card-start session must turn into the implementer session (same id, no second session)"
+    );
+    {
+        let st = s.fake.lock().expect("fake lock");
+        assert_eq!(
+            st.sessions, 1,
+            "only one session should be created for card start with pre_worktree"
+        );
+    }
+    assert_eq!(tick_body["dispatched"], json!(1), "tick: {tick_body}");
 }
 
 #[tokio::test]
@@ -683,10 +727,17 @@ async fn workflow_callback_requires_per_run_auth_scope_and_rejects_duplicates() 
         "output tail must be truncated (~2000 chars): {} chars",
         comments.matches('a').count()
     );
+    let card = fetch_card(&s, &card_id).await;
+    assert_eq!(
+        card["session_id"], json!(p.session_id),
+        "successful card-start pre_worktree session must become the implementer session"
+    );
     let st = s.fake.lock().expect("fake lock");
     assert!(
-        !st.deleted.is_empty() || !st.interrupted.is_empty(),
-        "host workflow session should be cleaned up after completion"
+        !st.deleted.contains(&p.session_id) && !st.interrupted.contains(&p.session_id),
+        "kept card-start/implementer session must not be cleaned up: deleted={:?} interrupted={:?}",
+        st.deleted,
+        st.interrupted
     );
 }
 
@@ -1049,5 +1100,334 @@ fn board_source_has_no_container_shell_for_workflow_commands() {
     assert!(
         !source.contains("Command::new(\"sh\")"),
         "workflow commands must not be executed with sh -c in the board process"
+    );
+}
+
+
+async fn prepare_landing_card(
+    label: &str,
+    card_session: Option<&str>,
+    session_list: Value,
+    settings: Value,
+) -> (Setup, PathBuf, PathBuf, String, String) {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    let worktree = root.join("wt").join(format!("task-{label}"));
+    std::fs::create_dir_all(worktree.parent().unwrap()).expect("wt parent");
+    git_ok(
+        &main,
+        &["worktree", "add", "--detach", &worktree.display().to_string()],
+    );
+    let s = bootstrap(root, worktree.display().to_string(), |_| {}).await;
+    {
+        let mut st = s.fake.lock().expect("fake lock");
+        st.session_list = session_list;
+    }
+    let project_id = create_synced_project(&s, &main).await;
+    let (status, _h, card) = post_json(
+        s.app.clone(),
+        "/api/cards",
+        &json!({ "project_id": project_id, "title": label, "description": "x" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "card: {card}");
+    let card_id = card["id"].as_str().expect("card id").to_owned();
+    git_ok(
+        &worktree,
+        &["checkout", "-b", &format!("board/{}", &card_id[..8])],
+    );
+    write_commit(&worktree, "feature.txt", "feature\n", "feature");
+    {
+        let pool = sqlx::SqlitePool::connect(&s.db_url).await.expect("db connect");
+        sqlx::query("UPDATE cards SET worktree_dir = ?, session_id = ? WHERE id = ?")
+            .bind(worktree.display().to_string())
+            .bind(card_session)
+            .bind(&card_id)
+            .execute(&pool)
+            .await
+            .expect("set card session/worktree");
+        pool.close().await;
+    }
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_kind": "review" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "move review: {body}");
+    let (status, _h, body) = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &settings,
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "settings: {body}");
+    (s, main, worktree, project_id, card_id)
+}
+
+async fn approve_and_wait_landed(s: &Setup, card_id: &str) -> Value {
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/approve"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "approve: {body}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let card = fetch_card(s, card_id).await;
+        if card["landing_status"].as_str() == Some("landed") {
+            return card;
+        }
+        if card["landing_status"].as_str() == Some("failed") {
+            panic!(
+                "landing failed: {card}\ncomments: {}",
+                comments_text(s, card_id).await
+            );
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "landing did not complete: {card}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn landing_reuses_usable_implementer_session_for_pre_tests_post_and_logs_it() {
+    let existing = "implementer_ses_1";
+    let (s, main, _worktree, _project_id, card_id) = prepare_landing_card(
+        "reuse-session",
+        Some(existing),
+        json!({ "data": [{ "id": existing, "title": "Implementer", "archived": false }] }),
+        json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["printf test > test-marker.txt"],
+                "pre_landing_command": "printf pre >> hooks.txt",
+                "post_landing_command": "printf post >> hooks.txt"
+            }
+        }),
+    )
+    .await;
+
+    let landed = approve_and_wait_landed(&s, &card_id).await;
+    assert_eq!(landed["list_kind"], json!("done"), "card: {landed}");
+    assert_eq!(
+        landed["session_id"],
+        json!(existing),
+        "implementer card session must remain recorded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(main.join("hooks.txt")).unwrap_or_default(),
+        "prepost",
+        "pre and post hooks run in order host-side"
+    );
+    assert!(
+        main.join("feature.txt").exists(),
+        "ticket work should land after host test passes"
+    );
+    let prompts = workflow_prompts(&s.fake);
+    assert_eq!(prompts.len(), 3, "expected pre/test/post prompts: {prompts:?}");
+    for p in &prompts {
+        assert_eq!(
+            p.session_id, existing,
+            "all landing commands should reuse the usable implementer session: {p:?}"
+        );
+    }
+    // Explicit command cwd is preserved even though the implementer session's
+    // own cwd is the ticket worktree.
+    assert_eq!(prompts[0].cwd, main.display().to_string());
+    assert!(
+        prompts[1].cwd.contains(".board-landings"),
+        "test command should run in the isolated landing worktree: {}",
+        prompts[1].cwd
+    );
+    assert_eq!(prompts[2].cwd, main.display().to_string());
+    let comments = comments_text(&s, &card_id).await;
+    assert!(
+        comments.contains(&format!("host session {existing}")),
+        "landing steps should log the session that executed each command: {comments}"
+    );
+    let st = s.fake.lock().expect("fake lock");
+    assert_eq!(st.sessions, 0, "no short-lived session should be created when reusing");
+    assert!(
+        !st.deleted.contains(&existing.to_string()) && !st.interrupted.contains(&existing.to_string()),
+        "reused implementer session must not be cleaned up: deleted={:?} interrupted={:?}",
+        st.deleted,
+        st.interrupted
+    );
+}
+
+async fn run_fallback_scenario(kind: &str) -> (Vec<WorkflowPrompt>, Vec<String>, Vec<String>, String) {
+    let (list, active) = match kind {
+        "archived" => (
+            json!({ "data": [{ "id": "impl_arch", "archived": true }] }),
+            false,
+        ),
+        "deleted" => (json!({ "data": [] }), false),
+        "busy" => (
+            json!({ "data": [{ "id": "impl_busy", "archived": false }] }),
+            true,
+        ),
+        other => panic!("unknown scenario {other}"),
+    };
+    let card_session = match kind {
+        "archived" => "impl_arch",
+        "deleted" => "impl_deleted",
+        "busy" => "impl_busy",
+        _ => unreachable!(),
+    };
+    let (s, _main, _worktree, _project_id, card_id) = prepare_landing_card(
+        &format!("fallback-{kind}"),
+        Some(card_session),
+        list,
+        json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["printf ok > fallback-marker.txt"],
+                "post_landing_command": "true"
+            }
+        }),
+    )
+    .await;
+    if active {
+        s.fake
+            .lock()
+            .expect("fake lock")
+            .active
+            .insert(card_session.to_owned());
+    }
+    let _landed = approve_and_wait_landed(&s, &card_id).await;
+    let prompts = workflow_prompts(&s.fake);
+    let comments = comments_text(&s, &card_id).await;
+    let st = s.fake.lock().expect("fake lock");
+    let created_sessions = st.sessions as usize;
+    let deleted = st.deleted.clone();
+    let interrupted = st.interrupted.clone();
+    assert!(created_sessions >= 1, "{kind}: should create a short-lived host session");
+    assert!(
+        prompts.iter().all(|p| p.session_id != card_session),
+        "{kind}: must not prompt the unusable implementer session: {prompts:?}"
+    );
+    assert!(
+        prompts
+            .iter()
+            .all(|p| deleted.contains(&p.session_id) || interrupted.contains(&p.session_id)),
+        "{kind}: short-lived sessions should be cleaned up: prompts={prompts:?} deleted={deleted:?} interrupted={interrupted:?}"
+    );
+    assert!(
+        comments.contains(&format!("host session {}", prompts[0].session_id)),
+        "{kind}: landing comment should log the fallback host session: {comments}"
+    );
+    (prompts, deleted, interrupted, comments)
+}
+
+#[tokio::test]
+async fn landing_falls_back_to_short_lived_session_when_implementer_archived_deleted_or_busy() {
+    for kind in ["archived", "deleted", "busy"] {
+        let (prompts, _deleted, _interrupted, _comments) = run_fallback_scenario(kind).await;
+        assert!(!prompts.is_empty(), "{kind}: expected workflow prompts");
+    }
+}
+
+
+#[tokio::test]
+async fn pre_worktree_session_is_repointed_to_ticket_worktree_and_same_session_runs_implementer() {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    let worktree = root.join("wt").join("task-work");
+    std::fs::create_dir_all(&worktree).expect("worktree dir");
+    let worktree_str = worktree.display().to_string();
+
+    let s = bootstrap(root.clone(), worktree_str.clone(), |_| {}).await;
+    // Fake response shape from /api/worktree: board trusts the fake's directory.
+    let project_id = {
+        {
+            let mut st = s.fake.lock().expect("fake lock");
+            st.project_list = json!([{ "id": "oc-wf", "canonical": main.display().to_string() }]);
+        }
+        let (status, _h, body) = post_json(
+            s.app.clone(),
+            "/api/projects/sync",
+            &json!({}),
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "sync: {body}");
+        let (status, _h, projects) = get_json(s.app.clone(), "/api/projects", Some(&s.cookie)).await;
+        assert_eq!(status, StatusCode::OK);
+        projects
+            .as_array()
+            .expect("projects")
+            .iter()
+            .find(|p| p["directory"].as_str() == Some(main.display().to_string().as_str()))
+            .expect("project")["id"]
+            .as_str()
+            .expect("project id")
+            .to_owned()
+    };
+    let _ = put_json(
+        s.app.clone(),
+        &format!("/api/projects/{project_id}/settings"),
+        &json!({ "ticket_start": { "worktree": "opencode", "pre_worktree_command": "printf pre > marker.txt" } }),
+        Some(&s.cookie),
+    )
+    .await;
+    let card_id = create_ready_card(&s, &project_id, "Pre worktree moves session").await;
+    let tick_body = tick(&s).await;
+    assert_eq!(tick_body["dispatched"], json!(1), "tick: {tick_body}");
+    let prompts = workflow_prompts(&s.fake);
+    assert_eq!(prompts.len(), 1, "expected one pre-worktree prompt: {prompts:?}");
+    let setup_session = prompts[0].session_id.clone();
+    let card = fetch_card(&s, &card_id).await;
+    assert_eq!(
+        card["session_id"],
+        json!(setup_session),
+        "card.session_id must be the same card-start session"
+    );
+    assert_eq!(card["worktree_dir"], json!(worktree_str));
+    let st = s.fake.lock().expect("fake lock");
+    assert_eq!(st.sessions, 1, "no second implementer session should be created");
+    assert_eq!(
+        st.moved_sessions,
+        vec![(setup_session.clone(), worktree_str.clone())],
+        "the card-start session must be repointed to the ticket worktree"
+    );
+    let implementer_prompts: Vec<&String> = st
+        .prompts
+        .iter()
+        .filter(|(sid, text)| sid == &setup_session && !text.contains("```board-workflow"))
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(
+        implementer_prompts.len(),
+        1,
+        "the same session should receive the implementer task prompt after the hook"
+    );
+    assert!(
+        implementer_prompts[0].contains("Pre worktree moves session"),
+        "implementer prompt should be the card task: {:?}",
+        implementer_prompts[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(main.join("marker.txt")).unwrap_or_default(),
+        "pre"
     );
 }

@@ -202,6 +202,8 @@ struct FakeState {
     prompt_bodies: Vec<String>,
     /// Directories recorded from session-create request bodies, in order.
     session_directories: Vec<String>,
+    /// `(session_id, directory)` pairs recorded from session move calls.
+    session_directory_moves: Vec<(String, String)>,
     active: HashSet<String>,
     session_counter: u32,
     /// Default true: newly created sessions are immediately active.
@@ -510,6 +512,25 @@ async fn fake_session_prompt(
     Ok(Json(json!({ "data": {} })))
 }
 
+async fn fake_session_move(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let directory = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| value.get("directory").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    let mut st = state.lock().expect("fake state lock");
+    st.calls
+        .push(format!("POST /api/session/{id}/move {raw}"));
+    st.session_directory_moves.push((id, directory));
+    Ok(Json(json!({ "data": {} })))
+}
+
 async fn fake_session_interrupt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -712,6 +733,7 @@ async fn spawn_fake_opencode(
         model_bodies: Vec::new(),
         prompt_bodies: Vec::new(),
         session_directories: Vec::new(),
+        session_directory_moves: Vec::new(),
         active: HashSet::new(),
         session_counter: 0,
         activate_on_create: true,
@@ -735,6 +757,7 @@ async fn spawn_fake_opencode(
         .route("/api/session/active", get(fake_session_active))
         .route("/api/session/{id}/agent", post(fake_session_agent))
         .route("/api/session/{id}/model", post(fake_session_model))
+        .route("/api/session/{id}/move", post(fake_session_move))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
         .route("/api/session/{id}/message", get(fake_session_messages))
@@ -2842,7 +2865,7 @@ async fn pre_worktree_command_failure_blocks_dispatch_with_actionable_error_and_
     assert_eq!(
         session_directories(&s.fake),
         vec![main_dir.display().to_string()],
-        "only the dedicated host setup session (in the main checkout) should be created when the pre-worktree hook fails; no ticket session: {:?}",
+        "only the card-start session (in the main checkout, cleaned up after failure) should be created when the pre-worktree hook fails; no implementer session: {:?}",
         session_directories(&s.fake)
     );
 

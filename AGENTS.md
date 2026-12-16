@@ -449,8 +449,10 @@ hold the structured `strategy`, `test_commands`, `conflict_policy` and
 optional `require_clean_worktree` / `require_commits_ahead` booleans
 (default true, matching landing preflight), plus an optional freeform
 `pre_landing_command` (default empty = nothing runs): when a card is
-approved and the landing job runs, it is dispatched to a host OpenCode
-session in the main checkout after plan discovery and before landing preflight/merge (so
+approved and the landing job runs, it is dispatched in the main checkout
+to the implementer's existing card session when it still exists and is
+usable (otherwise a short-lived host OpenCode session) after plan discovery
+and before landing preflight/merge (so
 `git pull --ff-only` updates the base main HEAD), for every executing
 strategy including `mark-done-only`; no-worktree approvals never start
 the landing job and skip it. Its command/outcome and a truncated output
@@ -461,9 +463,11 @@ It is trusted local content like the landing test commands, stored in
 board settings only, and card-scoped tokens cannot edit it. Three further
 optional landing settings live alongside it: `post_landing_command`
 (freeform hook dispatched to a host OpenCode session in main after a
-successful landing with its output tail logged; failure/timeout is logged
-as a `post-landing-command` step but never rolls back or fails an
-already-completed landing),
+successful landing with its output tail logged; uses the same routing as
+approval — prefers the implementer card session if still usable, otherwise
+a short-lived host session — never a permanent dedicated post session;
+failure/timeout is logged as a `post-landing-command` step but never rolls
+back or fails an already-completed landing),
 `test_working_directory` (`""`/`landing` = isolated landing worktree
 default, `main` = main checkout, or a path relative to main for running
 checks outside the worktree), and `dirty_main_policy` (`block` default,
@@ -489,11 +493,15 @@ configuration still asks (`needs-input`) rather than guessing. Separate per-proj
 control dispatch/reconcile behavior; `pre_worktree_command` is an
 optional freeform multiline string (default unset/`null`, no commands run)
 stored in `projects.settings_json` and editable via the project settings
-API/UI and the coordinator `update_project_settings` action; it is
-dispatched to a dedicated host OpenCode setup session in the main checkout
-before worktree/ticket-session creation (never run with `sh -c` in the
-board container) and a non-zero/timeout/missing-plugin result blocks the
-card retryably;
+API/UI and the coordinator `update_project_settings` action; at card start
+the board creates ONE new session using the card's selected implementer
+agent/model, runs the command in that session in the project main checkout
+(never with `sh -c` in the board container), then on success creates the
+ticket worktree, moves/repoints the same session to the worktree and sends
+the implementer prompt to it (storing its id as `card.session_id`; no
+second implementer session). On a non-zero/timeout/missing-plugin result the
+session is cleaned up, no worktree or implementer prompt is created, and the
+card is Blocked retryably without counting an attempt;
 `ticket_start.default_agent` (also accepted as the flat `default_agent`
 alias) names the slug or id of the agent applied to newly created cards
 without an explicit agent and preferred at dispatch for unpinned cards;
@@ -526,11 +534,26 @@ with any listed commands reported as skipped), `custom` (run an explicit
 a built-in merge) or `pr-only` (run a `pr-command:` /
 `landing.pr_command` / `custom_command` sequence, defaulting to an
 idempotent push + `gh pr create`; no merge). The test-command key may
-be repeated; the commands are dispatched in order to host OpenCode
-sessions in the isolated landing worktree (or
+be repeated; the commands are dispatched in order to the implementer's
+existing card session when usable (otherwise a short-lived host OpenCode
+session) with explicit command cwd in the isolated landing worktree (or
 `landing.test_working_directory`) before the merge/squash commit is
 completed (for rebase-ff, after the rebase), with a bounded timeout
-(default 1800s) and the same `BOARD_*` env vars. A
+(default 1800s) and the same `BOARD_*` env vars. Approval/landing commands
+(`pre_landing_command`, test commands, `custom_command`/`pr_command`, and
+`post_landing_command`) reuse the usable implementer session or fall back
+to a short-lived host session if it is archived/deleted or stays busy;
+short-lived sessions are cleaned up, never counted as card attempts, and
+each landing step logs the executing host session id. `post_landing_command`
+also reuses the implementer session after Done revokes card tokens because
+workflow callbacks use the per-run token; if approval fell back to a
+short-lived session, post-landing still prefers the implementer session
+when it exists/usable by then (never a permanent dedicated post session).
+`pre_worktree_command` runs in the new card-start session (created with the
+card's selected implementer agent/model) which on success becomes the
+implementer session after being repointed to the ticket worktree, failing
+closed with the session cleaned up and no worktree/implementer prompt on
+error. A
 plan that lists no test-command at all falls back to the board's
 `LANDING_TEST_COMMAND` (logged as a step).
 

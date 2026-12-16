@@ -221,6 +221,24 @@ containing the exact command/cwd/env plus a fenced one-time context:
 ```
 ````
 
+`pre_worktree_command` runs in ONE new card-start host session created with
+the card's selected implementer agent/model in the main checkout; on success
+the board keeps that same session id, creates the ticket worktree, moves/
+repoints the session to the worktree and sends the implementer task prompt
+to it (no second implementer session). On failure/timeout the session is
+cleaned up and no worktree or implementer prompt is created. Approval/landing
+commands (`pre_landing_command`, `test_commands`, `custom_command`/
+`pr_command`, `post_landing_command`) reuse the implementer's existing card
+session when it still exists and is usable (waiting briefly if busy, falling
+back to a new short-lived session when archived/deleted/busy); post-landing
+uses the same routing, preferring the implementer session again if it is
+usable by then. Each prompt carries an explicit per-command `cwd`
+(the implementer session's own directory is the ticket worktree, while
+landing hooks/tests may target main or the landing worktree) and the
+callback uses the per-run token, so it keeps working after Done revokes the
+card token. Short-lived sessions are cleaned up, not counted as card
+attempts, and every landing step logs the executing session id.
+
 The agent either calls `board_run_workflow_command` (the plugin executes the
 exact command through the host shell with `$HOME`, `SSH_AUTH_SOCK`, git
 credentials and `PATH` from the OpenCode process and posts the structured
