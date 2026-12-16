@@ -460,6 +460,91 @@ async fn upstream_compaction_triggers_full_reprime_with_retained_lost() {
 }
 
 #[tokio::test]
+async fn upstream_compaction_reprime_hides_instructions_from_visible_system_context() {
+    let s = setup().await;
+    let card = create_card_ok(&s, "Surviving card").await;
+    let card_id = id_of(&card);
+    queue_replies(&s.fake, vec!["first reply".to_owned(), "second reply".to_owned()]);
+    let (status, first_body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
+
+    // First priming is unchanged: upstream gets the full instructions and
+    // the visible system_context still carries them.
+    let prompts_after_first = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts_after_first.len(), 1, "prompts: {prompts_after_first:?}");
+    assert!(
+        prompts_after_first[0].contains("You are the board coordinator"),
+        "first (new-session) priming must send full instructions upstream, got:\n{}",
+        prompts_after_first[0]
+    );
+    let first_context = first_body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("first response should include string system_context: {first_body}"));
+    assert!(
+        first_context.contains("You are the board coordinator"),
+        "first-turn system_context must still contain the coordinator instructions, got:\n{first_context}"
+    );
+
+    // Simulate upstream compaction/reset: the upstream transcript loses
+    // the priming turn (and everything else) between turns.
+    s.fake.lock().expect("fake lock").messages.clear();
+
+    let (status, body) = post_chat(&s, "second turn").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    // Upstream continuity is preserved: the re-prime prompt still carries
+    // the full instructions, the current board snapshot/card and the
+    // retained/lost context note.
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts: {prompts:?}");
+    let turn2 = &prompts[1];
+    let lower = turn2.to_lowercase();
+    assert!(
+        turn2.contains("You are the board coordinator"),
+        "after compaction the coordinator must still be re-primed upstream with instructions, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains(&card_id),
+        "re-prime upstream prompt must carry the current card/snapshot, got:\n{turn2}"
+    );
+    assert!(
+        lower.contains("retain") && lower.contains("lost"),
+        "re-prime upstream prompt should say what was retained vs lost, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("Context note: this coordinator session was re-primed"),
+        "re-prime upstream prompt must carry the re-prime context note, got:\n{turn2}"
+    );
+
+    // But the visible system_context (optimistic/display note) must omit
+    // the internal priming instructions block on a re-prime turn, while
+    // keeping the visible re-prime board context.
+    let context = body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("second response should include string system_context: {body}"));
+    assert!(
+        !context.contains("You are the board coordinator"),
+        "re-prime system_context must NOT contain the coordinator instructions, got:\n{context}"
+    );
+    assert!(
+        !context.contains("Valid list_kind values"),
+        "re-prime system_context must NOT contain the instructions tail (Valid list_kind values), got:\n{context}"
+    );
+    assert!(
+        context.contains("Project:"),
+        "re-prime system_context should start at the Project: line with visible board context, got:\n{context}"
+    );
+    assert!(
+        context.contains("Context note: this coordinator session was re-primed"),
+        "re-prime system_context must keep the visible re-prime context note, got:\n{context}"
+    );
+    assert!(
+        context.contains(&card_id),
+        "re-prime system_context must keep the board snapshot card id, got:\n{context}"
+    );
+}
+
+#[tokio::test]
 async fn no_change_followup_stays_compact_token_budget() {
     let s = setup().await;
     let mut titles = Vec::new();

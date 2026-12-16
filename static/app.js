@@ -8315,6 +8315,25 @@ const COORDINATOR_USER_MESSAGE_MARKER = "\nUser message: ";
 const COORDINATOR_CONTEXT_PREFIX_RE =
   /^(?:You are the board coordinator|Board changes since your last turn|Board snapshot\b|Transcript divergence detected|Context note: this coordinator session|Board CLI token update:|System note:)/;
 
+// After upstream compaction/reset the coordinator is re-primed upstream
+// with the full instructions block, but those instructions are internal
+// priming and must not be shown again as a visible system-context note.
+// Strip the leading instructions only on a re-prime context (one carrying
+// the re-prime context note); first-prime prompts keep them visible.
+function stripCoordinatorReprimeInstructions(context) {
+  const text = String(context == null ? "" : context);
+  if (!text.startsWith("You are the board coordinator")) return text;
+  if (!text.includes("Context note: this coordinator session was re-primed")) return text;
+  const projectAt = text.indexOf("\nProject: ");
+  if (projectAt >= 0) return text.slice(projectAt + 1);
+  const tailAt = text.indexOf("Valid list_kind values");
+  if (tailAt >= 0) {
+    const lineEnd = text.indexOf("\n", tailAt);
+    if (lineEnd >= 0) return text.slice(lineEnd + 1).replace(/^\s+/, "");
+  }
+  return "";
+}
+
 function parseCoordinatorUserPrompt(raw) {
   const text = String(raw == null ? "" : raw);
   const markerAt = text.indexOf(COORDINATOR_USER_MESSAGE_MARKER);
@@ -8325,12 +8344,14 @@ function parseCoordinatorUserPrompt(raw) {
   if (!hasBoardPrefix) return { userText: text, systemContext: "" };
   return {
     userText: text.slice(markerAt + COORDINATOR_USER_MESSAGE_MARKER.length),
-    systemContext: prefix,
+    systemContext: stripCoordinatorReprimeInstructions(prefix),
   };
 }
 
 function systemContextNoteHtml(context) {
-  const text = String(context == null ? "" : context).trim();
+  const text = stripCoordinatorReprimeInstructions(
+    String(context == null ? "" : context).trim()
+  ).trim();
   if (!text) return "";
   return (
     '<div class="sv-system-context" role="note">' +
