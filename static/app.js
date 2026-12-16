@@ -7409,11 +7409,14 @@ function renderCard(card, options) {
   el.appendChild(meta);
 
   if (card.description) {
-    // Render the saved Markdown (escaping first inside markdownLite) so the
-    // card face shows formatted text instead of literal `**`/`- [ ]` syntax.
+    // Render a short Markdown preview (escaped first inside markdownLite) so
+    // the card face shows formatted text instead of literal `**`/`- [ ]`
+    // syntax while long descriptions stay compact. The drawer keeps the full
+    // saved description.
     const desc = document.createElement("div");
     desc.className = "card-description markdown-lite";
-    desc.innerHTML = markdownLite(card.description);
+    const preview = cardDescriptionPreview(card.description);
+    desc.innerHTML = markdownLite(preview);
     el.appendChild(desc);
   }
 
@@ -8816,6 +8819,73 @@ function markdownLite(text, options) {
   });
 }
 // chat-pure:markdown:end
+
+// BEGIN card-description-preview-pure
+// Card faces show a short preview of the saved Markdown instead of the whole
+// description. Short descriptions pass through unchanged; longer ones are cut
+// to a clean ellipsis, never splitting a surrogate pair, and a code span or
+// fenced code block cut by truncation is closed (best effort) so markdownLite
+// still renders valid Markdown. Pure (no DOM) so it can run under node/gjs.
+function cardDescriptionPreview(markdown) {
+  const MAX_CHARS = 300;
+  const ELLIPSIS = "\u2026";
+  const source = String(markdown == null ? "" : markdown);
+  if (source.length <= MAX_CHARS) return source;
+
+  const countOccurrences = (text, needle) => {
+    let total = 0;
+    let from = 0;
+    while (from < text.length) {
+      const at = text.indexOf(needle, from);
+      if (at === -1) break;
+      total += 1;
+      from = at + needle.length;
+    }
+    return total;
+  };
+  const sliceSafe = (length) => {
+    let text = source.slice(0, Math.max(0, length));
+    // Never split a surrogate pair (e.g. an emoji at the cut point).
+    if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+    return text;
+  };
+
+  // Reserve room for a closing fence/code backtick when the cut lands inside
+  // one, and only ever shrink the budget so the result stays <= MAX_CHARS.
+  let suffix = ELLIPSIS;
+  let available = MAX_CHARS - suffix.length;
+  let cut = "";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    cut = sliceSafe(available).replace(/\s+$/, "");
+    const unclosedFence = countOccurrences(cut, "```") % 2 === 1;
+    const unclosedTick = !unclosedFence && countOccurrences(cut, "`") % 2 === 1;
+    const requiredSuffix = unclosedFence
+      ? ELLIPSIS + "\n```"
+      : unclosedTick
+        ? ELLIPSIS + "`"
+        : ELLIPSIS;
+    const requiredAvailable = MAX_CHARS - requiredSuffix.length;
+    if (requiredSuffix === suffix && requiredAvailable >= available) break;
+    suffix = requiredSuffix;
+    available = Math.min(available, requiredAvailable);
+  }
+
+  // Prefer ending on a word boundary for prose. When a closing marker had to
+  // be appended the cut already ends at a code boundary, so leave it alone.
+  // Never apply the backtrack if it would leave an unmatched backtick (e.g.
+  // trimming the tail of a complete inline code span); keep the balanced cut.
+  if (suffix === ELLIPSIS) {
+    const wordBoundary = cut.replace(/\S+$/, "").replace(/\s+$/, "");
+    if (
+      wordBoundary.length > 0 &&
+      countOccurrences(wordBoundary, "`") % 2 === 0
+    ) {
+      cut = wordBoundary;
+    }
+  }
+  return cut + suffix;
+}
+// END card-description-preview-pure
 
 // ---------------------------------------------------------------------------
 // Description editor: Write / Preview tabs + clickable checklist preview
