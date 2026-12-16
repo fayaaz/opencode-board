@@ -82,6 +82,39 @@ fn agents_md_defines_the_landing_convention() {
 }
 
 #[test]
+fn agents_md_describes_session_shell_host_operations() {
+    let content = agents_md();
+    let lower = content.to_ascii_lowercase();
+
+    // Deterministic host plumbing (landing git, ticket-start branch prep,
+    // fs/project/agent operations) now runs through the OpenCode session shell
+    // API as `board host-op`, not via a model prompt/plugin callback.
+    for needle in [
+        "board host-op",
+        "session shell api",
+        "structured json",
+        "no model prompt",
+        "fail closed",
+        "opaque host-local handles",
+    ] {
+        assert!(
+            lower.contains(&needle.to_ascii_lowercase()),
+            "AGENTS.md must describe `{needle}` in the host-operation architecture"
+        );
+    }
+    for stale in [
+        "board_run_host_operation",
+        "board-host-operation prompt block",
+        "/api/host-operations/",
+    ] {
+        assert!(
+            !lower.contains(&stale.to_ascii_lowercase()),
+            "AGENTS.md must not describe host operations via `{stale}`"
+        );
+    }
+}
+
+#[test]
 fn agents_md_mandates_tdd() {
     let content = agents_md();
 

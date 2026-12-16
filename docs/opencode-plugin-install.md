@@ -6,15 +6,15 @@ It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_create_card`, `board_update_card`, `board_move_card`,
 `board_comment_card`, `board_assign_card`, `board_list_attachments`,
 `board_upload_attachment`, `board_download_attachment`, `board_wait`,
-`board_review_verdict`, `board_status`), host workflow tools
-(`board_run_workflow_command`, `board_report_workflow_command`), the host
-bridge tool `board_run_host_operation`, a read-only `/board` command, and an
-embedded `opencode-board` skill — over the same HTTP API and per-card token
-the `board` CLI already uses. The plugin is optional and is **not** required
-for project workflow shell commands (`pre_worktree_command`,
-`pre_landing_command`, `post_landing_command`, landing `test_commands`,
-`custom_command`/`pr_command`): the board executes those through the real
-OpenCode v2.4.5 session shell API inside the OpenCode session.
+`board_review_verdict`, `board_status`), optional legacy host workflow tools
+(`board_run_workflow_command`, `board_report_workflow_command`), a read-only
+`/board` command, and an embedded `opencode-board` skill — over the same HTTP
+API and per-card token the `board` CLI already uses. The plugin is optional
+and is **not** required for project workflow shell commands
+(`pre_worktree_command`, `pre_landing_command`, `post_landing_command`,
+landing `test_commands`, `custom_command`/`pr_command`): the board executes
+those through the real OpenCode v2.4.5 session shell API inside the OpenCode
+session.
 `POST /api/session/{sessionID}/shell` accepts only optional `id` and
 required `command` in its JSON body (`additionalProperties: false`), runs
 in the session's working directory, and returns `204 No Content` with no
@@ -30,12 +30,16 @@ shell API; a missing shell API or any non-2xx shell API response (including
 HTTP 403) fails closed with an actionable shell API error naming the command
 and status, never container `sh -c`, and does not require plugin workflow
 tools or callbacks. OpenCode v2.4.5's session shell API does not enforce
-agent-file permission entries for these commands. The host bridge tool
-executes the board's pending host git/filesystem/project/agent operation
-(from a `board-host-operation` prompt block) without a shell; without the
-plugin (or with an older/**outdated** plugin lacking these tools) those
-operations **fail closed** with an actionable error: update the plugin and
-restart OpenCode. Packaging, versioning,
+agent-file permission entries for these commands. Deterministic host
+operations (host git plumbing, filesystem/project/agent-file access) are not
+plugin tools and do not use a model prompt or callback token: the board runs
+`board host-op <operation> --args-json <json>` through the same session shell
+API, using the host `board` CLI (`tools/board`, installed on the host PATH
+with `host-op` support), which executes the fixed operation shell-free and
+prints structured JSON. If the host `board` CLI with `host-op` support is
+missing or **outdated**, or the OpenCode V2 session shell API is unavailable,
+those operations **fail closed** with an actionable error naming the
+operation. Packaging, versioning,
 and scope are designed in [`docs/opencode-plugin.md`](opencode-plugin.md);
 this page is the install/verify/update/troubleshoot procedure. An agent or
 human following only this page should succeed on the first try.
@@ -73,20 +77,25 @@ the fallback for shell calls.
 
 The board container is a mountless control plane: the only volume is
 `board-data` at `/data`, and there are no host project, worktree or credential
-bind mounts. The plugin exposes the native `board_*` tools, the host
-workflow-command tools (`board_run_workflow_command` /
-`board_report_workflow_command`), and the deterministic host-operation bridge
-(`board_run_host_operation`) used for landing git plumbing, ticket-start branch
-preparation and host project/agent-file access; landing guidance files use the
-host OpenCode V2 file API with the host-operation `fs_read_text`/`fs_write_text`
-bridge as fallback. OpenCode API calls are used first wherever the API exposes
-a capability; host operations cover only what it lacks, running without a
-shell (strict git subcommand allowlist, absolute-path filesystem operations).
-Project, main-checkout and worktree paths are opaque host-local handles, so the
-board stays compatible with OPENCO-16 per-node path mapping. If the plugin is
-missing or **outdated** (no host-operation tool), the board **fails closed**
-with an actionable error; there is no container-side shell or direct host
-fallback.
+bind mounts. The plugin exposes the native `board_*` tools and the optional
+legacy host workflow-command tools (`board_run_workflow_command` /
+`board_report_workflow_command`). Deterministic host operations (landing git
+plumbing, ticket-start branch preparation, host project/agent-file access) are
+not plugin tools: the board's host bridge runs fixed
+`board host-op <operation> --args-json <json>` commands through the OpenCode
+session shell API using the host `board` CLI (`tools/board`, installed on the
+host PATH with `host-op` support), and parses the structured JSON result.
+Landing guidance files use the host OpenCode V2 file API with the host bridge
+`board host-op` `fs_read_text`/`fs_write_text` as fallback. OpenCode API calls
+are used first wherever the API exposes a capability; host operations cover
+only what it lacks, running without a shell (argument-array git operations,
+absolute-path filesystem operations). Project, main-checkout and worktree
+paths are opaque host-local handles, so the board stays compatible with
+OPENCO-16 per-node path mapping. If the host `board` CLI with `host-op`
+support is missing or **outdated**, or the OpenCode V2 session shell API is
+unavailable, the board **fails closed** with an actionable error; there is no
+container-side shell or direct host fallback. A missing or outdated plugin
+likewise fails closed for the plugin's own native tools.
 
 ## Prerequisites
 
@@ -109,8 +118,17 @@ fallback.
    sure the OpenCode service is started in an environment where your SSH
    agent and dev toolchains are visible (avoid mounting `~/.ssh` into the
    board container). The board does not run workflow commands itself.
-5. **OpenCode session shell API:** workflow commands run via
-   `POST /api/session/{sessionID}/shell` with a body containing only
+5. **Host `board` CLI with `host-op` support:** deterministic host
+   operations (landing git plumbing, ticket-start branch preparation,
+   project/agent filesystem access) run through the same session shell API as
+   `board host-op <operation> --args-json <json>`, so a current `tools/board`
+   CLI must be installed on the host OpenCode process's `PATH` (for example
+   `install -m 0755 tools/board ~/.local/bin/board`) and its `board host-op`
+   subcommand must work. An older/**outdated** CLI without `host-op` makes
+   host operations fail closed with an actionable error. The CLI needs no
+   board token for `host-op`.
+6. **OpenCode session shell API:** workflow commands and host operations run
+   via `POST /api/session/{sessionID}/shell` with a body containing only
    optional `id` and required `command` (`additionalProperties: false`),
    returning `204 No Content` and running in the session's working
    directory, so the host must be an OpenCode V2 version (v2.4.5+) that
@@ -261,7 +279,7 @@ configured timeout.
   your SSH agent and toolchains (host networking/credentials); the board
   container never runs these commands.
 
-**Host operation fails with "host operation ... plugin ..." / "host bridge unavailable"**: the board is running with `BOARD_HOST_BRIDGE=opencode` and needs the plugin's `board_run_host_operation` tool. An **outdated** plugin without it makes the operation fail closed (no container-side host filesystem/git fallback). Update the plugin (`opencode plugin update`, or re-add the `#main` spec), restart OpenCode, and retry the card action. The operation runs host-side with the OpenCode process's permissions, so a git/filesystem error also means checking that host user's access to the project path.
+**Host operation fails ("board host-op" / "host operation ... could not run" / "not structured JSON")**: the board is running with `BOARD_HOST_BRIDGE=opencode` and executes fixed operations as `board host-op <operation> --args-json <json>` through the OpenCode session shell API. An **outdated** or missing host `board` CLI (one without `host-op` support) makes the operation fail closed with no container-side host filesystem/git fallback. Install/update the host CLI from this repository's `tools/board` (ensure it is on the OpenCode process's `PATH`, e.g. `install -m 0755 tools/board ~/.local/bin/board`), confirm the host OpenCode V2 session shell API is available, then retry the card action. No plugin update or board token is needed for `board host-op`. The operation runs host-side with the OpenCode process's permissions, so a git/filesystem error also means checking that host user's access to the project path.
 
 ### Plugin not loading
 

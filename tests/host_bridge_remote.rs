@@ -2,17 +2,16 @@
 //!
 //! In `HostBridgeMode::Opencode` the board must never touch project/worktree
 //! files itself: project discovery/validation, agent-file sync and (in
-//! `tests/landing.rs`) landing configuration/persistence all dispatch
-//! structured host operations to a host OpenCode session through the
-//! `board-host-operation` prompt block and consume the authenticated
-//! one-shot callback result. `HostBridgeMode::Local` (used by
-//! `Config::for_test`) keeps the direct local behavior for the existing
-//! suite.
+//! `tests/landing.rs`) landing configuration/persistence all dispatch fixed
+//! deterministic host operations to a host OpenCode session through the
+//! session shell API as `board host-op <operation> --args-json <json>` and
+//! parse the structured JSON result. No model prompt or callback is involved.
+//! `HostBridgeMode::Local` (used by `Config::for_test`) keeps the direct local
+//! behavior for the existing suite.
 //!
-//! The fake OpenCode server below plays the host: it parses the
-//! `board-host-operation` block and reports a structured result back to the
-//! board's real callback URL, exactly like the `opencode-board` plugin's
-//! `board_run_host_operation` tool.
+//! The fake OpenCode server below plays the host: it serves `/api/session/{id}/shell`
+//! for the board's `board host-op` commands and records any model prompts so
+//! tests can assert none are sent for host operations.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -115,16 +114,25 @@ async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, 
 }
 
 // ---------------------------------------------------------------------------
-// Fake host OpenCode server: executes board-host-operation prompts.
+// Fake host OpenCode server: serves board host-op via the session shell API.
 // ---------------------------------------------------------------------------
 
 struct FakeState {
     host_operations: Vec<Value>,
+    /// Every `POST /api/session/{id}/prompt` body text. Deterministic host
+    /// operations must never add an entry here (no model turn).
+    prompt_calls: Vec<String>,
+    /// Every `POST /api/session/{id}/shell` command text.
+    shell_commands: Vec<String>,
     active: HashSet<String>,
     session_counter: u32,
     shell_counter: u32,
     shell_messages: HashMap<String, Vec<Value>>,
     project_list: Value,
+    /// Test knob: emit this text instead of the structured host-op envelope.
+    shell_output_override: Option<String>,
+    /// Test knob: make the shell route unavailable (404) like an old OpenCode.
+    shell_route_missing: bool,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -144,18 +152,6 @@ fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
 
 fn body_text(body: &Bytes) -> String {
     String::from_utf8_lossy(body).into_owned()
-}
-
-fn parse_host_operation_block(text: &str) -> Option<Value> {
-    let marker = "```board-host-operation";
-    let start = text.find(marker)? + marker.len();
-    let rest = &text[start..];
-    let rest = rest
-        .strip_prefix('\n')
-        .or_else(|| rest.strip_prefix("\r\n"))
-        .unwrap_or(rest);
-    let end = rest.find("```")?;
-    serde_json::from_str(rest[..end].trim()).ok()
 }
 
 fn param_str<'a>(params: &'a Value, keys: &[&str]) -> &'a str {
@@ -405,39 +401,6 @@ fn execute_host_operation(operation: &str, params: &Value) -> (bool, Value, Opti
     }
 }
 
-/// Simulate the host agent executing a `board-host-operation` prompt: run the
-/// operation host-side (test process) and report the structured result to the
-/// authenticated callback URL from the block, like the plugin tool does.
-fn spawn_fake_host_operation(block: Value) {
-    tokio::spawn(async move {
-        let run_id = block["run_id"].as_str().unwrap_or("").to_owned();
-        let token = block["token"].as_str().unwrap_or("").to_owned();
-        let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
-        let operation = block["operation"].as_str().unwrap_or("").to_owned();
-        let params = block.get("params").cloned().unwrap_or(Value::Null);
-        let started = std::time::Instant::now();
-        let (ok, result, error) = execute_host_operation(&operation, &params);
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let client = reqwest::Client::new();
-        let _ = client
-            .post(&callback_url)
-            .bearer_auth(&token)
-            .json(&json!({
-                "run_id": run_id,
-                "card_id": block.get("card_id").cloned().unwrap_or(Value::Null),
-                "project_id": block.get("project_id").cloned().unwrap_or(Value::Null),
-                "operation": operation,
-                "ok": ok,
-                "result": result,
-                "error": error,
-                "duration_ms": duration_ms,
-                "timed_out": false,
-            }))
-            .send()
-            .await;
-    });
-}
-
 async fn fake_create_session(
     State(state): State<Arc<Mutex<FakeState>>>,
     headers: HeaderMap,
@@ -485,16 +448,11 @@ async fn fake_session_prompt(
             Json(json!({ "_tag": "InvalidRequestError" })),
         ));
     };
-    if let Some(block) = parse_host_operation_block(text) {
-        {
-            let mut st = state.lock().expect("fake state lock");
-            st.host_operations.push(json!({
-                "operation": block["operation"].clone(),
-                "params": block.get("params").cloned().unwrap_or(Value::Null),
-            }));
-        }
-        spawn_fake_host_operation(block);
-    }
+    state
+        .lock()
+        .expect("fake state lock")
+        .prompt_calls
+        .push(text.to_owned());
     Ok(Json(json!({ "data": {} })))
 }
 
@@ -564,6 +522,16 @@ async fn fake_session_shell(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.shell_commands.push(command.clone());
+        if st.shell_route_missing {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "session shell API is unavailable" })),
+            ));
+        }
+    }
     let Some((operation, params)) = host_ops::parse_host_op_command(&command) else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -571,12 +539,19 @@ async fn fake_session_shell(
         ));
     };
     let (ok, result, error) = execute_host_operation(&operation, &params);
-    let output = if ok {
-        json!({ "ok": true, "result": result }).to_string()
-    } else {
-        json!({ "ok": false, "error": error.unwrap_or_else(|| "host operation failed".to_owned()) })
-            .to_string()
-    };
+    let output = state
+        .lock()
+        .expect("fake state lock")
+        .shell_output_override
+        .clone()
+        .unwrap_or_else(|| {
+            if ok {
+                json!({ "ok": true, "result": result }).to_string()
+            } else {
+                json!({ "ok": false, "error": error.unwrap_or_else(|| "host operation failed".to_owned()) })
+                    .to_string()
+            }
+        });
     let mut st = state.lock().expect("fake state lock");
     st.host_operations.push(json!({ "operation": operation, "params": params }));
     st.shell_counter += 1;
@@ -623,11 +598,15 @@ async fn fake_session_messages(
 async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         host_operations: Vec::new(),
+        prompt_calls: Vec::new(),
+        shell_commands: Vec::new(),
         active: HashSet::new(),
         session_counter: 0,
         shell_counter: 0,
         shell_messages: HashMap::new(),
         project_list: json!([]),
+        shell_output_override: None,
+        shell_route_missing: false,
     }));
     let app = Router::new()
         .route("/api/session", post(fake_create_session))
@@ -973,5 +952,158 @@ async fn project_list_and_sync_do_not_dispatch_host_probe_operations() {
         recorded_operations(&fake).len(),
         ops_after_create,
         "GET /api/projects after sync must not dispatch host project.probe operations"
+    );
+}
+
+/// Board app wired to the fake host OpenCode server in remote bridge mode.
+async fn spawn_remote_board_app(fake_url: &str) -> (axum::Router, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("board test listener should bind");
+    let board_addr = listener.local_addr().expect("board test listener address");
+    let mut config = Config::for_test(&temp_database_url());
+    config.host_bridge = HostBridgeMode::Opencode;
+    config.opencode_url = fake_url.to_owned();
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![PathBuf::from(HOST_PROJECT_ROOT)];
+    config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
+    let app = build_app(config).await.expect("build_app should succeed");
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "bootstrap: {body}");
+    let cookie = session_cookie_pair(&headers);
+    (app, cookie)
+}
+
+#[tokio::test]
+async fn host_operations_execute_via_session_shell_without_model_prompt() {
+    let (fake_url, fake) = spawn_fake_opencode().await;
+    let (app, cookie) = spawn_remote_board_app(&fake_url).await;
+
+    let (status, _h, project) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Demo", "directory": HOST_PROJECT_DIR }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "project.probe host operation should succeed via session shell: {project}"
+    );
+    assert_eq!(project["is_git"], json!(true), "project JSON: {project}");
+
+    let st = fake.lock().expect("fake state lock");
+    assert!(
+        st.prompt_calls.is_empty(),
+        "deterministic host operations must never send a model prompt (POST /api/session/{{id}}/prompt), got: {:?}",
+        st.prompt_calls
+    );
+    let host_op_command = st
+        .shell_commands
+        .iter()
+        .find(|command| {
+            host_ops::parse_host_op_command(command)
+                .map(|(operation, _)| operation == "project.probe")
+                .unwrap_or(false)
+        })
+        .unwrap_or_else(|| panic!("expected a `board host-op project.probe` shell command, got: {:?}", st.shell_commands));
+    assert!(
+        host_op_command.trim_start().starts_with("board host-op"),
+        "host operation must be dispatched as a `board host-op ...` shell command: {host_op_command}"
+    );
+    assert!(
+        host_op_command.contains("--args-json"),
+        "host-op shell command must pass the fixed args JSON: {host_op_command}"
+    );
+    for stale in ["board-host-operation", "callback_url", "Bearer ", "```"] {
+        assert!(
+            !host_op_command.contains(stale),
+            "host-op shell command must not carry a prompt block/callback token (`{stale}`): {host_op_command}"
+        );
+    }
+    assert!(
+        st.host_operations
+            .iter()
+            .any(|op| op["operation"] == json!("project.probe")),
+        "the fake host should have executed the fixed project.probe operation"
+    );
+}
+
+#[tokio::test]
+async fn host_operation_non_structured_shell_output_fails_closed() {
+    let (fake_url, fake) = spawn_fake_opencode().await;
+    {
+        let mut st = fake.lock().expect("fake state lock");
+        st.shell_output_override = Some("model chatter without a JSON envelope".to_owned());
+    }
+    let (app, cookie) = spawn_remote_board_app(&fake_url).await;
+
+    let (status, _h, body) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Demo", "directory": HOST_PROJECT_DIR }),
+        Some(&cookie),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::CREATED,
+        "a non-JSON shell result must not be treated as a successful host operation: {body}"
+    );
+    let message = body.to_string();
+    assert!(
+        message.contains("JSON") || message.contains("structured"),
+        "the error must name the missing structured envelope: {body}"
+    );
+    let st = fake.lock().expect("fake state lock");
+    assert!(
+        st.prompt_calls.is_empty(),
+        "fail-closed must not fall back to prompting a model: {:?}",
+        st.prompt_calls
+    );
+}
+
+#[tokio::test]
+async fn host_operation_missing_session_shell_api_fails_closed() {
+    let (fake_url, fake) = spawn_fake_opencode().await;
+    {
+        let mut st = fake.lock().expect("fake state lock");
+        st.shell_route_missing = true;
+    }
+    let (app, cookie) = spawn_remote_board_app(&fake_url).await;
+
+    let (status, _h, body) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Demo", "directory": HOST_PROJECT_DIR }),
+        Some(&cookie),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::CREATED,
+        "a missing session shell API must fail closed: {body}"
+    );
+    let message = body.to_string().to_ascii_lowercase();
+    assert!(
+        message.contains("shell") && (message.contains("api") || message.contains("version")),
+        "the error must name the missing session shell API / required OpenCode version: {body}"
+    );
+    let st = fake.lock().expect("fake state lock");
+    assert!(
+        st.prompt_calls.is_empty(),
+        "no container/model fallback when the shell API is missing: {:?}",
+        st.prompt_calls
     );
 }

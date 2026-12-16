@@ -1,12 +1,13 @@
 //! Host bridge foundation: the board container is a pure control plane.
 //!
-//! Direct host git (and, in later phases, filesystem) access moves behind a
-//! `HostBridge` selected by configuration. In `Opencode` mode a git operation
-//! is dispatched to a host OpenCode session and reported back through a new
-//! authenticated per-run one-shot callback (`POST
-//! /api/host-operations/{run_id}/complete`), mirroring the existing workflow
-//! command pattern. `Config::for_test` keeps using the local bridge so the
-//! existing test suite keeps running against real temp directories.
+//! Direct host git and filesystem access moves behind a `HostBridge` selected
+//! by configuration. In `Opencode` mode each fixed deterministic operation is
+//! dispatched through the host OpenCode session shell API as `board host-op
+//! <operation> --args-json ...` and its structured JSON envelope is parsed
+//! from the shell message. There is no model prompt, plugin callback tool or
+//! `/api/host-operations/{run_id}/complete` route. `Config::for_test` keeps
+//! using the local bridge so the existing test suite keeps running against
+//! real temp directories.
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -38,14 +39,15 @@ async fn send(app: axum::Router, request: Request<Body>) -> (StatusCode, Vec<u8>
 }
 
 #[tokio::test]
-async fn host_operation_callback_requires_bearer_auth() {
+async fn host_operation_callback_route_is_removed() {
     let db_url = temp_database_url();
     let app = build_app(Config::for_test(&db_url))
         .await
         .expect("build app");
 
-    // No Authorization header: the per-run callback must reject the request
-    // before looking at the run id at all.
+    // The old one-shot callback route is gone entirely: no auth gate, no
+    // token, no result storage. Host operations now report through the session
+    // shell message instead.
     let request = Request::builder()
         .method("POST")
         .uri("/api/host-operations/some-run/complete")
@@ -57,8 +59,8 @@ async fn host_operation_callback_requires_bearer_auth() {
     let body = String::from_utf8_lossy(&body);
     assert_eq!(
         status,
-        StatusCode::UNAUTHORIZED,
-        "host operation callback without a bearer token must be 401, got {status}: {body}"
+        StatusCode::NOT_FOUND,
+        "host operation callback route must be removed (404), got {status}: {body}"
     );
 }
 
@@ -87,7 +89,7 @@ fn board_source_uses_host_bridge_module_for_git() {
 }
 
 #[test]
-fn production_wires_opencode_host_bridge_and_plugin_operation_tool() {
+fn production_wires_opencode_host_bridge_and_session_shell_operations() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let lib_source =
         std::fs::read_to_string(format!("{manifest_dir}/src/lib.rs")).expect("read src/lib.rs");
@@ -95,6 +97,10 @@ fn production_wires_opencode_host_bridge_and_plugin_operation_tool() {
         std::fs::read_to_string(format!("{manifest_dir}/src/main.rs")).expect("read src/main.rs");
     let tools_source = std::fs::read_to_string(format!("{manifest_dir}/plugin/src/tools.ts"))
         .expect("read plugin/src/tools.ts");
+    let cli_source =
+        std::fs::read_to_string(format!("{manifest_dir}/tools/board")).expect("read tools/board");
+    let host_bridge_source = std::fs::read_to_string(format!("{manifest_dir}/src/host_bridge.rs"))
+        .expect("read src/host_bridge.rs");
 
     assert!(
         lib_source.contains("pub enum HostBridgeMode"),
@@ -120,12 +126,48 @@ fn production_wires_opencode_host_bridge_and_plugin_operation_tool() {
         main_source.contains("HostBridgeMode::Opencode"),
         "src/main.rs must wire the production Opencode host bridge"
     );
+
+    // Deterministic host operations run as a shell command in a host OpenCode
+    // session; the board parses a structured JSON envelope from that shell
+    // message. No model prompt/plugin callback path may remain.
+    for needle in [
+        "board host-op",
+        "parse_host_operation_shell_envelope",
+        "run_host_operation_via_shell",
+        "\"command\": built_command",
+    ] {
+        assert!(
+            lib_source.contains(needle),
+            "src/lib.rs must implement session-shell host operations (`{needle}`)"
+        );
+    }
+    for stale in [
+        "board_run_host_operation",
+        "```board-host-operation",
+        "host_operation_prompt",
+        "run_host_operation_command",
+    ] {
+        assert!(
+            !lib_source.contains(stale),
+            "src/lib.rs must not contain the removed prompt/callback host-operation path (`{stale}`)"
+        );
+    }
     assert!(
-        lib_source.contains("host-operation"),
-        "src/lib.rs must wire the board-host-operation prompt block"
+        host_bridge_source.contains("run_host_operation_via_shell"),
+        "src/host_bridge.rs must dispatch fixed operations through the session shell runner"
     );
     assert!(
-        tools_source.contains("board_run_host_operation"),
-        "plugin/src/tools.ts must expose the native board_run_host_operation tool"
+        !host_bridge_source.contains("board-host-operation"),
+        "src/host_bridge.rs must not emit a prompt block for host operations"
+    );
+    assert!(
+        !tools_source.contains("board_run_host_operation"),
+        "plugin/src/tools.ts must no longer expose the removed host-operation prompt tool"
+    );
+    assert!(
+        cli_source.contains("host-op")
+            && cli_source.contains("--args-json")
+            && cli_source.contains("\"ok\": True"),
+        "tools/board must implement `board host-op` printing a structured JSON envelope"
     );
 }

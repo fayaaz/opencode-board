@@ -289,3 +289,39 @@ fn plugin_docs_document_native_attachment_and_wait_tools_coherently() {
         assert_doc_not_contains_ci(stale_doc, content, "only v1 path");
     }
 }
+
+#[test]
+fn plugin_docs_describe_deterministic_host_ops_via_session_shell() {
+    let note = read_repo_file("docs/opencode-plugin.md");
+    let section = markdown_section(
+        &note,
+        "### Host operations (`board host-op` via session shell API)",
+        "### Non-goals (explicit)",
+    );
+
+    for needle in [
+        "board host-op <operation> --args-json",
+        "OpenCode session shell API",
+        "structured JSON",
+        "no model prompt",
+        "no callback route",
+        "fail closed",
+        "timeout",
+        "opaque",
+    ] {
+        assert_contains_ci(section, needle);
+    }
+
+    // Historical migration notes may mention the removed tool/route, but the
+    // operative host-operation section must not describe them as live flow.
+    assert_doc_not_contains_ci(
+        "docs/opencode-plugin.md host-operations section",
+        section,
+        "board_run_host_operation tool executes",
+    );
+    assert_doc_not_contains_ci(
+        "docs/opencode-plugin.md host-operations section",
+        section,
+        "board-host-operation prompt block",
+    );
+}

@@ -6710,7 +6710,7 @@ async fn create_project(
                 &project_root_strings(&state),
             )
             .await
-            .map_err(internal_error)?;
+            .map_err(bad_gateway)?;
             if !probe.under_root {
                 return Err(bad_request("directory is outside project roots"));
             }
@@ -10289,16 +10289,6 @@ struct WorkflowCommandResult {
     result: Value,
 }
 
-/// Snapshot of the final `workflow_command_runs` row observed while waiting
-/// for the host callback.
-struct WorkflowRunSnapshot {
-    status: String,
-    exit_code: Option<i64>,
-    output_tail: String,
-    timed_out: bool,
-    result_json: String,
-}
-
 /// Human-readable audit suffix naming the host session that ran a workflow
 /// command (implementer/card-start vs short-lived fallback, plus fallback
 /// reason) and the OpenCode shell execution id.
@@ -10346,8 +10336,6 @@ struct HostOperationRequest {
 }
 
 struct WorkflowCommandRequest {
-    card_id: Option<String>,
-    project_id: String,
     purpose: &'static str,
     command: String,
     cwd: String,
@@ -11079,18 +11067,6 @@ async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<Str
     Ok(session_id)
 }
 
-async fn mark_workflow_run_failed(pool: &SqlitePool, run_id: &str) {
-    let now = Utc::now().to_rfc3339();
-    let _ = sqlx::query(
-        "UPDATE workflow_command_runs SET status = 'failed', timed_out = 1, \
-         consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
-    )
-    .bind(&now)
-    .bind(run_id)
-    .execute(pool)
-    .await;
-}
-
 /// Execute one workflow shell command inside a host OpenCode session via the
 /// real OpenCode v2.4.5 session shell API:
 /// `POST /api/session/{session_id}/shell` with a `{ "command": ... }` body
@@ -11402,8 +11378,6 @@ impl HostOperationBridge {
             None => WorkflowSessionTarget::ReuseOrNew(self.initial_session.clone()),
         };
         let request = WorkflowCommandRequest {
-            card_id: self.card_id.clone(),
-            project_id: self.project_id.clone(),
             purpose: self.purpose,
             command: operation.to_owned(),
             cwd: self.session_directory.clone(),
@@ -11555,31 +11529,13 @@ fn host_string_array(result: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// First echoed scope field in `body` that does not match the stored run.
-///
-/// `expected` lists the fields in verification order; `None` means the run
-/// has no value for that field, so any echoed non-null value is a mismatch.
-/// Absent or null body fields are not checked: a callback only verifies the
-/// scope fields it echoes back. Shared by the workflow command and host
-/// operation callbacks.
-pub(crate) fn callback_scope_mismatch(
-    body: &Value,
-    expected: &[(&'static str, Option<&str>)],
-) -> Option<&'static str> {
-    expected.iter().find_map(|(field, expected)| {
-        let value = body.get(*field).filter(|value| !value.is_null())?;
-        match (expected, value.as_str()) {
-            (Some(expected), Some(actual)) if *expected == actual => None,
-            _ => Some(*field),
-        }
-    })
-}
-
-/// Authenticated per-run callback endpoint:
+/// Legacy per-run callback endpoint:
 /// `POST /api/workflow-commands/{run_id}/complete` (also aliased under
-/// `/api/workflow-runs/...`). Authorization is the one-time run token from
-/// the workflow prompt; the body carries the structured result and may echo
-/// run/card/project/command/cwd for scope verification.
+/// `/api/workflow-runs/...`). Workflow commands now run through the OpenCode
+/// session shell API, so this route remains only for older dispatched agents;
+/// host-operation callback rows (`kind != "workflow-command"`) are rejected
+/// because deterministic host operations execute through `board host-op` on
+/// the session shell API without a callback token.
 async fn workflow_command_callback(
     State(state): State<AppState>,
     AxumPath(run_id): AxumPath<String>,
@@ -11591,7 +11547,7 @@ async fn workflow_command_callback(
     };
     let row = sqlx::query(
         "SELECT token_hash, card_id, project_id, command, cwd, timeout_secs, status, \
-         consumed_at, expires_at, kind, operation, args_json, result_json \
+         consumed_at, expires_at, kind \
          FROM workflow_command_runs WHERE id = ?",
     )
     .bind(&run_id)
@@ -11608,6 +11564,18 @@ async fn workflow_command_callback(
     let actual_hash = sha256_hex(raw_token.as_bytes());
     if actual_hash != expected_hash {
         return Err(unauthorized());
+    }
+    let kind: String = row
+        .try_get("kind")
+        .unwrap_or_else(|_| "workflow-command".to_owned());
+    if kind != "workflow-command" {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "host-operation callbacks are removed; deterministic host operations \
+                          run through the OpenCode session shell API (`board host-op`)"
+            })),
+        ));
     }
     let status: String = row.get("status");
     let consumed_at: Option<String> = row.try_get("consumed_at").ok().flatten();
@@ -11649,15 +11617,6 @@ async fn workflow_command_callback(
     let expected_command: String = row.get("command");
     let expected_cwd: String = row.get("cwd");
     let timeout_secs: i64 = row.get("timeout_secs");
-    let kind: String = row
-        .try_get("kind")
-        .unwrap_or_else(|_| "workflow-command".to_owned());
-    let stored_operation: Option<String> = row.try_get("operation").ok().flatten();
-    let stored_args_json: String = row.try_get("args_json").unwrap_or_else(|_| "{}".to_owned());
-    let stored_result_json: String = row
-        .try_get("result_json")
-        .unwrap_or_else(|_| "{}".to_owned());
-    let is_host_operation = kind == "host-operation";
     let mut mismatch: Option<&'static str> = None;
     if let Some(value) = body.get("run_id").filter(|v| !v.is_null()) {
         if value.as_str() != Some(run_id.as_str()) {
@@ -11682,29 +11641,14 @@ async fn workflow_command_callback(
             }
         }
     }
-    if mismatch.is_none() && is_host_operation {
-        match (
-            body.get("operation").and_then(Value::as_str),
-            stored_operation.as_deref(),
-        ) {
-            (Some(got), Some(expected)) if got == expected => {}
-            _ => mismatch = Some("operation"),
-        }
-        if mismatch.is_none() {
-            match serde_json::from_str::<Value>(&stored_args_json) {
-                Ok(expected_args) if body.get("args") == Some(&expected_args) => {}
-                _ => mismatch = Some("args"),
-            }
-        }
-    }
-    if mismatch.is_none() && !is_host_operation {
+    if mismatch.is_none() {
         if let Some(value) = body.get("command").filter(|v| !v.is_null()) {
             if value.as_str() != Some(expected_command.as_str()) {
                 mismatch = Some("command");
             }
         }
     }
-    if mismatch.is_none() && !is_host_operation {
+    if mismatch.is_none() {
         if let Some(value) = body.get("cwd").filter(|v| !v.is_null()) {
             if value.as_str() != Some(expected_cwd.as_str()) {
                 mismatch = Some("cwd");
@@ -11719,19 +11663,6 @@ async fn workflow_command_callback(
             })),
         ));
     }
-
-    let host_operation_result = if is_host_operation {
-        match body.get("result") {
-            Some(value @ Value::Object(_)) => Some(value.clone()),
-            _ => {
-                return Err(bad_request(
-                    "result must be a JSON object for host-operation runs",
-                ))
-            }
-        }
-    } else {
-        None
-    };
 
     let timed_out = match body.get("timed_out") {
         None | Some(Value::Null) => false,
@@ -11777,13 +11708,9 @@ async fn workflow_command_callback(
     let output_tail = sanitize_workflow_output(&combined);
 
     let completed_at = Utc::now().to_rfc3339();
-    let result_json_to_store = host_operation_result
-        .as_ref()
-        .map(Value::to_string)
-        .unwrap_or(stored_result_json);
     let result = sqlx::query(
         "UPDATE workflow_command_runs SET status = 'completed', exit_code = ?, \
-         output_tail = ?, timed_out = ?, duration_ms = ?, result_json = ?, \
+         output_tail = ?, timed_out = ?, duration_ms = ?, \
          completed_at = ?, consumed_at = ? WHERE id = ? AND status = 'pending' \
          AND consumed_at IS NULL",
     )
@@ -11791,7 +11718,6 @@ async fn workflow_command_callback(
     .bind(&output_tail)
     .bind(if timed_out { 1_i64 } else { 0_i64 })
     .bind(duration_ms)
-    .bind(&result_json_to_store)
     .bind(&completed_at)
     .bind(&completed_at)
     .bind(&run_id)
@@ -11828,7 +11754,7 @@ async fn workflow_command_callback(
         "timeout_seconds": timeout_secs,
         "output_tail_chars": output_tail.chars().count(),
         "kind": kind,
-        "result_received": host_operation_result.is_some(),
+        "result_received": false,
     })))
 }
 
@@ -11847,7 +11773,7 @@ async fn workflow_command_callback(
 async fn run_pre_worktree_command(
     state: &AppState,
     card_id: &str,
-    project_id: &str,
+    _project_id: &str,
     project_directory: &str,
     ticket_start: &TicketStartSettings,
     session_id: &str,
@@ -11865,8 +11791,6 @@ async fn run_pre_worktree_command(
     let result = run_host_workflow_command(
         state,
         WorkflowCommandRequest {
-            card_id: Some(card_id.to_owned()),
-            project_id: project_id.to_owned(),
             purpose: "pre-worktree",
             command: command.to_owned(),
             cwd: project_directory.to_owned(),
@@ -19913,7 +19837,7 @@ const LANDING_TEST_COMMAND_TIMEOUT_SECS: u64 = 1800;
 async fn run_pre_landing_command(
     state: &AppState,
     card_id: &str,
-    project_id: &str,
+    _project_id: &str,
     main_dir: &str,
     worktree: &str,
     command: &str,
@@ -19924,8 +19848,6 @@ async fn run_pre_landing_command(
     run_host_workflow_command(
         state,
         WorkflowCommandRequest {
-            card_id: Some(card_id.to_owned()),
-            project_id: project_id.to_owned(),
             purpose: "pre-landing",
             command: command.to_owned(),
             cwd: main_dir.to_owned(),
@@ -19977,7 +19899,7 @@ fn effective_custom_landing_command(instr: &LandingInstructions) -> Option<Strin
 async fn append_post_landing_command_step(
     state: &AppState,
     settings: &ProjectSettings,
-    project_id: &str,
+    _project_id: &str,
     main_dir: &str,
     worktree: &str,
     card_id: &str,
@@ -20003,8 +19925,6 @@ async fn append_post_landing_command_step(
     let result = run_host_workflow_command(
         state,
         WorkflowCommandRequest {
-            card_id: Some(card_id.to_owned()),
-            project_id: project_id.to_owned(),
             purpose: "post-landing",
             command: command.to_owned(),
             cwd: main_dir.to_owned(),
@@ -21258,9 +21178,10 @@ async fn run_landing_with_host(
                     "could not resolve landing layout via host operation: {}",
                     host_error_text(&layout)
                 ),
-                "ensure the host OpenCode service is reachable and the opencode-board plugin \
-                 with host-operation support is installed, then approve again; landing is \
-                 safely retryable and main was not touched",
+                "ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` support \
+                 (tools/board) is installed on the host PATH and the OpenCode V2 session shell \
+                 API is available, then approve again; landing is safely retryable and main \
+                 was not touched",
                 &[],
                 None,
             )
@@ -21274,9 +21195,10 @@ async fn run_landing_with_host(
                 &project_id,
                 "discover-landing-instructions",
                 &format!("could not resolve landing layout via host operation: {err}"),
-                "ensure the host OpenCode service is reachable and the opencode-board plugin \
-                 with host-operation support is installed, then approve again; landing is \
-                 safely retryable and main was not touched",
+                "ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` support \
+                 (tools/board) is installed on the host PATH and the OpenCode V2 session shell \
+                 API is available, then approve again; landing is safely retryable and main \
+                 was not touched",
                 &[],
                 None,
             )
@@ -21354,9 +21276,10 @@ async fn run_landing_with_host(
                 &project_id,
                 "discover-landing-instructions",
                 &format!("could not check for explicit landing plan via host operation: {err}"),
-                "ensure the host OpenCode service is reachable and the opencode-board plugin \
-                 with host-operation support is installed, then approve again; landing is \
-                 safely retryable and main was not touched",
+                "ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` support \
+                 (tools/board) is installed on the host PATH and the OpenCode V2 session shell \
+                 API is available, then approve again; landing is safely retryable and main \
+                 was not touched",
                 &[],
                 None,
             )
@@ -21380,9 +21303,10 @@ async fn run_landing_with_host(
                         &format!(
                             "could not discover landing instructions via host operation: {err}"
                         ),
-                        "ensure the host OpenCode service is reachable and the opencode-board \
-                     plugin with host-operation support is installed, then approve again; \
-                     landing is safely retryable and main was not touched",
+                        "ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` \
+                     support (tools/board) is installed on the host PATH and the OpenCode V2 \
+                     session shell API is available, then approve again; landing is safely \
+                     retryable and main was not touched",
                         &[],
                         None,
                     )
@@ -21430,9 +21354,10 @@ async fn run_landing_with_host(
                 &project_id,
                 "discover-landing-instructions",
                 &format!("could not discover landing instructions via host operation: {err}"),
-                "ensure the host OpenCode service is reachable and the opencode-board plugin \
-                 with host-operation support is installed, then approve again; landing is \
-                 safely retryable and main was not touched",
+                "ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` support \
+                 (tools/board) is installed on the host PATH and the OpenCode V2 session shell \
+                 API is available, then approve again; landing is safely retryable and main \
+                 was not touched",
                 &steps,
                 None,
             )
@@ -22288,8 +22213,6 @@ async fn run_landing_with_host(
         match run_host_workflow_command(
             state,
             WorkflowCommandRequest {
-                card_id: Some(card_id.to_owned()),
-                project_id: project_id.clone(),
                 purpose: "custom-landing",
                 command: command.clone(),
                 cwd: main_dir.to_owned(),
@@ -22725,8 +22648,6 @@ async fn run_landing_with_host(
         let test_result = run_host_workflow_command(
             state,
             WorkflowCommandRequest {
-                card_id: Some(card_id.to_owned()),
-                project_id: project_id.clone(),
                 purpose: "landing-test",
                 command: command.clone(),
                 cwd: test_working_dir.clone(),
@@ -23728,8 +23649,9 @@ async fn landing_choice_card(
         Ok(layout) => {
             let message = format!(
                 "landing-choice could not resolve landing layout via host operation: {}; \
-                 ensure the host OpenCode service is reachable and the opencode-board plugin \
-                 with host-operation support is installed",
+                 ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` support \
+                 (tools/board) is installed on the host PATH and the OpenCode V2 session shell \
+                 API is available",
                 host_error_text(&layout)
             );
             host.cleanup().await;
@@ -23738,8 +23660,9 @@ async fn landing_choice_card(
         Err(err) => {
             let message = format!(
                 "landing-choice could not resolve landing layout via host operation: {err}; \
-                 ensure the host OpenCode service is reachable and the opencode-board plugin \
-                 with host-operation support is installed"
+                 ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` support \
+                 (tools/board) is installed on the host PATH and the OpenCode V2 session shell \
+                 API is available"
             );
             host.cleanup().await;
             return Err(internal_error(&message));
@@ -23750,8 +23673,9 @@ async fn landing_choice_card(
         host.cleanup().await;
         return Err(internal_error(
             "landing-choice could not resolve the local landing path via host operation; \
-             ensure the host OpenCode service is reachable and the opencode-board plugin \
-             with host-operation support is installed",
+             ensure the host OpenCode service is reachable, the host `board` CLI with \
+             `host-op` support (tools/board) is installed on the host PATH, and the \
+             OpenCode V2 session shell API is available",
         ));
     }
     let instr = LandingInstructions {
@@ -23787,8 +23711,9 @@ async fn landing_choice_card(
             host.cleanup().await;
             return Err(internal_error(format!(
                 "landing-choice could not write the local landing file: {err}; \
-                 ensure the host OpenCode service is reachable and the opencode-board \
-                 plugin with host-operation support is installed"
+                 ensure the host OpenCode service is reachable and the host `board` CLI with `host-op` support \
+                 (tools/board) is installed on the host PATH and the OpenCode V2 session shell \
+                 API is available"
             )));
         }
     };

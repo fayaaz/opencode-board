@@ -1,11 +1,13 @@
-//! Deterministic host-operation bridge callback contract.
+//! Deterministic host operations no longer use a per-run callback.
 //!
-//! Landing git/filesystem plumbing runs on the host through OpenCode plugin
-//! tools and reports structured results through the same authenticated
-//! per-run callback table/route as workflow shell commands. The table gains
-//! `kind`, `operation`, `args_json` and `result_json` columns; host-operation
-//! callbacks must validate scope, operation, args and the result object while
-//! legacy shell workflow callbacks keep working unchanged.
+//! Landing git/filesystem plumbing, ticket-start branch preparation and
+//! fs/project/agent operations execute through the OpenCode session shell API
+//! as `board host-op <operation> --args-json <json>` and return a structured
+//! JSON envelope from the shell message. There is no callback token and the
+//! legacy `/api/workflow-commands/{run_id}/complete` route (kept for older
+//! dispatched agents' shell commands) explicitly rejects host-operation rows.
+//! This file pins that contract while keeping the legacy shell callback
+//! regression coverage intact.
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -154,7 +156,7 @@ async fn insert_shell_workflow_run(
 }
 
 #[tokio::test]
-async fn host_operation_bridge_callback_contract_and_legacy_shell_regression() {
+async fn host_operation_callback_rows_are_rejected_but_legacy_shell_callbacks_still_work() {
     let (app, db_url) = build_test_app().await;
     let pool = SqlitePool::connect(&db_url).await.expect("db connect");
 
@@ -175,7 +177,7 @@ async fn host_operation_bridge_callback_contract_and_legacy_shell_regression() {
     )
     .await;
 
-    let base = json!({
+    let body = json!({
         "run_id": run_id,
         "card_id": card_id,
         "project_id": project_id,
@@ -188,94 +190,39 @@ async fn host_operation_bridge_callback_contract_and_legacy_shell_regression() {
         "duration_ms": 3,
         "timed_out": false,
     });
-    let path = format!("/api/workflow-commands/{run_id}/complete");
 
-    // Missing / wrong per-run token is unauthenticated.
-    let (status, body) = callback_post(app.clone(), &path, None, &base).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "missing token: {body}");
-    let (status, body) = callback_post(app.clone(), &path, Some(&"0".repeat(64)), &base).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong token: {body}");
-
-    // Scope validation covers card, project, operation and args.
-    let mut wrong_card = base.clone();
-    wrong_card["card_id"] = json!("some-other-card");
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &wrong_card).await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "wrong card must be forbidden: {body}"
-    );
-
-    let mut wrong_project = base.clone();
-    wrong_project["project_id"] = json!("some-other-project");
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &wrong_project).await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "wrong project must be forbidden: {body}"
-    );
-
-    let mut wrong_operation = base.clone();
-    wrong_operation["operation"] = json!("fs_write_text");
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &wrong_operation).await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "mismatched operation must be forbidden: {body}"
-    );
-
-    let mut wrong_args = base.clone();
-    wrong_args["args"] = json!({ "path": "/tmp/other" });
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &wrong_args).await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "mismatched args must be forbidden: {body}"
-    );
-
-    // Host-operation callbacks require a JSON object `result`.
-    let mut missing_result = base.clone();
-    if let Some(object) = missing_result.as_object_mut() {
-        object.remove("result");
+    // The retained legacy callback route must refuse host-operation rows: they
+    // have no callback token any more because the operation ran in the session
+    // shell. The error points at the replacement mechanism.
+    for uri in [
+        format!("/api/workflow-commands/{run_id}/complete"),
+        format!("/api/workflow-runs/{run_id}/complete"),
+    ] {
+        let (status, response) = callback_post(app.clone(), &uri, Some(&token), &body).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "host-operation callback row must be rejected on {uri}: {response}"
+        );
+        let text = response.to_string();
+        assert!(
+            text.contains("board host-op") && text.contains("session shell"),
+            "rejection must point at the session-shell `board host-op` mechanism: {response}"
+        );
     }
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &missing_result).await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "missing result object must be rejected: {body}"
-    );
 
-    let mut non_object_result = base.clone();
-    non_object_result["result"] = json!("not an object");
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &non_object_result).await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "non-object result must be rejected: {body}"
-    );
-
-    // Valid callback accepted, structured result persisted, duplicate rejected.
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &base).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "valid host-operation callback: {body}"
-    );
-    assert_eq!(body["ok"], json!(true), "callback body: {body}");
-    assert_eq!(body["status"], json!("completed"), "callback body: {body}");
-    assert_eq!(body["run_id"], json!(run_id), "callback body: {body}");
-
-    let stored_result_json: String =
+    // Nothing was persisted: a callback can no longer fake a host-operation
+    // result.
+    let stored_result: Option<String> =
         sqlx::query_scalar("SELECT result_json FROM workflow_command_runs WHERE id = ?")
             .bind(&run_id)
             .fetch_one(&pool)
             .await
             .expect("stored result_json readable");
-    let stored_result: Value =
-        serde_json::from_str(&stored_result_json).expect("stored result_json is valid json");
     assert_eq!(
-        stored_result, base["result"],
-        "host-operation result_json must persist the callback result object"
+        stored_result.as_deref(),
+        Some("{}"),
+        "rejected host-operation callback must not persist a result"
     );
     let stored_status: String =
         sqlx::query_scalar("SELECT status FROM workflow_command_runs WHERE id = ?")
@@ -283,60 +230,10 @@ async fn host_operation_bridge_callback_contract_and_legacy_shell_regression() {
             .fetch_one(&pool)
             .await
             .expect("stored status readable");
-    assert_eq!(stored_status, "completed");
-
-    let (status, body) = callback_post(app.clone(), &path, Some(&token), &base).await;
     assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "duplicate host-operation callback: {body}"
+        stored_status, "pending",
+        "rejected host-operation callback must not complete the run"
     );
-
-    // The `/api/workflow-runs/...` alias accepts host-operation callbacks too.
-    let alias_run_id = format!("host-op-alias-{}", Uuid::new_v4());
-    let alias_token = "b".repeat(64);
-    let alias_args = json!({ "main_dir": "/tmp/repo", "worktree": "", "id8": "abcd1234" });
-    insert_host_operation_run(
-        &pool,
-        &alias_run_id,
-        &alias_token,
-        card_id,
-        project_id,
-        "landing_layout",
-        &alias_args.to_string(),
-    )
-    .await;
-    let alias_result = json!({
-        "ok": true,
-        "landing_dir": "/tmp/.board-landings/repo-abcd1234",
-        "local_landing": "/tmp/repo/.opencode/landing.md",
-        "main_agents": "/tmp/repo/AGENTS.md",
-        "worktree_agents": "",
-        "releasing_docs": "/tmp/repo/docs/releasing.md",
-        "memory": "/tmp/repo/.opencode/memory.md",
-    });
-    let alias_body = json!({
-        "run_id": alias_run_id,
-        "card_id": card_id,
-        "project_id": project_id,
-        "operation": "landing_layout",
-        "args": alias_args,
-        "result": alias_result,
-        "exit_code": 0,
-        "stdout": "",
-        "stderr": "",
-        "duration_ms": 1,
-        "timed_out": false,
-    });
-    let alias_path = format!("/api/workflow-runs/{alias_run_id}/complete");
-    let (status, body) =
-        callback_post(app.clone(), &alias_path, Some(&alias_token), &alias_body).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "alias host-operation callback: {body}"
-    );
-    assert_eq!(body["ok"], json!(true), "alias callback body: {body}");
 
     // Existing shell workflow rows keep the legacy callback body contract.
     let shell_run_id = format!("shell-run-{}", Uuid::new_v4());
@@ -366,22 +263,18 @@ async fn host_operation_bridge_callback_contract_and_legacy_shell_regression() {
         "timed_out": false,
     });
     let shell_path = format!("/api/workflow-commands/{shell_run_id}/complete");
-    let (status, body) =
+    let (status, response) =
         callback_post(app.clone(), &shell_path, Some(&shell_token), &shell_body).await;
     assert_eq!(
         status,
         StatusCode::OK,
-        "legacy shell workflow callback: {body}"
+        "legacy shell workflow callback: {response}"
     );
+    assert_eq!(response["ok"], json!(true), "legacy shell callback body: {response}");
     assert_eq!(
-        body["ok"],
-        json!(true),
-        "legacy shell callback body: {body}"
-    );
-    assert_eq!(
-        body["status"],
+        response["status"],
         json!("completed"),
-        "legacy shell callback body: {body}"
+        "legacy shell callback body: {response}"
     );
 
     pool.close().await;

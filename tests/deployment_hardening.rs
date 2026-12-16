@@ -2,9 +2,9 @@
 //!
 //! The board container is a **control plane**: the only mount is the
 //! `board-data` volume at `/data`, host project/worktree/credential access
-//! goes through the host bridge (`src/host_bridge.rs` → the
-//! `opencode-board` plugin's `board_run_host_operation`), and OpenCode API
-//! calls are used first wherever the API exposes a capability. These tests
+//! goes through the host bridge (`src/host_bridge.rs` → the host
+//! `board host-op` CLI executed through the OpenCode session shell API), and
+//! OpenCode API calls are used first wherever the API exposes a capability. These tests
 //! pin the compose/Docker wiring, the operator/plugin docs, and the source
 //! architecture guard so a future change cannot silently drift back to
 //! bind-mounting host trees or performing host-path git/fs work in the board
@@ -184,8 +184,8 @@ fn docs_describe_mountless_deployment_and_plugin_capabilities() {
     // API-first, with host paths as opaque handles and credentials in the env.
     for needle in [
         "host bridge",
-        "board_run_host_operation",
-        "board-host-operation",
+        "board host-op",
+        "session shell API",
         "host operation",
         "opaque host-local handles",
         "OPENCO-16",
@@ -199,8 +199,8 @@ fn docs_describe_mountless_deployment_and_plugin_capabilities() {
     // AGENTS.md: the repo instructions describe the same invariants.
     for needle in [
         "host bridge",
-        "board_run_host_operation",
-        "board-host-operation",
+        "board host-op",
+        "session shell API",
         "opaque host-local handles",
         "OPENCO-16",
         "OPENCODE_PASSWORD",
@@ -209,10 +209,10 @@ fn docs_describe_mountless_deployment_and_plugin_capabilities() {
         assert_contains_ci(&agents, needle, "AGENTS.md");
     }
 
-    // Install/troubleshooting docs cover the host-operation tool and the
-    // fail-closed remedy for a missing/outdated plugin.
+    // Install/troubleshooting docs cover the shell host-op path and the
+    // fail-closed remedy for a missing/outdated host CLI.
     for needle in [
-        "board_run_host_operation",
+        "board host-op",
         "host operation",
         "fails closed",
         "outdated",
@@ -220,12 +220,12 @@ fn docs_describe_mountless_deployment_and_plugin_capabilities() {
         assert_contains_ci(&install, needle, "docs/opencode-plugin-install.md");
     }
 
-    // Design note: both host-operation protocols and the workflow tools.
+    // Design note: host-operation shell execution and the workflow tools.
     for needle in [
         "board_run_workflow_command",
         "board_report_workflow_command",
-        "board_run_host_operation",
-        "board-host-operation",
+        "board host-op",
+        "host operation",
         "board_review_verdict",
     ] {
         assert_contains_ci(&design, needle, "docs/opencode-plugin.md");
@@ -345,11 +345,12 @@ fn architecture_guard_blocks_direct_host_path_work_and_sh_c() {
         unexpected.join("\n")
     );
 
-    // The host bridge is where host-side git lives, and it speaks the
-    // structured host-operation protocol.
+    // The host bridge is where host-side git lives, and deterministic host
+    // operations execute through the session shell API via `board host-op`.
     let bridge = read_repo_file("src/host_bridge.rs");
     assert!(bridge.contains("Command::new(\"git\")"));
-    assert!(bridge.contains("board-host-operation"));
+    assert!(bridge.contains("run_host_operation_via_shell"));
+    assert!(bridge.contains("board host-op"));
 
     // No shell execution in the board process at all (OPENCO-144 safety).
     assert!(

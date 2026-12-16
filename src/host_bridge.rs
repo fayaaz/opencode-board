@@ -20,9 +20,9 @@ use serde_json::{json, Value};
 
 use crate::{AppState, HostBridgeMode};
 
-/// Default timeout for one host operation round trip (dispatch + callback).
+/// Default timeout for one host operation round trip (session shell execution).
 pub const HOST_OPERATION_TIMEOUT_SECS: u64 = 300;
-/// Upper bound for the structured result accepted from the host callback.
+/// Upper bound for the structured result accepted from the host operation output.
 pub const HOST_OPERATION_MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Scope and session information carried by one host operation.
@@ -209,8 +209,9 @@ pub struct HostAgentFile {
     pub error: Option<String>,
 }
 
-/// A host operation whose `result` carries a structured `ok:false` (the plugin
-/// reports filesystem failures that way) is an error for the caller too.
+/// A host operation whose `result` carries a structured `ok:false` (the host
+/// `board host-op` CLI reports filesystem failures that way) is an error for
+/// the caller too.
 fn host_result_ok(result: &Value) -> Result<(), String> {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
         return Err(result

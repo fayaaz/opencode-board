@@ -3,8 +3,9 @@
 //! The board container must not see host project trees, OpenCode worktrees
 //! or the OpenCode service password file through bind mounts. Host git /
 //! filesystem / project / agent access goes through the host bridge
-//! (`src/host_bridge.rs` -> host OpenCode plugin `board_run_host_operation`),
-//! and paths are opaque host-local handles the board never interprets.
+//! (`src/host_bridge.rs` -> the host `board host-op` command run through the
+//! OpenCode session shell API), and paths are opaque host-local handles the
+//! board never interprets.
 //! These are static content guards (like `tests/agents_md.rs` and
 //! `tests/opencode_plugin_docs.rs`), not runtime tests: the deployment and
 //! docs are part of the deliverable.
@@ -213,21 +214,33 @@ fn container_code_has_no_direct_host_project_fs_or_process() {
         );
     }
 
-    // The host bridge is the single place host-side git/fs access lives, and
-    // the plugin is the narrow, authenticated host-side executor.
+    // The host bridge is the single place host-side git/fs access lives; in
+    // Opencode mode it runs fixed operations via the session shell API and the
+    // host `board host-op` CLI.
     let bridge = repo_file("src/host_bridge.rs");
     assert_contains(&bridge, "Command::new(\"git\")");
-    assert_contains(&bridge, "board-host-operation");
+    assert_contains(&bridge, "run_host_operation_via_shell");
+    assert_contains(&bridge, "board host-op");
 
+    let lib = repo_file("src/lib.rs");
+    assert_contains(&lib, "fn host_operation_shell_command");
+    assert_contains(&lib, "board host-op {}");
+    assert_contains(&lib, "fn parse_host_operation_shell_envelope");
+    assert_contains(&lib, "run_host_operation_via_shell");
+
+    // The plugin no longer owns a host-operation callback tool or prompt block.
     let tools = repo_file("plugin/src/tools.ts");
-    assert_contains(&tools, "board_run_host_operation");
-
-    let host_ops = repo_file("plugin/src/host-operations.ts");
     let prompt = repo_file("plugin/src/prompt.ts");
-    let plugin_sources = format!("{host_ops}\n{prompt}");
-    assert_contains(&plugin_sources, "board-host-operation");
-    assert_contains(&host_ops, "shell: false");
-    assert_contains(&host_ops, "SAFE_GIT_SUBCOMMANDS");
+    for (name, source) in [("plugin/src/tools.ts", &tools), ("plugin/src/prompt.ts", &prompt)] {
+        assert_not_contains(source, "board_run_host_operation");
+        assert_not_contains(source, "board-host-operation");
+    }
+    assert!(
+        !PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("plugin/src/host-operations.ts")
+            .exists(),
+        "the removed plugin host-operations.ts module must not return"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -242,13 +255,12 @@ fn docs_document_mountless_control_plane_and_opaque_host_paths() {
     let install_doc = repo_file("docs/opencode-plugin-install.md");
     let all = format!("{readme}\n{agents}\n{plugin_doc}\n{install_doc}");
 
-    // Control plane, host bridge and its narrow/authenticated execution.
+    // Control plane, host bridge and its shell-based deterministic execution.
     for needle in [
         "control plane",
         "host bridge",
-        "board_run_host_operation",
-        "board-host-operation",
-        "one-shot",
+        "board host-op",
+        "session shell API",
         "timeout",
         "structured JSON",
     ] {
@@ -293,14 +305,14 @@ fn docs_document_mountless_control_plane_and_opaque_host_paths() {
     assert_not_contains_ci(&agents, "mounted read-only");
 
     // Plugin design doc covers the host bridge/operation path.
-    assert_contains_any_ci(&plugin_doc, &["board_run_host_operation", "host operation"]);
+    assert_contains_any_ci(&plugin_doc, &["board host-op", "host operation"]);
 
-    // Install/troubleshooting docs: missing/outdated plugin fails closed.
+    // Install/troubleshooting docs: missing/outdated host CLI fails closed.
     assert_contains_ci(&install_doc, "fails closed");
     assert_contains_ci(&install_doc, "outdated");
     assert_contains_any_ci(
         &install_doc,
-        &["board_run_host_operation", "host operation"],
+        &["board host-op", "host operation"],
     );
 }
 
@@ -321,7 +333,7 @@ fn opencode_api_first_sources_remain() {
     assert_contains(&lib, "oc_get_value_in_directory(\"/api/agent\"");
 
     let bridge = repo_file("src/host_bridge.rs");
-    assert_contains(&bridge, "board-host-operation");
+    assert_contains(&bridge, "run_host_operation_via_shell");
 
     // The docs keep advertising the OpenCode API as the primary integration.
     let readme = repo_file("README.md");

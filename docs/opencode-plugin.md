@@ -30,16 +30,18 @@ unchanged when it is absent.Research baseline: OpenCode **v2.4.5** (V2 API), `@o
   opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
   ```
 
-- The plugin exposes the host workflow-command tools
-  (`board_run_workflow_command` / `board_report_workflow_command`) and the
-  deterministic host-operation bridge (`board_run_host_operation`) used for
-  landing git plumbing, ticket-start branch preparation and host
-  project/agent-file access; landing guidance files use the host OpenCode V2
-  file API (with host-operation fallback). The board container is a mountless
-  control plane: host project/worktree/git access runs host-side through the
-  plugin's host-operation bridge (no shell), and project paths stay opaque
-  host-local handles, so no identity mounts or container `git` runtime are
-  needed.
+- The plugin exposes the optional legacy host workflow-command tools
+  (`board_run_workflow_command` / `board_report_workflow_command`).
+  Deterministic host operations (landing git plumbing, ticket-start branch
+  preparation and host project/agent-file access) are not plugin tools: the
+  board executes fixed `board host-op <operation> --args-json <json>` commands
+  through the OpenCode session shell API using the host `board` CLI
+  (`tools/board` on the host PATH), with structured JSON results and no model
+  prompt or callback token; landing guidance files use the host OpenCode V2
+  file API (with `board host-op` fallback). The board container is a mountless
+  control plane: host project/worktree/git access runs host-side, and project
+  paths stay opaque host-local handles, so no identity mounts or container
+  `git` runtime are needed.
 - The plugin is a **thin client/integration**, not a second board server:
   - it **connects** to the already-running board over HTTP;
   - it exposes native `board_*` tools, a read-only `/board` command, and an
@@ -161,12 +163,6 @@ existing board API:
      (`POST /api/cards/{id}/review-verdict`) with its review-scoped token.
    - `board_status` — board URL, reachability (`GET /healthz`), token validity
      (`GET /api/projects`).
-   - `board_run_host_operation` — execute the pending fixed deterministic host
-     operation (`kind: "host-operation"`) from the prompt's
-     ```board-workflow``` context on the host and report its structured JSON
-     result to the authenticated per-run callback. It accepts no arbitrary
-     shell command or free-form git command; only fixed filesystem and git
-     plumbing operations named by the board are executed.
    - `board_run_workflow_command` / `board_report_workflow_command` — optional
      host workflow-command tools retained for compatibility; project workflow
      shell commands no longer require them (the board executes them directly
@@ -183,11 +179,10 @@ existing board API:
    it).
 4. **Prompt hook for credentials.** `session.hook("prompt")` recognizes the
    board's dispatch context block (with the dispatch prefix as fallback) and
-   remembers the per-card token for that session. It also records the
-   one-time per-run context from the board's fenced ```board-host-operation```
-   block used by `board_run_host_operation`. It does not need any
-   workflow-command callback context: workflow shell commands are executed
-   directly through the OpenCode session shell API.
+   remembers the per-card token for that session. It does not parse
+   host-operation or workflow-command callback context: workflow shell
+   commands and deterministic host operations are executed directly through
+   the OpenCode session shell API.
 
 ### Authentication: borrow the dispatch token, add no new auth
 
@@ -249,20 +244,22 @@ merge/squash/rebase, conflict inspection/abort, commits, dirty-main
 stash/clean, fast-forward, local landing file writes/cleanup, and ticket-start
 branch preparation via `ensure_ticket_branch`) runs through fixed
 deterministic **host operations** rather than container-side git/fs on project
-paths. Landing uses the host-operation bridge (`kind: "host-operation"`): the
-board sends the fixed operation name and validated args in a fenced one-time
-context to a host OpenCode session and the agent calls
-`board_run_host_operation`, which posts the structured result to the
-authenticated per-run callback. The board stores host-returned path strings
-and fails closed rather than falling back to container-side
-`run_git`/`std::fs` on project paths; if the host service or plugin is
-unavailable the step fails closed with an actionable error. Landing
-setup/onboarding discovery and guidance file reads/writes
+paths. Each host operation uses the **same OpenCode session shell API**: the
+board runs `board host-op <operation> --args-json <json>` (the host `board`
+CLI from `tools/board`, installed on the host PATH) in a reusable or
+short-lived host OpenCode session and parses the structured JSON envelope from
+the shell output. No model prompt is sent and no per-run callback token or
+plugin tool is involved. The board stores host-returned path strings and
+fails closed rather than falling back to container-side `run_git`/`std::fs` on
+project paths; if the shell API or the host `board` CLI with `host-op` support
+is unavailable (or the output is not the structured JSON envelope) the step
+fails closed with an actionable error. Landing setup/onboarding discovery and
+guidance file reads/writes
 (`discover_landing`/`explicit_landing_plan_present`/`inference_sources`, local
-`.opencode/landing.md`) use the host OpenCode V2 **file API** with the
-host-operation `fs_read_text`/`fs_write_text` bridge as fallback — never
-container-side `std::fs` or `run_git`. Landing preview is computed lazily
-only by `GET /api/cards/{id}/landing-preview` (card/list JSON's additive
+`.opencode/landing.md`) use the host OpenCode V2 **file API** with the host
+bridge `board host-op` `fs_read_text`/`fs_write_text` as fallback — never
+container-side `std::fs` or `run_git`. Landing preview is computed lazily only
+by `GET /api/cards/{id}/landing-preview` (card/list JSON's additive
 `landing_preview` field is always null) with a dedicated short-lived bounded
 host session, never the card's implementer session, and the ephemeral session
 is cleaned up afterwards.
@@ -339,27 +336,24 @@ The fixed deterministic host-operation set is:
 `git_count_commits`,
 `git_diff_name_only`, `git_merge_apply`, `git_rebase_branch`,
 `git_conflicted_files`, `git_abort`, `git_commit`, `git_stash_paths`,
-`git_clean_paths`, `git_merge_ff_only`, `git_worktree_add_detached` and
-`git_worktree_remove`. Each executes git with argument arrays rather than a
-shell string and reports a structured JSON object. A host-operation
-`board-workflow` block carries `kind: "host-operation"`, the `operation`
-name and exact `args` (besides `run_id`, one-time `token`, `url`,
-`callback_url`, card/project ids, purpose and timeout); no LLM decision or
-command rewriting is allowed. The callback remains the same one-time
-per-run route (`/api/workflow-commands/{run_id}/complete`, alias
-`/api/workflow-runs/{run_id}/complete`) and table: migration
-`migrations/0032_host_operation_runs.sql` adds `kind`, `operation`,
-`args_json` and `result_json`, and the callback validates the one-time
-token hash, run id, card/project scope, operation name, exact args, TTL and
-that `result` is a JSON object before storing it. The agent calls
-`board_run_host_operation` for these fixed host operations. Without the
-plugin/host-operation support the host operation fails closed with an
-actionable error (no container `sh -c` or container git/fs fallback).
-Shell workflow commands do not use this callback or a host-operation
-`board-workflow` block; they use the OpenCode session shell API described
-above.
+`git_clean_paths`, `git_merge_ff_only`, `git_worktree_add_detached`,
+`git_worktree_remove`, `project.probe`, `agents.list` and `agents.copy`.
+Each executes git with argument arrays rather than a shell string and reports
+a structured JSON object. The host `board` CLI (`tools/board host-op`) is the
+sole executor; it prints a single JSON envelope on stdout
+(`{"ok":true,"result":{...}}` on exit 0, or `{"ok":false,"error":"..."}` on
+failure) and requires no board token. The board builds the command from the
+fixed operation name and exact args (no LLM decision or command rewriting),
+runs it in the target session's working directory through the session shell
+API, and treats empty/non-JSON/malformed output, a non-zero exit, a missing
+shell API or an unavailable `board` CLI as a fail-closed error naming the
+operation (no container `sh -c` or container git/fs fallback). The legacy
+`migrations/0032_host_operation_runs.sql` columns and
+`migrations/0035_host_operation_runs.sql` table remain in the schema history
+but are no longer used by the bridge; the `/api/host-operations/{run_id}/complete`
+callback route and the `board_run_host_operation` plugin tool are removed.
 
-### Host operations (`board-host-operation` context)
+### Host operations (`board host-op` via session shell API)
 
 **OpenCode API first.** Every host capability the OpenCode API exposes is
 used through the API, never duplicated by a host operation: projects
@@ -369,34 +363,35 @@ operations exist only for capabilities the API lacks: host git, filesystem
 checks/writes, project probing and agent-file reads.
 
 For those, the board's host bridge (`src/host_bridge.rs`;
-`BOARD_HOST_BRIDGE=opencode`, production default) sends
-a prompt with a fenced one-time context block instead of touching the host
-path itself:
+`BOARD_HOST_BRIDGE=opencode`, production default) runs one fixed operation per
+request through the OpenCode session shell API:
 
-````text
-```board-host-operation
-{"kind":"board-host-operation","run_id":"<uuid>","token":"<64-hex>","url":"http://127.0.0.1:8787","callback_url":"http://127.0.0.1:8787/api/host-operations/<uuid>/complete","card_id":"<id>","project_id":"<id>","operation":"git","params":{"dir":"<absolute path>","args":["status","--porcelain"]},"timeout_seconds":300}
+```sh
+board host-op <operation> --args-json '<json>'
 ```
-````
 
-The plugin's `board_run_host_operation` native tool executes the operation
-with `shell: false` (a strict `SAFE_GIT_SUBCOMMANDS` git allowlist, or
-deterministic filesystem/agent/project operations on absolute paths) and
-reports **structured JSON** to the authenticated callback
-`POST /api/host-operations/{run_id}/complete`. The callback validates the
-one-time token hash, run id, card/project scope, operation and TTL, and
-rejects duplicates/expired/abandoned runs; on **timeout** the board
-invalidates the run, interrupts and removes the host session and releases the
-landing lock, so landing is safely retryable. A missing or **outdated** plugin
-(no host-operation tool) makes the board fail closed with an actionable
-remedy: install/update the plugin and restart OpenCode. There is no
-container-side fallback.
+The host `board` CLI (`tools/board`, installed on the host PATH) executes the
+operation shell-free: git operations use argument arrays with a strict
+subcommand handling, and filesystem/agent/project operations use absolute
+host paths. It prints **structured JSON** — `{"ok":true,"result":{...}}` with
+exit 0, or `{"ok":false,"error":"..."}` with exit 1 — and requires no board
+API token or per-run callback token. The board parses that envelope from the
+session shell message (or `GET /api/shell/{id}` + `/output`) and returns the
+`result` object to the caller. There is no model prompt, no LLM tool call and
+no callback route: deterministic host operations are never sent as prompts
+and never consume model tokens. On **timeout** the board interrupts/removes
+the ephemeral host session and releases the landing lock, so landing is safely
+retryable. A missing or **outdated** host `board` CLI (one without `host-op`
+support), a missing OpenCode V2 session shell API, or non-structured/error
+output makes the board fail closed with an actionable remedy naming the
+operation; there is no container-side `sh -c` or direct host access fallback.
 
 Project, main-checkout and worktree paths in the board database/JSON are
 **opaque** host-local handles produced by OpenCode or the host probe: the
 container never interprets, canonicalizes or accesses them, and hands them
 back verbatim. That is what keeps per-node path mapping (OPENCO-16)
 possible for future multi-machine deployments.
+
 ### Non-goals (explicit)
 
 - It does **not launch**, stop, restart, or configure the board server. Board
@@ -528,9 +523,9 @@ Behavioral contract for the implementation:
 | **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
 | **Identity mounts** | The legacy identity-mount deployment (host project/worktree directories at the same path inside the container) is no longer required: the board runs as a mountless control plane and host paths are opaque handles. Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
-| **Embedded static/migrations** | Board changes for host workflow commands and host operations are the additive `migrations/0030_workflow_command_runs.sql`, `migrations/0032_host_operation_runs.sql`, `migrations/0034_card_links.sql` and `migrations/0035_host_operation_runs.sql` migrations plus the per-run `/api/workflow-commands/{run_id}/complete` and `/api/host-operations/{run_id}/complete` callbacks; workflow shell commands use the OpenCode session shell API (`POST /api/session/{sessionID}/shell`) directly, and card tools still only call existing card-token routes. |
-| **Security invariants** | Reuses the existing per-card token from the prompt; the per-run host-operation callback token is one-time, stored only as a SHA-256 hash and scoped to its run/card/project; host operations execute only the fixed operation/args recorded by the board; no new board API token minting, no cookie/admin login, no token logging/storage; the only route-allowlist addition is card links (`GET`/`POST /api/cards/{id}/links` and `DELETE /api/cards/{id}/links/{link_id}`); removing a link is the only token-allowed delete and never deletes a card, and there is no other delete surface. |
-| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands use OpenCode's V2 session shell API and fail closed with an actionable shell-API/version error if unavailable or returning a non-2xx response, never container `sh -c`. Landing host operations and host git/filesystem access (`BOARD_HOST_BRIDGE=opencode`) require `board_run_host_operation` and fail closed with an actionable error without it. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
+| **Embedded static/migrations** | Board changes for host workflow commands and host operations are the additive `migrations/0030_workflow_command_runs.sql`, `migrations/0032_host_operation_runs.sql`, `migrations/0034_card_links.sql` and `migrations/0035_host_operation_runs.sql` migrations plus the legacy per-run `/api/workflow-commands/{run_id}/complete` callback for older shell workflow agents; workflow shell commands and deterministic host operations use the OpenCode session shell API (`POST /api/session/{sessionID}/shell`) directly (`board host-op` for host operations), and card tools still only call existing card-token routes. |
+| **Security invariants** | Reuses the existing per-card token from the prompt; deterministic host operations use no model prompt and no board or callback token — the fixed `board host-op` command is built by the board from the operation name and exact args and executes only those fixed operations shell-free on the host; no new board API token minting, no cookie/admin login, no token logging/storage; the only route-allowlist addition is card links (`GET`/`POST /api/cards/{id}/links` and `DELETE /api/cards/{id}/links/{link_id}`); removing a link is the only token-allowed delete and never deletes a card, and there is no other delete surface. |
+| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands and deterministic host operations use OpenCode's V2 session shell API and fail closed with an actionable shell-API/version error if unavailable or returning a non-2xx response, never container `sh -c`. Landing host operations and host git/filesystem access (`BOARD_HOST_BRIDGE=opencode`) require the host `board` CLI with `host-op` support (`tools/board`) on the host PATH and fail closed with an actionable error without it. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 The prompt contract is pinned by tests (`tests/board_cli.rs`,
 `tests/coordinator_cli.rs`) — they parse the fenced `board-context` JSON
 block and extract the token after `BOARD_TOKEN=` — and by the plugin

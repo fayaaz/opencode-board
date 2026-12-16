@@ -1,11 +1,12 @@
-//! Test-side host operation executor for the deterministic landing
-//! host-operation bridge.
+//! Test-side host operation executor for the deterministic host-operation
+//! bridge.
 //!
-//! This mirrors what the `board_run_host_operation` plugin tool executes on
-//! the host: fixed, deterministic filesystem and git plumbing operations with
-//! structured JSON results (and an authenticated callback helper). It is
-//! shared test support included by integration tests via `#[path]` and uses
-//! only serde_json, reqwest, std and tokio.
+//! This mirrors the host `board host-op` CLI (fixed filesystem and git
+//! plumbing operations with structured JSON results) and parses the
+//! `board host-op <operation> --args-json <json>` shell command. The legacy
+//! prompt-block callback helper is retained only for fake-server fixtures. It
+//! is shared test support included by integration tests via `#[path]` and
+//! uses only serde_json, reqwest, std and tokio.
 
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -575,7 +576,7 @@ fn git_worktree_remove(args: &Value) -> Value {
 }
 
 /// Execute one fixed deterministic host operation and return its structured
-/// JSON result (the exact shape the host plugin tool reports as `result`).
+/// JSON result (the exact shape the host `board host-op` CLI prints as `result`).
 pub fn run_host_operation(operation: &str, args: &Value) -> Value {
     match operation {
         "fs_stat" => fs_stat(args),
@@ -608,8 +609,10 @@ pub fn run_host_operation(operation: &str, args: &Value) -> Value {
     }
 }
 
-/// Execute the operation described by a `board-workflow` host-operation
-/// block and POST the authenticated structured callback to its `callback_url`.
+/// Legacy fixture: execute the operation described by an old `board-workflow`
+/// host-operation block and POST the authenticated structured callback to its
+/// `callback_url` (kept for fake-server prompt handlers; production uses the
+/// session shell API instead).
 #[allow(dead_code)]
 pub async fn spawn_fake_host_operation(block: Value) {
     let operation = block

@@ -38,8 +38,8 @@ left to right, project settings in the sidebar, filters above the board.*
 |  |  /api/project /api/agent   |                                          |
 |  |  /api/session /api/worktree|                                          |
 |  +---------------+--------------+                                        |
-|                  | host bridge: board-host-operation prompt block        |
-|                  v  -> plugin board_run_host_operation (no shell)        |
+|                  | host bridge: `board host-op` via session shell API        |
+|                  v  (structured JSON, no model prompt/callback token)     |
 |  host filesystem / git: project, main and worktree paths are opaque      |
 |  host-local handles; the container never sees them as mounts             |
 +--------------------------------------------------------------------------+
@@ -61,15 +61,18 @@ container (project paths and git worktree/landing operations work as before).
 that API: projects (`/api/project`), agents (`/api/agent`, directory-scoped),
 sessions, worktrees, models, diffs, messages, permissions and questions. The
 host bridge (`BOARD_HOST_BRIDGE=opencode`, the production default) only
-covers capabilities the API lacks: host git operations, filesystem checks and
-agent-file reads, executed by the OpenCode plugin's
-`board_run_host_operation` tool after a `board-host-operation` prompt block
-and reported as structured JSON to a one-shot authenticated callback
-(`POST /api/host-operations/{run_id}/complete`) with timeout, expiry,
-duplicate and scope checks. The plugin runs operations without a shell (a
-strict git subcommand allowlist and absolute-path filesystem operations). A
-missing or outdated plugin fails closed with an actionable remedy; there is
-no container-side `sh -c` or direct host access fallback.
+covers capabilities the API lacks: host git operations, filesystem
+checks/reads/writes and agent-file reads. It executes each fixed operation by
+running the host `board` CLI (`board host-op <operation> --args-json <json>`,
+from `tools/board`) through the OpenCode session shell API
+(`POST /api/session/{id}/shell`) in a host OpenCode session; the CLI runs the
+operation shell-free (git argument arrays, strict subcommand handling and
+absolute-path filesystem operations) and prints structured JSON
+(`{"ok":true,"result":{...}}` / `{"ok":false,"error":"..."}`). No model
+prompt or per-run callback token is involved. A missing/outdated host `board`
+CLI (one without `host-op`), missing OpenCode V2 session shell API, timeout or
+malformed output fails closed with an actionable remedy; there is no
+container-side `sh -c` or direct host access fallback.
 
 **Opaque host-local handles.** Project, main-checkout and worktree paths in
 the board database and JSON are opaque host-local handles produced by
@@ -224,7 +227,7 @@ OpenCode on port 49374) — override them on any other host.
 | `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved canonical project landing settings in `projects.settings_json`, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd)); landing guidance is read/written through the host OpenCode V2 file API, not container-side file reads. Optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
 | `PRE_WORKTREE_COMMAND_TIMEOUT_SECS` / `PRE_LANDING_COMMAND_TIMEOUT_SECS` / `POST_LANDING_COMMAND_TIMEOUT_SECS` / `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS` / `LANDING_TEST_COMMAND_TIMEOUT_SECS` | `300` / `120` / `120` / `300` / `1800` | Per-run shell timeouts (seconds) for workflow commands executed through the host OpenCode session shell API (`POST /api/session/{sessionID}/shell`) (`WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS` etc. are accepted aliases). A timeout cleans up short-lived sessions, interrupts a reused session and releases the landing lock; post-landing timeout is logged but non-fatal. |
 | `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session idle/no-progress timeout and poll interval: it resets whenever the reviewer transcript makes progress (assistant texts, message parts, tool call status or completion timestamps), up to an overall cap of 10× the idle timeout from prompt start (per-project review workflows; mode `human` never starts a reviewer). |
-| `BOARD_HOST_BRIDGE` | `opencode` | Where host git, filesystem, project-probe and agent-file access runs. `opencode` dispatches a structured `board-host-operation` to a host OpenCode session through the `opencode-board` plugin and waits for the authenticated one-shot callback (`POST /api/host-operations/{run_id}/complete`), so the board container is a pure control plane and needs no project bind mounts. `local` runs git in-process for development where the board shares the host filesystem; `Config::for_test` always uses local so the test suite keeps running against real temp directories. |
+| `BOARD_HOST_BRIDGE` | `opencode` | Where host git, filesystem, project-probe and agent-file access runs. `opencode` executes fixed deterministic operations through the OpenCode session shell API (`POST /api/session/{id}/shell`) as `board host-op <operation> --args-json <json>` from the host `board` CLI (`tools/board` must be installed with `host-op` support on the host PATH) and parses the structured JSON output; no model prompt or callback token is used. The board container stays a pure control plane with no project bind mounts. `local` runs git in-process for development where the board shares the host filesystem; `Config::for_test` always uses local so the test suite keeps running against real temp directories. |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
 | `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
 
@@ -1116,8 +1119,8 @@ discovery (the ticket-worktree `AGENTS.md` is read only as a fallback when
 main has none), the local `.opencode/landing.md` read/write, and the
 main-only inference supplements (`docs/releasing.md` and
 `.opencode/memory.md`). The host OpenCode V2 service must expose these file
-API routes for landing discovery, preview and persistence (with the plugin's
-host-operation `fs_read_text`/`fs_write_text` bridge as a fallback);
+API routes for landing discovery, preview and persistence (with the host
+bridge `board host-op` `fs_read_text`/`fs_write_text` as a fallback);
 landing guidance does not depend on a project-directory mount in the board
 container.
 
@@ -1645,10 +1648,10 @@ An OpenCode V2 plugin exposes native `board_*` tools
 `board_assign_card`, `board_list_links`, `board_create_link`,
 `board_delete_link`, `board_list_attachments`, `board_upload_attachment`,
 `board_download_attachment`, `board_wait`, `board_review_verdict`,
-`board_status`), the host workflow tools `board_run_workflow_command` /
-`board_report_workflow_command`, the host-operation tool
-`board_run_host_operation`, a read-only `/board` command, and an embedded
-`opencode-board` skill for cards dispatched by the board. It is a thin client
+`board_status`), the optional legacy host workflow tools
+`board_run_workflow_command` / `board_report_workflow_command`, a read-only
+`/board` command, and an embedded `opencode-board` skill for cards dispatched
+by the board. It is a thin client
 for the existing HTTP API (source in `plugin/`): it reuses the per-card token
 already in the dispatch prompt — there is deliberately no token/password
 config option — and it does **not** launch, stop, or manage the board server.
@@ -1674,28 +1677,31 @@ commands. Host-side landing plumbing (preflight git
 queries, isolated worktree add/remove, merge/squash/rebase-ff, conflict
 inspection/abort, commit, dirty-main stash/clean, fast-forward, and cleanup)
 and ticket-start branch preparation (`ensure_ticket_branch` / ticket-start
-branch checkout) run through host operations on the plugin's deterministic
-host-operation bridge (`board_run_host_operation`): the board uses
-host-returned path strings and fails closed with an actionable error if host
-OpenCode or the plugin/host-operation support is unavailable, with no
-container git/fs fallback. Landing setup/onboarding discovery and landing
-guidance file reads/writes use the host OpenCode V2 **file API** with the
-host-operation bridge (`fs_read_text` / `fs_write_text`) as fallback — never
-container-side `std::fs`. Landing preview is computed lazily only by
+branch checkout) run through deterministic host operations executed via the
+same OpenCode session shell API (`board host-op <operation> --args-json ...`
+from the host `board` CLI): the board uses host-returned path strings and
+fails closed with an actionable error if the host OpenCode V2 session shell
+API is unavailable or the host `board` CLI with `host-op` support is missing
+from the host PATH, with no container git/fs fallback. Landing setup/onboarding
+discovery and landing guidance file reads/writes use the host OpenCode V2
+**file API** with the host bridge (`board host-op` `fs_read_text` /
+`fs_write_text`) as fallback — never container-side `std::fs`. Landing preview is computed lazily only by
 `GET /api/cards/{id}/landing-preview` using a dedicated short-lived bounded
 host session (never the card's implementer session) and cleaned up
 afterwards; card/list JSON's additive `landing_preview` stays null (see
 [`docs/opencode-plugin.md`](docs/opencode-plugin.md)). All other board and
 `board` CLI features work unchanged without the plugin.
-**Host git/filesystem access** uses the same plugin: with
-`BOARD_HOST_BRIDGE=opencode` (the production default) the board never touches
-host project/worktree paths itself; it sends a `board-host-operation` prompt
-block and the plugin's `board_run_host_operation` tool executes the operation
-(git via a strict subcommand allowlist with no shell, or deterministic
-filesystem/agent/project operations on absolute paths) and reports a
-structured result to the authenticated one-time callback
-`POST /api/host-operations/{run_id}/complete`. A timeout invalidates the run
-and interrupts/removes the host session, so landing is safely retryable.
+**Host git/filesystem access** uses the host bridge, not a model prompt:
+with `BOARD_HOST_BRIDGE=opencode` (the production default) the board never
+touches host project/worktree paths itself; it runs fixed deterministic
+`board host-op <operation> --args-json <json>` commands through the OpenCode
+session shell API in a host OpenCode session (reusing a usable session or
+creating a short-lived one). The host `board` CLI executes git via argument
+arrays with no shell and deterministic filesystem/agent/project operations on
+absolute paths, printing structured JSON. A timeout interrupts/removes the
+temporary host session, so landing is safely retryable; there is no plugin
+callback tool and no per-run callback token. The host `board` CLI with
+`host-op` support (`tools/board`) must be on the host PATH.
 Project list/board JSON reads the persisted `projects.is_git` value (set
 once on project create and from OpenCode's `vcs` metadata on sync), so
 loading projects never dispatches a host probe session per project.
@@ -1897,12 +1903,13 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
   host probe/bridge; the container mounts nothing, so there is no container
   path to match.
 - **Host operations fail (agent file / project / git).** With
-  `BOARD_HOST_BRIDGE=opencode` the board dispatches host operations to the
-  OpenCode plugin: confirm the plugin is installed and current
-  (`opencode plugin list` shows `opencode-board`) and that OpenCode is
-  running on the host. Host-side file ownership is the host OpenCode
-  process's concern (`ls -ld <project>` there); the container user only needs
-  access to `/data`.
+  `BOARD_HOST_BRIDGE=opencode` the board runs `board host-op` through the
+  OpenCode session shell API. Confirm the host `board` CLI is installed and
+  current on the OpenCode process's `PATH` (`board host-op --help` works;
+  reinstall from `tools/board` if needed), the OpenCode V2 session shell API
+  is available, and OpenCode is running on the host. Host-side file ownership
+  is the host OpenCode process's concern (`ls -ld <project>` there); the
+  container user only needs access to `/data`.
 - **Card stuck in Ready.** Coordinator disabled (`COORDINATOR_ENABLED`),
   OpenCode unreachable at dispatch time, or every dispatch candidate the
   card could use is at its `max_concurrent` cap (a card whose explicit pin

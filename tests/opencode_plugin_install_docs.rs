@@ -183,3 +183,92 @@ fn plugin_readme_and_agents_md_point_at_the_install_doc() {
     let agents_md = read_repo_file("AGENTS.md");
     assert_contains_ci(&agents_md, "docs/opencode-plugin-install.md", "AGENTS.md");
 }
+
+/// Slice Markdown from `heading` up to (excluding) `next`.
+fn markdown_section<'a>(content: &'a str, heading: &str, next: &str) -> &'a str {
+    let start = content
+        .find(heading)
+        .unwrap_or_else(|| panic!("install doc must contain `{heading}`"));
+    let end = content[start..]
+        .find(next)
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("install doc must contain `{next}` after `{heading}`"));
+    &content[start..end]
+}
+
+#[test]
+fn install_doc_describes_session_shell_host_ops_without_stale_plugin_tool_claims() {
+    for name in [
+        "docs/opencode-plugin-install.md",
+        "docs/opencode-plugin.md",
+        "README.md",
+        "AGENTS.md",
+    ] {
+        let content = read_repo_file(name);
+        assert_contains_ci(&content, "board host-op", name);
+        assert_contains_ci(&content, "session shell", name);
+    }
+
+    // The capability-boundary section is the operator's summary of how host
+    // operations run. It must describe the session-shell `board host-op` path,
+    // not the removed plugin prompt tool/callback flow.
+    let doc = read_repo_file("docs/opencode-plugin-install.md");
+    let boundary = markdown_section(
+        &doc,
+        "### Capability boundary (mountless control plane)",
+        "## Prerequisites",
+    );
+    assert_contains_ci(
+        boundary,
+        "board host-op",
+        "install doc capability-boundary section",
+    );
+    assert_contains_ci(
+        boundary,
+        "session shell",
+        "install doc capability-boundary section",
+    );
+    for stale in [
+        "board_run_host_operation",
+        "host-operation bridge",
+        "host-operation tool",
+        "one-time callback",
+        "fenced",
+    ] {
+        assert!(
+            !boundary.to_ascii_lowercase().contains(&stale.to_ascii_lowercase()),
+            "install doc capability-boundary section must not claim host operations use `{stale}`:\n{boundary}"
+        );
+    }
+
+    // The troubleshooting entry likewise points at the host CLI/version gate,
+    // never at a plugin tool update or callback token.
+    let troubleshooting = markdown_section(
+        &doc,
+        "**Host operation fails",
+        "## ",
+    );
+    assert_contains_ci(
+        troubleshooting,
+        "board host-op",
+        "install doc host-operation troubleshooting entry",
+    );
+    assert_contains_ci(
+        troubleshooting,
+        "outdated",
+        "install doc host-operation troubleshooting entry",
+    );
+    for stale in [
+        "board_run_host_operation",
+        "board-host-operation",
+        "callback token",
+        "/api/host-operations/",
+    ] {
+        assert!(
+            !troubleshooting
+                .to_ascii_lowercase()
+                .contains(&stale.to_ascii_lowercase()),
+            "host-operation troubleshooting must not say `{stale}`:\n{troubleshooting}"
+        );
+    }
+}

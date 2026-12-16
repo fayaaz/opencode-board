@@ -10,11 +10,11 @@ for every operation.
 Native tools cover the full agent workflow, including image attachments
 (`board_list_attachments`, `board_upload_attachment`,
 `board_download_attachment`), polling (`board_wait`, the equivalent of
-`board wait`) and reviewer verdict submission (`board_review_verdict`). The
-Deterministic host git/filesystem/agent/project operations are executed by
-the host `board host-op` command through OpenCode's session shell API (never
-by the model or a plugin callback), so the containerised board needs no
-project bind mounts. Attachment tools accept PNG/JPEG/GIF/WebP images up to
+`board wait`) and reviewer verdict submission (`board_review_verdict`). Deterministic host
+git/filesystem/agent/project operations are executed by the host
+`board host-op` command through OpenCode's session shell API (never by the
+model or a plugin callback), so the containerised board needs no project bind
+mounts. Attachment tools accept PNG/JPEG/GIF/WebP images up to
 10 MiB. **Relative attachment paths resolve against the session's working
 directory** (the dispatched card's worktree), not the OpenCode server
 process cwd; absolute paths are used as-is.

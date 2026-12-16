@@ -2247,14 +2247,27 @@ fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_to
             "board workflow shell path must not depend on legacy workflow prompt/plugin tool marker `{stale}`"
         );
     }
-    // Host-side landing/ticket-start plumbing still uses the deterministic
-    // host-operation bridge (`kind: "host-operation"` / board_run_host_operation)
-    // from main; that is separate from shell workflow command execution.
+    // Deterministic host operations execute through the same OpenCode session
+    // shell API using the host `board host-op` CLI, not a model prompt or
+    // plugin callback tool.
     assert!(
-        source.contains("board_run_host_operation")
-            && source.contains("\"kind\": \"host-operation\""),
-        "board must retain the deterministic host-operation bridge for landing git plumbing"
+        source.contains("fn host_operation_shell_command")
+            && source.contains("board host-op {}")
+            && source.contains("fn parse_host_operation_shell_envelope")
+            && source.contains("run_host_operation_via_shell"),
+        "board must execute deterministic host operations via session shell `board host-op`"
     );
+    for stale in [
+        "board_run_host_operation",
+        "board-host-operation",
+        "run_host_operation_command",
+        "host_operation_waiters",
+    ] {
+        assert!(
+            !source.contains(stale),
+            "board must not retain legacy host-operation prompt/callback marker `{stale}`"
+        );
+    }
     assert!(
         !source.contains("Command::new(\"sh\")"),
         "workflow commands must never be executed with sh -c in the board container"
@@ -2264,7 +2277,7 @@ fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_to
     // timeout_seconds fields.
     let shell_request_region = source
         .split_once("async fn run_host_workflow_command")
-        .and_then(|(_, rest)| rest.split_once("async fn run_host_operation_command"))
+        .and_then(|(_, rest)| rest.split_once("async fn run_host_operation_via_shell"))
         .map(|(region, _)| region)
         .expect("src/lib.rs must define the shell workflow executor");
     for stale_body_field in [
