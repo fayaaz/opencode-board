@@ -4891,6 +4891,49 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             review_session_id.clone(),
         );
         obj.insert("review_round".to_owned(), review_rounds.clone());
+        // Additive in-flight review run ownership/lease surfacing: expose the
+        // owner + lease, the heartbeat age and a computed `stale` flag so the
+        // API/UI can distinguish an abandoned 'reviewing' run (dead board
+        // process, missing owner or expired lease) from a healthy one.
+        let review_owner = row
+            .try_get::<Option<String>, _>("review_owner")
+            .ok()
+            .flatten();
+        let review_lease_expires_at = row
+            .try_get::<Option<String>, _>("review_lease_expires_at")
+            .ok()
+            .flatten();
+        let now = Utc::now();
+        let review_age_secs = if review_status
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        {
+            review_updated_at
+                .as_str()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| {
+                    now.signed_duration_since(dt.with_timezone(&Utc))
+                        .num_seconds()
+                        .max(0)
+                })
+                .map(|secs| json!(secs))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let review_stale = review_status.as_str() == Some("reviewing") && {
+            let owner_missing = review_owner
+                .as_deref()
+                .map(|owner| owner.trim().is_empty())
+                .unwrap_or(true);
+            let lease_expired = review_lease_expires_at
+                .as_deref()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc) <= now)
+                .unwrap_or(true);
+            owner_missing || lease_expired
+        };
         let mut review = serde_json::Map::new();
         review.insert("status".to_owned(), review_status);
         review.insert("verdict".to_owned(), review_verdict);
@@ -4903,6 +4946,22 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         review.insert("rounds".to_owned(), review_rounds.clone());
         review.insert("error".to_owned(), review_error);
         review.insert("updated_at".to_owned(), review_updated_at);
+        review.insert(
+            "owner".to_owned(),
+            review_owner
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        review.insert(
+            "lease_expires_at".to_owned(),
+            review_lease_expires_at
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        review.insert("age_secs".to_owned(), review_age_secs);
+        review.insert("stale".to_owned(), json!(review_stale));
         // Additive reviewer-session identity/status object for the UI: the
         // same audit data as `review`, plus the `id`/`round` alias keys so
         // the drawer can open the reviewer transcript by session id.

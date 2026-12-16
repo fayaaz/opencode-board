@@ -3525,3 +3525,108 @@ async fn startup_reconciles_stale_review_without_manual_tick() {
         "startup recovery must post the AI review outcome comment, got: {comments:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stuck-review surfacing (OPENCO-154, cycle 2): the additive nested `review`
+// object on card JSON always carries the run owner/lease/age plus a computed
+// `stale` flag, so the API and UI can tell an abandoned 'reviewing' run (dead
+// board process, expired lease) from a healthy one. Read-only surfacing: no
+// coordinator tick is involved.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn card_json_review_surfaces_run_owner_lease_age_and_stale() {
+    let s = setup().await;
+    let project_id = create_project(
+        &s,
+        "Stuck Review Surface",
+        &s.root.join("stuck-review-surface"),
+    )
+    .await;
+
+    // A card a dead board process left mid-review: its owner instance is
+    // gone, the lease expired an hour ago and the last heartbeat is an hour
+    // old.
+    let card_id = create_review_card(&s, &project_id, "Abandoned review run").await;
+    let stale_at = stale_review_timestamp();
+    let dead_owner = "dead-process-instance";
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("db connects");
+    sqlx::query(
+        "UPDATE cards SET review_status = 'reviewing', review_owner = ?, \
+         review_lease_expires_at = ?, review_updated_at = ? WHERE id = ?",
+    )
+    .bind(dead_owner)
+    .bind(&stale_at)
+    .bind(&stale_at)
+    .bind(&card_id)
+    .execute(&pool)
+    .await
+    .expect("seed abandoned review run");
+    pool.close().await;
+
+    let card = fetch_card(&s, &card_id).await;
+    let review = &card["review"];
+    assert_eq!(
+        review["stale"],
+        json!(true),
+        "an expired-lease 'reviewing' run owned by a dead process must be surfaced as stale; card: {card}"
+    );
+    assert_eq!(
+        review["owner"],
+        json!(dead_owner),
+        "the nested review object must expose the run owner; card: {card}"
+    );
+    assert_eq!(
+        review["lease_expires_at"],
+        json!(stale_at),
+        "the nested review object must expose the lease expiry; card: {card}"
+    );
+    assert!(
+        review["age_secs"]
+            .as_i64()
+            .map(|age| age >= 3600)
+            .unwrap_or(false),
+        "age_secs must count seconds since the last review heartbeat (>= 3600), got: {}; card: {card}",
+        review["age_secs"]
+    );
+
+    // The fields are additive and always present: a card with no review run
+    // reports a non-stale, owner-less, age-less review object.
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": "No review run",
+            "description": "Plain card.",
+        }),
+        &s.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create plain card: {body}");
+    let plain_id = body["id"].as_str().expect("plain card id").to_owned();
+    let plain = fetch_card(&s, &plain_id).await;
+    let plain_review = &plain["review"];
+    assert_eq!(
+        plain_review["stale"],
+        json!(false),
+        "a card with no review run is never stale; card: {plain}"
+    );
+    assert_eq!(
+        plain_review["owner"],
+        Value::Null,
+        "owner is always present and null without a review run; card: {plain}"
+    );
+    assert_eq!(
+        plain_review["age_secs"],
+        Value::Null,
+        "age_secs is always present and null without a review_status; card: {plain}"
+    );
+    assert_eq!(
+        plain_review["lease_expires_at"],
+        Value::Null,
+        "lease_expires_at is always present and null without a review run; card: {plain}"
+    );
+}

@@ -862,6 +862,19 @@ failed with `review_verdict: "needs_human"`, leaves the card in Review
 and posts an actionable failure comment naming `board_review_verdict` /
 `board review-verdict` so a human can take over.
 
+AI review runs persist an owner and lease on the card (`review_owner`,
+`review_lease_expires_at`): the nested `review` object exposes `owner`,
+`lease_expires_at`, `age_secs` and a computed `stale` flag marking an
+abandoned `reviewing` run. The board reconciles stale AI review rows left
+by a dead board process on startup and on every coordinator tick: it
+re-attaches a poller to a still-live reviewer session (`review_session_id`),
+applies a persisted verdict submission or terminal review transcript verdict
+after a board restart, or finalizes a missing/unavailable reviewer session as
+`needs_human`/failed with an actionable error explaining how to retry.
+Reconciliation never overwrites a human action (a review run on a card that
+left Review or is landing clears its orphaned marker), and a human Approve
+or any move out of Review clears the marker.
+
 The card drawer's **Jump into reviewer session** action is shown whenever
 a reviewer session id exists (reviewing, failed, `needs_human` and
 approved reviews) with the reviewer agent/model/round in the header and
