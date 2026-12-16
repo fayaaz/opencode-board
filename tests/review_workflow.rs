@@ -62,6 +62,10 @@ enum ReviewerScript {
     /// verdict. Used by restart tests where the reviewer was already running
     /// before the restart (no prompt to anchor elapsed time to).
     ProgressThenTerminalOnFlag,
+    /// OPENCO-70 shape: the only in-flight part is an async subagent `task`
+    /// tool part whose child is already idle. It must not keep a dead reviewer
+    /// "running" forever.
+    StuckAsyncToolPart,
 }
 
 #[derive(Default)]
@@ -232,6 +236,30 @@ fn reviewer_terminal_no_verdict_item() -> Value {
             "type": "text",
             "text": "Review complete. No verdict here."
         }],
+    })
+}
+
+/// A terminal reviewer reply whose transcript only shows a permanently
+/// `running` async subagent tool part (`metadata.sessionId` points at a child
+/// that is no longer active). Real transcripts keep this part `running` after
+/// the child finished, so liveness must be corroborated against the child.
+fn reviewer_stuck_async_tool_item() -> Value {
+    json!({
+        "id": "msg_rev_stuck_task",
+        "role": "assistant",
+        "finish": "tool-calls",
+        "time": { "created": 5000.0 },
+        "content": [
+            { "type": "text", "text": "Delegated a final check to a subagent." },
+            {
+                "type": "tool",
+                "name": "task",
+                "state": {
+                    "status": "running",
+                    "metadata": { "sessionId": "ses_child" }
+                }
+            }
+        ],
     })
 }
 
@@ -421,7 +449,7 @@ async fn fake_session_shell(
             } else if obj
                 .get("command")
                 .and_then(Value::as_str)
-                .map_or(true, str::is_empty)
+                .is_none_or(str::is_empty)
             {
                 body_error =
                     Some("InvalidRequestError: required property `command` is missing".to_owned());
@@ -625,7 +653,7 @@ async fn fake_session_messages(
         }
         return Ok(Json(json!({ "data": shell_messages })));
     }
-    if params.get("type").is_some() {
+    if params.contains_key("type") {
         return Ok(Json(json!({ "data": [] })));
     }
     if id != "card_ses_1" && st.reviewer_script != ReviewerScript::None {
@@ -660,6 +688,7 @@ async fn fake_session_messages(
                     reviewer_progress_item(counter)
                 }
             }
+            ReviewerScript::StuckAsyncToolPart => reviewer_stuck_async_tool_item(),
             _ => reviewer_progress_item(counter),
         };
         return Ok(Json(json!({ "data": [item] })));
@@ -3268,6 +3297,23 @@ async fn seed_stale_reviewing(s: &Setup, card_id: &str, session_id: &str, round:
     .await;
 }
 
+/// Give a seeded `reviewing` marker a healthy-looking owner and future lease
+/// so the existing expired-lease/missing-owner guard cannot explain a fix:
+/// `review.stale` must be false for these tests.
+async fn set_review_owner_and_lease(s: &Setup, card_id: &str, owner: &str, lease: &str) {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("db connects");
+    sqlx::query("UPDATE cards SET review_owner = ?, review_lease_expires_at = ? WHERE id = ?")
+        .bind(owner)
+        .bind(lease)
+        .bind(card_id)
+        .execute(&pool)
+        .await
+        .expect("seed review owner and lease");
+    pool.close().await;
+}
+
 async fn insert_review_verdict_submission(
     s: &Setup,
     project_id: &str,
@@ -3631,6 +3677,187 @@ async fn restart_reconcile_does_not_overwrite_human_action() {
         ai_review_comment_bodies(&comments).is_empty(),
         "no AI review outcome comment may be posted for the superseded review, got: {comments:?}"
     );
+}
+
+/// OPENCO-165 cycle 3b: `fail_landing` records `landing_status='failed'` but
+/// leaves the `reviewing` marker intact. Seed a non-empty owner and a future
+/// lease so the marker looks healthy (review.stale == false), then prove a
+/// restart reconciles it away instead of replaying a stale reviewer verdict
+/// over the failed landing.
+#[tokio::test]
+async fn restart_reconcile_clears_stale_review_after_failed_landing() {
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Failed Landing", "restart-failed-landing").await;
+    let stale_at = stale_review_timestamp();
+    seed_card_review_state(
+        &s,
+        &card_id,
+        ReviewStateSeed {
+            review_status: "reviewing",
+            review_rounds: 1,
+            review_session_id: Some("rev_ses_1"),
+            review_updated_at: Some(&stale_at),
+            landing_status: Some("failed"),
+        },
+    )
+    .await;
+    set_review_owner_and_lease(&s, &card_id, "board", "2999-01-01T00:00:00Z").await;
+    // The reviewer left a terminal text verdict before the board died; that
+    // verdict belongs to a generation whose landing already failed.
+    configure_reviewer_script(&s, ReviewerScript::LegacyTimestamplessStable);
+    s.fake.lock().expect("fake lock").reviewer_active = false;
+
+    let restarted = restart(&s, |_| {}).await;
+    let before = fetch_card(&restarted, &card_id).await;
+    assert_eq!(
+        before["review"]["stale"],
+        json!(false),
+        "this test must pin a valid-lease marker, not the stale path: {before}"
+    );
+    assert_eq!(before["landing_status"], json!("failed"), "card: {before}");
+
+    tick(&restarted).await;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| {
+            matches!(
+                card["review_status"].as_str(),
+                None | Some("failed" | "needs_human")
+            )
+        },
+        "restart clears the stale reviewing marker after landing failed",
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(card["landing_status"], json!("failed"), "card: {card}");
+    assert_eq!(card["list_kind"], json!("review"), "card: {card}");
+    // The review may be cleared outright or finalized as failed/needs_human,
+    // but an `approved` verdict from the dead generation is never acceptable
+    // (the wait predicate above excludes it). Its owner/lease must not linger.
+    assert!(
+        card["review"]["owner"].is_null(),
+        "the orphaned review owner must be cleared: {card}"
+    );
+    assert!(
+        card["review"]["lease_expires_at"].is_null(),
+        "the orphaned review lease must be cleared: {card}"
+    );
+    assert_eq!(card["review"]["stale"], json!(false), "card: {card}");
+    assert_eq!(
+        card["quick_view"]["reviewer"]["running"],
+        json!(false),
+        "card: {card}"
+    );
+    assert_eq!(card["quick_view"]["running"], json!(false), "card: {card}");
+}
+
+/// Control: a genuine in-flight review (Review list, `reviewing`, valid owner
+/// and future lease, no landing status, live reviewer session) must survive
+/// reconciliation untouched, so the fix cannot blindly clear every marker.
+#[tokio::test]
+async fn restart_reconcile_keeps_healthy_in_flight_review_with_valid_lease() {
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Healthy Lease", "restart-healthy-lease").await;
+    let fresh = chrono::Utc::now().to_rfc3339();
+    seed_card_review_state(
+        &s,
+        &card_id,
+        ReviewStateSeed {
+            review_status: "reviewing",
+            review_rounds: 1,
+            review_session_id: Some("rev_ses_1"),
+            review_updated_at: Some(&fresh),
+            landing_status: None,
+        },
+    )
+    .await;
+    set_review_owner_and_lease(&s, &card_id, "board", "2999-01-01T00:00:00Z").await;
+    // The reviewer session really is live and keeps producing progress.
+    configure_reviewer_script(&s, ReviewerScript::ProgressThenTerminalOnFlag);
+    {
+        let mut st = s.fake.lock().expect("fake lock");
+        st.session_counter = 1;
+    }
+
+    let restarted = restart(&s, |_| {}).await;
+    let before = fetch_card(&restarted, &card_id).await;
+    assert_eq!(
+        before["review"]["stale"],
+        json!(false),
+        "control must pin a valid-lease marker: {before}"
+    );
+
+    tick(&restarted).await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let card = fetch_card(&restarted, &card_id).await;
+    assert_eq!(
+        card["review_status"],
+        json!("reviewing"),
+        "a healthy in-flight review must not be cleared: {card}"
+    );
+    assert_eq!(card["list_kind"], json!("review"), "card: {card}");
+    assert!(card["landing_status"].is_null(), "card: {card}");
+    assert_eq!(card["review"]["stale"], json!(false), "card: {card}");
+    assert_eq!(
+        card["quick_view"]["reviewer"]["running"],
+        json!(true),
+        "card: {card}"
+    );
+    assert_eq!(card["quick_view"]["running"], json!(true), "card: {card}");
+}
+
+/// OPENCO-70-shaped reconciliation case: the reviewer session is gone and its
+/// only in-flight part is an async subagent tool part whose child is idle.
+/// The transcript alone must not keep the marker alive (with a valid lease and
+/// a long idle window so a timeout cannot mask the gap).
+#[tokio::test]
+async fn restart_reconcile_finalizes_idle_reviewer_with_stuck_async_tool_part() {
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Stuck Tool", "restart-stuck-tool").await;
+    let stale_at = stale_review_timestamp();
+    seed_card_review_state(
+        &s,
+        &card_id,
+        ReviewStateSeed {
+            review_status: "reviewing",
+            review_rounds: 1,
+            review_session_id: Some("rev_ses_1"),
+            review_updated_at: Some(&stale_at),
+            landing_status: None,
+        },
+    )
+    .await;
+    set_review_owner_and_lease(&s, &card_id, "board", "2999-01-01T00:00:00Z").await;
+    configure_reviewer_script(&s, ReviewerScript::StuckAsyncToolPart);
+    // Neither the reviewer nor its `ses_child` subagent is in the active set.
+    s.fake.lock().expect("fake lock").reviewer_active = false;
+
+    let restarted = restart(&s, |config| {
+        config.review_timeout_secs = 60;
+    })
+    .await;
+    let before = fetch_card(&restarted, &card_id).await;
+    assert_eq!(
+        before["review"]["stale"],
+        json!(false),
+        "this test must pin a valid-lease marker: {before}"
+    );
+
+    tick(&restarted).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let card = fetch_card(&restarted, &card_id).await;
+    assert!(
+        !matches!(card["review_status"].as_str(), Some("reviewing")),
+        "an idle reviewer with only a stuck async subagent tool part must not keep the review marker alive: {card}"
+    );
+    assert_eq!(card["review"]["stale"], json!(false), "card: {card}");
+    assert_eq!(
+        card["quick_view"]["reviewer"]["running"],
+        json!(false),
+        "card: {card}"
+    );
+    assert_eq!(card["quick_view"]["running"], json!(false), "card: {card}");
 }
 
 #[tokio::test]

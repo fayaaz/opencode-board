@@ -4930,6 +4930,15 @@ fn live_child_entry(entry: &Value) -> Option<(String, Value)> {
     }
 }
 
+/// Stored live-child entries from the `cards.live_child_sessions` JSON column
+/// (legacy id strings or the rich node objects the coordinator writes).
+/// Malformed or absent values yield no entries.
+fn stored_live_child_entries(raw: Option<&str>) -> Vec<Value> {
+    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default()
+}
+
 /// Nest flat live-session nodes under `root_id` by their `parent_id` links.
 /// Nodes whose parent is not part of the live set (an idle intermediate
 /// session, a transcript-only link) attach to the root instead of vanishing.
@@ -5045,8 +5054,16 @@ fn build_quick_view(card: &Value, session_running: bool, model: &CardModelSelect
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let card_in_review = card.get("list_kind").and_then(Value::as_str) == Some("review");
-    let reviewer_running =
-        reviewer_status == Some("reviewing") && card_in_review && !reviewer_stale;
+    // A card whose landing has started/ended (including a failed landing) is
+    // superseded: a valid review lease alone must not keep the reviewer glowing.
+    let landing_superseded = matches!(
+        card.get("landing_status").and_then(Value::as_str),
+        Some("landing" | "landed" | "needs-input" | "failed")
+    );
+    let reviewer_running = reviewer_status == Some("reviewing")
+        && card_in_review
+        && !reviewer_stale
+        && !landing_superseded;
     let reviewer_present =
         reviewer_session.is_some() || reviewer_agent.is_some() || reviewer_status.is_some();
     let reviewer = if reviewer_present {
@@ -5279,13 +5296,12 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         // `live_session_tree` carries the additive role/agent/model
         // metadata. Always present; `try_get` keeps rows from partial
         // SELECTs safe.
-        let live_entries: Vec<Value> = row
-            .try_get::<Option<String>, _>("live_child_sessions")
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
+        let live_entries = stored_live_child_entries(
+            row.try_get::<Option<String>, _>("live_child_sessions")
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
         let mut live_ids: Vec<String> = Vec::new();
         let mut live_nodes: Vec<Value> = Vec::new();
         for entry in &live_entries {
@@ -7737,6 +7753,25 @@ async fn get_card(
     Ok(Json(card_json_with_agent(&state, &row).await?))
 }
 
+/// Stored live child sessions are only meaningful for the current In
+/// Progress residency: they are carried across an In Progress -> In Progress
+/// transition and cleared whenever the card enters or leaves In Progress,
+/// mirroring the `session_seen_active` reset.
+fn carried_live_child_sessions(
+    row: &sqlx::sqlite::SqliteRow,
+    old_kind: Option<&str>,
+    new_kind: Option<&str>,
+) -> String {
+    if old_kind == Some("in_progress") && new_kind == Some("in_progress") {
+        row.try_get::<Option<String>, _>("live_child_sessions")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "[]".to_owned())
+    } else {
+        "[]".to_owned()
+    }
+}
+
 async fn patch_card(
     State(state): State<AppState>,
     user: AuthUser,
@@ -8095,9 +8130,9 @@ async fn patch_card(
     // ticket model on a Ready-pending-acceptance / Blocked card, or a
     // manual Blocked -> Ready move (drag retry). Mirrors retry_card.
     let new_list_kind = card_list_kind(&state.pool, &list_id).await?;
-    if (old_list_kind.as_deref() == Some("in_progress"))
-        != (new_list_kind.as_deref() == Some("in_progress"))
-    {
+    let old_in_progress = old_list_kind.as_deref() == Some("in_progress");
+    let new_in_progress = new_list_kind.as_deref() == Some("in_progress");
+    if old_in_progress != new_in_progress {
         session_seen_active = 0;
     }
     let pin_changed = pinned_agent_id != old_pinned_agent_id;
@@ -8135,6 +8170,14 @@ async fn patch_card(
         .await;
     }
 
+    // Leaving (or re-entering) In Progress, or abandoning the session,
+    // resets the stored liveness alongside session_seen_active.
+    let live_child_sessions = if abandon_session {
+        "[]".to_owned()
+    } else {
+        carried_live_child_sessions(&row, old_list_kind.as_deref(), new_list_kind.as_deref())
+    };
+
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET title = ?, description = ?, priority = ?, labels = ?, \
@@ -8143,7 +8186,7 @@ async fn patch_card(
          model_provider_id = ?, model_id = ?, model_variant = ?, \
          landing_status = ?, landing_commit = ?, landing_branch = ?, \
          permission_pending = ?, permission_request_id = ?, \
-         session_seen_active = ? WHERE id = ?",
+         session_seen_active = ?, live_child_sessions = ? WHERE id = ?",
     )
     .bind(&title)
     .bind(&description)
@@ -8164,6 +8207,7 @@ async fn patch_card(
     .bind(permission_pending)
     .bind(&permission_request_id)
     .bind(session_seen_active)
+    .bind(&live_child_sessions)
     .bind(&card_id)
     .execute(&state.pool)
     .await
@@ -8186,6 +8230,7 @@ async fn patch_card(
             "UPDATE cards SET session_id = NULL, dispatched_at = NULL, \
              session_seen_active = 0, last_error = NULL, dispatch_warning = NULL, \
              permission_pending = 0, permission_request_id = NULL, \
+             live_child_sessions = '[]', \
              updated_at = ? WHERE id = ?",
         )
         .bind(&now)
@@ -12262,6 +12307,41 @@ fn session_list_known(list_info: &Option<SessionListInfo>, child: &str) -> bool 
         .unwrap_or(false)
 }
 
+/// Reviewer-side corroboration (OPENCO-70): a child-linked async subagent
+/// tool part blocks only while its child session is still in the active set;
+/// a running part with no child link (a synchronous tool in the reviewer
+/// session) always blocks.
+fn reviewer_transcript_has_live_running_tool(
+    value: &Value,
+    owning: &str,
+    active: &HashSet<String>,
+) -> bool {
+    let mut parts = Vec::new();
+    collect_running_tool_parts(value, owning, &mut parts);
+    parts.iter().any(|part| match &part.child_session_id {
+        Some(child) => active.contains(child),
+        None => true,
+    })
+}
+
+/// Whether every still-running tool part in the transcript is a child-linked
+/// async subagent part whose child has left the active set. Real transcripts
+/// keep such a part `running` forever after the child completes (OPENCO-70),
+/// so it must not keep the reviewer reply in flight.
+fn transcript_running_tools_only_stale_async(
+    value: &Value,
+    owning: &str,
+    active: &HashSet<String>,
+) -> bool {
+    let mut parts = Vec::new();
+    collect_running_tool_parts(value, owning, &mut parts);
+    !parts.is_empty()
+        && parts.iter().all(|part| match &part.child_session_id {
+            Some(child) => !active.contains(child),
+            None => false,
+        })
+}
+
 /// Whether any still-running tool part is corroborated by live
 /// session state (OPENCO-70): a child-linked part blocks only while
 /// its child session is active or unknown to the session list; a
@@ -12450,6 +12530,38 @@ fn descendant_session_ids(
         }
     }
     out
+}
+
+/// Serialize the live child session nodes persisted in
+/// `cards.live_child_sessions` (id, parent link, agent/model identity from
+/// the session list) so the quick view can render the subagent tree without
+/// an upstream call on the board path.
+fn live_children_json(
+    live_children: &[String],
+    root_session_id: &str,
+    list_info: Option<&SessionListInfo>,
+) -> String {
+    let nodes: Vec<Value> = live_children
+        .iter()
+        .map(|child| {
+            let meta = list_info.and_then(|info| info.meta_of.get(child));
+            let parent = list_info
+                .and_then(|info| info.parent_of.get(child))
+                .cloned()
+                .unwrap_or_else(|| root_session_id.to_owned());
+            json!({
+                "id": child,
+                "parent_id": parent,
+                "role": "subagent",
+                "agent": meta.and_then(|m| m.agent.clone()),
+                "provider_id": meta.and_then(|m| m.provider_id.clone()),
+                "model_id": meta.and_then(|m| m.model_id.clone()),
+                "variant": meta.and_then(|m| m.variant.clone()),
+                "running": true,
+            })
+        })
+        .collect();
+    serde_json::to_string(&nodes).unwrap_or_else(|_| "[]".to_owned())
 }
 
 /// Deterministic opt-in recovery for projects whose ticket-start settings
@@ -13509,15 +13621,11 @@ async fn poll_reviewer_session(
                 let landing: Option<String> = row.get("landing_status");
                 let landing_active = matches!(
                     landing.as_deref(),
-                    Some("landing" | "landed" | "needs-input")
+                    Some("landing" | "landed" | "needs-input" | "failed")
                 );
-                if kind != "review" || status.as_deref() != Some("reviewing") || landing_active
-                {
+                if kind != "review" || status.as_deref() != Some("reviewing") || landing_active {
                     let _ = state
-                        .oc_post(
-                            &format!("/api/session/{session_id}/interrupt"),
-                            &json!({}),
-                        )
+                        .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
                         .await;
                     return Err(ReviewerRunError::Aborted);
                 }
@@ -13716,7 +13824,7 @@ async fn apply_ai_review_outcome(
         || status.as_deref() != Some("reviewing")
         || matches!(
             landing_status.as_deref(),
-            Some("landing" | "landed" | "needs-input")
+            Some("landing" | "landed" | "needs-input" | "failed")
         )
     {
         return;
@@ -13883,6 +13991,7 @@ async fn apply_ai_review_outcome(
                     };
                     let updated = sqlx::query(
                         "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+                         live_child_sessions = '[]', \
                          review_status = 'request_changes', review_verdict = 'request_changes', \
                          review_feedback = ?, review_error = NULL, review_agent = ?, \
                          review_provider_id = ?, review_model = ?, review_variant = ?, \
@@ -14309,7 +14418,7 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
          FROM cards c JOIN lists l ON l.id = c.list_id \
          WHERE l.kind = 'review' \
          AND (c.review_status IS NULL OR c.review_status = 'pending') \
-         AND (c.landing_status IS NULL OR c.landing_status NOT IN ('landing', 'landed', 'needs-input')) \
+         AND (c.landing_status IS NULL OR c.landing_status NOT IN ('landing', 'landed', 'needs-input', 'failed')) \
          ORDER BY c.updated_at ASC, c.rowid ASC",
     )
     .fetch_all(&state.pool)
@@ -14499,7 +14608,7 @@ async fn reconcile_stale_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
         };
         let landing_active = matches!(
             landing_status.as_deref(),
-            Some("landing" | "landed" | "needs-input")
+            Some("landing" | "landed" | "needs-input" | "failed")
         );
         if kind != "review" || landing_active {
             // Card already left Review or a human landing is in progress:
@@ -14570,18 +14679,23 @@ async fn reconcile_stale_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
             Ok(value) => parse_active_sessions(&value),
             Err(_) => None,
         };
-        let is_active = active
-            .as_ref()
-            .map(|set| set.contains(&session_id))
-            .unwrap_or(false);
+        let active_known = active.is_some();
+        let active_set = active.unwrap_or_default();
+        let is_active = active_set.contains(&session_id);
         let transcript = state
             .oc_get_value(&format!("/api/session/{session_id}/message"))
             .await
             .ok();
         if let Some(value) = transcript.as_ref() {
             let texts = extract_assistant_texts(value);
-            let running_tool = transcript_has_running_tool_part(value);
-            let in_flight = reviewer_reply_is_in_flight(value);
+            let running_tool = if active_known {
+                reviewer_transcript_has_live_running_tool(value, &session_id, &active_set)
+            } else {
+                transcript_has_running_tool_part(value)
+            };
+            let stale_async_only = active_known
+                && transcript_running_tools_only_stale_async(value, &session_id, &active_set);
+            let in_flight = reviewer_reply_is_in_flight(value) && !stale_async_only;
             if !is_active && !running_tool && !in_flight {
                 if !texts.is_empty() {
                     // Session ended with a transcript: apply its terminal
@@ -14748,7 +14862,7 @@ async fn coordinator_tick_inner(
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE cards SET list_id = ?, last_error = ?, session_seen_active = 0, \
-             updated_at = ? WHERE id = ?",
+             live_child_sessions = '[]', updated_at = ? WHERE id = ?",
         )
         .bind(&blocked_id)
         .bind(pending_questions_summary(&pending))
@@ -14805,6 +14919,7 @@ async fn coordinator_tick_inner(
                 {
                     sqlx::query(
                         "UPDATE cards SET list_id = ?, session_seen_active = 1, \
+                         live_child_sessions = '[]', \
                          updated_at = ? WHERE id = ?",
                     )
                     .bind(&in_progress_id)
@@ -14857,6 +14972,7 @@ async fn coordinator_tick_inner(
                                 {
                                     sqlx::query(
                                         "UPDATE cards SET list_id = ?, session_seen_active = 1, \
+                                         live_child_sessions = '[]', \
                                          updated_at = ? WHERE id = ?",
                                     )
                                     .bind(&in_progress_id)
@@ -14898,6 +15014,7 @@ async fn coordinator_tick_inner(
                                 sqlx::query(
                                     "UPDATE cards SET list_id = ?, last_error = ?, \
                                      permission_pending = 0, permission_request_id = NULL, \
+                                     live_child_sessions = '[]', \
                                      updated_at = ? WHERE id = ?",
                                 )
                                 .bind(&blocked_id)
@@ -14965,6 +15082,7 @@ async fn coordinator_tick_inner(
                                     sqlx::query(
                                         "UPDATE cards SET list_id = ?, last_error = ?, \
                                          permission_pending = 0, permission_request_id = NULL, \
+                                         live_child_sessions = '[]', \
                                          updated_at = ? WHERE id = ?",
                                     )
                                     .bind(&blocked_id)
@@ -14998,6 +15116,7 @@ async fn coordinator_tick_inner(
                         sqlx::query(
                             "UPDATE cards SET list_id = ?, last_error = ?, \
                              permission_pending = 0, permission_request_id = NULL, \
+                             live_child_sessions = '[]', \
                              updated_at = ? WHERE id = ?",
                         )
                         .bind(&blocked_id)
@@ -15028,7 +15147,7 @@ async fn coordinator_tick_inner(
             "SELECT c.id AS id, c.session_id AS session_id, \
              c.session_seen_active AS session_seen_active, c.project_id AS project_id, \
              c.agent_id AS agent_id, c.agent_slug AS agent_slug, c.attempts AS attempts, \
-             c.worktree_dir AS worktree_dir, \
+             c.worktree_dir AS worktree_dir, c.live_child_sessions AS live_child_sessions, \
              COALESCE(p.directory, '') AS project_directory \
              FROM cards c JOIN lists l ON l.id = c.list_id \
              LEFT JOIN projects p ON p.id = c.project_id \
@@ -15064,6 +15183,71 @@ async fn coordinator_tick_inner(
                     .execute(&state.pool)
                     .await
                     .map_err(internal_error)?;
+                }
+                // Even while the parent session is active, stored live
+                // children must be corroborated against current live state: a
+                // child that has become known-idle in the session list (and
+                // left the active set) is no longer live and is dropped, and
+                // the persisted column is cleared when none remain. While the
+                // session list is unavailable (fetch failed) the stored
+                // entries are kept fail-open — idle cannot be distinguished
+                // from unknown.
+                let active_list_info =
+                    cached_session_list_info(state, &mut session_list_cache).await;
+                if let Some(info) = active_list_info.as_ref() {
+                    let stored_raw: Option<String> = row
+                        .try_get::<Option<String>, _>("live_child_sessions")
+                        .ok()
+                        .flatten();
+                    let stored_entries = stored_live_child_entries(stored_raw.as_deref());
+                    let mut candidates = descendant_session_ids(&session_id, Some(info), &[]);
+                    for (id, _) in stored_entries.iter().filter_map(live_child_entry) {
+                        if id != session_id && !candidates.contains(&id) {
+                            candidates.push(id);
+                        }
+                    }
+                    let mut live_children: Vec<String> = candidates
+                        .into_iter()
+                        .filter(|child| {
+                            active.contains(child) || !session_list_known(&active_list_info, child)
+                        })
+                        .collect();
+                    live_children.sort();
+                    live_children.dedup();
+                    let stored_is_empty = stored_raw
+                        .as_deref()
+                        .map(str::trim)
+                        .map(|raw| raw.is_empty() || raw == "[]")
+                        .unwrap_or(true);
+                    if live_children.is_empty() && !stored_is_empty {
+                        sqlx::query(
+                            "UPDATE cards SET live_child_sessions = '[]', updated_at = ? \
+                             WHERE id = ?",
+                        )
+                        .bind(&now)
+                        .bind(&card_id)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(internal_error)?;
+                    } else if !live_children.is_empty() {
+                        let live_json = live_children_json(&live_children, &session_id, Some(info));
+                        let stored_value = stored_raw
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                        let new_value = serde_json::from_str::<Value>(&live_json).ok();
+                        if stored_value != new_value {
+                            sqlx::query(
+                                "UPDATE cards SET live_child_sessions = ?, updated_at = ? \
+                                 WHERE id = ?",
+                            )
+                            .bind(&live_json)
+                            .bind(&now)
+                            .bind(&card_id)
+                            .execute(&state.pool)
+                            .await
+                            .map_err(internal_error)?;
+                        }
+                    }
                 }
             } else {
                 let agent_id: Option<String> = row.get("agent_id");
@@ -15142,31 +15326,8 @@ async fn coordinator_tick_inner(
                     // the quick view can render the subagent tree without an
                     // upstream call on the board path. `live_child_session_ids`
                     // is derived from these entries at read time.
-                    let live_nodes: Vec<Value> = known_live_children
-                        .iter()
-                        .map(|child| {
-                            let meta = list_info
-                                .as_ref()
-                                .and_then(|info| info.meta_of.get(child));
-                            let parent = list_info
-                                .as_ref()
-                                .and_then(|info| info.parent_of.get(child))
-                                .cloned()
-                                .unwrap_or_else(|| session_id.clone());
-                            json!({
-                                "id": child,
-                                "parent_id": parent,
-                                "role": "subagent",
-                                "agent": meta.and_then(|m| m.agent.clone()),
-                                "provider_id": meta.and_then(|m| m.provider_id.clone()),
-                                "model_id": meta.and_then(|m| m.model_id.clone()),
-                                "variant": meta.and_then(|m| m.variant.clone()),
-                                "running": true,
-                            })
-                        })
-                        .collect();
-                    let live_json = serde_json::to_string(&live_nodes)
-                        .unwrap_or_else(|_| "[]".to_owned());
+                    let live_json =
+                        live_children_json(&known_live_children, &session_id, list_info.as_ref());
                     sqlx::query(
                         "UPDATE cards SET live_child_sessions = ?, updated_at = ? WHERE id = ?",
                     )
@@ -15756,7 +15917,8 @@ async fn coordinator_tick_inner(
                     sqlx::query(
                         "UPDATE cards SET list_id = ?, last_error = ?, \
                          permission_pending = 0, permission_request_id = NULL, \
-                         dispatch_warning = NULL, updated_at = ? WHERE id = ?",
+                         dispatch_warning = NULL, live_child_sessions = '[]', \
+                         updated_at = ? WHERE id = ?",
                     )
                     .bind(&blocked_id)
                     .bind(&err)
@@ -16516,7 +16678,8 @@ async fn post_card_session_prompt(
             .ok_or_else(|| internal_error("in_progress list missing"))?;
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+            "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+             live_child_sessions = '[]', updated_at = ? WHERE id = ?",
         )
         .bind(&in_progress_id)
         .bind(&now)
@@ -16592,7 +16755,8 @@ async fn post_card_session_command(
         {
             let now = Utc::now().to_rfc3339();
             sqlx::query(
-                "UPDATE cards SET list_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+                "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+             live_child_sessions = '[]', updated_at = ? WHERE id = ?",
             )
             .bind(&in_progress_id)
             .bind(&now)
@@ -16659,7 +16823,8 @@ async fn post_card_session_fork(
         upstream_fork_session_from_message(&state, &previous_session_id, &message_id).await?;
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE cards SET session_id = ?, session_seen_active = 0, updated_at = ? WHERE id = ?",
+        "UPDATE cards SET session_id = ?, session_seen_active = 0, \
+         live_child_sessions = '[]', updated_at = ? WHERE id = ?",
     )
     .bind(&new_session_id)
     .bind(&now)
@@ -17692,7 +17857,8 @@ async fn reply_opencode_question(
                 let now = Utc::now().to_rfc3339();
                 sqlx::query(
                     "UPDATE cards SET list_id = ?, last_error = NULL, \
-                     session_seen_active = 1, updated_at = ? WHERE id = ?",
+                     session_seen_active = 1, live_child_sessions = '[]', \
+                     updated_at = ? WHERE id = ?",
                 )
                 .bind(&in_progress_id)
                 .bind(&now)
@@ -17882,7 +18048,8 @@ async fn apply_landing_update(
         sqlx::query(
             "UPDATE cards SET landing_status = 'landed', landing_commit = ?, \
              landing_branch = ?, list_id = ?, permission_pending = 0, \
-             permission_request_id = NULL, updated_at = ? \
+             permission_request_id = NULL, live_child_sessions = '[]', \
+             updated_at = ? \
              WHERE id = ? AND project_id = ?",
         )
         .bind(&new_commit)
@@ -17906,7 +18073,8 @@ async fn apply_landing_update(
         }
         sqlx::query(
             "UPDATE cards SET landing_status = ?, landing_commit = ?, \
-             landing_branch = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+             landing_branch = ?, live_child_sessions = '[]', \
+             updated_at = ? WHERE id = ? AND project_id = ?",
         )
         .bind(&new_status)
         .bind(&new_commit)
@@ -17917,6 +18085,9 @@ async fn apply_landing_update(
         .execute(&state.pool)
         .await
         .map_err(|err| err.to_string())?;
+    }
+    if matches!(new_status.as_deref(), Some("landed" | "failed")) {
+        let _ = clear_stale_review_marker_for_action(&state.pool, &card_id).await;
     }
     Ok(json!({
         "op": op,
@@ -19653,7 +19824,8 @@ async fn needs_input_landing(
     }
     let now = Utc::now().to_rfc3339();
     if let Err(err) = sqlx::query(
-        "UPDATE cards SET landing_status = 'needs-input', updated_at = ? WHERE id = ?",
+        "UPDATE cards SET landing_status = 'needs-input', live_child_sessions = '[]', \
+         updated_at = ? WHERE id = ?",
     )
     .bind(&now)
     .bind(card_id)
@@ -19661,6 +19833,9 @@ async fn needs_input_landing(
     .await
     {
         tracing::error!("landing: failed to mark card {card_id} needs-input: {err}");
+    }
+    if let Err(err) = clear_stale_review_marker_for_action(&state.pool, card_id).await {
+        tracing::error!("landing: failed to clear stale review marker for card {card_id}: {err}");
     }
     publish_board_changed(state, project_id, Some(card_id));
 }
@@ -19809,14 +19984,19 @@ async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &
         }
     }
     let now = Utc::now().to_rfc3339();
-    if let Err(err) =
-        sqlx::query("UPDATE cards SET landing_status = 'failed', updated_at = ? WHERE id = ?")
-            .bind(&now)
-            .bind(card_id)
-            .execute(&state.pool)
-            .await
+    if let Err(err) = sqlx::query(
+        "UPDATE cards SET landing_status = 'failed', live_child_sessions = '[]', \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(&state.pool)
+    .await
     {
         tracing::error!("landing: failed to mark card {card_id} failed: {err}");
+    }
+    if let Err(err) = clear_stale_review_marker_for_action(&state.pool, card_id).await {
+        tracing::error!("landing: failed to clear stale review marker for card {card_id}: {err}");
     }
     publish_board_changed(state, project_id, Some(card_id));
 }
@@ -21890,7 +22070,8 @@ async fn run_landing_with_host(
         let now = Utc::now().to_rfc3339();
         if let Err(err) = sqlx::query(
             "UPDATE cards SET list_id = ?, landing_branch = ?, landing_commit = ?, \
-             permission_pending = 0, permission_request_id = NULL, updated_at = ? \
+             permission_pending = 0, permission_request_id = NULL, \
+             live_child_sessions = '[]', updated_at = ? \
              WHERE id = ?",
         )
         .bind(&done_id)
@@ -21915,6 +22096,7 @@ async fn run_landing_with_host(
             .await;
             return;
         }
+        let _ = clear_stale_review_marker_for_action(&state.pool, card_id).await;
         revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
         append_post_landing_command_step(
             state,
@@ -22319,7 +22501,8 @@ async fn run_landing_with_host(
         let now = Utc::now().to_rfc3339();
         if let Err(err) = sqlx::query(
             "UPDATE cards SET list_id = ?, landing_branch = ?, landing_commit = ?, \
-             permission_pending = 0, permission_request_id = NULL, updated_at = ? \
+             permission_pending = 0, permission_request_id = NULL, \
+             live_child_sessions = '[]', updated_at = ? \
              WHERE id = ?",
         )
         .bind(&done_id)
@@ -22344,6 +22527,7 @@ async fn run_landing_with_host(
             .await;
             return;
         }
+        let _ = clear_stale_review_marker_for_action(&state.pool, card_id).await;
         revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
         append_post_landing_command_step(
             state,
@@ -23000,7 +23184,8 @@ async fn run_landing_with_host(
     let now = Utc::now().to_rfc3339();
     if let Err(err) = sqlx::query(
         "UPDATE cards SET list_id = ?, landing_branch = ?, landing_commit = ?, \
-         permission_pending = 0, permission_request_id = NULL, updated_at = ? \
+         permission_pending = 0, permission_request_id = NULL, \
+         live_child_sessions = '[]', updated_at = ? \
          WHERE id = ?",
     )
     .bind(&done_id)
@@ -23021,6 +23206,7 @@ async fn run_landing_with_host(
         .await;
         return;
     }
+    let _ = clear_stale_review_marker_for_action(&state.pool, card_id).await;
     revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
     // Post-landing steps run after the card is moved to Done and its old
     // card-scoped tokens are revoked, so a freshly minted follow-up token
@@ -23218,14 +23404,15 @@ async fn start_landing_for_review_card(
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE cards SET list_id = ?, permission_pending = 0, \
-             permission_request_id = NULL, updated_at = ? WHERE id = ?",
+             permission_request_id = NULL, live_child_sessions = '[]', \
+             updated_at = ? WHERE id = ?",
         )
-            .bind(&done_id)
-            .bind(&now)
-            .bind(&card_id)
-            .execute(&state.pool)
-            .await
-            .map_err(internal_error)?;
+        .bind(&done_id)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
         let updated = updated_card_json(state, &card_id).await?;
         publish_board_changed(state, &project_id, Some(&card_id));
@@ -23245,13 +23432,13 @@ async fn start_landing_for_review_card(
     let now = Utc::now().to_rfc3339();
     if let Err(err) = sqlx::query(
         "UPDATE cards SET landing_status = 'landing', landing_branch = ?, \
-         updated_at = ? WHERE id = ?",
+         live_child_sessions = '[]', updated_at = ? WHERE id = ?",
     )
-        .bind(&branch)
-        .bind(&now)
-        .bind(&card_id)
-        .execute(&state.pool)
-        .await
+    .bind(&branch)
+    .bind(&now)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
     {
         if let Some(mut host) = approval_host.take() {
             host.cleanup().await;
@@ -23371,7 +23558,7 @@ async fn submit_review_verdict(
         || review_status.as_deref() != Some("reviewing")
         || matches!(
             landing_status.as_deref(),
-            Some("landing" | "landed" | "needs-input")
+            Some("landing" | "landed" | "needs-input" | "failed")
         )
     {
         return Err(conflict("card is not currently in AI review"));
@@ -23738,10 +23925,13 @@ async fn landing_choice_card(
     .await;
 
     let branch = format!("board/{}", card_id8(&card_id));
+    clear_stale_review_marker_for_action(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET landing_status = 'landing', landing_branch = ?, \
-         updated_at = ? WHERE id = ?",
+         live_child_sessions = '[]', updated_at = ? WHERE id = ?",
     )
     .bind(&branch)
     .bind(&now)
@@ -24544,6 +24734,7 @@ async fn send_card_comment_to_agent(
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+             live_child_sessions = '[]', \
              review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
              review_error = NULL, updated_at = ? WHERE id = ?",
         )
@@ -24663,6 +24854,7 @@ async fn request_changes_card(
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+         live_child_sessions = '[]', \
          review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
          review_error = NULL, review_owner = NULL, review_lease_expires_at = NULL, \
          updated_at = ? WHERE id = ?",
@@ -24780,7 +24972,7 @@ async fn retry_card(
         "UPDATE cards SET list_id = ?, last_error = NULL, session_seen_active = 0, \
          session_id = NULL, dispatched_at = NULL, dispatch_warning = NULL, \
          permission_pending = 0, permission_request_id = NULL, \
-         updated_at = ? WHERE id = ?",
+         live_child_sessions = '[]', updated_at = ? WHERE id = ?",
     )
     .bind(&ready_id)
     .bind(&now)
@@ -26192,6 +26384,8 @@ async fn apply_update_card_action(
     } else {
         old_session_seen_active
     };
+    let live_child_sessions =
+        carried_live_child_sessions(&row, old_kind.as_deref(), new_kind.as_deref());
 
     let now = Utc::now().to_rfc3339();
     sqlx::query(
@@ -26200,7 +26394,7 @@ async fn apply_update_card_action(
          model_provider_id = ?, model_id = ?, model_variant = ?, \
          landing_status = ?, landing_commit = ?, landing_branch = ?, \
          permission_pending = ?, permission_request_id = ?, \
-         session_seen_active = ? \
+         session_seen_active = ?, live_child_sessions = ? \
          WHERE id = ? AND project_id = ?",
     )
     .bind(&title)
@@ -26219,6 +26413,7 @@ async fn apply_update_card_action(
     .bind(permission_pending)
     .bind(&permission_request_id)
     .bind(session_seen_active)
+    .bind(&live_child_sessions)
     .bind(&card_id)
     .bind(project_id)
     .execute(&state.pool)
@@ -26296,10 +26491,10 @@ async fn apply_move_card_action(
         .ok_or_else(|| "card_id is required".to_owned())?
         .trim()
         .to_owned();
-    let _row = fetch_card_in_project(&state.pool, project_id, &card_id)
+    let row = fetch_card_in_project(&state.pool, project_id, &card_id)
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
-    let card_id: String = _row.get("id");
+    let card_id: String = row.get("id");
     let ident = action_str_first(
         action,
         &["to", "list_kind", "list", "list_name", "kind", "list_id"],
@@ -26312,7 +26507,7 @@ async fn apply_move_card_action(
     let position = chat_max_position(&state.pool, &list_id).await?;
     // Seen-active is per in_progress residency: entering/leaving
     // In Progress via a coordinator move resets it.
-    let old_list_id: String = _row.get("list_id");
+    let old_list_id: String = row.get("list_id");
     let old_kind: Option<String> =
         sqlx::query_scalar::<_, String>("SELECT kind FROM lists WHERE id = ?")
             .bind(&old_list_id)
@@ -26321,15 +26516,18 @@ async fn apply_move_card_action(
             .map_err(|err| err.to_string())?;
     let reset_seen_active: i64 =
         i64::from((old_kind.as_deref() == Some("in_progress")) != (kind.as_str() == "in_progress"));
+    let live_child_sessions =
+        carried_live_child_sessions(&row, old_kind.as_deref(), Some(kind.as_str()));
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE cards SET list_id = ?, position = ?, \
          session_seen_active = CASE WHEN ? != 0 THEN 0 ELSE session_seen_active END, \
-         updated_at = ? WHERE id = ? AND project_id = ?",
+         live_child_sessions = ?, updated_at = ? WHERE id = ? AND project_id = ?",
     )
     .bind(&list_id)
     .bind(position)
     .bind(reset_seen_active)
+    .bind(&live_child_sessions)
     .bind(&now)
     .bind(&card_id)
     .bind(project_id)
@@ -26347,7 +26545,7 @@ async fn apply_move_card_action(
     // Drag-retry via coordinator: Blocked -> Ready abandons the dead
     // session so the next tick redispatches instead of bouncing back.
     let abandoned_session = if old_kind.as_deref() == Some("blocked") && kind == "ready" {
-        let old_session: Option<String> = _row
+        let old_session: Option<String> = row
             .try_get::<Option<String>, _>("session_id")
             .ok()
             .flatten()
@@ -26629,8 +26827,8 @@ async fn apply_restart_card_action(
     sqlx::query(
         "UPDATE cards SET list_id = ?, position = ?, pinned_agent_id = NULL, \
          model_provider_id = NULL, model_id = NULL, model_variant = NULL, \
-         agent_id = NULL, agent_slug = NULL, updated_at = ? \
-         WHERE id = ? AND project_id = ?",
+         agent_id = NULL, agent_slug = NULL, live_child_sessions = '[]', \
+         updated_at = ? WHERE id = ? AND project_id = ?",
     )
     .bind(&ready_id)
     .bind(position)
@@ -26824,6 +27022,7 @@ async fn apply_add_comment_action(
                 .ok_or_else(|| "in_progress list missing".to_owned())?;
             sqlx::query(
                 "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+                 live_child_sessions = '[]', \
                  review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
                  review_error = NULL, updated_at = ? WHERE id = ?",
             )

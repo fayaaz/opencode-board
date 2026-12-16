@@ -458,12 +458,14 @@ async fn patch_json(
 struct Setup {
     app: Router,
     cookie: String,
+    db_url: String,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
 }
 
 async fn setup() -> Setup {
     let root = temp_project_root();
+    let db_url = temp_database_url();
     let dir = root.join("alpha");
     make_git_project(&dir);
     let worktree_root = root.join("worktrees");
@@ -475,7 +477,7 @@ async fn setup() -> Setup {
         ]);
     }
 
-    let mut config = Config::for_test(&temp_database_url());
+    let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
@@ -511,9 +513,40 @@ async fn setup() -> Setup {
     Setup {
         app,
         cookie,
+        db_url,
         project_id,
         fake,
     }
+}
+
+/// Direct read of the persisted liveness column: the API read path already
+/// hides stale children on non-In-Progress cards, so the DB is the source of
+/// truth for "the coordinator actually cleared them".
+async fn stored_live_children(s: &Setup, card_id: &str) -> Value {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test database should connect");
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT live_child_sessions FROM cards WHERE id = ?")
+            .bind(card_id)
+            .fetch_one(&pool)
+            .await
+            .expect("card should exist");
+    pool.close().await;
+    serde_json::from_str(&raw.unwrap_or_default()).unwrap_or(Value::Null)
+}
+
+async fn set_stored_live_children(s: &Setup, card_id: &str, children: &Value) {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test database should connect");
+    sqlx::query("UPDATE cards SET live_child_sessions = ? WHERE id = ?")
+        .bind(children.to_string())
+        .bind(card_id)
+        .execute(&pool)
+        .await
+        .expect("card should update");
+    pool.close().await;
 }
 
 async fn get_board_ok(s: &Setup) -> Value {
@@ -1052,5 +1085,143 @@ async fn redispatch_warns_about_dirty_prior_worktree() {
     assert!(
         bodies_joined.contains(&prior_dir),
         "warning comment should name the prior worktree path {prior_dir}, got:\n{bodies_joined}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// OPENCO-165: stale liveness must be cleared on every transition
+// ---------------------------------------------------------------------------
+
+/// A subagent that finishes while the implementer session is still active
+/// must have its stored liveness entry cleared on the next tick. The card
+/// stays In Progress (the parent is active), so the read path cannot hide
+/// the stale child: the coordinator itself must corroborate against the
+/// active set / session list and clear the persisted entry.
+#[tokio::test]
+async fn tick_clears_finished_children_while_parent_still_active() {
+    let s = setup().await;
+    let (card_id, session_id) = dispatch_and_accept(&s).await;
+
+    // Phase A: parent idle, child active and known in the session list —
+    // the coordinator persists the child as a live node.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.active.remove(&session_id);
+        st.active.insert("ses_child".to_owned());
+        st.session_list = json!({ "data": [
+            { "id": session_id, "projectID": "oc-1" },
+            { "id": "ses_child", "projectID": "oc-1", "parentID": session_id,
+              "agent": "tdd-tester" }
+        ]});
+    }
+    tick_ok(&s).await;
+    let card = fetch_card_ok(&s, &card_id).await;
+    assert_eq!(
+        card["live_child_session_ids"],
+        json!(["ses_child"]),
+        "child should be surfaced as live while active: {card}"
+    );
+    let stored_before = stored_live_children(&s, &card_id).await;
+    assert!(
+        stored_before.to_string().contains("ses_child"),
+        "coordinator should have persisted the live child, got: {stored_before}"
+    );
+
+    // Phase B: the child finishes; the session list still knows it (idle),
+    // and the parent is active again so the card must stay In Progress.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.active.remove("ses_child");
+        st.active.insert(session_id.clone());
+        // Keep the child listed with parentID: it is known-but-idle, so it
+        // must no longer be treated as a live child.
+        st.session_list = json!({ "data": [
+            { "id": session_id, "projectID": "oc-1" },
+            { "id": "ses_child", "projectID": "oc-1", "parentID": session_id,
+              "agent": "tdd-tester" }
+        ]});
+    }
+    tick_ok(&s).await;
+
+    assert_eq!(
+        card_kind(&s, &card_id).await,
+        "in_progress",
+        "parent is still active, so the card must not finish to Review"
+    );
+    let card = fetch_card_ok(&s, &card_id).await;
+    assert_eq!(
+        card["live_child_session_ids"],
+        json!([]),
+        "finished child must not be reported live: {card}"
+    );
+    assert_eq!(
+        card["live_session_tree"],
+        json!([]),
+        "finished child must not appear in the live tree: {card}"
+    );
+    let stored_after = stored_live_children(&s, &card_id).await;
+    assert_eq!(
+        stored_after,
+        json!([]),
+        "tick must clear persisted live children when they finish while the parent is active; \
+         stored column was: {stored_after}"
+    );
+}
+
+/// A human drag out of In Progress (here to Review) must clear the stored
+/// liveness entries too, not just rely on the read path hiding them for
+/// non-In-Progress cards. Done/Blocked already do this; Review and Ready
+/// are the uncovered transition paths.
+#[tokio::test]
+async fn patch_move_out_of_in_progress_clears_stored_live_children() {
+    let s = setup().await;
+    let (card_id, session_id) = dispatch_and_accept(&s).await;
+
+    // Control: a freshly accepted card has no stale children.
+    assert_eq!(
+        stored_live_children(&s, &card_id).await,
+        json!([]),
+        "fresh in_progress card should have no stored children"
+    );
+
+    let stale = json!([{ "id": "ses_stale", "parent_id": session_id,
+                         "role": "subagent", "running": true }]);
+    set_stored_live_children(&s, &card_id, &stale).await;
+    assert_eq!(
+        stored_live_children(&s, &card_id).await,
+        stale,
+        "stale children should be seeded for the move"
+    );
+
+    let review_id = list_by_kind(&get_board_ok(&s).await, "review")["id"]
+        .as_str()
+        .expect("review id")
+        .to_owned();
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_id": review_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "move to review: {body}");
+    assert_eq!(card_kind(&s, &card_id).await, "review");
+
+    // Control: the read path already hides stale children off In Progress.
+    let card = fetch_card_ok(&s, &card_id).await;
+    assert_eq!(
+        card["live_child_session_ids"],
+        json!([]),
+        "Review cards must not surface stale children: {card}"
+    );
+    assert_eq!(card["live_session_tree"], json!([]), "card: {card}");
+
+    // The regression: the persisted column must be cleared as well, so a
+    // later move back into In Progress cannot resurrect a dead child.
+    let stored_after = stored_live_children(&s, &card_id).await;
+    assert_eq!(
+        stored_after,
+        json!([]),
+        "leaving in_progress must clear stored live children; persisted column was: {stored_after}"
     );
 }

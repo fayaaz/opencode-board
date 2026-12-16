@@ -197,10 +197,14 @@ Clicking an entry opens the card drawer as before.
 
 The data is additive on card JSON: `quick_view` carries
 `ticket_key`, `running`, `implementer`, `reviewer` and a nested `tree`, while
-`live_session_tree` exposes the flat live-session nodes (the legacy
-`live_child_session_ids` string list is unchanged). It is derived from board
-storage only, so the board never makes an extra OpenCode call to render it,
-and it updates live over the existing WebSocket refresh.
+`live_session_tree` exposes the flat live-session nodes for an In Progress card
+(the legacy `live_child_session_ids` string list keeps its shape). Stored
+liveness data on a card that has left In Progress is stale and serializes as
+empty, so `running` only reflects corroborated live state (a stale
+`reviewing` status without an owner lease does not glow, and neither does a
+review superseded by a landing start or failure, even with a valid lease). It is derived from
+board storage only, so the board never makes an extra OpenCode call to render
+it, and it updates live over the existing WebSocket refresh.
 
 ## Configuration
 
@@ -254,8 +258,8 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
      part with no child link always blocks. Descendant activity also counts
      toward seen-active, and a parent never seen active this residency
      still finishes when every known descendant is idle and the transcript
-     has output. Live child session ids are surfaced on the card as
-     `live_child_session_ids`, alongside an additive `live_session_tree`
+     has output. Live child session ids of an In Progress card are surfaced
+     as `live_child_session_ids`, alongside an additive `live_session_tree`
      with each live child's parent link, role and agent/model identity when
      the OpenCode session list exposes it. Only positive,
      corroborated running signals block finishing — absent/unknown status

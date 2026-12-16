@@ -147,7 +147,11 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
    before its session is seen active again — but descendant activity
    counts toward seen-active, and a never-seen parent still finishes via
    a backstop when every known descendant is idle, the transcript has
-   output, and real git evidence passes. A card
+   output, and real git evidence passes. Child liveness
+   (`cards.live_child_sessions`) follows the same residency: it is
+   corroborated against the live session list each tick (also while the
+   parent is active), cleared whenever the card leaves In Progress, and
+   only surfaced for In Progress cards. A card
    with a pending `question` tool call/form →
    **Blocked** with the question in `last_error` (the session is paused, not
    dead; answering from the UI's Agent questions inbox returns it to
@@ -559,7 +563,15 @@ via the `board_review_verdict` plugin tool or `board review-verdict` CLI
 (`POST /api/cards/{id}/review-verdict`); the streamed `REVIEW_VERDICT`
 text/JSON fallback is retained, and a terminal result with no verdict is
 an actionable failure naming the tool. Reviewer failure/timeout/no-verdict
-leaves the card in Review with `needs_human`; human
+leaves the card in Review with `needs_human`. Starting or failing a landing
+supersedes an in-flight review: its stale `reviewing` marker (status,
+verdict, owner, lease) is cleared without replaying that generation's
+verdict, and `quick_view` stops reporting the reviewer running even while
+its lease is still valid. Reviewer reconciliation corroborates a
+permanently `running` async subagent (`task`) tool part against the active
+session set (OPENCO-70): an idle child does not keep the marker alive, a
+synchronous unlinked running tool still blocks, and a failed active-set
+fetch is fail-safe (keeps waiting). Human
 Approve/Request changes/Interrupt always remain possible, and card-scoped
 tokens/reviewer review-scoped tokens never gain human-only
 approve/landing-choice, card-edit, landing or merge access.
