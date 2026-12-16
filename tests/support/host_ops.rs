@@ -659,3 +659,95 @@ pub async fn spawn_fake_host_operation(block: Value) {
         .send()
         .await;
 }
+
+/// Split a POSIX shell command into simple words, supporting single-quoted
+/// segments and the `'\\''` escape used by `shell_quote_assignment`.
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    in_word = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
+/// Parse a `board host-op <operation> --args-json <json>` shell command issued
+/// by the board through the OpenCode session shell API.
+pub fn parse_host_op_command(command: &str) -> Option<(String, Value)> {
+    let words = split_shell_words(command.trim());
+    if words.len() < 5 || words[0] != "board" || words[1] != "host-op" {
+        return None;
+    }
+    let mut operation: Option<String> = None;
+    let mut args: Option<Value> = None;
+    let mut index = 2;
+    while index < words.len() {
+        match words[index].as_str() {
+            "--args-json" => {
+                args = words
+                    .get(index + 1)
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                index += 2;
+            }
+            other => {
+                if operation.is_none() && !other.starts_with('-') {
+                    operation = Some(other.to_owned());
+                }
+                index += 1;
+            }
+        }
+    }
+    Some((operation?, args.unwrap_or_else(|| json!({}))))
+}
+
+/// Envelope printed by `board host-op` for a structured operation result.
+pub fn host_op_result_envelope(result: Value) -> String {
+    json!({ "ok": true, "result": result }).to_string()
+}
+
+/// PATH with this repository's `tools/` directory prepended so fake OpenCode
+/// session shells can run the real `board host-op` CLI.
+pub fn shell_path_with_board_cli() -> String {
+    let tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools");
+    match std::env::var("PATH") {
+        Ok(existing) if !existing.is_empty() => {
+            format!("{}:{existing}", tools.display())
+        }
+        _ => tools.display().to_string(),
+    }
+}

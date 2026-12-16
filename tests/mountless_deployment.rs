@@ -559,6 +559,7 @@ async fn fake_session_shell(
         .arg("-c")
         .arg(&command)
         .current_dir(&cwd)
+        .env("PATH", host_ops::shell_path_with_board_cli())
         .kill_on_drop(true)
         .output()
         .await;

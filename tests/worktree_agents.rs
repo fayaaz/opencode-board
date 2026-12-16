@@ -956,11 +956,19 @@ async fn fake_session_shell(
         }
         cwd
     };
+    if let Some((operation, params)) = host_ops::parse_host_op_command(&command) {
+        state
+            .lock()
+            .expect("fake state lock")
+            .host_operations
+            .push(json!({ "operation": operation, "params": params }));
+    }
     let started_ms = now_ms();
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         .arg(&command)
         .current_dir(&session_cwd)
+        .env("PATH", host_ops::shell_path_with_board_cli())
         .kill_on_drop(true);
     let (status, exit, output) =
         match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {

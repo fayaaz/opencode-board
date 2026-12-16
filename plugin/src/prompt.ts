@@ -129,14 +129,12 @@ export function extractCredentialsFromMessages(
   return undefined;
 }
 
-export type WorkflowContextKind = "workflow-command" | "host-operation";
+export type WorkflowContextKind = "workflow-command";
 
 /**
  * Per-run host workflow command context delivered in a fenced
  * ```board-workflow JSON block. Unlike the per-card dispatch token this
  * credential is one-time and scoped to a single command run's callback.
- * Host-operation blocks carry `kind: "host-operation"`, an `operation`
- * name and fixed `args` instead of a shell command/cwd.
  */
 export interface WorkflowContext {
   kind: WorkflowContextKind;
@@ -150,8 +148,6 @@ export interface WorkflowContext {
   timeout_seconds: number;
   card_id?: string;
   project_id?: string;
-  operation?: string;
-  args?: Record<string, unknown>;
 }
 
 function workflowContextFromValue(value: unknown, fallbackUrl?: string): WorkflowContext | undefined {
@@ -160,22 +156,12 @@ function workflowContextFromValue(value: unknown, fallbackUrl?: string): Workflo
   const runId = typeof record.run_id === "string" ? record.run_id.trim() : "";
   const token = typeof record.token === "string" && HEX_64.test(record.token) ? record.token : undefined;
   const rawKind = typeof record.kind === "string" ? record.kind : "workflow-command";
-  if (rawKind !== "workflow-command" && rawKind !== "host-operation") return undefined;
-  const kind = rawKind as WorkflowContextKind;
+  if (rawKind !== "workflow-command") return undefined;
+  const kind: WorkflowContextKind = "workflow-command";
   if (!runId || !token) return undefined;
-  let operation: string | undefined;
-  let args: Record<string, unknown> | undefined;
-  if (kind === "host-operation") {
-    operation = typeof record.operation === "string" ? record.operation.trim() : "";
-    if (!operation) return undefined;
-    args =
-      typeof record.args === "object" && record.args !== null && !Array.isArray(record.args)
-        ? (record.args as Record<string, unknown>)
-        : {};
-  }
   const command = typeof record.command === "string" ? record.command : "";
   const cwd = typeof record.cwd === "string" ? record.cwd : "";
-  if (kind === "workflow-command" && (!command || !cwd)) return undefined;
+  if (!command || !cwd) return undefined;
   const url =
     (typeof record.url === "string" ? normalizeBoardUrl(record.url) : undefined) ??
     (fallbackUrl ? normalizeBoardUrl(fallbackUrl) : undefined) ??
@@ -192,7 +178,7 @@ function workflowContextFromValue(value: unknown, fallbackUrl?: string): Workflo
   const timeout = typeof record.timeout_seconds === "number" && Number.isFinite(record.timeout_seconds) && record.timeout_seconds > 0
     ? record.timeout_seconds
     : 300;
-  const context: WorkflowContext = {
+  return {
     kind,
     run_id: runId,
     token,
@@ -205,11 +191,6 @@ function workflowContextFromValue(value: unknown, fallbackUrl?: string): Workflo
     card_id: typeof record.card_id === "string" ? record.card_id : undefined,
     project_id: typeof record.project_id === "string" ? record.project_id : undefined,
   };
-  if (kind === "host-operation") {
-    context.operation = operation;
-    context.args = args ?? {};
-  }
-  return context;
 }
 
 /**
@@ -326,83 +307,6 @@ export class SessionWorkflowContextCache extends SessionContextCache<WorkflowCon
   }
 }
 
-/**
- * Per-run host operation context delivered in a fenced
- * ```board-host-operation JSON block. The one-time token authorizes only the
- * structured callback for this single run; the plugin executes the operation
- * host-side and reports the result.
- */
-export interface HostOperationContext {
-  run_id: string;
-  token: string;
-  url: string;
-  callback_url: string;
-  operation: string;
-  params: Record<string, unknown>;
-  timeout_seconds: number;
-  card_id?: string;
-  project_id?: string;
-}
-
-function hostOperationContextFromValue(value: unknown, fallbackUrl?: string): HostOperationContext | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const record = value as Record<string, unknown>;
-  const runId = typeof record.run_id === "string" ? record.run_id.trim() : "";
-  const token = typeof record.token === "string" && HEX_64.test(record.token) ? record.token : undefined;
-  const operation = typeof record.operation === "string" ? record.operation.trim() : "";
-  if (!runId || !token || !operation) return undefined;
-  const url =
-    (typeof record.url === "string" ? normalizeBoardUrl(record.url) : undefined) ??
-    (fallbackUrl ? normalizeBoardUrl(fallbackUrl) : undefined) ??
-    "http://127.0.0.1:8787";
-  const callbackUrl =
-    (typeof record.callback_url === "string" ? record.callback_url : undefined) ??
-    `${url}/api/host-operations/${encodeURIComponent(runId)}/complete`;
-  const params =
-    typeof record.params === "object" && record.params !== null && !Array.isArray(record.params)
-      ? (record.params as Record<string, unknown>)
-      : {};
-  const timeout =
-    typeof record.timeout_seconds === "number" &&
-    Number.isFinite(record.timeout_seconds) &&
-    record.timeout_seconds > 0
-      ? record.timeout_seconds
-      : 300;
-  return {
-    run_id: runId,
-    token,
-    url,
-    callback_url: callbackUrl,
-    operation,
-    params,
-    timeout_seconds: timeout,
-    card_id: typeof record.card_id === "string" ? record.card_id : undefined,
-    project_id: typeof record.project_id === "string" ? record.project_id : undefined,
-  };
-}
-
-export function parseHostOperationContext(
-  text: string,
-  fallbackUrl?: string,
-): HostOperationContext | undefined {
-  if (!text) return undefined;
-  return parseFencedContextBlock(text, "board-host-operation", hostOperationContextFromValue, fallbackUrl);
-}
-
-export function extractHostOperationContextFromMessages(
-  messages: readonly unknown[],
-  fallbackUrl?: string,
-): HostOperationContext | undefined {
-  return extractContextFromMessages(messages, (text) => parseHostOperationContext(text, fallbackUrl));
-}
-
-/** In-memory cache of the latest host operation context per session. */
-export class SessionHostOperationContextCache extends SessionContextCache<HostOperationContext> {
-  constructor() {
-    super(parseHostOperationContext);
-  }
-}
-
 export class SessionCredentialCache {
   readonly #bySession = new Map<string, BoardCredentials>();
 
@@ -447,12 +351,10 @@ export function createPromptHook(
   cache: SessionCredentialCache,
   fallbackUrl?: string,
   workflowCache?: SessionWorkflowContextCache,
-  hostOperationCache?: SessionHostOperationContextCache,
 ): (event: SessionPromptEventLike) => void {
   return (event) => {
     const text = event.prompt?.text ?? "";
     cache.observePrompt(String(event.sessionID), text, fallbackUrl);
     workflowCache?.observePrompt(String(event.sessionID), text, fallbackUrl);
-    hostOperationCache?.observePrompt(String(event.sessionID), text, fallbackUrl);
   };
 }

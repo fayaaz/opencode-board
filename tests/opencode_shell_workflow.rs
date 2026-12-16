@@ -393,6 +393,7 @@ async fn fake_session_shell(
         }
     }
 
+    let is_host_operation = host_ops::parse_host_op_command(&command).is_some();
     let (
         route_missing,
         shell_http_error,
@@ -409,33 +410,35 @@ async fn fake_session_shell(
             .get(&id)
             .map(|session| session.agent.clone())
             .unwrap_or_default();
-        st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
-        st.shell_calls.push(ShellCall {
-            session_id: id.clone(),
-            agent: agent.clone(),
-            command: command.clone(),
-            cwd: session_cwd.clone(),
-            raw: raw.clone(),
-            accepted_body: body_error.is_none(),
-        });
+        if !is_host_operation {
+            st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
+            st.shell_calls.push(ShellCall {
+                session_id: id.clone(),
+                agent: agent.clone(),
+                command: command.clone(),
+                cwd: session_cwd.clone(),
+                raw: raw.clone(),
+                accepted_body: body_error.is_none(),
+            });
+        }
         let route_missing = st.shell_route_missing;
         let shell_http_error = st.shell_http_error.clone();
         let long_running = st
             .long_running_command
             .as_ref()
-            .filter(|(needle, _)| command.contains(needle))
+            .filter(|(needle, _)| !is_host_operation && command.contains(needle))
             .map(|(_, duration)| *duration);
         let status_override = st
             .status_overrides
             .iter()
-            .find(|(needle, _, _, _)| command.contains(needle))
+            .find(|(needle, _, _, _)| !is_host_operation && command.contains(needle))
             .cloned();
         let exit_override = st
             .exit_overrides
             .iter()
-            .find(|(needle, _, _, _)| command.contains(needle))
+            .find(|(needle, _, _, _)| !is_host_operation && command.contains(needle))
             .cloned();
-        let execute_shell_commands = st.execute_shell_commands;
+        let execute_shell_commands = st.execute_shell_commands || is_host_operation;
         (
             route_missing,
             shell_http_error,
@@ -496,6 +499,7 @@ async fn fake_session_shell(
             cmd.arg("-c")
                 .arg(&command)
                 .current_dir(&session_cwd)
+                .env("PATH", host_ops::shell_path_with_board_cli())
                 .kill_on_drop(true);
             match cmd.output().await {
                 Ok(out) => {
@@ -534,10 +538,14 @@ async fn fake_session_shell(
         };
 
     let mut st = state.lock().expect("fake lock");
-    st.shell_counter += 1;
-    let counter = st.shell_counter;
-    let shell_id = format!("sh_{counter}");
-    let message_id = format!("msg_shell_{counter}");
+    let (shell_id, message_id) = if is_host_operation {
+        let counter = st.shells.len() + 1;
+        (format!("hostsh_{counter}"), format!("msg_hostsh_{counter}"))
+    } else {
+        st.shell_counter += 1;
+        let counter = st.shell_counter;
+        (format!("sh_{counter}"), format!("msg_shell_{counter}"))
+    };
     let completed_ms = if status == "running" {
         None
     } else {

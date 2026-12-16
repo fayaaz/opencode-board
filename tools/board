@@ -37,6 +37,7 @@ Commands:
     board attachments <id>
     board download <id> <attachment-id> <output-path>
     board wait <id> [--timeout SECONDS]
+    board host-op <operation> [--args-json JSON]
 
 `board wait` exit codes: 0 = review, 2 = done, 3 = blocked,
 124 = timeout, 1 = error (including 401 expired/revoked token).
@@ -47,6 +48,9 @@ import base64
 import json
 import mimetypes
 import os
+import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -739,6 +743,924 @@ def cmd_wait(args):
             time.sleep(interval)
 
 
+# ---------------------------------------------------------------------------
+# Deterministic host operations (`board host-op`).
+#
+# The board container is a mountless control plane and never touches host
+# project/worktree files directly. Fixed git/filesystem/agent/project
+# operations are executed on the host through the OpenCode session shell API
+# by running this CLI (`board host-op <operation> --args-json <json>`), which
+# prints a structured JSON envelope `{"ok": true, "result": {...}}` (or
+# `{"ok": false, "error": "..."}` on a fatal validation/execution error).
+# Git always runs with argument arrays (`shell=False`), never through a shell
+# string; arbitrary commands are never accepted.
+# ---------------------------------------------------------------------------
+
+HOST_OP_MAX_READ_BYTES = 1024 * 1024
+HOST_OP_GIT_TIMEOUT_SECS = 120
+HOST_OP_SAFE_GIT_SUBCOMMANDS = frozenset(
+    [
+        "rev-parse",
+        "status",
+        "show-ref",
+        "checkout",
+        "merge-base",
+        "rev-list",
+        "add",
+        "commit",
+        "worktree",
+        "merge",
+        "rebase",
+        "diff",
+        "ls-files",
+        "restore",
+        "stash",
+        "branch",
+    ]
+)
+HOST_OP_FORBIDDEN_CONTROL_CHARS = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+)
+
+
+def _host_arg_str(args, key):
+    value = args.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _host_arg_strs(args, key):
+    value = args.get(key)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _host_arg_bool(args, key):
+    return args.get(key) is True
+
+
+def _host_require_abs(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} is required")
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL bytes")
+    if not os.path.isabs(value):
+        raise ValueError(f"{field} must be an absolute host path")
+    return value
+
+
+def _host_require_string_array(value, field):
+    if not isinstance(value, list) or len(value) == 0:
+        raise ValueError(f"{field} must be a non-empty array")
+    result = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ValueError(f"{field}[{index}] must be a string")
+        result.append(item)
+    return result
+
+
+def _host_combine_outputs(parts):
+    cleaned = [str(part).rstrip() for part in parts]
+    return "\n".join(part for part in cleaned if part)
+
+
+def _host_decode(raw):
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    return raw.decode("utf-8", "replace")
+
+
+def _host_git_run(directory, args, timeout_secs=HOST_OP_GIT_TIMEOUT_SECS):
+    env = os.environ.copy()
+    for key, value in [
+        ("GIT_AUTHOR_NAME", "opencode-board"),
+        ("GIT_COMMITTER_NAME", "opencode-board"),
+        ("GIT_AUTHOR_EMAIL", "board@local"),
+        ("GIT_COMMITTER_EMAIL", "board@local"),
+    ]:
+        if key not in env:
+            env[key] = value
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(directory), *[str(arg) for arg in args]],
+            capture_output=True,
+            env=env,
+            timeout=max(1.0, float(timeout_secs)),
+            shell=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = _host_decode(exc.stdout)
+        stderr = _host_decode(exc.stderr)
+        message = f"git timed out after {timeout_secs} second(s)"
+        if stderr.strip():
+            stderr = stderr.rstrip() + "\n" + message
+        else:
+            stderr = message
+        raw = stdout
+        if stderr:
+            if raw and not raw.endswith("\n"):
+                raw += "\n"
+            raw += stderr
+        return {
+            "ok": False,
+            "stdout": stdout,
+            "stderr": stderr,
+            "output_raw": raw,
+            "timed_out": True,
+        }
+    except OSError as exc:
+        message = f"failed to run git: {exc}"
+        return {
+            "ok": False,
+            "stdout": "",
+            "stderr": message,
+            "output_raw": message,
+            "timed_out": False,
+        }
+    stdout = _host_decode(completed.stdout)
+    stderr = _host_decode(completed.stderr)
+    raw = stdout
+    if stderr:
+        if raw and not raw.endswith("\n"):
+            raw += "\n"
+        raw += stderr
+    return {
+        "ok": completed.returncode == 0,
+        "stdout": stdout,
+        "stderr": stderr,
+        "output_raw": raw,
+        "timed_out": False,
+    }
+
+
+def _host_git_snake(directory, args, timeout_secs=HOST_OP_GIT_TIMEOUT_SECS):
+    result = _host_git_run(directory, args, timeout_secs)
+    result["output"] = _host_combine_outputs([result["stdout"], result["stderr"]])
+    return result
+
+
+def _host_landing_dir_for(main_dir, id8):
+    norm = main_dir.rstrip("/") or "/"
+    base = os.path.basename(norm) if norm != "/" else ""
+    parent = os.path.dirname(norm) if norm != "/" else "/"
+    return os.path.join(parent, ".board-landings", f"{base}-{id8}")
+
+
+def _host_parse_status_paths(output):
+    paths = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        rest = line[3:].strip() if len(line) > 3 else ""
+        if " -> " in rest:
+            rest = rest.split(" -> ", 1)[1].strip()
+        cleaned = rest.strip('"')
+        if cleaned and cleaned not in paths:
+            paths.append(cleaned)
+    return paths
+
+
+def _host_line_paths(output):
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _host_fs_stat(args):
+    path = _host_arg_str(args, "path")
+    if path is None:
+        return {
+            "ok": False,
+            "exists": False,
+            "is_dir": False,
+            "is_file": False,
+            "error": "path is required",
+        }
+    try:
+        os.stat(path)
+        return {
+            "ok": True,
+            "exists": True,
+            "is_dir": os.path.isdir(path),
+            "is_file": os.path.isfile(path),
+        }
+    except FileNotFoundError:
+        return {
+            "ok": True,
+            "exists": False,
+            "is_dir": False,
+            "is_file": False,
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "exists": False,
+            "is_dir": False,
+            "is_file": False,
+            "error": str(exc),
+        }
+
+
+def _host_fs_read_text(args):
+    path = _host_arg_str(args, "path")
+    if path is None:
+        return {
+            "ok": False,
+            "exists": False,
+            "is_file": False,
+            "content": "",
+            "error": "path is required",
+        }
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return {
+            "ok": True,
+            "exists": False,
+            "is_file": False,
+            "content": "",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "exists": False,
+            "is_file": False,
+            "content": "",
+            "error": str(exc),
+        }
+    if not os.path.isfile(path):
+        return {
+            "ok": True,
+            "exists": True,
+            "is_file": False,
+            "content": "",
+        }
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(HOST_OP_MAX_READ_BYTES)
+        return {
+            "ok": True,
+            "exists": True,
+            "is_file": True,
+            "content": data.decode("utf-8", "replace"),
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "exists": True,
+            "is_file": True,
+            "content": "",
+            "error": str(exc),
+        }
+
+
+def _host_fs_write_text(args):
+    path = _host_arg_str(args, "path")
+    if path is None:
+        return {"ok": False, "path": "", "error": "path is required"}
+    content = _host_arg_str(args, "content") or ""
+    parent = os.path.dirname(path)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as exc:
+            return {"ok": False, "path": path, "error": str(exc)}
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        return {"ok": True, "path": path}
+    except OSError as exc:
+        return {"ok": False, "path": path, "error": str(exc)}
+
+
+def _host_landing_layout(args):
+    main_dir = _host_arg_str(args, "main_dir") or ""
+    worktree = _host_arg_str(args, "worktree") or ""
+    id8 = _host_arg_str(args, "id8") or ""
+    landing_dir = _host_landing_dir_for(main_dir, id8)
+    worktree_agents = os.path.join(worktree, "AGENTS.md") if worktree.strip() else ""
+    return {
+        "ok": True,
+        "landing_dir": landing_dir,
+        "local_landing": os.path.join(main_dir, ".opencode", "landing.md"),
+        "main_agents": os.path.join(main_dir, "AGENTS.md"),
+        "worktree_agents": worktree_agents,
+        "releasing_docs": os.path.join(main_dir, "docs", "releasing.md"),
+        "memory": os.path.join(main_dir, ".opencode", "memory.md"),
+    }
+
+
+def _host_git_is_repo(args):
+    directory = _host_arg_str(args, "dir") or ""
+    res = _host_git_snake(directory, ["rev-parse", "--git-dir"])
+    return {"ok": res["ok"], "output": res["output"]}
+
+
+def _host_git_head(args):
+    directory = _host_arg_str(args, "dir") or ""
+    res = _host_git_snake(directory, ["rev-parse", "HEAD"])
+    return {
+        "ok": res["ok"],
+        "commit": res["stdout"].strip(),
+        "output": res["output"],
+    }
+
+
+def _host_git_branch(args):
+    directory = _host_arg_str(args, "dir") or ""
+    res = _host_git_snake(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
+    return {
+        "ok": res["ok"],
+        "branch": res["stdout"].strip(),
+        "output": res["output"],
+    }
+
+
+def _host_git_status(args):
+    directory = _host_arg_str(args, "dir") or ""
+    res = _host_git_snake(directory, ["status", "--porcelain"])
+    return {
+        "ok": res["ok"],
+        "paths": _host_parse_status_paths(res["stdout"]),
+        "output": res["output"],
+    }
+
+
+def _host_git_checkout_branch(args):
+    directory = _host_arg_str(args, "dir") or ""
+    branch = _host_arg_str(args, "branch") or ""
+    force = _host_arg_bool(args, "force")
+    res = _host_git_snake(
+        directory,
+        ["checkout", "-B", branch] if force else ["checkout", branch],
+    )
+    return {"ok": res["ok"], "output": res["output"]}
+
+
+def _host_git_ensure_branch(args):
+    directory = _host_arg_str(args, "dir") or ""
+    branch = _host_arg_str(args, "branch") or ""
+    current = _host_git_snake(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if not current["ok"]:
+        return {"ok": False, "branch": branch, "output": current["output"]}
+    if current["stdout"].strip() == branch:
+        return {"ok": True, "branch": branch, "output": current["output"]}
+    ref_name = f"refs/heads/{branch}"
+    exists = _host_git_snake(
+        directory, ["show-ref", "--verify", "--quiet", ref_name]
+    )
+    res = _host_git_snake(
+        directory,
+        ["checkout", branch] if exists["ok"] else ["checkout", "-b", branch],
+    )
+    output = _host_combine_outputs([current["output"], res["output"]])
+    return {"ok": res["ok"], "branch": branch, "output": output}
+
+
+def _host_git_merge_base(args):
+    directory = _host_arg_str(args, "dir") or ""
+    a = _host_arg_str(args, "a") or ""
+    b = _host_arg_str(args, "b") or ""
+    res = _host_git_snake(directory, ["merge-base", a, b])
+    return {
+        "ok": res["ok"],
+        "merge_base": res["stdout"].strip(),
+        "output": res["output"],
+    }
+
+
+def _host_git_count_commits(args):
+    directory = _host_arg_str(args, "dir") or ""
+    base = _host_arg_str(args, "base") or ""
+    tip = _host_arg_str(args, "tip") or ""
+    res = _host_git_snake(directory, ["rev-list", "--count", f"{base}..{tip}"])
+    trimmed = res["stdout"].strip()
+    valid = bool(re.match(r"^-?\d+$", trimmed))
+    parsed = int(trimmed) if valid else 0
+    return {
+        "ok": res["ok"] and valid,
+        "count": parsed,
+        "output": res["output"],
+    }
+
+
+def _host_git_diff_name_only(args):
+    directory = _host_arg_str(args, "dir") or ""
+    from_ref = _host_arg_str(args, "from") or ""
+    to_ref = _host_arg_str(args, "to") or ""
+    res = _host_git_snake(directory, ["diff", "--name-only", from_ref, to_ref])
+    return {
+        "ok": res["ok"],
+        "paths": _host_line_paths(res["stdout"]),
+        "output": res["output"],
+    }
+
+
+def _host_git_merge_apply(args):
+    directory = _host_arg_str(args, "dir") or ""
+    branch = _host_arg_str(args, "branch") or ""
+    squash = _host_arg_bool(args, "squash")
+    res = _host_git_snake(
+        directory,
+        ["merge", "--squash", branch]
+        if squash
+        else ["merge", "--no-ff", "--no-commit", branch],
+    )
+    return {"ok": res["ok"], "output": res["output"]}
+
+
+def _host_git_rebase_branch(args):
+    directory = _host_arg_str(args, "dir") or ""
+    branch = _host_arg_str(args, "branch") or ""
+    onto = _host_arg_str(args, "onto") or ""
+    checkout = _host_git_snake(directory, ["checkout", "--detach", branch])
+    if not checkout["ok"]:
+        return {"ok": False, "output": checkout["output"]}
+    rebase = _host_git_snake(directory, ["rebase", onto])
+    output = _host_combine_outputs([checkout["output"], rebase["output"]])
+    return {"ok": rebase["ok"], "output": output}
+
+
+def _host_git_conflicted_files(args):
+    directory = _host_arg_str(args, "dir") or ""
+    res = _host_git_snake(directory, ["diff", "--name-only", "--diff-filter=U"])
+    return {
+        "ok": res["ok"],
+        "files": _host_line_paths(res["stdout"]),
+        "output": res["output"],
+    }
+
+
+def _host_git_abort(args):
+    directory = _host_arg_str(args, "dir") or ""
+    mode = _host_arg_str(args, "mode") or ""
+    if mode not in ("merge", "rebase"):
+        return {
+            "ok": False,
+            "output": "",
+            "error": "mode must be merge or rebase",
+        }
+    res = _host_git_snake(directory, [mode, "--abort"])
+    return {"ok": res["ok"], "output": res["output"]}
+
+
+def _host_git_commit(args):
+    directory = _host_arg_str(args, "dir") or ""
+    message = _host_arg_str(args, "message") or ""
+    res = _host_git_snake(directory, ["commit", "-m", message])
+    return {"ok": res["ok"], "output": res["output"]}
+
+
+def _host_git_stash_paths(args):
+    directory = _host_arg_str(args, "dir") or ""
+    message = _host_arg_str(args, "message") or ""
+    paths = _host_arg_strs(args, "paths")
+    res = _host_git_snake(
+        directory, ["stash", "push", "-u", "-m", message, "--", *paths]
+    )
+    return {"ok": res["ok"], "output": res["output"]}
+
+
+def _host_git_clean_paths(args):
+    directory = _host_arg_str(args, "dir") or ""
+    paths = _host_arg_strs(args, "paths")
+    outputs = []
+    errors = []
+    for path in paths:
+        tracked = _host_git_snake(
+            directory, ["ls-files", "--error-unmatch", "--", path]
+        )
+        if tracked["ok"]:
+            restore = _host_git_snake(
+                directory, ["restore", "--staged", "--worktree", "--", path]
+            )
+            if restore["output"]:
+                outputs.append(restore["output"])
+            if not restore["ok"]:
+                errors.append(f"could not restore tracked path {path}")
+        else:
+            full = path if os.path.isabs(path) else os.path.join(directory, path)
+            if os.path.exists(full):
+                try:
+                    if os.path.isdir(full):
+                        shutil.rmtree(full)
+                    else:
+                        os.unlink(full)
+                except OSError as exc:
+                    errors.append(f"could not remove untracked path {path}: {exc}")
+    result = {"ok": len(errors) == 0, "output": _host_combine_outputs(outputs)}
+    if errors:
+        result["error"] = "; ".join(errors)
+    return result
+
+
+def _host_git_merge_ff_only(args):
+    directory = _host_arg_str(args, "dir") or ""
+    commit = _host_arg_str(args, "commit") or ""
+    res = _host_git_snake(directory, ["merge", "--ff-only", commit])
+    return {"ok": res["ok"], "output": res["output"]}
+
+
+def _host_git_worktree_add_detached(args):
+    main_dir = _host_arg_str(args, "main_dir") or ""
+    id8 = _host_arg_str(args, "id8") or ""
+    head = _host_arg_str(args, "head") or ""
+    landing_dir = _host_landing_dir_for(main_dir, id8)
+    try:
+        os.makedirs(os.path.dirname(landing_dir), exist_ok=True)
+    except OSError:
+        pass
+    res = _host_git_snake(
+        main_dir, ["worktree", "add", "--detach", landing_dir, head]
+    )
+    return {"ok": res["ok"], "path": landing_dir, "output": res["output"]}
+
+
+def _host_git_worktree_remove(args):
+    main_dir = _host_arg_str(args, "main_dir") or ""
+    landing_dir = _host_arg_str(args, "landing_dir") or ""
+    outputs = []
+    remove = _host_git_snake(
+        main_dir, ["worktree", "remove", "--force", landing_dir]
+    )
+    outputs.append(remove["output"])
+    if os.path.exists(landing_dir):
+        try:
+            if os.path.isdir(landing_dir):
+                shutil.rmtree(landing_dir)
+            else:
+                os.unlink(landing_dir)
+        except OSError:
+            pass
+    prune = _host_git_snake(main_dir, ["worktree", "prune"])
+    outputs.append(prune["output"])
+    return {"ok": True, "output": _host_combine_outputs(outputs)}
+
+
+def _host_git_bridge(args):
+    directory = _host_require_abs(args.get("dir"), "dir")
+    raw_args = _host_require_string_array(args.get("args"), "args")
+    subcommand = raw_args[0]
+    if subcommand not in HOST_OP_SAFE_GIT_SUBCOMMANDS:
+        raise ValueError(
+            f"git subcommand `{subcommand}` is not allowed by the host bridge"
+        )
+    for arg in raw_args:
+        if HOST_OP_FORBIDDEN_CONTROL_CHARS.search(arg):
+            raise ValueError("git arguments must not contain control characters")
+        if (
+            arg == "-c"
+            or arg == "--exec-path"
+            or arg.startswith("--exec-path=")
+            or arg.startswith("--config-env=")
+        ):
+            raise ValueError(
+                f"git argument `{arg}` is not allowed by the host bridge"
+            )
+    res = _host_git_run(directory, raw_args)
+    output = res["output_raw"]
+    if res["timed_out"] and not output.rstrip().endswith("second(s)"):
+        if output and not output.endswith("\n"):
+            output += "\n"
+        output += (
+            f"host git operation timed out after {HOST_OP_GIT_TIMEOUT_SECS} second(s)"
+        )
+    return {
+        "success": res["ok"],
+        "output": output,
+        "timed_out": res["timed_out"],
+    }
+
+
+def _host_fs_structured(action):
+    try:
+        result = action()
+        out = {"ok": True}
+        out.update(result)
+        return out
+    except Exception as exc:  # structured failure, like the plugin bridge
+        return {"ok": False, "error": str(exc)}
+
+
+def _host_list_agent_files(project_dir, include_content=False):
+    agents_dir = os.path.join(project_dir, ".opencode", "agents")
+    try:
+        entries = list(os.scandir(agents_dir))
+    except FileNotFoundError:
+        return []
+    agents = []
+    for entry in entries:
+        if not entry.is_file(follow_symlinks=False) or not entry.name.endswith(".md"):
+            continue
+        path = os.path.join(agents_dir, entry.name)
+        info = entry.stat()
+        name = entry.name[: -len(".md")]
+        agent = {"name": name, "slug": name, "file": path, "size": info.st_size}
+        if include_content:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                agent["content"] = handle.read()
+        agents.append(agent)
+    agents.sort(key=lambda item: item["name"])
+    return agents
+
+
+def _host_is_under_root(candidate, root):
+    rel = os.path.relpath(candidate, root)
+    return rel == "." or not (
+        rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel)
+    )
+
+
+def _host_fs_read_file(args):
+    path = _host_require_abs(args.get("path"), "path")
+
+    def action():
+        with open(path, "rb") as handle:
+            data = handle.read()
+        return {
+            "path": path,
+            "content": data.decode("utf-8", "replace"),
+            "size_bytes": len(data),
+        }
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_exists(args):
+    path = _host_require_abs(args.get("path"), "path")
+
+    def action():
+        return {"path": path, "exists": os.access(path, os.F_OK)}
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_is_file(args):
+    path = _host_require_abs(args.get("path"), "path")
+
+    def action():
+        try:
+            return {"path": path, "is_file": os.path.isfile(path)}
+        except OSError:
+            return {"path": path, "is_file": False}
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_is_dir(args):
+    path = _host_require_abs(args.get("path"), "path")
+
+    def action():
+        try:
+            return {"path": path, "is_dir": os.path.isdir(path)}
+        except OSError:
+            return {"path": path, "is_dir": False}
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_canonicalize(args):
+    path = _host_require_abs(args.get("path"), "path")
+
+    def action():
+        try:
+            canonical = os.path.realpath(path)
+        except OSError:
+            canonical = os.path.abspath(path)
+        return {"path": path, "canonical": canonical}
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_list_dir(args):
+    path = _host_require_abs(args.get("path"), "path")
+
+    def action():
+        entries = []
+        with os.scandir(path) as iterator:
+            for entry in iterator:
+                if entry.is_dir(follow_symlinks=False):
+                    kind = "dir"
+                elif entry.is_file(follow_symlinks=False):
+                    kind = "file"
+                elif entry.is_symlink():
+                    kind = "symlink"
+                else:
+                    kind = "other"
+                entries.append({"name": entry.name, "type": kind})
+        entries.sort(key=lambda item: item["name"])
+        return {"path": path, "entries": entries}
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_write_file(args):
+    path = _host_require_abs(args.get("path"), "path")
+    content = args.get("content")
+    if not isinstance(content, str):
+        raise ValueError("content is required")
+
+    def action():
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        return {"path": path, "size_bytes": os.path.getsize(path)}
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_create_dir_all(args):
+    path = _host_require_abs(args.get("path"), "path")
+
+    def action():
+        os.makedirs(path, exist_ok=True)
+        return {"path": path, "created": True}
+
+    return _host_fs_structured(action)
+
+
+def _host_fs_remove_path(args):
+    path = _host_require_abs(args.get("path"), "path")
+    if os.path.realpath(path) == "/":
+        raise ValueError("refusing to remove the host filesystem root")
+    recursive = args.get("recursive") is True
+
+    def action():
+        if not os.path.exists(path):
+            return {"path": path, "removed": False, "recursive": recursive}
+        if os.path.isdir(path):
+            if recursive:
+                shutil.rmtree(path)
+            else:
+                os.rmdir(path)
+        else:
+            os.unlink(path)
+        return {"path": path, "removed": True, "recursive": recursive}
+
+    return _host_fs_structured(action)
+
+
+def _host_agents_list(args):
+    project_dir = _host_require_abs(
+        args.get("project_dir") or args.get("dir"), "project_dir"
+    )
+
+    def action():
+        return {
+            "project_dir": project_dir,
+            "agents": _host_list_agent_files(project_dir, True),
+        }
+
+    return _host_fs_structured(action)
+
+
+def _host_agents_copy(args):
+    from_dir = _host_require_abs(
+        args.get("from_dir") or args.get("project_dir"), "project_dir"
+    )
+    to_dir = _host_require_abs(
+        args.get("to_dir") or args.get("worktree_dir"), "worktree_dir"
+    )
+    assigned_source = _host_arg_str(args, "assigned_source")
+    if assigned_source is not None:
+        assigned_source = assigned_source.strip() or None
+    if assigned_source and not os.path.exists(assigned_source):
+        raise ValueError(f"agent file missing: {assigned_source}")
+
+    def action():
+        agents = _host_list_agent_files(from_dir, False)
+        if not agents:
+            return {"from_dir": from_dir, "to_dir": to_dir, "copied": []}
+        destination = os.path.join(to_dir, ".opencode", "agents")
+        os.makedirs(destination, exist_ok=True)
+        copied = []
+        for agent in agents:
+            target = os.path.join(destination, f"{agent['name']}.md")
+            shutil.copyfile(agent["file"], target)
+            copied.append(agent["name"])
+        return {
+            "from_dir": from_dir,
+            "to_dir": to_dir,
+            "destination": destination,
+            "copied": copied,
+        }
+
+    return _host_fs_structured(action)
+
+
+def _host_project_probe(args):
+    path = _host_require_abs(args.get("path"), "path")
+    raw_roots = args.get("roots")
+    roots = (
+        [root for root in raw_roots if isinstance(root, str) and root.strip()]
+        if isinstance(raw_roots, list)
+        else []
+    )
+
+    def action():
+        exists = True
+        is_dir = False
+        try:
+            is_dir = os.path.isdir(path)
+        except OSError:
+            exists = False
+        is_git = False
+        if exists and is_dir and os.path.exists(os.path.join(path, ".git")):
+            is_git = True
+        try:
+            canonical = os.path.realpath(path)
+        except OSError:
+            canonical = os.path.abspath(path)
+        under_root = False
+        for root in roots:
+            try:
+                canonical_root = os.path.realpath(root)
+            except OSError:
+                canonical_root = os.path.abspath(root)
+            if _host_is_under_root(canonical, canonical_root):
+                under_root = True
+                break
+        return {
+            "path": path,
+            "exists": exists,
+            "is_dir": is_dir,
+            "is_git": is_git,
+            "canonical": canonical,
+            "under_root": under_root,
+            "parent": os.path.dirname(canonical),
+        }
+
+    return _host_fs_structured(action)
+
+
+_HOST_SNAKE_OPERATIONS = {
+    "fs_stat": _host_fs_stat,
+    "fs_read_text": _host_fs_read_text,
+    "fs_write_text": _host_fs_write_text,
+    "landing_layout": _host_landing_layout,
+    "git_is_repo": _host_git_is_repo,
+    "git_head": _host_git_head,
+    "git_branch": _host_git_branch,
+    "git_status": _host_git_status,
+    "git_checkout_branch": _host_git_checkout_branch,
+    "git_ensure_branch": _host_git_ensure_branch,
+    "git_merge_base": _host_git_merge_base,
+    "git_count_commits": _host_git_count_commits,
+    "git_diff_name_only": _host_git_diff_name_only,
+    "git_merge_apply": _host_git_merge_apply,
+    "git_rebase_branch": _host_git_rebase_branch,
+    "git_conflicted_files": _host_git_conflicted_files,
+    "git_abort": _host_git_abort,
+    "git_commit": _host_git_commit,
+    "git_stash_paths": _host_git_stash_paths,
+    "git_clean_paths": _host_git_clean_paths,
+    "git_merge_ff_only": _host_git_merge_ff_only,
+    "git_worktree_add_detached": _host_git_worktree_add_detached,
+    "git_worktree_remove": _host_git_worktree_remove,
+}
+
+_HOST_BRIDGE_OPERATIONS = {
+    "git": _host_git_bridge,
+    "fs.read_file": _host_fs_read_file,
+    "fs.exists": _host_fs_exists,
+    "fs.is_file": _host_fs_is_file,
+    "fs.is_dir": _host_fs_is_dir,
+    "fs.canonicalize": _host_fs_canonicalize,
+    "fs.list_dir": _host_fs_list_dir,
+    "fs.write_file": _host_fs_write_file,
+    "fs.create_dir_all": _host_fs_create_dir_all,
+    "fs.remove_path": _host_fs_remove_path,
+    "agents.list": _host_agents_list,
+    "agents.copy": _host_agents_copy,
+    "project.probe": _host_project_probe,
+}
+
+
+def run_host_operation(operation, args):
+    if operation in _HOST_SNAKE_OPERATIONS:
+        if not isinstance(args, dict):
+            args = {}
+        return _HOST_SNAKE_OPERATIONS[operation](args)
+    if operation in _HOST_BRIDGE_OPERATIONS:
+        if not isinstance(args, dict):
+            args = {}
+        return _HOST_BRIDGE_OPERATIONS[operation](args)
+    raise ValueError(f"unknown host operation: {operation}")
+
+
+def cmd_host_op(args):
+    try:
+        raw_args = json.loads(args.args_json or "{}")
+        if not isinstance(raw_args, dict):
+            raise ValueError("args-json must be a JSON object")
+        result = run_host_operation(args.operation, raw_args)
+        print(json.dumps({"ok": True, "result": result}, separators=(",", ":")))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="board",
@@ -961,6 +1883,15 @@ def build_parser():
                         help="poll interval in seconds (default: 1)")
     p_wait.set_defaults(func=cmd_wait)
 
+    p_host_op = sub.add_parser(
+        "host-op",
+        help="execute a fixed deterministic host operation and print JSON (no board token needed)",
+    )
+    p_host_op.add_argument("operation", help="fixed host operation name")
+    p_host_op.add_argument("--args-json", dest="args_json", default="{}",
+                           help="JSON object of operation arguments")
+    p_host_op.set_defaults(func=cmd_host_op)
+
     return parser
 
 
@@ -972,6 +1903,8 @@ def main(argv=None):
         os.environ["BOARD_TOKEN"] = args.token
     if getattr(args, "url", None):
         os.environ["BOARD_URL"] = args.url
+    if getattr(args, "command", None) == "host-op":
+        return args.func(args)
     if not require_token():
         return 1
     return args.func(args)

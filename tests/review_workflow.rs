@@ -446,6 +446,7 @@ async fn fake_session_shell(
     cmd.arg("-c")
         .arg(&command)
         .current_dir(&session_cwd)
+        .env("PATH", host_ops::shell_path_with_board_cli())
         .kill_on_drop(true);
     let (status, exit, output) =
         match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {

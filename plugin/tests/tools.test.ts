@@ -49,7 +49,6 @@ describe("createBoardTools", () => {
         "board_move_card",
         "board_report_workflow_command",
         "board_review_verdict",
-        "board_run_host_operation",
         "board_run_workflow_command",
         "board_status",
         "board_update_card",

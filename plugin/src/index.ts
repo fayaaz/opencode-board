@@ -11,7 +11,6 @@ import { createBoardCommand } from "./commands.ts";
 import {
   SessionContextCache,
   SessionCredentialCache,
-  SessionHostOperationContextCache,
   SessionWorkflowContextCache,
   createPromptHook,
   normalizeBoardUrl,
@@ -38,7 +37,6 @@ export default Plugin.define({
 
     const cache = new SessionCredentialCache();
     const workflowCache = new SessionWorkflowContextCache();
-    const hostOperationCache = new SessionHostOperationContextCache();
     /**
      * Cached per-session context, falling back to one best-effort scan of the
      * session's recent messages.
@@ -66,7 +64,7 @@ export default Plugin.define({
 
     await ctx.session.hook(
       "prompt",
-      createPromptHook(cache, optionUrl, workflowCache, hostOperationCache) as any,
+      createPromptHook(cache, optionUrl, workflowCache) as any,
     );
 
     const tools = createBoardTools(resolveClient, {
@@ -81,8 +79,6 @@ export default Plugin.define({
       },
       resolveWorkflowContext: (sessionID) =>
         resolveCachedContext(workflowCache, sessionID),
-      resolveHostOperationContext: (sessionID) =>
-        resolveCachedContext(hostOperationCache, sessionID),
     });
     await ctx.tool.transform((editor) => {
       for (const tool of tools) (editor as any).add(tool);

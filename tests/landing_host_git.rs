@@ -727,36 +727,58 @@ async fn fake_session_shell(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let cwd = {
+    let (cwd, from_prefix, to_prefix) = {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
-        st.sessions.get(&id).cloned().unwrap_or_default()
+        (
+            st.sessions.get(&id).cloned().unwrap_or_default(),
+            st.from_prefix.clone(),
+            st.to_prefix.clone(),
+        )
     };
-    let output = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(&command)
-        .current_dir(&cwd)
-        .kill_on_drop(true)
-        .output()
-        .await;
-    let (status, exit, combined) = match output {
-        Ok(out) => {
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr);
+    let (status, exit, combined) =
+        if let Some((operation, args)) = host_ops::parse_host_op_command(&command) {
+            {
+                state.lock().expect("fake state lock").host_operations.push(operation.clone());
             }
+            let translated = if from_prefix.is_empty() {
+                args
+            } else {
+                translate_value(&args, &from_prefix, &to_prefix)
+            };
+            let result = host_ops::run_host_operation(&operation, &translated);
             (
                 "exited".to_owned(),
-                Some(out.status.code().unwrap_or(1) as i64),
-                combined,
+                Some(0),
+                host_ops::host_op_result_envelope(result),
             )
-        }
-        Err(err) => ("exited".to_owned(), Some(1), err.to_string()),
-    };
+        } else {
+            let output = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .current_dir(&cwd)
+                .kill_on_drop(true)
+                .output()
+                .await;
+            match output {
+                Ok(out) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    (
+                        "exited".to_owned(),
+                        Some(out.status.code().unwrap_or(1) as i64),
+                        combined,
+                    )
+                }
+                Err(err) => ("exited".to_owned(), Some(1), err.to_string()),
+            }
+        };
     let mut st = state.lock().expect("fake state lock");
     st.shell_counter += 1;
     let shell_id = format!("sh_{}", st.shell_counter);

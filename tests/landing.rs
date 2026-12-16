@@ -678,6 +678,7 @@ async fn fake_session_shell(
     cmd.arg("-c")
         .arg(&command)
         .current_dir(&session_cwd)
+        .env("PATH", host_ops::shell_path_with_board_cli())
         .kill_on_drop(true);
     let (status, exit, output) =
         match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
@@ -5228,6 +5229,7 @@ async fn card_serialization_does_not_run_landing_preview_and_preview_is_bounded_
     // dedicated short-lived host session instead of the implementer session.
     let sessions_before = fake_session_counter(&s.fake);
     let prompts_before_preview = prompt_targets(&s.fake).len();
+    let host_op_shells_before = host_op_shell_targets(&s.fake).len();
     let (status, _h, preview) = get_json(
         s.app.clone(),
         &format!("/api/cards/{card_id}/landing-preview"),
@@ -5254,32 +5256,27 @@ async fn card_serialization_does_not_run_landing_preview_and_preview_is_bounded_
         .into_iter()
         .skip(prompts_before_preview)
         .collect();
-    let mut host_operation_blocks = 0usize;
-    for (session_id, text) in &new_prompts {
-        let Some(block) = parse_workflow_block(text) else {
-            continue;
-        };
-        if block["kind"].as_str() != Some("host-operation") {
-            continue;
-        }
-        host_operation_blocks += 1;
+    assert!(
+        new_prompts
+            .iter()
+            .all(|(_, text)| !text.contains("```board-host-operation")),
+        "landing preview host operations must use the session shell API, not prompts: {new_prompts:?}"
+    );
+    let new_host_op_shells: Vec<(String, String)> = host_op_shell_targets(&s.fake)
+        .into_iter()
+        .skip(host_op_shells_before)
+        .collect();
+    assert!(
+        !new_host_op_shells.is_empty(),
+        "landing preview should execute its reads/facts through host-op shell commands"
+    );
+    for (session_id, command) in &new_host_op_shells {
         assert_ne!(
             session_id, &implementer_session,
-            "landing preview host operations must never prompt the card's implementer session \
-             ({implementer_session}); block: {block}"
-        );
-        let timeout_seconds = block["timeout_seconds"].as_u64().unwrap_or(u64::MAX);
-        assert!(
-            timeout_seconds <= 10,
-            "landing preview host-operation prompt timeout_seconds must be <= 10 (bounded \
-             short-lived preview), got {timeout_seconds}; block: {block}"
+            "landing preview host operations must never use the card's implementer session \
+             ({implementer_session}); command: {command}"
         );
     }
-    assert!(
-        host_operation_blocks >= 1,
-        "landing preview should execute its reads through host-operation prompts, got new \
-         prompts: {new_prompts:?}"
-    );
 
     let sessions_after = fake_session_counter(&s.fake);
     assert!(
@@ -6275,6 +6272,18 @@ fn prompt_targets(fake: &Arc<Mutex<FakeState>>) -> Vec<(String, String)> {
     out
 }
 
+/// `(session_id, command)` for every host-operation shell call issued
+/// through the OpenCode session shell API (`board host-op ...`).
+fn host_op_shell_targets(fake: &Arc<Mutex<FakeState>>) -> Vec<(String, String)> {
+    let st = fake.lock().expect("fake state lock");
+    st.shell_order
+        .iter()
+        .filter_map(|shell_id| st.shells.get(shell_id))
+        .filter(|record| host_ops::parse_host_op_command(&record.command).is_some())
+        .map(|record| (record.session_id.clone(), record.command.clone()))
+        .collect()
+}
+
 /// Prompt targets excluding host workflow-command prompts (the landing
 /// test gate / command hooks also prompt a host session).
 fn non_workflow_prompt_targets(fake: &Arc<Mutex<FakeState>>) -> Vec<(String, String)> {
@@ -6624,6 +6633,7 @@ async fn post_landing_agent_preview_exposes_prompt_session_and_step() {
     let head_before = git_head(&env.main_dir);
     let sessions_before = fake_session_counter(&s.fake);
     let prompts_before_preview = prompt_targets(&s.fake).len();
+    let host_op_shells_before = host_op_shell_targets(&s.fake).len();
 
     let (status, _h, preview) = get_json(
         s.app.clone(),
@@ -6672,17 +6682,21 @@ async fn post_landing_agent_preview_exposes_prompt_session_and_step() {
         .into_iter()
         .skip(prompts_before_preview)
         .collect();
-    for (session_id, text) in &new_prompts {
-        let Some(block) = parse_workflow_block(text) else {
-            continue;
-        };
-        if block["kind"].as_str() == Some("host-operation") {
-            assert_ne!(
-                session_id, &implementer_session,
-                "landing preview host-operation prompts must never target the card's \
-                 implementer session ({implementer_session}); block: {block}"
-            );
-        }
+    assert!(
+        new_prompts
+            .iter()
+            .all(|(_, text)| !text.contains("```board-host-operation")),
+        "landing preview host operations must use the session shell API, not prompts: {new_prompts:?}"
+    );
+    for (session_id, command) in host_op_shell_targets(&s.fake)
+        .into_iter()
+        .skip(host_op_shells_before)
+    {
+        assert_ne!(
+            &session_id, &implementer_session,
+            "landing preview host-op shell commands must never target the card's \
+             implementer session ({implementer_session}); command: {command}"
+        );
     }
     let sessions_after = fake_session_counter(&s.fake);
     assert!(

@@ -15,18 +15,21 @@
 //! `board_run_host_operation` tool.
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config, HostBridgeMode};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+#[path = "support/host_ops.rs"]
+mod host_ops;
 
 const EMAIL: &str = "admin@example.com";
 const NAME: &str = "Admin User";
@@ -119,6 +122,8 @@ struct FakeState {
     host_operations: Vec<Value>,
     active: HashSet<String>,
     session_counter: u32,
+    shell_counter: u32,
+    shell_messages: HashMap<String, Vec<Value>>,
     project_list: Value,
 }
 
@@ -545,11 +550,83 @@ async fn fake_info(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<
     Ok(Json(json!({ "version": "2.4.5" })))
 }
 
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let Some((operation, params)) = host_ops::parse_host_op_command(&command) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("unexpected shell command: {command}") })),
+        ));
+    };
+    let (ok, result, error) = execute_host_operation(&operation, &params);
+    let output = if ok {
+        json!({ "ok": true, "result": result }).to_string()
+    } else {
+        json!({ "ok": false, "error": error.unwrap_or_else(|| "host operation failed".to_owned()) })
+            .to_string()
+    };
+    let mut st = state.lock().expect("fake state lock");
+    st.host_operations.push(json!({ "operation": operation, "params": params }));
+    st.shell_counter += 1;
+    let counter = st.shell_counter;
+    let message = json!({
+        "id": format!("msg_hostop_{counter}"),
+        "time": { "created": 1.0 },
+        "type": "shell",
+        "shellID": format!("hostsh_{counter}"),
+        "command": command,
+        "status": "exited",
+        "exit": 0,
+        "output": {
+            "output": output,
+            "cursor": output.len(),
+            "size": output.len(),
+            "truncated": false,
+        }
+    });
+    st.shell_messages.entry(id).or_default().push(message);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fake_session_messages(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut messages = state
+        .lock()
+        .expect("fake state lock")
+        .shell_messages
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    if params.get("order").map(String::as_str) == Some("desc") {
+        messages.reverse();
+    }
+    Ok(Json(json!({ "data": messages })))
+}
+
 async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         host_operations: Vec::new(),
         active: HashSet::new(),
         session_counter: 0,
+        shell_counter: 0,
+        shell_messages: HashMap::new(),
         project_list: json!([]),
     }));
     let app = Router::new()
@@ -558,6 +635,8 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
         .route("/api/session/{id}/agent", post(fake_session_agent))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
+        .route("/api/session/{id}/message", get(fake_session_messages))
         .route("/api/session/{id}", delete(fake_session_delete))
         .route("/session/{id}", patch(fake_session_delete))
         .route("/api/agent", get(fake_agent_catalog))
