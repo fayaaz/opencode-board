@@ -8016,24 +8016,39 @@ function pollLanding(cardId) {
   }, 2000);
 }
 
+// True when the card sits on the board's In Progress list. `list_kind` is
+// authoritative; `kind` is the fallback for payloads carrying only the
+// legacy field.
+function cardIsInProgress(card) {
+  return (
+    !!card && (card.list_kind === "in_progress" || card.kind === "in_progress")
+  );
+}
+
+// Authoritative running signal for a card: the server's `session_running`
+// flag (session assigned + card In Progress), or the In Progress list plus a
+// session id as a fallback for payloads without the flag. Stale child-session
+// ids and historical tool-part statuses are never liveness on their own.
+function cardSessionRunning(card) {
+  if (!card) return false;
+  return card.session_running === true || (!!card.session_id && cardIsInProgress(card));
+}
+
 function renderCard(card, options) {
   const opts = options || {};
   const showProject = opts.showProject || isAllProjectsView || !!card.project_name;
   const el = document.createElement("article");
   const sourceSessionId = card.source_session_id || card.sourceSessionId || "";
-  // Animated border while the card's session is running: the server flags
-  // `session_running` (session assigned + card in the In Progress list);
-  // the list_kind/kind check is a fallback for payloads without the flag.
-  // Live descendant (subagent child) sessions also mean real work is
-  // running, even when the parent session itself has gone idle.
-  const liveChildSessionIds = Array.isArray(card.live_child_session_ids)
-    ? card.live_child_session_ids.filter((id) => typeof id === "string" && id)
-    : [];
-  const sessionRunning =
-    card.session_running === true ||
-    liveChildSessionIds.length > 0 ||
-    (!!card.session_id &&
-      (card.list_kind === "in_progress" || card.kind === "in_progress"));
+  // Animated border while the card's session is running (see
+  // cardSessionRunning). Live descendant (subagent child) sessions only
+  // indicate real work while the card is in the In Progress list; stale
+  // stored child ids on Review (or other settled) cards must not make them
+  // pulse as running.
+  const liveChildSessionIds =
+    cardIsInProgress(card) && Array.isArray(card.live_child_session_ids)
+      ? card.live_child_session_ids.filter((id) => typeof id === "string" && id)
+      : [];
+  const sessionRunning = cardSessionRunning(card);
   el.className =
     "card" +
     (isAllProjectsView ? " all-projects-card" : "") +
@@ -11797,28 +11812,12 @@ function renderSessionTranscript(messages, container, card) {
 
 function sessionMessagesRunning(messages) {
   // In a child-session view the card's own running flag describes
-  // the parent session; only the viewed messages count there.
-  if (!viewedSessionId && currentCard && currentCard.session_running) return true;
-  // Live descendant (subagent child) sessions count as running too:
-  // the parent may be idle while its children are still working.
-  if (
-    !viewedSessionId &&
-    currentCard &&
-    Array.isArray(currentCard.live_child_session_ids) &&
-    currentCard.live_child_session_ids.length > 0
-  )
-    return true;
-  for (const msg of messages || []) {
-    if (!msg || !Array.isArray(msg.content)) continue;
-    for (const part of msg.content) {
-      if (!part || typeof part !== "object") continue;
-      if (String(part.type || "").toLowerCase() !== "tool") continue;
-      const status = String(
-        (part.state && part.state.status) || part.status || ""
-      ).toLowerCase();
-      if (status === "running" || status === "streaming" || status === "pending") return true;
-    }
-  }
+  // the parent session; it does not determine the viewed transcript.
+  if (!viewedSessionId && cardSessionRunning(currentCard)) return true;
+  // The transcript is intentionally not scanned: stale live_child_session_ids
+  // on settled cards and historical running/streaming/pending tool parts
+  // (OPENCO-70 async subagent parts stay `running` forever) are not current
+  // liveness. Live turns are reported by the stream events instead.
   return false;
 }
 
@@ -11984,7 +11983,7 @@ function updateSessionChatStatus(state) {
   updateSessionWaitingState(opts);
   if (typingEl) {
     typingEl.hidden = !(opts.running && !waiting);
-    typingEl.textContent = stepLabel || "Agent is working…";
+    typingEl.textContent = opts.running ? (stepLabel || "Agent is working…") : "";
   }
   updateChatActivity("session", {
     running: !!(opts.running || waiting),

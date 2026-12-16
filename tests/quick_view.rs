@@ -16,7 +16,9 @@
 //!   (parent -> child -> grandchild) carrying ids, parent links,
 //!   agent/model identity and a `running` flag.
 //! - `quick_view.running` is true when the implementer, the reviewer or any
-//!   subagent node is running.
+//!   subagent node is running on an In Progress card. Stored liveness data
+//!   on a card that has left In Progress is stale and must not be surfaced
+//!   as running (no live child ids/tree, no reviewer/implementer glow).
 //!
 //! Static UI contract: `static/app.js` renders the ticket key, the
 //! agent/subagent tree with model logos (and an initials fallback), distinct
@@ -263,13 +265,17 @@ async fn quick_view_exposes_implementer_reviewer_and_nested_subagents() {
     pool.close().await;
 
     let card = fetch_card(&s).await;
-    // Existing fields stay intact and the flat id list is unchanged.
+    // This card is not In Progress, so the stored rich child nodes are stale
+    // liveness data: they must not be surfaced as live or running. The
+    // additive reviewer/implementer metadata is still preserved verbatim.
     assert_eq!(card["title"], json!("Quick view card"));
+    assert_eq!(card["session_running"], json!(false), "card: {card}");
     assert_eq!(
         card["live_child_session_ids"],
-        json!(["ses_child", "ses_grand"]),
-        "card: {card}"
+        json!([]),
+        "stale children must not be surfaced on a non-In Progress card: {card}"
     );
+    assert_eq!(card["live_session_tree"], json!([]), "card: {card}");
     let qv = &card["quick_view"];
     assert_eq!(qv["ticket_key"], json!("OPENCO-156"), "card: {card}");
     let impl_role = &qv["implementer"];
@@ -286,23 +292,26 @@ async fn quick_view_exposes_implementer_reviewer_and_nested_subagents() {
     assert_eq!(reviewer["model_id"], json!("gpt-5"));
     assert_eq!(reviewer["round"], json!(2));
     assert_eq!(reviewer["status"], json!("reviewing"));
-    assert_eq!(reviewer["running"], json!(true));
+    assert_eq!(reviewer["verdict"], Value::Null);
+    assert_eq!(
+        reviewer["running"],
+        json!(false),
+        "stale reviewing status on a non-In Progress card must not report running: {card}"
+    );
     let tree = qv["tree"].as_array().expect("tree array");
     assert_eq!(tree.len(), 1, "one implementer root: {card}");
     assert_eq!(tree[0]["id"], json!("ses_impl"));
     assert_eq!(tree[0]["role"], json!("implementer"));
-    let child = &tree[0]["children"][0];
-    assert_eq!(child["id"], json!("ses_child"), "card: {card}");
-    assert_eq!(child["parent_id"], json!("ses_impl"));
-    assert_eq!(child["agent"], json!("tdd-tester"));
-    assert_eq!(child["provider_id"], json!("deepseek"));
-    assert_eq!(child["model_id"], json!("deepseek-v4"));
-    assert_eq!(child["running"], json!(true));
-    let grand = &child["children"][0];
-    assert_eq!(grand["id"], json!("ses_grand"));
-    assert_eq!(grand["parent_id"], json!("ses_child"));
-    assert_eq!(grand["running"], json!(true));
-    assert_eq!(qv["running"], json!(true), "card: {card}");
+    assert_eq!(
+        tree[0]["children"],
+        json!([]),
+        "stale subagents must not appear in the quick-view tree: {card}"
+    );
+    assert_eq!(
+        qv["running"],
+        json!(false),
+        "stale children/review status must not make a non-In Progress card run: {card}"
+    );
 }
 
 #[tokio::test]
@@ -353,6 +362,146 @@ async fn quick_view_idle_when_card_is_not_in_progress() {
     let qv = &card["quick_view"];
     assert_eq!(qv["implementer"]["running"], json!(false), "card: {card}");
     assert_eq!(qv["running"], json!(false), "card: {card}");
+}
+
+/// OPENCO-165: a card in Review can retain stale `live_child_sessions` and a
+/// stale `review_status='reviewing'` after the implementer/reviewer went idle
+/// and landing failed. The read path must not report that state as running.
+#[tokio::test]
+async fn quick_view_review_card_ignores_stale_liveness() {
+    let s = setup().await;
+    move_card_to(&s, "review").await;
+    let pool = db_pool(&s).await;
+    sqlx::query(
+        "UPDATE cards SET session_id = ?, agent_slug = ?, \
+         model_provider_id = ?, model_id = ?, \
+         review_session_id = ?, review_agent = ?, review_provider_id = ?, \
+         review_model = ?, review_rounds = ?, review_status = ?, \
+         review_owner = ?, review_lease_expires_at = ?, \
+         landing_status = ?, ticket_key = ?, ticket_seq = ?, \
+         live_child_sessions = ? WHERE id = ?",
+    )
+    .bind("ses_impl")
+    .bind("build")
+    .bind("anthropic")
+    .bind("claude-sonnet-4")
+    .bind("ses_review")
+    .bind("tdd-reviewer")
+    .bind("openai")
+    .bind("gpt-5")
+    .bind(3_i64)
+    .bind("reviewing")
+    .bind(Option::<String>::None)
+    .bind(Option::<String>::None)
+    .bind("failed")
+    .bind("OPENCO-150")
+    .bind(150_i64)
+    .bind(
+        json!([
+            { "id": "ses_child", "parent_id": "ses_impl", "role": "subagent",
+              "agent": "tdd-tester", "provider_id": "deepseek",
+              "model_id": "deepseek-v4", "running": true }
+        ])
+        .to_string(),
+    )
+    .bind(&s.card_id)
+    .execute(&pool)
+    .await
+    .expect("card metadata should update");
+    pool.close().await;
+
+    let card = fetch_card(&s).await;
+    assert_eq!(card["list_kind"], json!("review"), "card: {card}");
+    assert_eq!(card["session_running"], json!(false), "card: {card}");
+    assert_eq!(card["landing_status"], json!("failed"), "card: {card}");
+    assert_eq!(
+        card["live_child_session_ids"],
+        json!([]),
+        "stale child must not be surfaced on a Review card: {card}"
+    );
+    assert_eq!(card["live_session_tree"], json!([]), "card: {card}");
+    assert_eq!(card["review"]["stale"], json!(true), "card: {card}");
+
+    let qv = &card["quick_view"];
+    assert_eq!(qv["ticket_key"], json!("OPENCO-150"), "card: {card}");
+    assert_eq!(qv["implementer"]["role"], json!("implementer"));
+    assert_eq!(qv["implementer"]["session_id"], json!("ses_impl"));
+    assert_eq!(qv["implementer"]["agent"], json!("build"));
+    assert_eq!(
+        qv["implementer"]["running"],
+        json!(false),
+        "card: {card}"
+    );
+    // The additive reviewer/audit shape stays intact even though the run is
+    // idle: only the running flag is derived from stale review status.
+    let reviewer = &qv["reviewer"];
+    assert!(reviewer.is_object(), "reviewer node missing: {card}");
+    assert_eq!(reviewer["role"], json!("reviewer"));
+    assert_eq!(reviewer["session_id"], json!("ses_review"));
+    assert_eq!(reviewer["agent"], json!("tdd-reviewer"));
+    assert_eq!(reviewer["provider_id"], json!("openai"));
+    assert_eq!(reviewer["model_id"], json!("gpt-5"));
+    assert_eq!(reviewer["round"], json!(3));
+    assert_eq!(reviewer["status"], json!("reviewing"), "card: {card}");
+    assert_eq!(reviewer["verdict"], Value::Null, "card: {card}");
+    assert_eq!(
+        reviewer["running"],
+        json!(false),
+        "stale reviewing status must not glow: {card}"
+    );
+    let tree = qv["tree"].as_array().expect("tree array");
+    assert_eq!(tree.len(), 1, "card: {card}");
+    assert_eq!(tree[0]["id"], json!("ses_impl"));
+    assert_eq!(
+        tree[0]["children"],
+        json!([]),
+        "stale child must not be nested on a Review card: {card}"
+    );
+    assert_eq!(qv["running"], json!(false), "card: {card}");
+}
+
+/// Control: rich live child nodes on an In Progress card are still surfaced
+/// and reported as running; the stale-data guard must not hide genuine work.
+#[tokio::test]
+async fn quick_view_in_progress_surfaces_rich_live_children() {
+    let s = setup().await;
+    move_card_to(&s, "in_progress").await;
+    let pool = db_pool(&s).await;
+    sqlx::query("UPDATE cards SET session_id = ?, live_child_sessions = ? WHERE id = ?")
+        .bind("ses_impl")
+        .bind(
+            json!([
+                { "id": "ses_child", "parent_id": "ses_impl", "role": "subagent",
+                  "agent": "tdd-tester", "provider_id": "deepseek",
+                  "model_id": "deepseek-v4", "running": true }
+            ])
+            .to_string(),
+        )
+        .bind(&s.card_id)
+        .execute(&pool)
+        .await
+        .expect("card metadata should update");
+    pool.close().await;
+
+    let card = fetch_card(&s).await;
+    assert_eq!(card["list_kind"], json!("in_progress"), "card: {card}");
+    assert_eq!(card["session_running"], json!(true), "card: {card}");
+    assert_eq!(
+        card["live_child_session_ids"],
+        json!(["ses_child"]),
+        "card: {card}"
+    );
+    let qv = &card["quick_view"];
+    assert_eq!(qv["implementer"]["running"], json!(true), "card: {card}");
+    let tree = qv["tree"].as_array().expect("tree array");
+    let child = &tree[0]["children"][0];
+    assert_eq!(child["id"], json!("ses_child"), "card: {card}");
+    assert_eq!(child["parent_id"], json!("ses_impl"));
+    assert_eq!(child["agent"], json!("tdd-tester"));
+    assert_eq!(child["provider_id"], json!("deepseek"));
+    assert_eq!(child["model_id"], json!("deepseek-v4"));
+    assert_eq!(child["running"], json!(true), "card: {card}");
+    assert_eq!(qv["running"], json!(true), "card: {card}");
 }
 
 #[tokio::test]

@@ -5036,7 +5036,17 @@ fn build_quick_view(card: &Value, session_running: bool, model: &CardModelSelect
         .get("review_verdict")
         .cloned()
         .unwrap_or(Value::Null);
-    let reviewer_running = reviewer_status == Some("reviewing");
+    // A stale `reviewing` status (missing/expired owner lease, or a card
+    // that has left the Review list) is not a running reviewer; only a
+    // healthy in-flight review on a card actually in Review reports running.
+    let reviewer_stale = card
+        .get("review")
+        .and_then(|review| review.get("stale"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let card_in_review = card.get("list_kind").and_then(Value::as_str) == Some("review");
+    let reviewer_running =
+        reviewer_status == Some("reviewing") && card_in_review && !reviewer_stale;
     let reviewer_present =
         reviewer_session.is_some() || reviewer_agent.is_some() || reviewer_status.is_some();
     let reviewer = if reviewer_present {
@@ -5460,13 +5470,23 @@ async fn card_json_with_agent(
     // coordinator moves it there once the session is seen active, and out
     // to Review when it finishes; Blocked/Review cards are not running).
     // Derived from DB state only — no OpenCode call on the board path.
-    let session_running = list_kind_row.as_deref() == Some("in_progress")
+    let in_progress_list = list_kind_row.as_deref() == Some("in_progress");
+    let session_running = in_progress_list
         && row
             .get::<Option<String>, _>("session_id")
             .map(|session_id| !session_id.trim().is_empty())
             .unwrap_or(false);
     if let Some(obj) = value.as_object_mut() {
         obj.insert("session_running".to_owned(), json!(session_running));
+        // Stored `live_child_sessions` are coordinator-maintained liveness
+        // data for an In Progress card; on any other list kind they are
+        // stale (e.g. left behind on a Review card after the implementer
+        // went idle) and must not be surfaced as live children. Shapes stay
+        // additive and unchanged; derived from DB state only.
+        if !in_progress_list {
+            obj.insert("live_child_session_ids".to_owned(), json!([]));
+            obj.insert("live_session_tree".to_owned(), Value::Array(Vec::new()));
+        }
     }
     // Pending acceptance: dispatched (session assigned) into Ready but the
     // session was never seen active. Surfaced so the drawer/API can show
