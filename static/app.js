@@ -317,6 +317,8 @@ let allProjects = [];
 let allProjectsBoard = null;
 let projectNameById = {};
 let projectDirectoryById = {};
+let latestPermissions = [];
+let latestQuestions = [];
 let agentsByProjectId = {};
 let boardFilterText = "";
 let boardFilterLabels = new Set();
@@ -703,6 +705,251 @@ function openInOpenCodeDesktopLaunch(sessionId, env) {
   return { ok: false, href, via: "none" };
 }
 // END open-in-opencode-pure
+
+// BEGIN notifications-pure
+// Pure, DOM-free helpers for the header notifications dropdown. Kept
+// self-contained so tests/notifications_ui.rs can extract and run this block
+// under node/gjs (only the shared `asArray` helper is assumed).
+// gjs freezes console and routes console.log to stderr while the pure-helper
+// harness reads stdout; shadow it with a print-backed console under gjs only.
+var console = (
+  typeof imports === "object" &&
+  typeof document === "undefined" &&
+  typeof print === "function"
+)
+  ? {
+      log: function () {
+        const parts = [];
+        for (let i = 0; i < arguments.length; i += 1) parts.push(String(arguments[i]));
+        print(parts.join(" "));
+      },
+    }
+  : (typeof globalThis !== "undefined" && globalThis.console) || console;
+function notifString() {
+  for (let i = 0; i < arguments.length; i += 1) {
+    const value = arguments[i];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
+}
+
+function notifCardSessionIds(card) {
+  if (!card || typeof card !== "object") return [];
+  const raw = [card.session_id, card.sessionId, card.sessionID, card.session];
+  const ids = [];
+  for (const value of raw) {
+    const id = notifString(value);
+    if (id && ids.indexOf(id) === -1) ids.push(id);
+  }
+  return ids;
+}
+
+function notifRequestSessionIds(item) {
+  if (!item || typeof item !== "object") return [];
+  const raw = [item.sessionID, item.sessionId, item.session_id, item.session];
+  const ids = [];
+  for (const value of raw) {
+    const id = notifString(value);
+    if (id && ids.indexOf(id) === -1) ids.push(id);
+  }
+  return ids;
+}
+
+function notifFindCard(allCards, item) {
+  if (!Array.isArray(allCards)) return null;
+  const sessionIds = notifRequestSessionIds(item);
+  if (sessionIds.length) {
+    for (const card of allCards) {
+      if (!card || typeof card !== "object") continue;
+      const cardIds = notifCardSessionIds(card);
+      for (const sid of sessionIds) {
+        if (cardIds.indexOf(sid) !== -1) return card;
+      }
+    }
+  }
+  const requestCardId = notifString(item && (item.card_id || item.cardId));
+  if (requestCardId) {
+    const byId = allCards.find((card) =>
+      card && typeof card === "object" && notifString(card.id, card.card_id) === requestCardId
+    );
+    if (byId) return byId;
+  }
+  const requestCardTitle = notifString(item && (item.card_title || item.cardTitle));
+  if (requestCardTitle) {
+    const byTitle = allCards.find((card) =>
+      card && typeof card === "object" && notifString(card.title, card.name) === requestCardTitle
+    );
+    if (byTitle) return byTitle;
+  }
+  return null;
+}
+
+function notifProjectName(projectId, explicitName, projectNames) {
+  const id = notifString(projectId);
+  const names = projectNames && typeof projectNames === "object" && !Array.isArray(projectNames)
+    ? projectNames
+    : {};
+  if (id && names[id]) return notifString(names[id]);
+  return notifString(explicitName);
+}
+
+// Shared card/context mapping for permission and question requests.
+function notifRequestDetails(item, allCards, projectNames) {
+  const request = item && typeof item === "object" ? item : {};
+  const card = notifFindCard(allCards, request);
+  const requestId = notifString(request.id, request.requestID, request.requestId, request.request_id);
+  const sessionId = notifString(
+    request.sessionID,
+    request.sessionId,
+    request.session_id,
+    request.session,
+    card ? notifCardSessionIds(card)[0] : ""
+  );
+  const cardId = notifString(card && (card.id || card.card_id), request.card_id, request.cardId);
+  const cardTitle = notifString(card && (card.title || card.name), request.card_title, request.cardTitle);
+  const ticketKey = notifString(card && (card.ticket_key || card.ticketKey), request.ticket_key, request.ticketKey);
+  const projectId = notifString(card && (card.project_id || card.projectId), request.project_id, request.projectId);
+  const projectName = notifProjectName(
+    projectId,
+    (card && (card.project_name || card.projectName)) || request.project_name || request.projectName,
+    projectNames
+  );
+  return { requestId, sessionId, cardId, cardTitle, ticketKey, projectId, projectName };
+}
+
+function reviewCardsFromBoard(board) {
+  if (!board || typeof board !== "object") return [];
+  const lists = asArray(board, ["lists"]);
+  const reviewCards = [];
+  for (const list of lists) {
+    if (!list || typeof list !== "object") continue;
+    const kind = notifString(list.kind, list.list_kind);
+    if (kind !== "review") continue;
+    const cards = asArray(list, ["cards"]);
+    for (const card of cards) {
+      if (card && typeof card === "object") reviewCards.push(card);
+    }
+  }
+  return reviewCards;
+}
+
+function buildNotifications(input) {
+  if (!input || typeof input !== "object") return [];
+  const permissions = asArray(input.permissions, ["permissions", "requests"]);
+  const questions = asArray(input.questions, ["questions", "forms"]);
+  const reviewCards = asArray(input.reviewCards, ["reviewCards"]);
+  const allCards = asArray(input.allCards, ["allCards", "cards"]);
+  const projectNames = input.projectNames && typeof input.projectNames === "object" && !Array.isArray(input.projectNames)
+    ? input.projectNames
+    : {};
+  const items = [];
+  const seenIds = {};
+
+  const uniqueId = (base) => {
+    let id = base;
+    let n = 1;
+    while (seenIds[id]) {
+      n += 1;
+      id = base + ":" + n;
+    }
+    seenIds[id] = true;
+    return id;
+  };
+
+  const makeContext = (typeLabel, projectId, projectName, ticketKey, cardTitle, sessionId, requestId) => {
+    const parts = [];
+    if (projectName) parts.push(projectName);
+    else if (projectId) parts.push(projectId);
+    if (ticketKey) parts.push(ticketKey);
+    if (cardTitle) parts.push(cardTitle);
+    if (sessionId) parts.push("session " + sessionId);
+    if (requestId && parts.length < 3) parts.push("request " + requestId);
+    if (!parts.length) parts.push(typeLabel);
+    return parts.join(" · ");
+  };
+
+  const pushItem = (type, typeLabel, summary, details, idBase) => {
+    items.push({
+      id: uniqueId(idBase),
+      type,
+      typeLabel,
+      summary,
+      projectId: details.projectId,
+      projectName: details.projectName,
+      cardId: details.cardId,
+      cardTitle: details.cardTitle,
+      ticketKey: details.ticketKey,
+      sessionId: details.sessionId,
+      requestId: details.requestId,
+      context: makeContext(
+        typeLabel,
+        details.projectId,
+        details.projectName,
+        details.ticketKey,
+        details.cardTitle,
+        details.sessionId,
+        details.requestId
+      ),
+    });
+  };
+
+  for (let i = 0; i < permissions.length; i += 1) {
+    const perm = permissions[i] && typeof permissions[i] === "object" ? permissions[i] : {};
+    const details = notifRequestDetails(perm, allCards, projectNames);
+    const summary = notifString(perm.permission, perm.action, perm.pattern, perm.type) || "Permission request";
+    pushItem(
+      "permission",
+      "Permission",
+      summary,
+      details,
+      "permission:" + (details.requestId || details.sessionId || "item-" + i)
+    );
+  }
+
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i] && typeof questions[i] === "object" ? questions[i] : {};
+    const details = notifRequestDetails(q, allCards, projectNames);
+    let summary = notifString(q.question, q.text, q.description);
+    if (!summary && Array.isArray(q.fields) && q.fields.length) {
+      const field = q.fields[0] || {};
+      summary = notifString(field.text, field.description, field.title);
+    }
+    if (!summary && Array.isArray(q.questions) && q.questions.length) {
+      const first = q.questions[0] || {};
+      summary = notifString(first.question, first.header);
+    }
+    if (!summary && q.title && notifString(q.title) !== "Questions") summary = notifString(q.title);
+    if (!summary) summary = "Agent question";
+    pushItem(
+      "question",
+      "Question",
+      summary,
+      details,
+      "question:" + (details.requestId || details.sessionId || "item-" + i)
+    );
+  }
+
+  for (let i = 0; i < reviewCards.length; i += 1) {
+    const card = reviewCards[i] && typeof reviewCards[i] === "object" ? reviewCards[i] : {};
+    const cardId = notifString(card.id, card.card_id);
+    const cardTitle = notifString(card.title, card.name);
+    const ticketKey = notifString(card.ticket_key, card.ticketKey, card.key);
+    const projectId = notifString(card.project_id, card.projectId);
+    const projectName = notifProjectName(projectId, card.project_name || card.projectName, projectNames);
+    const sessionId = notifCardSessionIds(card)[0] || "";
+    pushItem(
+      "review",
+      "Review",
+      cardTitle || "Card waiting for review",
+      { projectId, projectName, cardId, cardTitle, ticketKey, sessionId, requestId: "" },
+      "review:" + (cardId || ticketKey || "item-" + i)
+    );
+  }
+
+  return items;
+}
+// END notifications-pure
 
 // Resolve the OpenCode session id behind a chat surface. The coordinator
 // tracks its upstream OpenCode session id while loading the transcript; the
@@ -6668,6 +6915,7 @@ async function loadAllProjectsBoard() {
   renderBoard(currentBoard);
   renderBoardNowStrip(currentBoard);
   refreshBoardFilterControls();
+  renderNotifications();
   return currentBoard;
 }
 
@@ -6776,7 +7024,9 @@ async function loadBoard(projectId) {
   })();
   boardLoadsInFlight.set(pid, entry);
   try {
-    return await entry.promise;
+    const result = await entry.promise;
+    renderNotifications();
+    return result;
   } finally {
     if (boardLoadsInFlight.get(pid) === entry) boardLoadsInFlight.delete(pid);
   }
@@ -12877,21 +13127,26 @@ async function loadPermissions() {
   } catch (e) {
     listEl.textContent = "Failed to load permissions: " + e.message;
     updateInboxCountBadge("permissions-count-badge", 0);
+    latestPermissions = [];
+    renderNotifications();
     return;
   }
   const permissions = asArray(data, ["permissions", "requests"]);
+  latestPermissions = permissions;
   listEl.innerHTML = "";
   if (permissions.length === 0) {
     const empty = document.createElement("p");
     empty.textContent = "No pending permissions.";
     listEl.appendChild(empty);
     updateInboxCountBadge("permissions-count-badge", 0);
+    renderNotifications();
     return;
   }
   for (const perm of permissions) {
     listEl.appendChild(renderPermission(perm));
   }
   updateInboxCountBadge("permissions-count-badge", permissions.length);
+  renderNotifications();
 }
 
 function renderPermission(perm) {
@@ -12899,6 +13154,8 @@ function renderPermission(perm) {
   box.className = "permission-request";
   const sessionID = perm.sessionID || perm.sessionId || perm.session_id || "";
   const requestId = perm.id || perm.requestID || perm.requestId || perm.request_id || "";
+  box.dataset.sessionId = sessionID;
+  box.dataset.requestId = requestId;
   const summary = perm.permission || perm.type || perm.action || perm.pattern || JSON.stringify(perm);
   const heading = document.createElement("div");
   heading.textContent = String(summary);
@@ -12946,21 +13203,26 @@ async function loadQuestions() {
   } catch (e) {
     listEl.textContent = "Failed to load agent questions: " + e.message;
     updateInboxCountBadge("questions-count-badge", 0);
+    latestQuestions = [];
+    renderNotifications();
     return;
   }
   const questions = asArray(data, ["questions", "forms"]);
+  latestQuestions = questions;
   listEl.innerHTML = "";
   if (questions.length === 0) {
     const empty = document.createElement("p");
     empty.textContent = "No pending agent questions.";
     listEl.appendChild(empty);
     updateInboxCountBadge("questions-count-badge", 0);
+    renderNotifications();
     return;
   }
   for (const question of questions) {
     listEl.appendChild(renderQuestion(question));
   }
   updateInboxCountBadge("questions-count-badge", questions.length);
+  renderNotifications();
 }
 
 function renderQuestion(question, options) {
@@ -12969,6 +13231,8 @@ function renderQuestion(question, options) {
   box.className = "agent-question question-request";
   const sessionID = question.sessionID || question.sessionId || question.session_id || "";
   const requestId = question.id || question.requestID || question.requestId || "";
+  box.dataset.sessionId = sessionID;
+  box.dataset.requestId = requestId;
 
   const heading = document.createElement("div");
   const genericTitle = !question.title || question.title === "Questions";
@@ -13106,6 +13370,122 @@ function renderQuestion(question, options) {
   actions.appendChild(answerBtn);
   box.appendChild(actions);
   return box;
+}
+
+// ---------------------------------------------------------------- notifications dropdown
+
+function renderNotifications() {
+  const listEl = $("notifications-list");
+  const emptyEl = $("notifications-empty");
+  if (!listEl) return;
+  const board = currentBoard || allProjectsBoard || {};
+  const items = buildNotifications({
+    permissions: latestPermissions,
+    questions: latestQuestions,
+    reviewCards: reviewCardsFromBoard(board),
+    allCards: allCardsOnBoard(board),
+    projectNames: projectNameById,
+  });
+  listEl.textContent = "";
+  for (const item of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "notification-item";
+    btn.dataset.notificationType = item.type || "";
+    if (item.cardId) btn.dataset.cardId = item.cardId;
+    if (item.projectId) btn.dataset.projectId = item.projectId;
+    if (item.sessionId) btn.dataset.sessionId = item.sessionId;
+    if (item.requestId) btn.dataset.requestId = item.requestId;
+    const typeEl = document.createElement("span");
+    typeEl.className = "notification-type";
+    typeEl.textContent = item.typeLabel;
+    const summaryEl = document.createElement("span");
+    summaryEl.className = "notification-summary";
+    summaryEl.textContent = item.summary;
+    const contextEl = document.createElement("span");
+    contextEl.className = "notification-context";
+    contextEl.textContent = item.context;
+    btn.appendChild(typeEl);
+    btn.appendChild(summaryEl);
+    btn.appendChild(contextEl);
+    btn.addEventListener("click", () => selectNotification(item));
+    listEl.appendChild(btn);
+  }
+  updateInboxCountBadge("notifications-count-badge", items.length);
+  if (emptyEl) emptyEl.hidden = items.length !== 0;
+}
+
+function selectNotification(item) {
+  if (!item) return;
+  const type = String(item.type || "").toLowerCase();
+  closeNotifications();
+  if (type === "permission" || type === "question") {
+    const listId = type === "permission" ? "permissions-list" : "questions-list";
+    const inboxId = type === "permission" ? "permissions-inbox" : "questions-inbox";
+    const listEl = $(listId);
+    const inboxEl = $(inboxId);
+    let target = null;
+    if (listEl) {
+      const boxes = Array.from(listEl.querySelectorAll(".permission-request, .question-request"));
+      for (const box of boxes) {
+        const boxSession = String((box.dataset && box.dataset.sessionId) || "");
+        const boxRequest = String((box.dataset && box.dataset.requestId) || "");
+        const sessionOk = !item.sessionId || boxSession === String(item.sessionId);
+        const requestOk = !item.requestId || boxRequest === String(item.requestId);
+        if ((item.sessionId || item.requestId) && sessionOk && requestOk) {
+          target = box;
+          break;
+        }
+      }
+      if (!target && boxes.length === 1) target = boxes[0];
+    }
+    if (inboxEl && typeof inboxEl.scrollIntoView === "function") {
+      inboxEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    if (target) {
+      if (typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      const focusable = target.querySelector("button, input, select, textarea") || target;
+      if (focusable && typeof focusable.focus === "function") focusable.focus();
+    }
+    return;
+  }
+  if (type === "review") {
+    const card = findCardById(item.cardId) || {
+      id: item.cardId,
+      title: item.cardTitle,
+      ticket_key: item.ticketKey,
+      project_id: item.projectId,
+      session_id: item.sessionId,
+    };
+    openDrawer(card);
+  }
+}
+
+function toggleNotifications() {
+  const dropdown = $("notifications-dropdown");
+  const btn = $("notifications-btn");
+  if (!dropdown) return;
+  const willOpen = !!dropdown.hidden;
+  dropdown.hidden = !willOpen;
+  if (btn) btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  if (willOpen) {
+    renderNotifications();
+    const first = dropdown.querySelector(".notification-item");
+    if (first && typeof first.focus === "function") first.focus();
+  }
+}
+
+function closeNotifications() {
+  const dropdown = $("notifications-dropdown");
+  const btn = $("notifications-btn");
+  const wasOpen = !!(dropdown && !dropdown.hidden);
+  if (dropdown) dropdown.hidden = true;
+  if (btn) {
+    btn.setAttribute("aria-expanded", "false");
+    if (wasOpen && typeof btn.focus === "function") btn.focus();
+  }
 }
 
 // ---------------------------------------------------------------- users (admin)
@@ -13345,6 +13725,23 @@ async function startCardApproval(cardId) {
 // ---------------------------------------------------------------- wiring
 
 function wireEvents() {
+  const notificationsBtn = $("notifications-btn");
+  if (notificationsBtn) {
+    notificationsBtn.addEventListener("click", () => toggleNotifications());
+  }
+  document.addEventListener("click", (event) => {
+    const dropdown = $("notifications-dropdown");
+    if (!dropdown || dropdown.hidden) return;
+    const target = event.target;
+    if (target && typeof target.closest === "function" && target.closest("#notifications")) return;
+    closeNotifications();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const dropdown = $("notifications-dropdown");
+    if (dropdown && !dropdown.hidden) closeNotifications();
+  });
+
   $("login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
