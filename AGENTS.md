@@ -253,7 +253,7 @@ Parsed in `src/main.rs` into `Config` (plus `RUST_LOG` for `tracing`):
 | --- | --- | --- |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | SQLite database (WAL). |
 | `PORT` | `8787` | Listen port (compose: `PORT=${BOARD_PORT:-8787}`). |
-| `OPENCODE_URL` | `http://host.docker.internal:49374` | Host OpenCode service URL; port is dynamic (`opencode service status`). |
+| `OPENCODE_URL` | `http://127.0.0.1:49374` | Host OpenCode service URL (host networking; port is dynamic per `opencode service status`). |
 | `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — (file wins) | OpenCode Basic-auth password: JSON `{"password": …}` file or raw/env value (`parse_opencode_password`). |
 | `BOARD_PROJECT_ROOTS` | — (empty) | Comma-separated allowlist of canonical project roots. |
 | `BOARD_URL` / `BOARD_PUBLIC_URL` | `http://127.0.0.1:$PORT` | URL advertised to dispatched agents for the `board` CLI. |

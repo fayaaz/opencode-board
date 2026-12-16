@@ -247,6 +247,17 @@ fn docs_describe_mounted_deployment_and_actual_plugin_capabilities() {
         assert_contains_ci(&install, needle, "docs/opencode-plugin-install.md");
     }
 
+    for (name, doc) in [("AGENTS.md", &agents), ("README.md", &readme)] {
+        assert!(
+            doc.contains("| `OPENCODE_URL` | `http://127.0.0.1:49374` |"),
+            "{name} must document the loopback OPENCODE_URL default `http://127.0.0.1:49374` matching src/main.rs and the host-networking invariant"
+        );
+        assert!(
+            !doc.contains("host.docker.internal"),
+            "{name} must not document the stale host.docker.internal OpenCode URL"
+        );
+    }
+
     let design = read_repo_file("docs/opencode-plugin.md");
     for needle in [
         "board_run_workflow_command",
