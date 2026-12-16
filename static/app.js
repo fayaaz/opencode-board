@@ -315,6 +315,8 @@ let boardFilterLabels = new Set();
 let boardFilterAgentId = "";
 let pendingFilterClearBeforeDrag = null;
 let filterText = ""; // mirror of boardFilterText, kept in sync by setBoardFilterText
+let boardSortField = "";
+let boardSortDirection = "";
 
 function $(id) { return document.getElementById(id); }
 
@@ -349,6 +351,11 @@ function msgEnter(key) {
 }
 
 function chatMessageKey(el, index) {
+  // Prefer a durable key when the node has one (typing indicator,
+  // optimistic bubbles): index-derived keys shift whenever a sibling is
+  // inserted or removed, which would replay the fade on unchanged nodes.
+  const durable = el && el.dataset ? String(el.dataset.chatKey || "") : "";
+  if (durable) return "k:" + durable;
   const cls = String(el.className || "").split(/\s+/)[0] || "";
   const text = String(el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
   return index + "|" + cls + "|" + text;
@@ -2254,6 +2261,11 @@ async function loadProjectSettings(projectId) {
   setValue("project-landing-test-commands", commands.join("\n"));
   setValue("project-landing-conflict-policy", landing.conflict_policy || "");
   setValue("project-landing-pre-command", landing.pre_landing_command || "");
+  setValue("project-landing-post-command", landing.post_landing_command || "");
+  setValue("project-landing-test-workdir", landing.test_working_directory || "");
+  setValue("project-landing-custom-command", landing.custom_command || "");
+  setValue("project-landing-pr-command", landing.pr_command || "");
+  setValue("project-landing-dirty-policy", landing.dirty_main_policy || "block");
   const cleanEl = $("project-landing-require-clean");
   if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
   const aheadEl = $("project-landing-require-ahead");
@@ -2317,6 +2329,11 @@ async function saveProjectSettings(event) {
       test_commands: testCommands,
       conflict_policy: ($("project-landing-conflict-policy")?.value || "").trim() || null,
       pre_landing_command: ($("project-landing-pre-command")?.value || "").trim(),
+      post_landing_command: ($("project-landing-post-command")?.value || "").trim(),
+      test_working_directory: ($("project-landing-test-workdir")?.value || "").trim(),
+      custom_command: ($("project-landing-custom-command")?.value || "").trim(),
+      pr_command: ($("project-landing-pr-command")?.value || "").trim(),
+      dirty_main_policy: $("project-landing-dirty-policy")?.value || "block",
       require_clean_worktree: $("project-landing-require-clean") ? $("project-landing-require-clean").checked : true,
       require_commits_ahead: $("project-landing-require-ahead") ? $("project-landing-require-ahead").checked : true,
     },
@@ -4000,7 +4017,7 @@ function appendOptimisticChatMessage(messageText, key) {
   // duplicating the optimistic bubble.
   el.dataset.chatKey = key || "__optimistic__";
   listEl.appendChild(el);
-  fadeInNewChatMessages(listEl, ".coordinator-chat-message");
+  fadeInNewChatMessages(listEl, ".coordinator-chat-message-user");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return typing;
@@ -4091,6 +4108,22 @@ function dropCoordinatorChatOptimisticIfRepresented(listEl, userTexts) {
     normalizeChatMatchText(text).includes(optimisticText)
   );
   if (represented) optimistic.remove();
+}
+
+// Normalized text of the optimistic user bubbles currently on screen.
+// The durable echo that supersedes one of them must not replay its enter
+// animation: the user already watched that message appear, so a second
+// fade reads as a blink. Mirrors the text matching in
+// dropCoordinatorChatOptimisticIfRepresented.
+function coordinatorOptimisticUserTexts(listEl) {
+  const el = listEl || $("coordinator-chat-messages");
+  if (!el) return [];
+  return Array.from(el.querySelectorAll(":scope > .coordinator-chat-optimistic"))
+    .map((node) => {
+      const body = node.querySelector(".coordinator-chat-body");
+      return normalizeChatMatchText(body ? body.textContent : node.textContent);
+    })
+    .filter(Boolean);
 }
 
 function setCoordinatorChatInterruptVisible(visible) {
@@ -5452,6 +5485,305 @@ async function loadDefaultModel() {
   }
 }
 
+// BEGIN board-sort-pure
+// Pure, DOM-free board card sorting helpers. Kept self-contained (only
+// touching localStorage through the helpers below) so tests/board_sorting.rs
+// can extract and exercise them under node/gjs without a browser.
+var BOARD_SORT_STORAGE_KEY = "opencode-board-board-sort";
+var BOARD_SORT_FIELDS = [
+  "priority",
+  "title",
+  "ticket_key",
+  "created_at",
+  "updated_at",
+  "agent",
+  "model",
+  "position"
+];
+
+function normalizeBoardSortSelection(field, direction) {
+  var rawField = field === null || field === undefined ? "" : String(field).trim().toLowerCase();
+  if (rawField === "manual") rawField = "";
+  if (rawField === "created") rawField = "created_at";
+  if (rawField === "updated") rawField = "updated_at";
+  if (BOARD_SORT_FIELDS.indexOf(rawField) === -1) {
+    return { field: "", direction: "" };
+  }
+  var defaultDirection = rawField === "priority" ? "desc" : "asc";
+  var rawDirection = direction === null || direction === undefined ? "" : String(direction).trim().toLowerCase();
+  var normalizedDirection =
+    rawDirection === "asc" || rawDirection === "desc" ? rawDirection : defaultDirection;
+  return { field: rawField, direction: normalizedDirection };
+}
+
+function boardSortPreferenceKey(userId, scopeId) {
+  var userPart = userId === null || userId === undefined ? "" : String(userId);
+  var scopePart = scopeId === null || scopeId === undefined ? "" : String(scopeId);
+  return "user:" + userPart + "|scope:" + scopePart;
+}
+
+function boardSortStorage() {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) return localStorage;
+    if (typeof globalThis !== "undefined" && globalThis.localStorage) return globalThis.localStorage;
+  } catch (e) {
+    // Storage can be unavailable (private mode, disabled origin): sort in memory.
+  }
+  return null;
+}
+
+function readBoardSortMap() {
+  var storage = boardSortStorage();
+  if (!storage) return {};
+  try {
+    var raw = storage.getItem(BOARD_SORT_STORAGE_KEY);
+    if (!raw) return {};
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed;
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeBoardSortMap(map) {
+  var storage = boardSortStorage();
+  if (!storage) return;
+  try {
+    if (!map || typeof map !== "object" || Object.keys(map).length === 0) {
+      storage.removeItem(BOARD_SORT_STORAGE_KEY);
+      return;
+    }
+    storage.setItem(BOARD_SORT_STORAGE_KEY, JSON.stringify(map));
+  } catch (e) {}
+}
+
+function loadBoardSortPreference(userId, scopeId) {
+  var map = readBoardSortMap();
+  var key = boardSortPreferenceKey(userId, scopeId);
+  var entry = map && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+  if (!entry || typeof entry !== "object") return { field: "", direction: "" };
+  return normalizeBoardSortSelection(entry.field, entry.direction);
+}
+
+function saveBoardSortPreference(userId, scopeId, field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  var map = readBoardSortMap();
+  var key = boardSortPreferenceKey(userId, scopeId);
+  if (!selection.field) {
+    if (map && Object.prototype.hasOwnProperty.call(map, key)) {
+      delete map[key];
+      writeBoardSortMap(map);
+    }
+    return selection;
+  }
+  map[key] = { field: selection.field, direction: selection.direction };
+  writeBoardSortMap(map);
+  return selection;
+}
+
+function clearBoardSortPreference(userId, scopeId) {
+  var map = readBoardSortMap();
+  var key = boardSortPreferenceKey(userId, scopeId);
+  if (map && Object.prototype.hasOwnProperty.call(map, key)) {
+    delete map[key];
+    writeBoardSortMap(map);
+  }
+}
+
+function boardSortIsMissing(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value === "string") return value.trim() === "";
+  return false;
+}
+
+function boardSortFirstString(card, fields) {
+  if (!card) return "";
+  for (var i = 0; i < fields.length; i++) {
+    var value = card[fields[i]];
+    if (!boardSortIsMissing(value)) return String(value).trim();
+  }
+  return "";
+}
+
+function boardSortPriorityRank(card) {
+  var raw =
+    card && card.priority !== null && card.priority !== undefined
+      ? String(card.priority).trim().toLowerCase()
+      : "";
+  if (raw === "urgent") return 4;
+  if (raw === "high") return 3;
+  if (raw === "medium") return 2;
+  if (raw === "low") return 1;
+  return null;
+}
+
+function boardSortTimestampValue(card, field) {
+  if (!card) return null;
+  var raw = card[field];
+  if (boardSortIsMissing(raw)) return null;
+  if (typeof raw === "number" && isFinite(raw)) return raw;
+  var str = String(raw).trim();
+  var ms = Date.parse(str);
+  if (!isNaN(ms)) return ms;
+  return null;
+}
+
+function boardSortPositionValue(card) {
+  if (!card) return null;
+  var raw = card.position;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string" && raw.trim() === "") return null;
+  var num = typeof raw === "number" ? raw : Number(raw);
+  if (!isFinite(num)) return null;
+  return num;
+}
+
+function compareNaturalStrings(a, b) {
+  var left = String(a).split(/(\d+)/);
+  var right = String(b).split(/(\d+)/);
+  var len = Math.max(left.length, right.length);
+  for (var i = 0; i < len; i++) {
+    var l = i < left.length ? left[i] : "";
+    var r = i < right.length ? right[i] : "";
+    if (l === r) continue;
+    var lNum = /^\d+$/.test(l);
+    var rNum = /^\d+$/.test(r);
+    if (lNum && rNum) {
+      var ln = Number(l);
+      var rn = Number(r);
+      if (ln !== rn) return ln < rn ? -1 : 1;
+      if (l.length !== r.length) return l.length < r.length ? -1 : 1;
+    } else {
+      var lLower = l.toLowerCase();
+      var rLower = r.toLowerCase();
+      if (lLower !== rLower) return lLower < rLower ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+function compareBoardSortText(a, b) {
+  var left = String(a).toLowerCase();
+  var right = String(b).toLowerCase();
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function compareBoardSortNumbers(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function compareBoardSortValues(aValue, bValue, desc, compareFn) {
+  var aMissing = boardSortIsMissing(aValue);
+  var bMissing = boardSortIsMissing(bValue);
+  if (aMissing && bMissing) return 0;
+  if (aMissing) return 1;
+  if (bMissing) return -1;
+  var cmp = compareFn(aValue, bValue);
+  if (cmp === 0) return 0;
+  return desc ? -cmp : cmp;
+}
+
+function compareBoardCardsNormalized(a, b, field, direction) {
+  var desc = direction === "desc";
+  if (field === "priority") {
+    return compareBoardSortValues(
+      boardSortPriorityRank(a),
+      boardSortPriorityRank(b),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  if (field === "title") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["title"]),
+      boardSortFirstString(b, ["title"]),
+      desc,
+      compareBoardSortText
+    );
+  }
+  if (field === "ticket_key") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["ticket_key"]),
+      boardSortFirstString(b, ["ticket_key"]),
+      desc,
+      compareNaturalStrings
+    );
+  }
+  if (field === "created_at") {
+    return compareBoardSortValues(
+      boardSortTimestampValue(a, "created_at"),
+      boardSortTimestampValue(b, "created_at"),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  if (field === "updated_at") {
+    return compareBoardSortValues(
+      boardSortTimestampValue(a, "updated_at"),
+      boardSortTimestampValue(b, "updated_at"),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  if (field === "agent") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["agent_slug", "agent_id", "pinned_agent_id"]),
+      boardSortFirstString(b, ["agent_slug", "agent_id", "pinned_agent_id"]),
+      desc,
+      compareBoardSortText
+    );
+  }
+  if (field === "model") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["model_id", "pinned_model_id"]),
+      boardSortFirstString(b, ["model_id", "pinned_model_id"]),
+      desc,
+      compareBoardSortText
+    );
+  }
+  if (field === "position") {
+    return compareBoardSortValues(
+      boardSortPositionValue(a),
+      boardSortPositionValue(b),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  return 0;
+}
+
+function compareBoardCards(a, b, field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  if (!selection.field) return 0;
+  return compareBoardCardsNormalized(a, b, selection.field, selection.direction);
+}
+
+function sortBoardCards(cards, field, direction) {
+  var list = Array.isArray(cards) ? cards : [];
+  var selection = normalizeBoardSortSelection(field, direction);
+  if (!selection.field) return list.slice();
+  var decorated = list.map(function (card, index) {
+    return { card: card, index: index };
+  });
+  decorated.sort(function (left, right) {
+    var cmp = compareBoardCardsNormalized(
+      left.card,
+      right.card,
+      selection.field,
+      selection.direction
+    );
+    if (cmp !== 0) return cmp;
+    return left.index - right.index;
+  });
+  return decorated.map(function (entry) {
+    return entry.card;
+  });
+}
+// END board-sort-pure
+
 // ---------------------------------------------------------------- board filters (client-side)
 // Text search (title/description/labels), label filter chips and the
 // assigned-agent filter operate on the already-loaded board. The unfiltered
@@ -5692,6 +6024,135 @@ function renderBoardFilters() {
   refreshBoardFilterControls();
 }
 
+// Board sorting wiring: the pure normalize/sort/persistence helpers live in
+// the marked `board-sort-pure` block above; these functions connect them to
+// the toolbar controls and render state.
+function currentBoardSortUserId() {
+  if (currentUser && currentUser.id) return String(currentUser.id);
+  if (currentUser && currentUser.email) return String(currentUser.email);
+  return "anonymous";
+}
+
+function currentBoardSortScopeId() {
+  if (isAllProjectsView) return ALL_PROJECTS_VIEW_ID;
+  if (currentProjectId) return String(currentProjectId);
+  return "default";
+}
+
+function boardSortFieldLabel(field) {
+  var labels = {
+    priority: "priority",
+    title: "title",
+    ticket_key: "ticket key",
+    created_at: "created",
+    updated_at: "updated",
+    agent: "agent",
+    model: "model",
+    position: "position"
+  };
+  return labels[field] || field || "manual";
+}
+
+// Mirror the active sort onto an element as data attributes (dataset is set
+// through setAttribute so `data-sort-field`/`data-sort-direction` stay the
+// single source of truth for tests and CSS).
+function applyBoardSortAttributes(el, selection) {
+  if (!el) return;
+  el.setAttribute("data-sort-field", selection.field);
+  el.setAttribute("data-sort-direction", selection.direction);
+}
+
+function loadBoardSortForCurrentScope() {
+  var selection = loadBoardSortPreference(
+    currentBoardSortUserId(),
+    currentBoardSortScopeId()
+  );
+  boardSortField = selection.field;
+  boardSortDirection = selection.direction;
+  renderBoardSortControls();
+  return selection;
+}
+
+function applyCardSort(cards, field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  return sortBoardCards(cards, selection.field, selection.direction);
+}
+
+function renderBoardSortControls() {
+  var selection = normalizeBoardSortSelection(boardSortField, boardSortDirection);
+  var select = $("board-sort-field");
+  if (select) {
+    if (select.value !== selection.field) select.value = selection.field;
+  }
+  var directionBtn = $("board-sort-direction-btn");
+  if (directionBtn) {
+    var isDesc = selection.direction === "desc";
+    if (selection.field) {
+      directionBtn.textContent = isDesc ? "↓ Desc" : "↑ Asc";
+      directionBtn.setAttribute(
+        "aria-label",
+        "Sort direction: " + (isDesc ? "descending" : "ascending")
+      );
+      directionBtn.title =
+        "Toggle sort direction (currently " + (isDesc ? "descending" : "ascending") + ")";
+    } else {
+      directionBtn.textContent = "↕ Direction";
+      directionBtn.setAttribute("aria-label", "Sort direction: manual order");
+      directionBtn.title = "Choose a sort field first";
+    }
+    directionBtn.disabled = !selection.field;
+    directionBtn.setAttribute("data-sort-direction", selection.direction);
+  }
+  var resetBtn = $("board-sort-reset-btn");
+  if (resetBtn) {
+    resetBtn.disabled = !selection.field;
+    resetBtn.title = selection.field
+      ? "Clear sort and return to manual order"
+      : "Already using manual order";
+  }
+  var statusEl = $("board-sort-status");
+  if (statusEl) {
+    if (selection.field) {
+      statusEl.textContent =
+        "Sorted by " +
+        boardSortFieldLabel(selection.field) +
+        " (" +
+        (selection.direction === "desc" ? "descending" : "ascending") +
+        ")";
+      statusEl.classList.add("active");
+    } else {
+      statusEl.textContent = "Manual order";
+      statusEl.classList.remove("active");
+    }
+    applyBoardSortAttributes(statusEl, selection);
+  }
+}
+
+function setBoardSort(field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  boardSortField = selection.field;
+  boardSortDirection = selection.direction;
+  var userId = currentBoardSortUserId();
+  var scopeId = currentBoardSortScopeId();
+  if (selection.field) {
+    saveBoardSortPreference(userId, scopeId, selection.field, selection.direction);
+  } else {
+    clearBoardSortPreference(userId, scopeId);
+  }
+  renderBoardSortControls();
+  if (currentBoard) renderBoard(currentBoard);
+  return selection;
+}
+
+function clearBoardSort() {
+  boardSortField = "";
+  boardSortDirection = "";
+  clearBoardSortPreference(currentBoardSortUserId(), currentBoardSortScopeId());
+  renderBoardSortControls();
+  if (currentBoard) renderBoard(currentBoard);
+  return true;
+}
+
 function updateBoardFiltersStatus(visibleCount, totalCount) {
   const el = $("board-filters-status");
   if (!el) return;
@@ -5905,6 +6366,7 @@ async function loadAllProjectsBoard() {
     currentBoard = mergeBoardsByKind(boards.filter(Boolean));
   }
   allProjectsBoard = currentBoard;
+  loadBoardSortForCurrentScope();
   renderBoard(currentBoard);
   renderBoardNowStrip(currentBoard);
   refreshBoardFilterControls();
@@ -5980,6 +6442,7 @@ async function loadBoard(projectId) {
     renderBoardNowStrip(null);
     return;
   }
+  loadBoardSortForCurrentScope();
   let boardData;
   try {
     boardData = await fetchJson(`/api/projects/${pid}/board`);
@@ -6031,11 +6494,34 @@ function setColumnCollapsed(listId, collapsed) {
   }
 }
 
+// BEGIN board-column-header-pure
+function normalizeColumnHeaderLabel(value) {
+  return String(value == null ? "" : value)
+    .toLowerCase()
+    .replace(/[\s_-]+/g, " ")
+    .trim();
+}
+
+function columnHeaderLabels(list) {
+  const name = list ? String(list.name == null ? "" : list.name).trim() : "";
+  const rawKind = list ? String(list.kind == null ? "" : list.kind).trim() : "";
+  const title = name || rawKind || "List";
+  const kindBadge =
+    rawKind && normalizeColumnHeaderLabel(rawKind) !== normalizeColumnHeaderLabel(title)
+      ? rawKind
+      : "";
+  return { title, kindBadge };
+}
+// END board-column-header-pure
+
 function renderBoard(data) {
   const columnsEl = $("board-columns");
   columnsEl.innerHTML = "";
   const lists = boardLists(data);
   const filtersActive = hasActiveBoardFilters();
+  const sortSelection = normalizeBoardSortSelection(boardSortField, boardSortDirection);
+  applyBoardSortAttributes($("board"), sortSelection);
+  applyBoardSortAttributes(columnsEl, sortSelection);
   let totalCount = 0;
   let visibleCount = 0;
   for (const [listIndex, list] of lists.entries()) {
@@ -6045,6 +6531,7 @@ function renderBoard(data) {
     column.dataset.kind = list.kind || "";
     column.setAttribute("data-list-id", list.id);
     column.setAttribute("data-kind", list.kind || "");
+    applyBoardSortAttributes(column, sortSelection);
     const columnProjectId = list.project_id || (isAllProjectsView ? "" : currentProjectId || "");
     if (columnProjectId) {
       column.dataset.projectId = columnProjectId;
@@ -6057,23 +6544,49 @@ function renderBoard(data) {
 
     const allCards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
     totalCount += allCards.length;
-    // Client-side filtering: only matching cards are rendered, but the
-    // underlying board data (and its ordering) is left untouched.
-    const cards = filtersActive ? filterBoardCards(allCards) : allCards;
+    // Client-side filtering and display sorting: only matching cards are
+    // rendered and sorting works on a copy, so the underlying board data
+    // (and its stored ordering) is left untouched.
+    const visibleCards = filtersActive ? filterBoardCards(allCards) : allCards;
+    const cards = sortSelection.field
+      ? applyCardSort(visibleCards, sortSelection.field, sortSelection.direction)
+      : visibleCards;
     visibleCount += cards.length;
 
     const heading = document.createElement("h3");
+    const headerLabels = columnHeaderLabels(list);
     const nameSpan = document.createElement("span");
     nameSpan.className = "column-name";
-    nameSpan.textContent = list.name || list.kind || "List";
-    const kindBadge = document.createElement("span");
-    kindBadge.className = "badge kind";
-    kindBadge.textContent = list.kind || "";
+    nameSpan.textContent = headerLabels.title;
     const countBadge = document.createElement("span");
     countBadge.className = "badge column-count";
     countBadge.textContent = String(allCards.length);
     countBadge.title = allCards.length + (allCards.length === 1 ? " card" : " cards");
-    heading.append(nameSpan, kindBadge, countBadge);
+    const sortIndicator = document.createElement("span");
+    sortIndicator.className = "column-sort-indicator";
+    applyBoardSortAttributes(sortIndicator, sortSelection);
+    if (sortSelection.field) {
+      sortIndicator.classList.add("active");
+      sortIndicator.textContent = sortSelection.direction === "desc" ? "↓" : "↑";
+      sortIndicator.title =
+        "Sorted by " +
+        boardSortFieldLabel(sortSelection.field) +
+        " (" +
+        (sortSelection.direction === "desc" ? "descending" : "ascending") +
+        ")";
+    } else {
+      sortIndicator.textContent = "↕";
+      sortIndicator.title = "Manual order";
+    }
+    heading.append(nameSpan);
+    if (headerLabels.kindBadge) {
+      const kindBadge = document.createElement("span");
+      kindBadge.className = "badge kind";
+      kindBadge.textContent = headerLabels.kindBadge;
+      heading.append(kindBadge);
+    }
+    heading.append(countBadge);
+    heading.append(sortIndicator);
 
     // Column controls: collapse to a narrow rail, inline rename, and
     // display-reorder via list position (swap positions with the
@@ -6296,6 +6809,7 @@ function renderBoard(data) {
     columnsEl.appendChild(column);
   }
   updateBoardFiltersStatus(visibleCount, totalCount);
+  renderBoardSortControls();
 }
 
 function renderBoardNowStrip(board) {
@@ -6434,6 +6948,70 @@ function landingDrawerText(card) {
     return "Landed";
   }
   return "";
+}
+
+function landingPreviewText(preview) {
+  if (!preview) return "";
+  if (preview.available === false) {
+    return "Needs input: " + (preview.reason || preview.status || "no confident landing plan");
+  }
+  const lines = [];
+  lines.push("Strategy: " + (preview.strategy || "discover"));
+  lines.push("Branch: " + (preview.branch || "ticket branch"));
+  lines.push(
+    "Worktree: clean " +
+      (preview.require_clean_worktree ? "required" : "not required") +
+      "; commits ahead " +
+      (preview.require_commits_ahead ? "required" : "not required")
+  );
+  if (preview.pre_landing_command) lines.push("Pre-landing hook: " + preview.pre_landing_command);
+  if (preview.post_landing_command) lines.push("Post-landing hook: " + preview.post_landing_command);
+  const tests = preview.effective_test_commands || preview.test_commands || [];
+  if (tests.length) lines.push("Test command(s): " + tests.join("; "));
+  if (preview.test_working_directory_resolved) {
+    lines.push(
+      "Test working directory: " + preview.test_working_directory_resolved +
+        (preview.test_working_directory ? " (" + preview.test_working_directory + ")" : "")
+    );
+  }
+  if (preview.effective_custom_command) {
+    lines.push("Landing command: " + preview.effective_custom_command);
+  }
+  if (preview.dirty_main_policy) lines.push("Dirty main policy: " + preview.dirty_main_policy);
+  const steps = preview.steps || [];
+  if (steps.length) {
+    lines.push("Expected steps:");
+    for (const step of steps) lines.push(" - " + step);
+  }
+  const commands = preview.commands || [];
+  if (commands.length) {
+    lines.push("Commands: " + commands.join(" | "));
+  }
+  return lines.join("\n");
+}
+
+async function updateDrawerLandingPreview(card) {
+  const row = $("drawer-landing-preview-row");
+  const textEl = $("drawer-landing-preview-text");
+  if (!row || !textEl) return;
+  const kind = cardKindOf(card);
+  if (kind !== "review") {
+    row.hidden = true;
+    textEl.textContent = "";
+    return;
+  }
+  let preview = card && card.landing_preview;
+  if (!preview && card && card.id) {
+    try {
+      preview = await fetchJson(`/api/cards/${card.id}/landing-preview`);
+    } catch (e) {
+      preview = null;
+    }
+  }
+  if (!currentCard || String(currentCard.id) !== String(card.id)) return;
+  const text = landingPreviewText(preview);
+  textEl.textContent = text;
+  row.hidden = !text;
 }
 
 function updateDrawerLandingRow(card) {
@@ -7240,6 +7818,11 @@ async function openDrawer(card) {
   // Conditional action buttons based on the card's list kind.
   $("drawer-approve-btn").hidden = currentCardKind !== "review";
   $("drawer-request-changes-btn").hidden = currentCardKind !== "review";
+  // "Include unsent comments" only applies to Request changes.
+  const includeCommentsLabel = $("drawer-include-comments")
+    ? $("drawer-include-comments").closest("label")
+    : null;
+  if (includeCommentsLabel) includeCommentsLabel.hidden = currentCardKind !== "review";
   const retryBtnEl = $("drawer-retry-btn");
   retryBtnEl.hidden = !(
     currentCardKind === "blocked" || pendingAcceptance
@@ -7260,6 +7843,7 @@ async function openDrawer(card) {
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
   updateDrawerLandingRow(card);
+  updateDrawerLandingPreview(card);
   if (card.landing_status === "landing") {
     pollLanding(card.id);
   }
@@ -7556,6 +8140,10 @@ function closeDrawer() {
   if (landingRow) landingRow.hidden = true;
   const landingText = $("drawer-landing-text");
   if (landingText) landingText.textContent = "";
+  const previewRow = $("drawer-landing-preview-row");
+  if (previewRow) previewRow.hidden = true;
+  const previewText = $("drawer-landing-preview-text");
+  if (previewText) previewText.textContent = "";
   const reviewRow = $("drawer-review-row");
   if (reviewRow) reviewRow.hidden = true;
   const reviewText = $("drawer-review-text");
@@ -9263,7 +9851,7 @@ function sessionMessageKey(msg) {
   return "s:" + kind + ":" + (created || "") + ":" + chatSigOf(sessionTextOf(msg));
 }
 
-function sessionMessageElement(msg, effectiveCard) {
+function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
   if (!msg) return null;
   const kind = sessionMessageKind(msg);
   // Terminal "idle" markers are session plumbing, not conversation.
@@ -9277,7 +9865,14 @@ function sessionMessageElement(msg, effectiveCard) {
     const text = parsedPrompt.userText;
     userSystemContext = parsedPrompt.systemContext;
     copyText = text;
-    html = '<div class="sv-user' + msgEnter(key) + '"><div class="sv-user-bubble"><div class="sv-text">' +
+    // A message whose text is already on screen as an optimistic bubble
+    // must not fade in again when its durable echo replaces it.
+    const normalizedText = normalizeChatMatchText(text);
+    const alreadyVisible =
+      !!normalizedText &&
+      (alreadyVisibleUserTexts || []).some((seen) => normalizedText.includes(seen));
+    if (alreadyVisible) seenMsgIds.add(key);
+    html = '<div class="sv-user' + (alreadyVisible ? "" : msgEnter(key)) + '"><div class="sv-user-bubble"><div class="sv-text">' +
       markdownLite(text) + "</div>";
     const files = sessionFileParts(msg);
     if (files.length > 0) {
@@ -9845,6 +10440,12 @@ function renderSessionTranscript(messages, container, card) {
       ? "coordinator-chat-jump-latest"
       : "session-viewer-jump-latest";
   const isCoordinator = el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder;
+  // Optimistic user bubbles already on screen: their durable echoes must
+  // reconcile without replaying the enter animation (no blink).
+  const optimisticUserTexts =
+    isCoordinator && !isLiveCoordinatorHolder
+      ? coordinatorOptimisticUserTexts(el)
+      : [];
   const existingByKey = new Map();
   for (const child of Array.from(el.children)) {
     const key = child.dataset ? child.dataset.chatKey : "";
@@ -9861,7 +10462,7 @@ function renderSessionTranscript(messages, container, card) {
       nodes.push(existing);
       continue;
     }
-    const node = sessionMessageElement(msg, effectiveCard);
+    const node = sessionMessageElement(msg, effectiveCard, optimisticUserTexts);
     if (node) {
       // Surface-specific key attributes (parity 3/6 incremental patching).
       if (node.dataset && node.dataset.chatKey) {
@@ -10014,6 +10615,7 @@ function renderSessionPermissions(list, cardId) {
     for (const [label, reply] of replies) {
       const btn = document.createElement("button");
       btn.type = "button";
+      if (reply === "reject") btn.className = "danger";
       btn.textContent = label;
       btn.addEventListener("click", async () => {
         try {
@@ -11218,6 +11820,7 @@ function renderPermission(perm) {
   for (const [label, reply] of replies) {
     const btn = document.createElement("button");
     btn.type = "button";
+    if (reply === "reject") btn.className = "danger";
     btn.textContent = label;
     btn.addEventListener("click", async () => {
       try {
@@ -11456,6 +12059,12 @@ function landingSetupPayload() {
     strategy: strategy || null,
     test_commands: testCommands,
     conflict_policy: conflictPolicy || null,
+    pre_landing_command: ($("landing-setup-pre-command")?.value || "").trim(),
+    post_landing_command: ($("landing-setup-post-command")?.value || "").trim(),
+    test_working_directory: ($("landing-setup-test-workdir")?.value || "").trim(),
+    custom_command: ($("landing-setup-custom-command")?.value || "").trim(),
+    pr_command: ($("landing-setup-pr-command")?.value || "").trim(),
+    dirty_main_policy: $("landing-setup-dirty-policy")?.value || "block",
     require_clean_worktree: cleanEl ? cleanEl.checked : true,
     require_commits_ahead: commitsEl ? commitsEl.checked : true,
   };
@@ -11514,6 +12123,12 @@ async function openLandingSetupModal(mode, preset) {
   $("landing-setup-conflict-policy").value =
     landing.conflict_policy ||
     (discovered.available && discovered.conflict_policy ? discovered.conflict_policy : "");
+  $("landing-setup-pre-command").value = landing.pre_landing_command || "";
+  $("landing-setup-post-command").value = landing.post_landing_command || "";
+  $("landing-setup-test-workdir").value = landing.test_working_directory || "";
+  $("landing-setup-custom-command").value = landing.custom_command || "";
+  $("landing-setup-pr-command").value = landing.pr_command || "";
+  $("landing-setup-dirty-policy").value = landing.dirty_main_policy || "block";
   $("landing-setup-require-clean").checked =
     landing.require_clean_worktree !== undefined ? !!landing.require_clean_worktree : true;
   $("landing-setup-require-commits").checked =
@@ -12131,6 +12746,31 @@ function wireEvents() {
       }
     });
   }
+  const boardSortFieldEl = $("board-sort-field");
+  if (boardSortFieldEl) {
+    boardSortFieldEl.addEventListener("change", (event) => {
+      setBoardSort(event.target.value || "", "");
+    });
+  }
+  const boardSortDirectionBtn = $("board-sort-direction-btn");
+  if (boardSortDirectionBtn) {
+    boardSortDirectionBtn.addEventListener("click", () => {
+      if (!boardSortField) {
+        renderBoardSortControls();
+        return;
+      }
+      const nextDirection = boardSortDirection === "asc" ? "desc" : "asc";
+      setBoardSort(boardSortField, nextDirection);
+    });
+  }
+  const boardSortResetBtn = $("board-sort-reset-btn");
+  if (boardSortResetBtn) {
+    boardSortResetBtn.addEventListener("click", () => {
+      if (clearBoardSort()) {
+        setMessage("Sort cleared — showing manual order.");
+      }
+    });
+  }
 
   const allProjectsBtn = $("all-projects-btn");
   if (allProjectsBtn) {
@@ -12406,9 +13046,14 @@ function wireEvents() {
       const testEl = $("drawer-landing-test-command");
       const strategy = strategyEl ? strategyEl.value : "merge";
       const testCommand = testEl ? testEl.value.trim() : "";
+      const customCommand = ($("drawer-landing-custom-command")?.value || "").trim();
       const payload = { strategy };
-      if (testCommand && strategy !== "mark-done-only") {
+      if (testCommand && strategy !== "mark-done-only" && strategy !== "custom" && strategy !== "pr-only") {
         payload.test_commands = [testCommand];
+      }
+      if (customCommand && (strategy === "custom" || strategy === "pr-only")) {
+        if (strategy === "pr-only") payload.pr_command = customCommand;
+        else payload.custom_command = customCommand;
       }
       await submitLandingChoice(payload);
     });

@@ -785,3 +785,122 @@ async fn missing_stored_reply_is_detected_as_divergence_and_reconciled() {
         "turn 2 still carries the user message, got:\n{turn2}"
     );
 }
+
+#[tokio::test]
+async fn priming_turn_includes_project_settings_without_duplicate_review_settings() {
+    let s = setup().await;
+    queue_replies(&s.fake, vec!["first reply".to_owned()]);
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 1, "prompts: {prompts:?}");
+    let turn1 = &prompts[0];
+    assert!(
+        turn1.contains("Project settings:"),
+        "priming turn should include the full Project settings block, got:\n{turn1}"
+    );
+    let compact: String = turn1.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("\"review\":{") && compact.contains("\"mode\":\"human\""),
+        "review settings should be inside the single Project settings block, got:\n{turn1}"
+    );
+    assert!(
+        !turn1.contains("Review workflow settings:"),
+        "priming turn must not duplicate review settings under a separate \
+         'Review workflow settings:' key (review is already inside Project settings), got:\n{turn1}"
+    );
+    assert_eq!(
+        turn1.matches("\"workflow_prompted\"").count(),
+        1,
+        "priming turn should carry exactly one full project settings payload, got:\n{turn1}"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_followup_omits_project_settings() {
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+    let (status, body) = post_chat(&s, "second turn").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts: {prompts:?}");
+    assert!(
+        prompts[0].contains("Project settings:"),
+        "sanity: priming turn should include Project settings, got:\n{}",
+        prompts[0]
+    );
+    let turn2 = &prompts[1];
+    assert!(
+        !turn2.contains("Project settings:")
+            && !turn2.contains("Project settings changed")
+            && !turn2.contains("\"workflow_prompted\""),
+        "unchanged follow-up must not resend the full Project settings block \
+         (settings were already sent on the priming turn and did not change), got:\n{turn2}"
+    );
+    assert!(
+        !turn2.contains("Review workflow settings:"),
+        "unchanged follow-up must not contain a duplicate Review workflow settings block, got:\n{turn2}"
+    );
+}
+
+#[tokio::test]
+async fn changed_settings_followup_surfaces_project_settings_delta() {
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {body}");
+
+    // External project-settings change between turns (via the settings API).
+    let (status, _h, patched) = request_json(
+        s.app.clone(),
+        "PATCH",
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+        Some(&json!({
+            "review": { "mode": "hybrid", "reviewer_model": "claude-sonnet-5" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH project settings: {patched}");
+    assert_eq!(
+        patched["review"]["mode"],
+        json!("hybrid"),
+        "patched settings: {patched}"
+    );
+
+    let (status, body) = post_chat(&s, "second turn").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts: {prompts:?}");
+    let turn2 = &prompts[1];
+    let lower = turn2.to_lowercase();
+    let compact: String = turn2.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("\"mode\":\"hybrid\"")
+            || (lower.contains("hybrid")
+                && (lower.contains("settings") || lower.contains("review"))),
+        "follow-up after a settings change should surface the updated settings \
+         (new review mode 'hybrid' visible in a settings/review delta), got:\n{turn2}"
+    );
+    assert!(
+        !turn2.contains("Review workflow settings:"),
+        "changed-settings follow-up must not duplicate review settings under a \
+         separate 'Review workflow settings:' key, got:\n{turn2}"
+    );
+    assert!(
+        turn2.matches("\"workflow_prompted\"").count() <= 1,
+        "changed-settings follow-up should surface the settings delta at most \
+         once, not as repeated full Project settings blocks, got:\n{turn2}"
+    );
+}
