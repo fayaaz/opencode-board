@@ -362,7 +362,10 @@ async fn fake_session_shell(
         (format!("hostsh_{counter}"), format!("msg_hostsh_{counter}"))
     } else {
         let shell_counter = st.shell_counter;
-        (format!("sh_{shell_counter}"), format!("msg_shell_{shell_counter}"))
+        (
+            format!("sh_{shell_counter}"),
+            format!("msg_shell_{shell_counter}"),
+        )
     };
     let record = FakeShellRecord {
         id: shell_id.clone(),

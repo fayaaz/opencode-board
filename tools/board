@@ -809,6 +809,10 @@ def _host_require_abs(value, field):
     return value
 
 
+def _host_dir_arg(args):
+    return _host_require_abs(_host_arg_str(args, "dir"), "dir")
+
+
 def _host_require_string_array(value, field):
     if not isinstance(value, list) or len(value) == 0:
         raise ValueError(f"{field} must be a non-empty array")
@@ -1035,8 +1039,10 @@ def _host_fs_write_text(args):
 
 
 def _host_landing_layout(args):
-    main_dir = _host_arg_str(args, "main_dir") or ""
+    main_dir = _host_require_abs(_host_arg_str(args, "main_dir"), "main_dir")
     worktree = _host_arg_str(args, "worktree") or ""
+    if worktree.strip():
+        worktree = _host_require_abs(worktree, "worktree")
     id8 = _host_arg_str(args, "id8") or ""
     landing_dir = _host_landing_dir_for(main_dir, id8)
     worktree_agents = os.path.join(worktree, "AGENTS.md") if worktree.strip() else ""
@@ -1052,13 +1058,13 @@ def _host_landing_layout(args):
 
 
 def _host_git_is_repo(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     res = _host_git_snake(directory, ["rev-parse", "--git-dir"])
     return {"ok": res["ok"], "output": res["output"]}
 
 
 def _host_git_head(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     res = _host_git_snake(directory, ["rev-parse", "HEAD"])
     return {
         "ok": res["ok"],
@@ -1068,7 +1074,7 @@ def _host_git_head(args):
 
 
 def _host_git_branch(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     res = _host_git_snake(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
     return {
         "ok": res["ok"],
@@ -1078,7 +1084,7 @@ def _host_git_branch(args):
 
 
 def _host_git_status(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     res = _host_git_snake(directory, ["status", "--porcelain"])
     return {
         "ok": res["ok"],
@@ -1088,7 +1094,7 @@ def _host_git_status(args):
 
 
 def _host_git_checkout_branch(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     branch = _host_arg_str(args, "branch") or ""
     force = _host_arg_bool(args, "force")
     res = _host_git_snake(
@@ -1099,7 +1105,7 @@ def _host_git_checkout_branch(args):
 
 
 def _host_git_ensure_branch(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     branch = _host_arg_str(args, "branch") or ""
     current = _host_git_snake(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
     if not current["ok"]:
@@ -1119,7 +1125,7 @@ def _host_git_ensure_branch(args):
 
 
 def _host_git_merge_base(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     a = _host_arg_str(args, "a") or ""
     b = _host_arg_str(args, "b") or ""
     res = _host_git_snake(directory, ["merge-base", a, b])
@@ -1131,7 +1137,7 @@ def _host_git_merge_base(args):
 
 
 def _host_git_count_commits(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     base = _host_arg_str(args, "base") or ""
     tip = _host_arg_str(args, "tip") or ""
     res = _host_git_snake(directory, ["rev-list", "--count", f"{base}..{tip}"])
@@ -1146,7 +1152,7 @@ def _host_git_count_commits(args):
 
 
 def _host_git_diff_name_only(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     from_ref = _host_arg_str(args, "from") or ""
     to_ref = _host_arg_str(args, "to") or ""
     res = _host_git_snake(directory, ["diff", "--name-only", from_ref, to_ref])
@@ -1158,7 +1164,7 @@ def _host_git_diff_name_only(args):
 
 
 def _host_git_merge_apply(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     branch = _host_arg_str(args, "branch") or ""
     squash = _host_arg_bool(args, "squash")
     res = _host_git_snake(
@@ -1171,7 +1177,7 @@ def _host_git_merge_apply(args):
 
 
 def _host_git_rebase_branch(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     branch = _host_arg_str(args, "branch") or ""
     onto = _host_arg_str(args, "onto") or ""
     checkout = _host_git_snake(directory, ["checkout", "--detach", branch])
@@ -1183,7 +1189,7 @@ def _host_git_rebase_branch(args):
 
 
 def _host_git_conflicted_files(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     res = _host_git_snake(directory, ["diff", "--name-only", "--diff-filter=U"])
     return {
         "ok": res["ok"],
@@ -1193,7 +1199,7 @@ def _host_git_conflicted_files(args):
 
 
 def _host_git_abort(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     mode = _host_arg_str(args, "mode") or ""
     if mode not in ("merge", "rebase"):
         return {
@@ -1206,14 +1212,14 @@ def _host_git_abort(args):
 
 
 def _host_git_commit(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     message = _host_arg_str(args, "message") or ""
     res = _host_git_snake(directory, ["commit", "-m", message])
     return {"ok": res["ok"], "output": res["output"]}
 
 
 def _host_git_stash_paths(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     message = _host_arg_str(args, "message") or ""
     paths = _host_arg_strs(args, "paths")
     res = _host_git_snake(
@@ -1223,7 +1229,7 @@ def _host_git_stash_paths(args):
 
 
 def _host_git_clean_paths(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     paths = _host_arg_strs(args, "paths")
     outputs = []
     errors = []
@@ -1256,14 +1262,14 @@ def _host_git_clean_paths(args):
 
 
 def _host_git_merge_ff_only(args):
-    directory = _host_arg_str(args, "dir") or ""
+    directory = _host_dir_arg(args)
     commit = _host_arg_str(args, "commit") or ""
     res = _host_git_snake(directory, ["merge", "--ff-only", commit])
     return {"ok": res["ok"], "output": res["output"]}
 
 
 def _host_git_worktree_add_detached(args):
-    main_dir = _host_arg_str(args, "main_dir") or ""
+    main_dir = _host_require_abs(_host_arg_str(args, "main_dir"), "main_dir")
     id8 = _host_arg_str(args, "id8") or ""
     head = _host_arg_str(args, "head") or ""
     landing_dir = _host_landing_dir_for(main_dir, id8)
@@ -1278,8 +1284,8 @@ def _host_git_worktree_add_detached(args):
 
 
 def _host_git_worktree_remove(args):
-    main_dir = _host_arg_str(args, "main_dir") or ""
-    landing_dir = _host_arg_str(args, "landing_dir") or ""
+    main_dir = _host_require_abs(_host_arg_str(args, "main_dir"), "main_dir")
+    landing_dir = _host_require_abs(_host_arg_str(args, "landing_dir"), "landing_dir")
     outputs = []
     remove = _host_git_snake(
         main_dir, ["worktree", "remove", "--force", landing_dir]

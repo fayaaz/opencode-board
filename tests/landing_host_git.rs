@@ -739,7 +739,11 @@ async fn fake_session_shell(
     let (status, exit, combined) =
         if let Some((operation, args)) = host_ops::parse_host_op_command(&command) {
             {
-                state.lock().expect("fake state lock").host_operations.push(operation.clone());
+                state
+                    .lock()
+                    .expect("fake state lock")
+                    .host_operations
+                    .push(operation.clone());
             }
             let translated = if from_prefix.is_empty() {
                 args

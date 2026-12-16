@@ -243,11 +243,7 @@ fn install_doc_describes_session_shell_host_ops_without_stale_plugin_tool_claims
 
     // The troubleshooting entry likewise points at the host CLI/version gate,
     // never at a plugin tool update or callback token.
-    let troubleshooting = markdown_section(
-        &doc,
-        "**Host operation fails",
-        "## ",
-    );
+    let troubleshooting = markdown_section(&doc, "**Host operation fails", "## ");
     assert_contains_ci(
         troubleshooting,
         "board host-op",

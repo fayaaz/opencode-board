@@ -7,6 +7,10 @@
 //! prompt-block callback helper is retained only for fake-server fixtures. It
 //! is shared test support included by integration tests via `#[path]` and
 //! uses only serde_json, reqwest, std and tokio.
+//!
+//! Each integration-test binary uses a different subset of these helpers, so
+//! dead-code analysis per binary would flag the rest; allow it for the module.
+#![allow(dead_code)]
 
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -613,7 +617,6 @@ pub fn run_host_operation(operation: &str, args: &Value) -> Value {
 /// host-operation block and POST the authenticated structured callback to its
 /// `callback_url` (kept for fake-server prompt handlers; production uses the
 /// session shell API instead).
-#[allow(dead_code)]
 pub async fn spawn_fake_host_operation(block: Value) {
     let operation = block
         .get("operation")

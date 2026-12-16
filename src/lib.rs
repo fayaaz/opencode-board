@@ -28,17 +28,16 @@ use tokio::sync::broadcast;
 
 mod host_bridge;
 
-pub use host_bridge::{
-    HostOperationContext, HOST_OPERATION_MAX_RESULT_BYTES, HOST_OPERATION_TIMEOUT_SECS,
-};
+pub use host_bridge::{HostOperationContext, HOST_OPERATION_TIMEOUT_SECS};
 
 /// Where host-side git and filesystem access runs.
 ///
 /// `Local` executes directly in this process (unit/integration tests and
 /// local development where the board shares the host filesystem).
-/// `Opencode` dispatches a structured operation to a host OpenCode session
-/// through the `opencode-board` plugin and waits for the authenticated
-/// one-shot callback, so a containerised board needs no project bind mounts.
+/// `Opencode` runs fixed deterministic host operations through the host
+/// OpenCode session shell API as `board host-op <operation> --args-json
+/// <json>` (the host `board` CLI prints structured JSON), so a containerised
+/// board needs no project bind mounts, model prompt or callback token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostBridgeMode {
     Local,
@@ -10223,8 +10222,6 @@ async fn cancel_pending_forms_best_effort(state: &AppState, session_id: &str) {
 /// ensured, `false` when it is not a git repository.
 async fn ensure_ticket_branch(
     state: &AppState,
-    card_id: &str,
-    project_id: &str,
     worktree: &str,
     branch: &str,
     session_directory: &str,
@@ -10232,8 +10229,6 @@ async fn ensure_ticket_branch(
 ) -> Result<bool, String> {
     let mut host = HostOperationBridge::new(
         state,
-        Some(card_id),
-        project_id,
         "ticket-start-branch",
         initial_session.map(str::to_owned),
         session_directory.to_owned(),
@@ -10435,7 +10430,14 @@ fn parse_host_operation_shell_envelope(output: &str) -> Result<HostOperationShel
         return Err("host operation produced no output".to_owned());
     }
     let value: Value = serde_json::from_str(trimmed).map_err(|err| {
-        let preview: String = trimmed.chars().rev().take(300).collect::<String>().chars().rev().collect();
+        let preview: String = trimmed
+            .chars()
+            .rev()
+            .take(300)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         format!("host operation output was not structured JSON ({err}): {preview}")
     })?;
     let object = value
@@ -11254,7 +11256,8 @@ async fn run_host_workflow_command(
                         }
                         Err(err) => {
                             outcome.success = false;
-                            outcome.status = "host operation returned non-structured output".to_owned();
+                            outcome.status =
+                                "host operation returned non-structured output".to_owned();
                             outcome.result = json!({
                                 "ok": false,
                                 "error": format!(
@@ -11305,8 +11308,6 @@ async fn run_host_workflow_command(
 /// [`HostOperationBridge::cleanup`].
 struct HostOperationBridge {
     state: AppState,
-    card_id: Option<String>,
-    project_id: String,
     purpose: &'static str,
     session_directory: String,
     initial_session: Option<String>,
@@ -11324,16 +11325,12 @@ struct HostOperationBridge {
 impl HostOperationBridge {
     fn new(
         state: &AppState,
-        card_id: Option<&str>,
-        project_id: &str,
         purpose: &'static str,
         initial_session: Option<String>,
         session_directory: String,
     ) -> Self {
         Self {
             state: state.clone(),
-            card_id: card_id.map(str::to_owned),
-            project_id: project_id.to_owned(),
             purpose,
             session_directory,
             initial_session: initial_session
@@ -11448,8 +11445,6 @@ pub(crate) async fn run_host_operation_via_shell(
 ) -> Result<Value, String> {
     let mut host = HostOperationBridge::new(
         state,
-        ctx.card_id.as_deref(),
-        &ctx.project_id,
         "host-bridge",
         ctx.session_id.clone(),
         ctx.session_directory.clone(),
@@ -12032,8 +12027,6 @@ async fn prepare_dispatch_directory(
             let expected = ticket_start.resolve_branch(card_id);
             let branch_ensured = ensure_ticket_branch(
                 state,
-                card_id,
-                project_id,
                 worktree,
                 &expected,
                 project_directory,
@@ -20520,14 +20513,7 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
     // Preview uses a dedicated short-lived host session in the main checkout
     // (never the card's implementer session) with a short bounded per-operation
     // timeout and overall budget; cleanup removes the ephemeral session.
-    let mut host = HostOperationBridge::new(
-        state,
-        Some(&card_id),
-        &project_id,
-        "landing-preview",
-        None,
-        main_dir.clone(),
-    );
+    let mut host = HostOperationBridge::new(state, "landing-preview", None, main_dir.clone());
     host.timeout_secs = LANDING_PREVIEW_OPERATION_TIMEOUT_SECS;
     host.deadline = Some(
         tokio::time::Instant::now() + std::time::Duration::from_secs(LANDING_PREVIEW_BUDGET_SECS),
@@ -21049,14 +21035,8 @@ async fn run_landing(state: AppState, card_id: String) {
                 return;
             }
         };
-    let mut host = HostOperationBridge::new(
-        &state,
-        Some(&card_id),
-        &project_id,
-        "landing-git",
-        card_session_id,
-        main_dir.clone(),
-    );
+    let mut host =
+        HostOperationBridge::new(&state, "landing-git", card_session_id, main_dir.clone());
     run_landing_with_host(&state, &card_id, &row, &main_dir, &mut host).await;
     host.cleanup().await;
 }
@@ -21124,8 +21104,6 @@ async fn run_landing_with_preset_bridge(
             }
         };
     host.state = state.clone();
-    host.card_id = Some(card_id.clone());
-    host.project_id = project_id.clone();
     host.purpose = "landing-git";
     host.session_directory = main_dir.clone();
     if host.cached_session.is_none() {
@@ -23172,8 +23150,6 @@ async fn start_landing_for_review_card(
                     .filter(|session| !session.is_empty());
                 let mut host = HostOperationBridge::new(
                     state,
-                    Some(&card_id),
-                    &project_id,
                     "landing-approval",
                     initial_session,
                     project_directory.to_owned(),
@@ -23626,14 +23602,8 @@ async fn landing_choice_card(
         .flatten()
         .map(|session| session.trim().to_owned())
         .filter(|session| !session.is_empty());
-    let mut host = HostOperationBridge::new(
-        &state,
-        Some(&card_id),
-        &project_id,
-        "landing-choice",
-        initial_session,
-        main_dir.clone(),
-    );
+    let mut host =
+        HostOperationBridge::new(&state, "landing-choice", initial_session, main_dir.clone());
     let layout = match host
         .call(
             "landing_layout",

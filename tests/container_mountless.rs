@@ -231,7 +231,7 @@ fn container_code_has_no_direct_host_project_fs_or_process() {
     // The plugin no longer owns a host-operation callback tool or prompt block.
     let tools = repo_file("plugin/src/tools.ts");
     let prompt = repo_file("plugin/src/prompt.ts");
-    for (name, source) in [("plugin/src/tools.ts", &tools), ("plugin/src/prompt.ts", &prompt)] {
+    for source in [&tools, &prompt] {
         assert_not_contains(source, "board_run_host_operation");
         assert_not_contains(source, "board-host-operation");
     }
@@ -310,10 +310,7 @@ fn docs_document_mountless_control_plane_and_opaque_host_paths() {
     // Install/troubleshooting docs: missing/outdated host CLI fails closed.
     assert_contains_ci(&install_doc, "fails closed");
     assert_contains_ci(&install_doc, "outdated");
-    assert_contains_any_ci(
-        &install_doc,
-        &["board host-op", "host operation"],
-    );
+    assert_contains_any_ci(&install_doc, &["board host-op", "host operation"]);
 }
 
 // ---------------------------------------------------------------------------

@@ -22,8 +22,6 @@ use crate::{AppState, HostBridgeMode};
 
 /// Default timeout for one host operation round trip (session shell execution).
 pub const HOST_OPERATION_TIMEOUT_SECS: u64 = 300;
-/// Upper bound for the structured result accepted from the host operation output.
-pub const HOST_OPERATION_MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Scope and session information carried by one host operation.
 #[derive(Clone, Debug)]

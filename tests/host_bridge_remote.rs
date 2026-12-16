@@ -553,7 +553,8 @@ async fn fake_session_shell(
             }
         });
     let mut st = state.lock().expect("fake state lock");
-    st.host_operations.push(json!({ "operation": operation, "params": params }));
+    st.host_operations
+        .push(json!({ "operation": operation, "params": params }));
     st.shell_counter += 1;
     let counter = st.shell_counter;
     let message = json!({
@@ -1017,7 +1018,12 @@ async fn host_operations_execute_via_session_shell_without_model_prompt() {
                 .map(|(operation, _)| operation == "project.probe")
                 .unwrap_or(false)
         })
-        .unwrap_or_else(|| panic!("expected a `board host-op project.probe` shell command, got: {:?}", st.shell_commands));
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a `board host-op project.probe` shell command, got: {:?}",
+                st.shell_commands
+            )
+        });
     assert!(
         host_op_command.trim_start().starts_with("board host-op"),
         "host operation must be dispatched as a `board host-op ...` shell command: {host_op_command}"
