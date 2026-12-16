@@ -4,17 +4,19 @@ The `opencode-board` plugin is an optional **V2 server plugin** for OpenCode
 (package `@fayaaz/opencode-board`, source in [`plugin/`](../plugin/README.md)).
 It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_create_card`, `board_update_card`, `board_move_card`,
-`board_comment_card`, `board_assign_card`, `board_status`), host workflow
-tools (`board_run_workflow_command`, `board_report_workflow_command`), a
-read-only `/board` command, and an embedded `opencode-board` skill — over the
-same HTTP API and per-card token the `board` CLI already uses. The host
-workflow tools are required for project workflow shell commands
-(`pre_worktree_command`, `pre_landing_command`, `post_landing_command`,
-landing `test_commands`, `custom_command`/`pr_command`): the board dispatches
-those commands to a host OpenCode session and waits for the authenticated
-structured callback instead of running `sh -c` in its container. Without the
-plugin (or with an older plugin lacking these tools) those commands fail
-closed with an actionable error. Packaging, versioning,
+`board_comment_card`, `board_assign_card`, `board_list_attachments`,
+`board_upload_attachment`, `board_download_attachment`, `board_wait`,
+`board_status`), host workflow tools (`board_run_workflow_command`,
+`board_report_workflow_command`), a read-only `/board` command, and an
+embedded `opencode-board` skill — over the same HTTP API and per-card token
+the `board` CLI already uses. The host workflow tools are required for
+project workflow shell commands (`pre_worktree_command`,
+`pre_landing_command`, `post_landing_command`, landing `test_commands`,
+`custom_command`/`pr_command`): the board dispatches those commands to a host
+OpenCode session and waits for the authenticated structured callback instead
+of running `sh -c` in its container. Without the plugin (or with an older
+plugin lacking these tools) those commands fail closed with an actionable
+error. Packaging, versioning,
 and scope are designed in [`docs/opencode-plugin.md`](opencode-plugin.md);
 this page is the install/verify/update/troubleshoot procedure. An agent or
 human following only this page should succeed on the first try.
@@ -312,8 +314,12 @@ the session. The plugin never launches the board server.
 
 - The plugin is a thin client over the existing board HTTP API: it adds no
   endpoints, tokens, or board-server lifecycle management, and the board
-  and `board` CLI work unchanged without it. Image attachments and
-  `board wait` remain CLI-only in v1.
+  and `board` CLI work unchanged without it. Native attachment tools
+  (`board_list_attachments`, `board_upload_attachment`,
+  `board_download_attachment`) and `board_wait` are available in the
+  plugin; the `board` CLI remains the fallback. Relative attachment paths
+  resolve against the session's working directory (the card worktree), not
+  the OpenCode server process cwd.
 - Design, versioning (`plugin-vX.Y.Z` tags), and scope:
   [`docs/opencode-plugin.md`](opencode-plugin.md). Package README:
   [`plugin/README.md`](../plugin/README.md).

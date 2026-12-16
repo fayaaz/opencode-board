@@ -82,7 +82,14 @@ async function resolveLocalPath(
   context: ToolContextLike,
 ): Promise<string> {
   if (isAbsolute(rawPath)) return rawPath;
-  const directory = await runtime.resolveSessionDirectory?.(String(context.sessionID));
+  let directory: string | undefined;
+  try {
+    directory = await runtime.resolveSessionDirectory?.(String(context.sessionID));
+  } catch {
+    // Treat a failed session lookup like a missing directory, surfacing the
+    // same actionable error without leaking the resolver's raw message.
+    directory = undefined;
+  }
   if (!directory?.trim()) {
     throw new BoardError(
       "cannot resolve the session working directory for a relative path; pass an absolute path",

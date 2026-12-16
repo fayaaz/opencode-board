@@ -1899,6 +1899,15 @@ function handleBoardChanged(event) {
         await loadComments(currentCard);
         await loadAttachments(currentCard);
       }
+      const openCardId = String(currentCard.id);
+      try {
+        const updated = await fetchJson(`/api/cards/${openCardId}`);
+        if (updated && updated.id && currentCard && String(currentCard.id) === openCardId) {
+          currentCard = updated;
+          currentCardKind = cardKindOf(updated);
+          updateDrawerReviewRow(updated);
+        }
+      } catch (e) { /* best-effort review row refresh */ }
     }
   }, 250);
 }
@@ -4092,6 +4101,19 @@ function normalizeChatMatchText(value) {
   return String(value || "").replace(/\s+/g, " ").trim();
 }
 
+// Normalized texts of the optimistic user bubbles matching `selector`
+// under `container`, extracted with `textOf`. Failed-send nodes are
+// skipped: their retry UI owns them. Shared by both chat surfaces so a
+// durable echo never replays the enter animation for text the user has
+// already watched appear.
+function optimisticUserTexts(container, selector, textOf) {
+  if (!container || !selector) return [];
+  return Array.from(container.querySelectorAll(selector))
+    .filter((node) => !node.hasAttribute("data-chat-failed"))
+    .map((node) => normalizeChatMatchText(textOf(node)))
+    .filter(Boolean);
+}
+
 // Drop the optimistic user bubble only once a rendered user node already
 // carries its text — before the server echo arrives it stays (the
 // keep-optimistic pending-turn behaviour), after it goes so the same
@@ -4117,13 +4139,10 @@ function dropCoordinatorChatOptimisticIfRepresented(listEl, userTexts) {
 // dropCoordinatorChatOptimisticIfRepresented.
 function coordinatorOptimisticUserTexts(listEl) {
   const el = listEl || $("coordinator-chat-messages");
-  if (!el) return [];
-  return Array.from(el.querySelectorAll(":scope > .coordinator-chat-optimistic"))
-    .map((node) => {
-      const body = node.querySelector(".coordinator-chat-body");
-      return normalizeChatMatchText(body ? body.textContent : node.textContent);
-    })
-    .filter(Boolean);
+  return optimisticUserTexts(el, ":scope > .coordinator-chat-optimistic", (node) => {
+    const body = node.querySelector(".coordinator-chat-body");
+    return body ? body.textContent : node.textContent;
+  });
 }
 
 function setCoordinatorChatInterruptVisible(visible) {
@@ -6903,6 +6922,66 @@ function reviewBadgeText(card) {
   return "Review: " + String(status || verdict);
 }
 
+// First non-empty trimmed string among the candidates (card fields are
+// additive: the canonical key plus legacy aliases and nested objects).
+function firstString(...candidates) {
+  for (const raw of candidates) {
+    if (typeof raw === "string" && raw.trim()) return raw.trim();
+  }
+  return "";
+}
+
+function reviewerSessionId(card) {
+  if (!card) return "";
+  const reviewSession = card.review_session || {};
+  const review = card.review || {};
+  return firstString(
+    card.review_session_id,
+    card.reviewer_session_id,
+    review.session_id,
+    reviewSession.session_id,
+    reviewSession.id
+  );
+}
+
+function reviewerSessionMeta(card) {
+  if (!card) return "";
+  const reviewSession = card.review_session || {};
+  const review = card.review || {};
+  const agent = firstString(
+    card.review_agent,
+    card.reviewer_agent,
+    reviewSession.agent,
+    review.agent
+  );
+  const provider = firstString(
+    card.review_provider_id,
+    card.reviewer_provider_id,
+    reviewSession.provider_id,
+    review.provider_id
+  );
+  const model = firstString(
+    card.review_model,
+    card.reviewer_model,
+    reviewSession.model,
+    review.model
+  );
+  const variant = firstString(
+    card.review_variant,
+    card.reviewer_variant,
+    reviewSession.variant,
+    review.variant
+  );
+  const modelLabel = model ? formatProviderModel(provider, model, variant) : "";
+  const agentLabel = agent && agent !== "reviewer" ? "reviewer " + agent : "reviewer";
+  const parts = [agentLabel + (modelLabel ? " · " + modelLabel : "")];
+  const rounds = Number(
+    card.review_rounds ?? card.review_round ?? reviewSession.rounds ?? review.rounds
+  );
+  if (Number.isFinite(rounds) && rounds > 0) parts.push("round " + String(rounds));
+  return parts.join(" · ");
+}
+
 function reviewDrawerText(card) {
   if (!card || (!card.review_status && !card.review_verdict)) return "";
   const parts = [];
@@ -6910,10 +6989,11 @@ function reviewDrawerText(card) {
   if (text) parts.push(text);
   if (card.review_agent) {
     let reviewer = card.review_agent;
-    if (card.review_provider_id && card.review_model) {
-      reviewer += " (" + card.review_provider_id + "/" + card.review_model;
-      if (card.review_variant) reviewer += "#" + card.review_variant;
-      reviewer += ")";
+    if (card.review_model) {
+      reviewer +=
+        " (" +
+        formatProviderModel(card.review_provider_id, card.review_model, card.review_variant) +
+        ")";
     }
     parts.push("reviewer " + reviewer);
   }
@@ -7039,8 +7119,23 @@ function updateDrawerReviewRow(card) {
   const row = $("drawer-review-row");
   const textEl = $("drawer-review-text");
   const text = reviewDrawerText(card);
-  if (row) row.hidden = !text;
+  const sessionId = reviewerSessionId(card);
+  if (row) row.hidden = !text && !sessionId;
   if (textEl) textEl.textContent = text;
+  const sessionBtn = $("drawer-review-session-btn");
+  if (sessionBtn) {
+    if (sessionId) {
+      sessionBtn.hidden = false;
+      sessionBtn.disabled = false;
+      sessionBtn.textContent = "Jump into reviewer session";
+      sessionBtn.title = "Open the AI reviewer session transcript";
+    } else {
+      sessionBtn.hidden = true;
+      sessionBtn.disabled = true;
+      sessionBtn.textContent = "Jump into reviewer session";
+      sessionBtn.title = "";
+    }
+  }
 }
 
 function stopLandingPoll() {
@@ -10136,11 +10231,13 @@ function sessionMessageHtml(msg, effectiveCard) {
 // session, not the child.
 let viewedSessionId = null;
 let viewedSessionCardId = null;
+let viewedSessionDescriptor = null;
 const sessionViewStack = [];
 
 function resetSessionViewNavigation() {
   viewedSessionId = null;
   viewedSessionCardId = null;
+  viewedSessionDescriptor = null;
   sessionViewStack.length = 0;
   updateSessionViewNav();
 }
@@ -10155,6 +10252,12 @@ function currentSessionViewId() {
 
 function updateSessionViewNav() {
   const viewingChildId = viewedSessionId;
+  const viewingKind =
+    viewingChildId &&
+    viewedSessionDescriptor &&
+    viewedSessionDescriptor.sessionId === String(viewingChildId)
+      ? viewedSessionDescriptor.kind
+      : "";
   const nav = $("session-viewer-nav");
   const backBtn = $("session-viewer-back-btn");
   const navTitle = $("session-viewer-nav-title");
@@ -10163,7 +10266,9 @@ function updateSessionViewNav() {
   if (backBtn) backBtn.disabled = sessionViewStack.length === 0 && !viewingChildId;
   if (navTitle) {
     navTitle.textContent = viewingChildId
-      ? "Viewing child session " + viewingChildId
+      ? viewingKind === "reviewer"
+        ? "Reviewer session " + viewingChildId + " (read-only)"
+        : "Viewing child session " + viewingChildId
       : "";
   }
   if (viewer && viewer.classList) {
@@ -10173,7 +10278,9 @@ function updateSessionViewNav() {
   if (inputEl) {
     inputEl.disabled = !!viewingChildId;
     inputEl.placeholder = viewingChildId
-      ? "You are viewing a child session — go back to message the card session…"
+      ? viewingKind === "reviewer"
+        ? "Read-only reviewer session — the reviewer cannot be messaged from here…"
+        : "You are viewing a child session — go back to message the card session…"
       : "Message the session...";
   }
   if (typeof updateSessionComposerState === "function") {
@@ -10181,16 +10288,49 @@ function updateSessionViewNav() {
   }
 }
 
+// Header descriptor for a standalone session view. An explicit options
+// object (e.g. the reviewer jump) wins; a plain refresh of the session
+// already on screen keeps its descriptor; anything else is a generic
+// subagent view.
+function sessionViewDescriptor(sessionId, options) {
+  const opts = options && typeof options === "object" ? options : null;
+  if (opts) {
+    return {
+      sessionId,
+      title: opts.title || "Subagent session",
+      meta: opts.meta || "",
+      kind: opts.kind || "",
+      unavailableMessage: opts.unavailableMessage || "",
+    };
+  }
+  if (
+    viewedSessionDescriptor &&
+    viewedSessionDescriptor.sessionId === sessionId &&
+    !viewedSessionCardId
+  ) {
+    return viewedSessionDescriptor;
+  }
+  return {
+    sessionId,
+    title: "Subagent session",
+    meta: "",
+    kind: "",
+    unavailableMessage: "",
+  };
+}
+
 // Generic session opener (no card required): a coordinator-spawned
 // subagent has no board card, so jumping into it opens the shared
 // session viewer (#session-viewer) by session id alone via
 // /api/session/{id}/messages. Coordinator-chat state is untouched, so
 // closing/backing out returns to the preserved coordinator transcript.
-async function openSessionById(sessionId) {
+async function openSessionById(sessionId, options) {
   const target = String(sessionId || "").trim();
   if (!target) return;
   const viewer = $("session-viewer");
   if (!viewer) return;
+  const descriptor = sessionViewDescriptor(target, options);
+  viewedSessionDescriptor = descriptor;
   const from = currentSessionViewId();
   sessionModalReturnFocusEl = document.activeElement;
   viewer.hidden = false;
@@ -10199,6 +10339,9 @@ async function openSessionById(sessionId) {
   document.body.classList.add("chat-modal-open");
   stopSessionViewerAutoRefresh();
   resetChatStreamCaches("session");
+  // Leaving the card transcript for a standalone session: no optimistic
+  // bubble from the card chat may remain in the shared body.
+  clearSessionChatOptimistic();
   const loadGeneration = ++sessionLoadGeneration;
   if (from && from !== target) sessionViewStack.push(from);
   viewedSessionId = target;
@@ -10210,7 +10353,9 @@ async function openSessionById(sessionId) {
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) sessionIdEl.textContent = target;
   const titleEl = $("session-viewer-title");
-  if (titleEl) titleEl.textContent = "Subagent session";
+  if (titleEl) titleEl.textContent = descriptor.title;
+  const agentModelEl = $("session-viewer-agent-model");
+  if (agentModelEl) agentModelEl.textContent = descriptor.meta;
   updateSessionViewNav();
   const bodyEl = $("session-viewer-body") || viewer;
   bindLoadOlderOnScroll(bodyEl, loadOlderSessionTranscript);
@@ -10240,11 +10385,46 @@ async function openSessionById(sessionId) {
     );
   } catch (e) {
     if (loadGeneration !== sessionLoadGeneration) return;
-    renderSessionMessagesError(bodyEl, e.message);
-    setMessage("Failed to load session messages: " + e.message);
+    if (descriptor.unavailableMessage) {
+      renderSessionMessagesError(bodyEl, descriptor.unavailableMessage);
+      const statusEl = $("session-viewer-status");
+      if (statusEl) statusEl.textContent = "Reviewer session unavailable";
+      setMessage(descriptor.unavailableMessage);
+    } else {
+      renderSessionMessagesError(bodyEl, e.message);
+      setMessage("Failed to load session messages: " + e.message);
+    }
   }
   updateSessionViewNav();
   if (bodyEl) bodyEl.scrollTop = 0;
+}
+
+async function openReviewerSessionChat(card) {
+  const seed = card || currentCard;
+  if (!seed || !seed.id) {
+    setMessage("No reviewer session is available for this card.");
+    return;
+  }
+  let fresh = seed;
+  try {
+    const fetched = await fetchJson(`/api/cards/${seed.id}`);
+    if (fetched && fetched.id) fresh = fetched;
+  } catch (e) { /* fall back to the card we were given */ }
+  currentCard = fresh;
+  currentCardKind = cardKindOf(fresh);
+  updateDrawerReviewRow(fresh);
+  const sessionId = reviewerSessionId(fresh);
+  if (!sessionId) {
+    setMessage("No reviewer session is available for this card yet.");
+    return;
+  }
+  await openSessionById(sessionId, {
+    title: "Reviewer session",
+    meta: reviewerSessionMeta(fresh),
+    kind: "reviewer",
+    unavailableMessage:
+      "Reviewer session unavailable — reviewer session not found or expired (it may have been removed). The card still holds the latest review verdict and comments.",
+  });
 }
 
 async function loadSessionInfo() {
@@ -10415,6 +10595,27 @@ function dropSessionChatOptimisticIfRepresented(container, messages) {
   }
 }
 
+// Optimistic user bubbles belong to the transcript that produced them: a
+// card/session switch must not leave a phantom bubble behind (the
+// coordinator surface clears its provisional nodes the same way).
+function clearSessionChatOptimistic() {
+  const el = $("session-viewer-body");
+  if (!el) return;
+  el.querySelectorAll("[data-chat-optimistic]").forEach((node) => node.remove());
+}
+
+// Normalized text of card-session optimistic user bubbles currently on
+// screen. Their durable echoes must reconcile without replaying the enter
+// animation (no blink), mirroring coordinatorOptimisticUserTexts.
+function sessionOptimisticUserTexts(container) {
+  const el = container || $("session-viewer-body");
+  return optimisticUserTexts(el, "[data-chat-optimistic]", (node) => {
+    const recorded = node.dataset && node.dataset.optimisticText;
+    const bubble = node.querySelector ? node.querySelector(".sv-user-bubble") : null;
+    return recorded || (bubble ? bubble.textContent : node.textContent);
+  });
+}
+
 function renderSessionTranscript(messages, container, card) {
   let el = null;
   if (typeof container === "string") el = $(container);
@@ -10442,10 +10643,9 @@ function renderSessionTranscript(messages, container, card) {
   const isCoordinator = el.id === "coordinator-chat-messages" || isLiveCoordinatorHolder;
   // Optimistic user bubbles already on screen: their durable echoes must
   // reconcile without replaying the enter animation (no blink).
-  const optimisticUserTexts =
-    isCoordinator && !isLiveCoordinatorHolder
-      ? coordinatorOptimisticUserTexts(el)
-      : [];
+  let visibleOptimisticTexts = [];
+  if (!isCoordinator) visibleOptimisticTexts = sessionOptimisticUserTexts(el);
+  else if (!isLiveCoordinatorHolder) visibleOptimisticTexts = coordinatorOptimisticUserTexts(el);
   const existingByKey = new Map();
   for (const child of Array.from(el.children)) {
     const key = child.dataset ? child.dataset.chatKey : "";
@@ -10462,7 +10662,7 @@ function renderSessionTranscript(messages, container, card) {
       nodes.push(existing);
       continue;
     }
-    const node = sessionMessageElement(msg, effectiveCard, optimisticUserTexts);
+    const node = sessionMessageElement(msg, effectiveCard, visibleOptimisticTexts);
     if (node) {
       // Surface-specific key attributes (parity 3/6 incremental patching).
       if (node.dataset && node.dataset.chatKey) {
@@ -10736,6 +10936,7 @@ function updateSessionChatStatus(state) {
 function appendOptimisticSessionMessage(text, files) {
   const bodyEl = $("session-viewer-body");
   if (!bodyEl) return null;
+  const stickToBottom = chatShellNearBottom(bodyEl);
   const key = "optimistic-" + Date.now();
   const msg = {
     type: "user",
@@ -10746,10 +10947,11 @@ function appendOptimisticSessionMessage(text, files) {
   const el = sessionMessageElement(msg, currentCard);
   if (!el) return null;
   el.setAttribute("data-chat-optimistic", "true");
+  el.setAttribute("data-chat-preserve", "true");
   el.dataset.chatKey = key;
   el.dataset.optimisticText = String(text || "");
   bodyEl.appendChild(el);
-  chatShellScrollToBottom(bodyEl);
+  if (stickToBottom) chatShellScrollToBottom(bodyEl);
   return el;
 }
 
@@ -10885,7 +11087,7 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
     clearChatDraft(sessionDraftKey(cardId));
     await loadSessionMessages(cardId);
     const bodyEl = $("session-viewer-body");
-    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+    if (bodyEl && chatShellNearBottom(bodyEl)) chatShellScrollToBottom(bodyEl);
   } catch (e) {
     // Failed sends restore the draft (text + attachments), replace the
     // optimistic bubble with an inline failed-send row + Retry, and show
@@ -11073,6 +11275,9 @@ async function loadSessionMessages(cardId, options) {
   const sessionChanged =
     !!cardChanged || targetSessionId !== previousStateSessionId;
   if (sessionChanged) {
+    // The previous card/session's optimistic bubbles must not leak into
+    // this transcript (patchChatMessageList never removes preserve nodes).
+    clearSessionChatOptimistic();
     const resetState = cardChanged
       ? chatStreamStateInit("", "")
       : sessionStreamState;
@@ -13156,6 +13361,14 @@ function wireEvents() {
     viewSessionBtn.addEventListener("click", () => {
       if (!currentCard) return;
       openSessionChatModal();
+    });
+  }
+
+  const reviewSessionBtn = $("drawer-review-session-btn");
+  if (reviewSessionBtn) {
+    reviewSessionBtn.addEventListener("click", () => {
+      if (!currentCard) return;
+      openReviewerSessionChat(currentCard).catch(() => {});
     });
   }
 
