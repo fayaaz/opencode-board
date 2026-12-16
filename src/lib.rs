@@ -912,7 +912,7 @@ impl AppState {
             let remedy = if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
             {
-                "check OPENCODE_PASSWORD / OPENCODE_PASSWORD_FILE (service.json mount) \
+                "check OPENCODE_PASSWORD / OPENCODE_PASSWORD_FILE (mounted password file) \
                  matches the host OpenCode service and recreate the container after rotating it"
             } else {
                 "check the host OpenCode service is running at OPENCODE_URL, the board version \
