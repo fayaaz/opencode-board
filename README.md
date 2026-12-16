@@ -149,6 +149,27 @@ The same aggregation is available as `GET /api/board`, and the board
 endpoints accept optional `?q=`, `?label=`/`?labels=` and `?agent_id=`
 query filters mirroring the client-side semantics.
 
+## Quick view (the Now strip)
+
+The strip above the columns summarises what is Ready, In Progress and in
+Review right now. Each entry shows the card's ticket key/slug (e.g.
+`OPENCO-156`), its title, and an agent tree: the **Implementer** node
+(assigned agent + effective model), the **Reviewer** node when an AI review
+session exists (reviewer agent/model, review status and round), and any live
+**Subagent** child/grandchild sessions nested under the implementer with
+their own agent/model identity. A local provider/model logo registry renders
+a small mark per node (with initials fallback for unknown providers), and
+nodes that are running right now glow and pulse; the glow stops when the
+session goes idle and honours `prefers-reduced-motion` with a static ring.
+Clicking an entry opens the card drawer as before.
+
+The data is additive on card JSON: `quick_view` carries
+`ticket_key`, `running`, `implementer`, `reviewer` and a nested `tree`, while
+`live_session_tree` exposes the flat live-session nodes (the legacy
+`live_child_session_ids` string list is unchanged). It is derived from board
+storage only, so the board never makes an extra OpenCode call to render it,
+and it updates live over the existing WebSocket refresh.
+
 ## Configuration
 
 `docker-compose.yml` interpolates these variables; set them in your shell or
@@ -203,7 +224,9 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
      toward seen-active, and a parent never seen active this residency
      still finishes when every known descendant is idle and the transcript
      has output. Live child session ids are surfaced on the card as
-     `live_child_session_ids` (and a badge in the UI). Only positive,
+     `live_child_session_ids`, alongside an additive `live_session_tree`
+     with each live child's parent link, role and agent/model identity when
+     the OpenCode session list exposes it. Only positive,
      corroborated running signals block finishing — absent/unknown status
      fields and failed discovery fetches never wedge a card on their own.
    - **No git-state gate at Review:** ending a session with assistant output
