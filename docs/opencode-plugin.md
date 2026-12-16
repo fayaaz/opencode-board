@@ -137,6 +137,8 @@ existing board API:
      (`GET /api/cards/{id}/attachments/{attachmentId}`) to a local file.
    - `board_wait` — poll until review/done/blocked or a bounded timeout,
      returning the CLI exit-code semantics as structured data.
+   - `board_review_verdict` — submit a reviewer session's structured verdict
+     (`POST /api/cards/{id}/review-verdict`) with its review-scoped token.
    - `board_status` — board URL, reachability (`GET /healthz`), token validity
      (`GET /api/projects`).
    - `board_run_workflow_command` — execute the pending host workflow command
@@ -284,7 +286,7 @@ name and exact `args` (besides `run_id`, one-time `token`, `url`,
 command rewriting is allowed. The callback remains the same one-time
 per-run route (`/api/workflow-commands/{run_id}/complete`, alias
 `/api/workflow-runs/{run_id}/complete`) and table: migration
-`migrations/0031_host_operation_runs.sql` adds `kind`, `operation`,
+`migrations/0032_host_operation_runs.sql` adds `kind`, `operation`,
 `args_json` and `result_json`, and the callback validates the one-time
 token hash, run id, card/project scope, operation name, exact args, TTL and
 that `result` is a JSON object before storing it. The agent either calls
@@ -432,7 +434,7 @@ Behavioral contract for the implementation:
 | **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
 | **Identity mounts** | Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
-| **Embedded static/migrations** | Board changes for host workflow commands and the deterministic host-operation bridge are the additive `migrations/0030_workflow_command_runs.sql` and `migrations/0031_host_operation_runs.sql` migrations and the per-run `/api/workflow-commands/{run_id}/complete` callback; card tools still only call existing card-token routes. |
+| **Embedded static/migrations** | Board changes for host workflow commands and the deterministic host-operation bridge are the additive `migrations/0030_workflow_command_runs.sql` and `migrations/0032_host_operation_runs.sql` migrations and the per-run `/api/workflow-commands/{run_id}/complete` callback; card tools still only call existing card-token routes. |
 | **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. Host operations execute only the fixed operation/args recorded by the board and require the one-time per-run callback token. |
 | **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands and landing host operations now require the plugin's host workflow/host-operation tools and fail closed with an actionable error without them. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 

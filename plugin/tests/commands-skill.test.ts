@@ -105,6 +105,11 @@ describe("embedded skill", () => {
     expect(content).toContain("session's working");
   });
 
+  test("content mentions the reviewer verdict tool and CLI", () => {
+    expect(BOARD_SKILL_CONTENT).toContain("board_review_verdict");
+    expect(BOARD_SKILL_CONTENT).toContain("review-verdict");
+  });
+
   test("addBoardSkill registers via the skill editor", () => {
     const added: unknown[] = [];
     addBoardSkill(

@@ -296,6 +296,25 @@ export function createBoardTools(
       }),
     },
     {
+      name: "board_review_verdict",
+      description:
+        "Submit the reviewer session's structured verdict for a card using the short-lived review-scoped board token (POST /api/cards/{id}/review-verdict). verdict: approve|request_changes|needs_human; feedback is the concise reviewer reasoning. The review token only authorizes this card's verdict endpoint.",
+      input: objectSchema(
+        {
+          card_id: { type: "string" },
+          verdict: { type: "string" },
+          feedback: { type: "string" },
+        },
+        ["card_id", "verdict"],
+      ),
+      execute: run((client, input) =>
+        client.submitReviewVerdict(requireString(input, "card_id"), {
+          verdict: requireString(input, "verdict"),
+          feedback: optionalString(input, "feedback") ?? "",
+        }),
+      ),
+    },
+    {
       name: "board_status",
       description:
         "Check board reachability (GET /healthz) and whether this session's cached token is still valid (GET /api/projects).",

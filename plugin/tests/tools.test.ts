@@ -45,6 +45,7 @@ describe("createBoardTools", () => {
         "board_list_cards",
         "board_move_card",
         "board_report_workflow_command",
+        "board_review_verdict",
         "board_run_host_operation",
         "board_run_workflow_command",
         "board_status",
@@ -92,6 +93,25 @@ describe("createBoardTools", () => {
 
     await byName.get("board_assign_card")!.execute({ card_id: "card-1", agent_slug: "reviewer" }, ctx);
     expect(board.requests.filter((r) => r.method === "PATCH").at(-1)?.body).toEqual({ pinned_agent_id: "agent-111" });
+  });
+
+  test("board_review_verdict posts verdict+feedback to the review-verdict endpoint with the Bearer token", async () => {
+    const { byName } = setupTools();
+    const tool = byName.get("board_review_verdict");
+    expect(tool).toBeDefined();
+    const result = jsonContent(
+      await tool!.execute({ card_id: "card-3", verdict: "approve", feedback: "Ship it" }, ctx),
+    ) as { recorded?: unknown; card_id?: unknown; verdict?: unknown; feedback?: unknown };
+    expect(result.card_id).toBe("card-3");
+    expect(result.verdict).toBe("approve");
+    expect(result.feedback).toBe("Ship it");
+
+    const posted = board.requests.find(
+      (r) => r.method === "POST" && r.path === "/api/cards/card-3/review-verdict",
+    );
+    expect(posted).toBeDefined();
+    expect(posted?.auth).toBe(`Bearer ${VALID_TOKEN}`);
+    expect(posted?.body).toEqual({ verdict: "approve", feedback: "Ship it" });
   });
 
   test("board_status reports health and validity as JSON without the token", async () => {

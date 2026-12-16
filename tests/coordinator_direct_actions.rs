@@ -1154,3 +1154,74 @@ async fn ticket_agent_session_board_actions_ignored_while_coordinator_direct_app
         "only the coordinator direct create_card action may be recorded, got: {history}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5. Re-prime prompts imported by direct sync stay clean in the board chat
+// ---------------------------------------------------------------------------
+
+/// Full coordinator priming context as the board sends it on a re-prime
+/// after upstream compaction (instructions + board snapshot + context note).
+const REPRIME_PROMPT_CONTEXT: &str = "You are the board coordinator. Help the user manage this board and respond naturally. To create/update/move/assign/comment/delete cards include exactly one fenced block in this exact shape:\n```board-actions\n{\"actions\":[{\"op\":\"create_card\",\"title\":\"Fix login bug\",\"list_kind\":\"backlog\"}]}\n```\nEach action is a flat JSON object with an \"op\" field. Valid list_kind values backlog,ready,in_progress,review,done,blocked.\nProject: Alpha (/tmp/alpha)\nLists/cards:\n- [backlog] CARD-1 \"Surviving card\"\nBoard URL: http://127.0.0.1:8787/ — share this link with the user when they ask for a link to the board.\nContext note: this coordinator session was re-primed with the current board snapshot above because the upstream context was compacted/reset or its priming turn is no longer in the upstream transcript. Retained: the board still stores 2 earlier chat message(s) for this session, and the snapshot above is the current board state. Lost: earlier upstream-only context (including the original priming turn) may no longer be available to you upstream; do not rely on remembering details that are not in this prompt or the retained transcript.";
+
+#[tokio::test]
+async fn direct_reprime_prompt_is_stored_as_clean_user_text() {
+    // Recurrence of OPENCO-143: the direct-sync path (reload/tick for a
+    // session driven from Desktop/TUI, or a recovered turn) stores the raw
+    // upstream user prompt. For a re-prime turn that raw text is the whole
+    // coordinator instructions block, and the stored-message fallback then
+    // renders it as a visible chat message. The stored body must be the
+    // user's text; the upstream transcript stays the authoritative copy of
+    // the full prompt.
+    let s = setup().await;
+    seed_coordinator_session(&s, "local-direct-reprime", DESKTOP_SESSION).await;
+    let prompt = format!("{REPRIME_PROMPT_CONTEXT}\nUser message: second turn");
+    set_transcript(
+        &s.fake,
+        DESKTOP_SESSION,
+        vec![
+            user_item("msg_u_direct_reprime", 1_700_000_500_000, &prompt),
+            assistant_item(
+                "msg_a_direct_reprime",
+                1_700_000_501_000,
+                1_700_000_501_500,
+                "Direct reply.",
+            ),
+            idle_item("msg_idle_direct_reprime", 1_700_000_502_000),
+        ],
+    );
+
+    let history = get_messages(&s).await;
+    let leaked = messages_with(&history, "user", "You are the board coordinator");
+    assert!(
+        leaked.is_empty(),
+        "the imported re-prime prompt must not be stored as a visible user message, got: {leaked:?}"
+    );
+    let stored_users = messages_with(&history, "user", "second turn");
+    assert_eq!(
+        stored_users.len(),
+        1,
+        "the user's own text is stored exactly once, got: {history}"
+    );
+    assert_eq!(
+        stored_users[0]["body"].as_str().unwrap_or_default(),
+        "second turn",
+        "the stored body must be the user's text, not the full priming prompt, got: {history}"
+    );
+    assert_eq!(
+        messages_with(&history, "coordinator", "Direct reply.").len(),
+        1,
+        "the direct reply is still synced, got: {history}"
+    );
+
+    // A reload must not re-import the same exchange or resurrect the prompt.
+    let history2 = get_messages(&s).await;
+    assert!(
+        messages_with(&history2, "user", "You are the board coordinator").is_empty(),
+        "reload must not re-import the priming prompt, got: {history2}"
+    );
+    assert_eq!(
+        messages_with(&history2, "user", "second turn").len(),
+        1,
+        "reload must not duplicate the direct user message, got: {history2}"
+    );
+}

@@ -99,14 +99,15 @@
 //! is genuinely empty (no untracked `.opencode/agents/*.md` noise).
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -262,6 +263,38 @@ fn create_worktree(main_dir: &Path, wt: &Path) {
 // Fake OpenCode server (real shapes; worktree pre-created)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+struct HostFileRead {
+    location_dir: String,
+    path: String,
+}
+
+#[derive(Clone, Debug)]
+struct HostFileWrite {
+    location_dir: String,
+    path: String,
+    content: String,
+    /// Whether the target file's parent directory existed before the host
+    /// API created it (the real `/api/experimental/fs/write` creates
+    /// missing parent directories). Used to prove the board relies on the
+    /// host write API rather than pre-creating `.opencode/` container-side.
+    parent_existed_before: bool,
+}
+
+impl FakeState {
+    /// Test-only: override what the host file API returns for a
+    /// (location directory, relative path) pair.
+    fn set_host_file_override(&mut self, location_dir: &str, path: &str, content: &str) {
+        self.host_file_overrides.insert(
+            (
+                location_dir.to_owned(),
+                path.trim_start_matches('/').to_owned(),
+            ),
+            content.to_owned(),
+        );
+    }
+}
+
 struct FakeState {
     calls: Vec<String>,
     agent_bodies: Vec<String>,
@@ -281,6 +314,11 @@ struct FakeState {
     /// 500 (simulating an ended/unresumable implementation session for
     /// the post-landing agent follow-up failure case).
     fail_prompt_session: Option<String>,
+    /// Test-only host file API state: overrides keyed by
+    /// (location directory, relative path); host reads and writes.
+    host_file_overrides: HashMap<(String, String), String>,
+    host_file_reads: Vec<HostFileRead>,
+    host_file_writes: Vec<HostFileWrite>,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -672,6 +710,116 @@ async fn fake_default_model(
     })))
 }
 
+fn query_location_directory(query: &HashMap<String, String>, headers: &HeaderMap) -> String {
+    query
+        .get("location[directory]")
+        .cloned()
+        .or_else(|| {
+            headers
+                .get("x-opencode-directory")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+/// Host OpenCode V2 file read API: raw text 200 or 404, served from a
+/// test-only override map when present, otherwise from the real test
+/// filesystem under the requested location directory.
+async fn fake_fs_read(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(path): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = require_auth(&headers) {
+        return err.into_response();
+    }
+    let rel = path.trim_start_matches('/').to_owned();
+    let location_dir = query_location_directory(&query, &headers);
+    let override_content = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push(format!(
+            "GET /api/fs/read/{rel}?location[directory]={location_dir}"
+        ));
+        st.host_file_reads.push(HostFileRead {
+            location_dir: location_dir.clone(),
+            path: rel.clone(),
+        });
+        st.host_file_overrides
+            .get(&(location_dir.clone(), rel.clone()))
+            .cloned()
+    };
+    if let Some(content) = override_content {
+        return (StatusCode::OK, content).into_response();
+    }
+    let full = Path::new(&location_dir).join(&rel);
+    match std::fs::read_to_string(&full) {
+        Ok(content) => (StatusCode::OK, content).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "file not found").into_response(),
+    }
+}
+
+/// Host OpenCode V2 file write API: writes raw bytes under the requested
+/// location directory (creating parents so existing filesystem-assert
+/// tests stay green) and records the write for host-file-API tests.
+async fn fake_fs_write(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = require_auth(&headers) {
+        return err.into_response();
+    }
+    let location_dir = query_location_directory(&query, &headers);
+    let rel = query
+        .get("path")
+        .cloned()
+        .unwrap_or_default()
+        .trim_start_matches('/')
+        .to_owned();
+    if location_dir.is_empty() || rel.is_empty() {
+        return invalid_request().into_response();
+    }
+    let content = body_text(&body);
+    let full = Path::new(&location_dir).join(&rel);
+    let parent_existed_before = full.parent().is_some_and(|parent| parent.exists());
+    {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push(format!(
+            "POST /api/experimental/fs/write location={location_dir} path={rel}"
+        ));
+        st.host_file_writes.push(HostFileWrite {
+            location_dir: location_dir.clone(),
+            path: rel.clone(),
+            content: content.clone(),
+            parent_existed_before,
+        });
+    }
+    if let Some(parent) = full.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not create {}: {err}", parent.display()),
+            )
+                .into_response();
+        }
+    }
+    if let Err(err) = std::fs::write(&full, content.as_bytes()) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not write {}: {err}", full.display()),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "location": { "directory": location_dir },
+        "data": { "path": rel }
+    }))
+    .into_response()
+}
+
 async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         calls: Vec::new(),
@@ -688,6 +836,9 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         assistant_texts: vec![SUMMARY.to_owned()],
         fail_messages: false,
         fail_prompt_session: None,
+        host_file_overrides: HashMap::new(),
+        host_file_reads: Vec::new(),
+        host_file_writes: Vec::new(),
     }));
     let app = Router::new()
         .route("/api/worktree", post(fake_worktree))
@@ -701,6 +852,8 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         .route("/api/info", get(fake_info))
         .route("/api/project", get(fake_project))
         .route("/api/model/default", get(fake_default_model))
+        .route("/api/fs/read/{*path}", get(fake_fs_read))
+        .route("/api/experimental/fs/write", post(fake_fs_write))
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2757,6 +2910,79 @@ async fn prose_only_landing_section_infers_merge_plan_and_persists_local() {
 }
 
 #[tokio::test]
+async fn persist_inferred_landing_uses_host_file_write_api_main_only() {
+    // Inference is confident (prose `make test` + explicit `merge commit`);
+    // persisting the inferred plan must go through the host OpenCode
+    // write API to main's `.opencode/landing.md` only — never the ticket
+    // worktree and never the container filesystem directly.
+    let agents = "# Test project\n\n## Landing\nLanding is automatic after approval.\n\n\
+        ## Commands\n- Run `make test` before landing.\n\n\
+        ## Workflow\nLand with a merge commit after the tests pass.\n";
+    let env = setup_git_with_agents(None, Some(agents)).await;
+    let s = &env.s;
+    let main_dir_str = env.main_dir.display().to_string();
+    let worktree_str = env.worktree.display().to_string();
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.host_file_reads.clear();
+        st.host_file_writes.clear();
+    }
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Host write inferred landing",
+        "Adds feature.txt and Makefile in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    write_and_commit(
+        &env.worktree,
+        "Makefile",
+        "test:\n\t@true\n",
+        "add Makefile",
+    );
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "inferred merge landing should land into Done"
+    );
+
+    let writes = s
+        .fake
+        .lock()
+        .expect("fake state lock")
+        .host_file_writes
+        .clone();
+    let main_writes: Vec<&HostFileWrite> = writes
+        .iter()
+        .filter(|w| {
+            w.location_dir == main_dir_str
+                && w.path.trim_start_matches('/') == ".opencode/landing.md"
+        })
+        .collect();
+    assert!(
+        !main_writes.is_empty(),
+        "inferred plan should be persisted through POST /api/experimental/fs/write to main's .opencode/landing.md (location {main_dir_str}); recorded host writes: {writes:?}"
+    );
+    let content = &main_writes[0].content;
+    assert!(
+        content.contains("strategy: merge") && content.contains("make test"),
+        "host-written local landing file should record the inferred strategy and test command, got: {content:?}"
+    );
+    assert!(
+        writes.iter().all(|w| w.location_dir != worktree_str),
+        "no host file write may target the ticket worktree {worktree_str}, got: {writes:?}"
+    );
+}
+
+#[tokio::test]
 async fn local_opencode_landing_takes_precedence_over_agents_md() {
     // Main AGENTS.md would fail the gate (exit 7); the main checkout's
     // local `.opencode/landing.md` says `true` and must win.
@@ -4733,6 +4959,76 @@ async fn card_serialization_does_not_run_landing_preview_and_preview_is_bounded_
 }
 
 #[tokio::test]
+async fn landing_preview_reads_agents_md_via_host_file_api_not_container_fs() {
+    // The main checkout has an on-disk decoy AGENTS.md (merge / exit 7),
+    // while the host OpenCode file API serves the authoritative
+    // rebase-ff / true plan. Preview must read via the host API, never
+    // the board container's filesystem, and must stay side-effect free.
+    let decoy = agents_md_with("merge", "exit 7", "union for additive changes");
+    let env = setup_git_with_agents(None, Some(&decoy)).await;
+    let s = &env.s;
+    let main_dir_str = env.main_dir.display().to_string();
+    let host_agents = "# Test project\n\n## Landing\n\
+        - strategy: rebase-ff\n\
+        - test-command: true\n\
+        - conflict-policy: union for additive changes\n";
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.host_file_overrides.clear();
+        st.host_file_reads.clear();
+        st.host_file_writes.clear();
+        st.set_host_file_override(&main_dir_str, "AGENTS.md", host_agents);
+    }
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Host file API preview",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    let (status, _h, preview) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/landing-preview"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET landing preview should succeed, got: {preview}"
+    );
+    assert_eq!(
+        preview["strategy"],
+        json!("rebase-ff"),
+        "preview should read the host-served AGENTS.md plan (rebase-ff), not the container-fs decoy (merge): {preview}"
+    );
+    assert_eq!(
+        preview["effective_test_commands"],
+        json!(["true"]),
+        "preview should use the host-served AGENTS.md test-command (true), not the container-fs decoy (exit 7): {preview}"
+    );
+
+    let (reads, writes) = {
+        let st = s.fake.lock().expect("fake state lock");
+        (st.host_file_reads.clone(), st.host_file_writes.clone())
+    };
+    assert!(
+        reads
+            .iter()
+            .any(|read| read.location_dir == main_dir_str && read.path == "AGENTS.md"),
+        "preview should read AGENTS.md through GET /api/fs/read with the main directory {main_dir_str}; recorded host reads: {reads:?}"
+    );
+    assert!(
+        writes.is_empty(),
+        "preview must be side-effect free and perform no host file writes, got: {writes:?}"
+    );
+}
+
+#[tokio::test]
 async fn post_landing_command_settings_validation_and_landing_success() {
     let env = setup_git(None).await;
     let s = &env.s;
@@ -6347,5 +6643,275 @@ async fn post_landing_agent_empty_prompt_leaves_default_behaviour_unchanged() {
     assert!(
         !bodies.contains("post-landing-agent"),
         "default outcome comment must not contain a post-landing-agent step, got: {bodies}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 21. Legacy local `.opencode/landing.md` one-time import + host write parent
+//     directory creation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn legacy_local_landing_plan_is_imported_once_and_becomes_canonical() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    // No saved landing settings yet: discovery starts from the main
+    // checkout's local `.opencode/landing.md`.
+    let (status, _h, before) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET settings before import: {before}"
+    );
+    assert_eq!(
+        before["landing"]["configured"],
+        json!(false),
+        "project should start with no saved landing plan: {before}"
+    );
+
+    write_file(
+        &env.main_dir,
+        ".opencode/landing.md",
+        "# Landing\n- strategy: squash\n- test-command: true\n- conflict-policy: legacy-union\n",
+    );
+
+    let card1 = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Legacy local landing import",
+        "Adds feature1.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card1).await;
+    write_and_commit(&env.worktree, "feature1.txt", "one\n", "add feature1");
+
+    let (status, body) = approve_card(s, &card1).await;
+    assert_landing_started(status, &body, &card1);
+    let landed = poll_landing_status(s, &card1, "landed").await;
+    assert_eq!(
+        landed["landing_status"],
+        json!("landed"),
+        "card1 should land using the local plan: {landed}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card1).await,
+        "done",
+        "card1 should reach Done after landing"
+    );
+
+    // The legacy local plan is imported once into board project settings.
+    let (status, _h, imported) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET settings after import: {imported}"
+    );
+    assert_eq!(
+        imported["landing"]["strategy"],
+        json!("squash"),
+        "legacy local landing strategy should be imported into project settings: {imported}"
+    );
+    assert_eq!(
+        imported["landing"]["test_commands"],
+        json!(["true"]),
+        "legacy local landing test-command should be imported into project settings: {imported}"
+    );
+    assert_eq!(
+        imported["landing"]["conflict_policy"],
+        json!("legacy-union"),
+        "legacy local landing conflict-policy should be imported into project settings: {imported}"
+    );
+
+    // The import must be observable in the outcome comment as a landing
+    // step naming the local file and the destination project settings.
+    let bodies1 = coordinator_comment_bodies(&list_comments_ok(s, &card1).await);
+    assert!(
+        bodies1.contains("import-local-landing")
+            && bodies1.contains(".opencode/landing.md")
+            && bodies1.contains("project landing settings"),
+        "card1 outcome comment should log the one-time legacy import step (`import-local-landing`, `.opencode/landing.md`, `project landing settings`), got:\n{bodies1}"
+    );
+
+    // Change the local file to a plan that would fail (exit 9) and use a
+    // merge strategy if the saved project settings were not canonical.
+    write_file(
+        &env.main_dir,
+        ".opencode/landing.md",
+        "# Landing\n- strategy: merge\n- test-command: exit 9\n- conflict-policy: changed-after-import\n",
+    );
+
+    let card2 = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Canonical imported landing settings",
+        "Adds feature2.txt in the worktree",
+    )
+    .await;
+    // The fake reuses one worktree path across cards, so reset it onto a
+    // fresh ticket branch at the current main HEAD before committing.
+    drive_to_review_manually(s, &env.project_id, &card2).await;
+    let card2_branch = format!("board/{}", card_id8(&card2));
+    let main_head = git_head(&env.main_dir);
+    git_ok(
+        &env.worktree,
+        &["checkout", "-B", &card2_branch, &main_head],
+    );
+    write_and_commit(&env.worktree, "feature2.txt", "two\n", "add feature2");
+
+    let (status, body) = approve_card(s, &card2).await;
+    assert_landing_started(status, &body, &card2);
+    let landed2 = poll_landing_status(s, &card2, "landed").await;
+    assert_eq!(
+        landed2["landing_status"],
+        json!("landed"),
+        "card2 should land via canonical saved project settings: {landed2}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card2).await,
+        "done",
+        "card2 should reach Done using the saved squash plan"
+    );
+
+    // Saved squash strategy still wins: single-parent commit, no merge.
+    let parents = git_ok(&env.main_dir, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "saved squash setting should produce a single-parent commit for card2, got: {parents:?}"
+    );
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    assert!(
+        !merges.contains("land ticket"),
+        "saved squash setting must not create a merge commit for card2, merges: {merges:?}"
+    );
+
+    let bodies2 = coordinator_comment_bodies(&list_comments_ok(s, &card2).await);
+    assert!(
+        !bodies2.contains("import-local-landing"),
+        "one-time legacy import must not run again on card2, got:\n{bodies2}"
+    );
+    assert!(
+        bodies2.contains("project landing settings"),
+        "card2 outcome comment should name the canonical saved project landing settings source, got:\n{bodies2}"
+    );
+
+    for feature in ["feature1.txt", "feature2.txt"] {
+        assert!(
+            env.main_dir.join(feature).exists(),
+            "main checkout should contain {feature} after both landings"
+        );
+    }
+
+    let (status, _h, after) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings after card2: {after}");
+    assert_eq!(
+        after["landing"]["strategy"],
+        json!("squash"),
+        "saved imported strategy should remain canonical: {after}"
+    );
+    assert_eq!(
+        after["landing"]["test_commands"],
+        json!(["true"]),
+        "saved imported test_commands should remain canonical: {after}"
+    );
+    assert_eq!(
+        after["landing"]["conflict_policy"],
+        json!("legacy-union"),
+        "saved imported conflict_policy should remain canonical: {after}"
+    );
+    assert_landing_dir_removed(&env.main_dir, &card1);
+    assert_landing_dir_removed(&env.main_dir, &card2);
+}
+
+#[tokio::test]
+async fn persist_local_landing_via_host_api_creates_missing_opencode_directory() {
+    let env = setup_git_inferred().await;
+    let s = &env.s;
+    let main_dir_str = env.main_dir.display().to_string();
+    let worktree_str = env.worktree.display().to_string();
+    assert!(
+        !env.main_dir.join(".opencode").exists(),
+        "fixture must start without a main-checkout .opencode directory at {}",
+        env.main_dir.display()
+    );
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.host_file_reads.clear();
+        st.host_file_writes.clear();
+    }
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Host write creates missing .opencode",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "inferred plan landing should reach Done"
+    );
+
+    // The host write API created the missing `.opencode` directory and the
+    // inferred local landing file inside it.
+    let local = local_landing_path(&env.main_dir);
+    let content = std::fs::read_to_string(&local)
+        .unwrap_or_else(|err| panic!("host write should create {}: {err}", local.display()));
+    assert!(
+        content.contains("strategy: squash") && content.contains("make test"),
+        "host-written local landing file should record the inferred strategy and test command, got: {content:?}"
+    );
+
+    let writes = s
+        .fake
+        .lock()
+        .expect("fake state lock")
+        .host_file_writes
+        .clone();
+    let main_writes: Vec<&HostFileWrite> = writes
+        .iter()
+        .filter(|w| {
+            w.location_dir == main_dir_str
+                && w.path.trim_start_matches('/') == ".opencode/landing.md"
+        })
+        .collect();
+    assert!(
+        !main_writes.is_empty(),
+        "inferred plan should be persisted through POST /api/experimental/fs/write to main's .opencode/landing.md (location {main_dir_str}); recorded host writes: {writes:?}"
+    );
+    assert!(
+        !main_writes[0].parent_existed_before,
+        "host write handler must observe that main's .opencode directory did not exist before the write (board must not pre-create it container-side); recorded write: {:?}",
+        main_writes[0]
+    );
+    assert!(
+        writes.iter().all(|w| w.location_dir != worktree_str),
+        "no host file write may target the ticket worktree {worktree_str}, got: {writes:?}"
     );
 }
