@@ -888,10 +888,13 @@ fn bad_gateway(message: String) -> (StatusCode, Json<Value>) {
 }
 
 impl AppState {
-    /// Send an authenticated request to the host OpenCode service and decode
-    /// its JSON body: non-2xx statuses become a truncated error string (callers
-    /// map them to `bad_gateway`), empty bodies become `Value::Null`.
-    async fn oc_request(&self, mut request: reqwest::RequestBuilder) -> Result<Value, String> {
+    /// Add the host Basic auth (when configured), send the request and
+    /// return `(status, body text)`. Shared by the JSON proxy helpers and the
+    /// raw host file API reads/writes.
+    async fn oc_send(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         if let Some(password) = &self.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
@@ -907,6 +910,14 @@ impl AppState {
             .text()
             .await
             .map_err(|err| format!("opencode request failed: {err}"))?;
+        Ok((status, text))
+    }
+
+    /// Send an authenticated request to the host OpenCode service and decode
+    /// its JSON body: non-2xx statuses become a truncated error string (callers
+    /// map them to `bad_gateway`), empty bodies become `Value::Null`.
+    async fn oc_request(&self, request: reqwest::RequestBuilder) -> Result<Value, String> {
+        let (status, text) = self.oc_send(request).await?;
         if !status.is_success() {
             let truncated: String = text.chars().take(500).collect();
             let remedy = if status == reqwest::StatusCode::UNAUTHORIZED
@@ -975,6 +986,81 @@ impl AppState {
             .oc_client
             .delete(format!("{}{}", self.opencode_url, path));
         self.oc_request(request).await
+    }
+
+    /// Read a text file from the host through the OpenCode V2 file API
+    /// (`GET /api/fs/read/{relative/path}?location[directory]=...`). The
+    /// board container never reads project paths itself. A 404 means the
+    /// file is missing (`Ok(None)`); other non-2xx statuses are errors.
+    async fn oc_read_host_file(
+        &self,
+        directory: &str,
+        relative_path: &str,
+    ) -> Result<Option<String>, String> {
+        let encoded_path = relative_path
+            .trim_start_matches('/')
+            .split('/')
+            .map(encode_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!(
+            "{}/api/fs/read/{}",
+            self.opencode_url.trim_end_matches('/'),
+            encoded_path
+        );
+        let request = self
+            .oc_client
+            .get(url)
+            .query(&[("location[directory]", directory)]);
+        let (status, text) = self.oc_send(request).await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        Ok(Some(text))
+    }
+
+    /// Write a text file on the host through the OpenCode V2 file API
+    /// (`POST /api/experimental/fs/write?location[directory]=...&path=...`
+    /// with an `application/octet-stream` body). Returns the path the host
+    /// reports (`data.path`) or the requested relative path.
+    async fn oc_write_host_file(
+        &self,
+        directory: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let rel = relative_path.trim_start_matches('/');
+        let url = format!(
+            "{}/api/experimental/fs/write",
+            self.opencode_url.trim_end_matches('/')
+        );
+        let request = self
+            .oc_client
+            .post(url)
+            .query(&[("location[directory]", directory), ("path", rel)])
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(content.to_owned());
+        let (status, text) = self.oc_send(request).await?;
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        let written = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("data")
+                    .and_then(|data| data.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(|| rel.to_owned());
+        Ok(written)
     }
 
     async fn oc_get(&self, path: &str) -> Result<Value, (StatusCode, Json<Value>)> {
@@ -3940,15 +4026,27 @@ async fn resolve_created_card_pin(
     }
 }
 
-fn landing_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) -> Value {
+/// Is a landing plan explicitly configured on disk (local landing file or a
+/// structured AGENTS.md section) for the project's main checkout, read
+/// through the host file API? `false` when the directory is unavailable.
+async fn landing_file_configured(state: &AppState, main_dir: Option<&str>) -> bool {
+    match main_dir {
+        Some(dir) => explicit_landing_plan_present(state, dir, None).await,
+        None => false,
+    }
+}
+
+async fn landing_setup_info_json(
+    state: &AppState,
+    main_dir: Option<&str>,
+    settings: &ProjectSettings,
+) -> Value {
     let plan_configured = settings.landing.is_plan_configured();
-    let file_configured = main_dir
-        .map(|dir| explicit_landing_plan_present(dir, None))
-        .unwrap_or(false);
+    let file_configured = landing_file_configured(state, main_dir).await;
     let explicitly_configured = plan_configured || file_configured;
     let prompt_required = !settings.acknowledged && !explicitly_configured;
     let discovered = match main_dir {
-        Some(dir) => landing_setup_discovered_json(dir, None, settings),
+        Some(dir) => landing_setup_discovered_json(state, dir, None, settings).await,
         None => json!({
             "available": false,
             "reason": "project directory unavailable",
@@ -3967,26 +4065,6 @@ fn ticket_start_is_configured(ticket_start: &TicketStartSettings) -> bool {
     *ticket_start != TicketStartSettings::default()
 }
 
-/// Has this project configured its ticket workflow? Every section must be
-/// covered: a ticket-start policy, an explicit landing plan (stored plan or
-/// structured/local landing file; inferred plans do not count), and a
-/// review policy. One configured section never suppresses onboarding for
-/// the others — e.g. a project with only an AGENTS.md landing section
-/// still gets prompted for its unconfigured ticket-start/review policy.
-/// Projects deliberately kept on defaults are covered by the explicit
-/// `acknowledged` / `workflow_acknowledged` (start+landing) and
-/// `review_acknowledged` flags instead.
-fn workflow_setup_configured(main_dir: Option<&str>, settings: &ProjectSettings) -> bool {
-    let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
-    let landing_plan_configured = settings.landing.is_plan_configured();
-    let landing_file_configured = main_dir
-        .map(|dir| explicit_landing_plan_present(dir, None))
-        .unwrap_or(false);
-    ticket_start_configured
-        && (landing_plan_configured || landing_file_configured)
-        && settings.review.is_configured()
-}
-
 fn review_setup_info_json(settings: &ProjectSettings) -> Value {
     let configured = settings.review.is_configured();
     let acknowledged = settings.review_acknowledged;
@@ -4000,15 +4078,23 @@ fn review_setup_info_json(settings: &ProjectSettings) -> Value {
     })
 }
 
-fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) -> Value {
+async fn workflow_setup_info_json(
+    state: &AppState,
+    main_dir: Option<&str>,
+    settings: &ProjectSettings,
+) -> Value {
     let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
     let landing_plan_configured = settings.landing.is_plan_configured();
-    let landing_file_configured = main_dir
-        .map(|dir| explicit_landing_plan_present(dir, None))
-        .unwrap_or(false);
-    let landing_configured = landing_plan_configured || landing_file_configured;
+    let landing_file_present = landing_file_configured(state, main_dir).await;
+    let landing_configured = landing_plan_configured || landing_file_present;
     let review_configured = settings.review.is_configured();
-    let configured = workflow_setup_configured(main_dir, settings);
+    // Every section must be covered for the workflow to count as configured:
+    // a ticket-start policy, an explicit landing plan (stored plan or
+    // structured/local landing file; inferred plans do not count) and a
+    // review policy. One configured section never suppresses onboarding for
+    // the others; defaults kept on purpose are covered by the
+    // `acknowledged` / `workflow_acknowledged` / `review_acknowledged` flags.
+    let configured = ticket_start_configured && landing_configured && review_configured;
     let acknowledged = settings.workflow_acknowledged || settings.acknowledged;
     let review_acknowledged = settings.review_acknowledged;
     // A section needs setup when it is neither configured nor covered by an
@@ -4021,7 +4107,7 @@ fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) 
     let review_prompt_required =
         !review_configured && !review_acknowledged && !settings.review_prompted;
     let discovered = match main_dir {
-        Some(dir) => landing_setup_discovered_json(dir, None, settings),
+        Some(dir) => landing_setup_discovered_json(state, dir, None, settings).await,
         None => json!({
             "available": false,
             "reason": "project directory unavailable",
@@ -4047,22 +4133,25 @@ fn workflow_setup_info_json(main_dir: Option<&str>, settings: &ProjectSettings) 
     })
 }
 
-fn workflow_setup_prompt_body(
+async fn workflow_setup_prompt_body(
+    state: &AppState,
     project_id: &str,
     main_dir: Option<&str>,
     settings: &ProjectSettings,
 ) -> String {
     let ticket_start = &settings.ticket_start;
-    let landing_defaults = match main_dir.map(|dir| discover_landing(dir, "", settings)) {
-        Some(LandingDiscovery::Ready(instr)) => format!(
-            "{} (source: {}, {})",
-            instr.describe(),
-            instr.origin.describe(),
-            instr.source_path
-        ),
-        Some(LandingDiscovery::NeedsInput { reason, .. }) => {
-            format!("no confident landing plan discovered yet: {reason}")
-        }
+    let landing_defaults = match main_dir {
+        Some(dir) => match discover_landing(state, dir, "", settings).await {
+            LandingDiscovery::Ready(instr) => format!(
+                "{} (source: {}, {})",
+                instr.describe(),
+                instr.origin.describe(),
+                instr.source_path
+            ),
+            LandingDiscovery::NeedsInput { reason, .. } => {
+                format!("no confident landing plan discovered yet: {reason}")
+            }
+        },
         None => "project directory unavailable; landing discovery has not run yet".to_owned(),
     };
     let clean = if settings.landing.require_clean_worktree {
@@ -4125,7 +4214,8 @@ fn workflow_setup_prompt_body(
     )
 }
 
-fn project_settings_api_json(
+async fn project_settings_api_json(
+    state: &AppState,
     project_id: Option<&str>,
     main_dir: Option<&str>,
     settings: &ProjectSettings,
@@ -4141,11 +4231,11 @@ fn project_settings_api_json(
         obj.insert("review_settings".to_owned(), review);
         obj.insert(
             "landing_setup".to_owned(),
-            landing_setup_info_json(main_dir, settings),
+            landing_setup_info_json(state, main_dir, settings).await,
         );
         obj.insert(
             "workflow_setup".to_owned(),
-            workflow_setup_info_json(main_dir, settings),
+            workflow_setup_info_json(state, main_dir, settings).await,
         );
         obj.insert(
             "review_setup".to_owned(),
@@ -4173,13 +4263,13 @@ fn derive_prefix(name: &str) -> String {
     }
 }
 
-fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+async fn project_json(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value {
     let directory: String = row.get::<String, _>("directory");
     let is_git = is_git_dir(&directory);
     let name: String = row.get::<String, _>("name");
     let settings = project_settings_from_row(row);
     let mut settings_json = settings.to_api_json();
-    let workflow_setup = workflow_setup_info_json(Some(&directory), &settings);
+    let workflow_setup = workflow_setup_info_json(state, Some(&directory), &settings).await;
     if let Some(obj) = settings_json.as_object_mut() {
         obj.insert(
             "workflow_setup".to_owned(),
@@ -5747,11 +5837,11 @@ async fn maybe_surface_workflow_setup_prompt(
     let Ok(Some(settings)) = fetch_project_settings(&state.pool, project_id).await else {
         return false;
     };
-    let info = workflow_setup_info_json(Some(&main_dir), &settings);
+    let info = workflow_setup_info_json(state, Some(&main_dir), &settings).await;
     if !info["prompt_required"].as_bool().unwrap_or(false) {
         return false;
     }
-    let body = workflow_setup_prompt_body(project_id, Some(&main_dir), &settings);
+    let body = workflow_setup_prompt_body(state, project_id, Some(&main_dir), &settings).await;
     post_workflow_outcome_comment(&state.pool, card_id, &body).await;
     let mut updated = settings;
     updated.workflow_prompted = true;
@@ -6357,7 +6447,11 @@ async fn list_projects(
         .await
         .map_err(internal_error)?
     };
-    Ok(Json(rows.iter().map(project_json).collect()))
+    let mut projects = Vec::with_capacity(rows.len());
+    for row in &rows {
+        projects.push(project_json(&state, row).await);
+    }
+    Ok(Json(projects))
 }
 
 async fn create_project(
@@ -6477,11 +6571,9 @@ async fn get_project_settings(
     else {
         return Err(not_found());
     };
-    Ok(Json(project_settings_api_json(
-        Some(&project_id),
-        Some(&main_dir),
-        &settings,
-    )))
+    Ok(Json(
+        project_settings_api_json(&state, Some(&project_id), Some(&main_dir), &settings).await,
+    ))
 }
 
 async fn put_project_settings(
@@ -6517,11 +6609,9 @@ async fn put_project_settings(
         .await
         .map_err(internal_error)?;
     publish_board_changed(&state, &project_id, None);
-    Ok(Json(project_settings_api_json(
-        Some(&project_id),
-        Some(&main_dir),
-        &updated,
-    )))
+    Ok(Json(
+        project_settings_api_json(&state, Some(&project_id), Some(&main_dir), &updated).await,
+    ))
 }
 
 async fn patch_project_settings(
@@ -6582,11 +6672,9 @@ async fn post_project_landing_setup(
         .await
         .map_err(internal_error)?;
     publish_board_changed(&state, &project_id, None);
-    Ok(Json(project_settings_api_json(
-        Some(&project_id),
-        Some(&main_dir),
-        &updated,
-    )))
+    Ok(Json(
+        project_settings_api_json(&state, Some(&project_id), Some(&main_dir), &updated).await,
+    ))
 }
 
 /// First-run workflow setup answer surface: accepts `{"use_defaults":true}`
@@ -6649,11 +6737,9 @@ async fn post_project_workflow_setup(
         .await
         .map_err(internal_error)?;
     publish_board_changed(&state, &project_id, None);
-    Ok(Json(project_settings_api_json(
-        Some(&project_id),
-        Some(&main_dir),
-        &updated,
-    )))
+    Ok(Json(
+        project_settings_api_json(&state, Some(&project_id), Some(&main_dir), &updated).await,
+    ))
 }
 
 /// Canonical board column kinds, in display order. The All-projects board
@@ -6836,7 +6922,10 @@ async fn all_projects_board_response(
     .fetch_all(&state.pool)
     .await
     .map_err(internal_error)?;
-    let projects: Vec<Value> = project_rows.iter().map(project_json).collect();
+    let mut projects = Vec::with_capacity(project_rows.len());
+    for row in &project_rows {
+        projects.push(project_json(state, row).await);
+    }
 
     let list_rows = sqlx::query(
         "SELECT id, project_id, name, kind, position, created_at FROM lists \
@@ -7004,7 +7093,7 @@ async fn get_board(
     let Some(project_row) = project_row else {
         return Err(not_found());
     };
-    let project = project_json(&project_row);
+    let project = project_json(&state, &project_row).await;
 
     let list_rows = sqlx::query(
         "SELECT id, project_id, name, kind, position, created_at FROM lists \
@@ -16468,36 +16557,42 @@ impl LandingInstructions {
 /// `## Landing` section in AGENTS.md)? These projects are already
 /// configured, so they are never asked the first-run setup prompt.
 /// Inference alone is *not* explicit configuration.
-fn explicit_landing_plan_present(main_dir: &str, worktree: Option<&str>) -> bool {
-    if local_landing_path(main_dir).is_file() {
+async fn explicit_landing_plan_present(
+    state: &AppState,
+    main_dir: &str,
+    worktree: Option<&str>,
+) -> bool {
+    if let Ok(Some(_)) = state
+        .oc_read_host_file(main_dir, LOCAL_LANDING_REL_PATH)
+        .await
+    {
         return true;
     }
-    let mut candidates = vec![Path::new(main_dir).join("AGENTS.md")];
+    let mut candidates = vec![main_dir.to_owned()];
     if let Some(worktree) = worktree.map(str::trim).filter(|w| !w.is_empty()) {
-        candidates.push(Path::new(worktree).join("AGENTS.md"));
+        candidates.push(worktree.to_owned());
     }
-    // Note: empty worktrees are skipped so they never become cwd-relative.
-    for candidate in candidates {
-        if candidate.is_file() {
-            let source = candidate.display().to_string();
-            if let Ok(content) = std::fs::read_to_string(&candidate) {
-                if parse_landing_instructions(&content, &source).is_ok() {
-                    return true;
-                }
+    for dir in candidates {
+        let source = Path::new(&dir).join("AGENTS.md").display().to_string();
+        match state.oc_read_host_file(&dir, "AGENTS.md").await {
+            Ok(Some(content)) => {
+                return parse_landing_instructions(&content, &source).is_ok();
             }
-            return false;
+            Ok(None) => continue,
+            Err(_) => return false,
         }
     }
     false
 }
 
-fn landing_setup_discovered_json(
+async fn landing_setup_discovered_json(
+    state: &AppState,
     main_dir: &str,
     worktree: Option<&str>,
     settings: &ProjectSettings,
 ) -> Value {
     let worktree = worktree.unwrap_or("");
-    match discover_landing(main_dir, worktree, settings) {
+    match discover_landing(state, main_dir, worktree, settings).await {
         LandingDiscovery::Ready(instr) => json!({
             "available": true,
             "source": instr.source_path,
@@ -16829,11 +16924,21 @@ fn parse_landing_keys(
     })
 }
 
-/// Path of the local landing config in the MAIN checkout. This is
-/// local board-workflow state (not committed project docs): the
-/// ticket-worktree copy is never read or written.
-fn local_landing_path(main_dir: &str) -> PathBuf {
-    Path::new(main_dir).join(".opencode").join("landing.md")
+/// Relative path of the local landing config in the MAIN checkout. This
+/// is local board-workflow state (not committed project docs): the
+/// ticket-worktree copy is never read or written. Discovery reads and
+/// writes it through the host OpenCode file API.
+const LOCAL_LANDING_REL_PATH: &str = ".opencode/landing.md";
+
+/// Display path of the local landing config in the main checkout (used in
+/// messages/evidence only — no container filesystem access).
+fn local_landing_display(main_dir: &str) -> String {
+    let base = main_dir.trim_end_matches('/');
+    if base.is_empty() {
+        LOCAL_LANDING_REL_PATH.to_owned()
+    } else {
+        format!("{base}/{LOCAL_LANDING_REL_PATH}")
+    }
 }
 
 /// Outcome of landing discovery (see `discover_landing`).
@@ -16853,27 +16958,30 @@ enum LandingDiscovery {
 /// fallback when main has none), then main-checkout supplements
 /// (`docs/releasing.md`, `.opencode/memory.md`) — main only, so a
 /// ticket cannot rewrite its own inference either.
-fn inference_sources(main_dir: &str, worktree: &str) -> Vec<(PathBuf, String)> {
+async fn inference_sources(
+    state: &AppState,
+    main_dir: &str,
+    worktree: &str,
+) -> Vec<(PathBuf, String)> {
     let mut sources: Vec<(PathBuf, String)> = Vec::new();
-    let mut agents_candidates = vec![Path::new(main_dir).join("AGENTS.md")];
+    let mut agents_candidates = vec![main_dir.to_owned()];
     let worktree = worktree.trim();
     if !worktree.is_empty() {
-        agents_candidates.push(Path::new(worktree).join("AGENTS.md"));
+        agents_candidates.push(worktree.to_owned());
     }
-    for candidate in &agents_candidates {
-        if candidate.is_file() {
-            if let Ok(content) = std::fs::read_to_string(candidate) {
-                sources.push((candidate.clone(), content));
+    for dir in agents_candidates {
+        match state.oc_read_host_file(&dir, "AGENTS.md").await {
+            Ok(Some(content)) => {
+                sources.push((Path::new(&dir).join("AGENTS.md"), content));
+                break;
             }
-            break;
+            Ok(None) => continue,
+            Err(_) => break,
         }
     }
     for rel in ["docs/releasing.md", ".opencode/memory.md"] {
-        let candidate = Path::new(main_dir).join(rel);
-        if candidate.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&candidate) {
-                sources.push((candidate, content));
-            }
+        if let Ok(Some(content)) = state.oc_read_host_file(main_dir, rel).await {
+            sources.push((Path::new(main_dir).join(rel), content));
         }
     }
     sources
@@ -16897,7 +17005,8 @@ fn inference_sources(main_dir: &str, worktree: &str) -> Vec<(PathBuf, String)> {
 /// whichever plan wins; a fully configured project plan takes precedence
 /// over file-based guidance (which remains the backward-compatible
 /// fallback/import source).
-fn discover_landing(
+async fn discover_landing(
+    state: &AppState,
     main_dir: &str,
     worktree: &str,
     settings: &ProjectSettings,
@@ -16943,91 +17052,104 @@ fn discover_landing(
         });
     }
 
-    // 1. Local config in the main checkout.
-    let local = local_landing_path(main_dir);
-    if local.is_file() {
-        let source = local.display().to_string();
-        return match std::fs::read_to_string(&local) {
-            Ok(content) => match parse_local_landing_instructions(&content, &source) {
+    // 1. Local config in the main checkout (via the host file API).
+    let local = local_landing_display(main_dir);
+    match state
+        .oc_read_host_file(main_dir, LOCAL_LANDING_REL_PATH)
+        .await
+    {
+        Ok(Some(content)) => {
+            return match parse_local_landing_instructions(&content, &local) {
                 Ok(mut instr) => {
                     instr.origin = LandingOrigin::LocalConfig;
                     LandingDiscovery::Ready(apply_requirements(instr))
                 }
                 Err(err) => LandingDiscovery::NeedsInput {
                     reason: format!(
-                        "{err}; fix {source} (exactly one `strategy:` plus any \
+                        "{err}; fix {local} (exactly one `strategy:` plus any \
                          `test-command:` / `conflict-policy:` lines) or delete it, \
                          then approve again"
                     ),
                     evidence: Vec::new(),
-                    source_path: Some(source),
+                    source_path: Some(local),
                 },
-            },
-            Err(err) => LandingDiscovery::NeedsInput {
-                reason: format!("could not read local landing instructions at {source}: {err}"),
+            };
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return LandingDiscovery::NeedsInput {
+                reason: format!("could not read local landing instructions at {local}: {err}"),
                 evidence: Vec::new(),
-                source_path: Some(source),
-            },
-        };
+                source_path: Some(local),
+            };
+        }
     }
 
-    // 2. Structured AGENTS.md section (authoritative copy first).
-    // An empty/unset worktree must never resolve to a path relative to the
-    // board process working directory.
-    let mut agents_candidates = vec![Path::new(main_dir).join("AGENTS.md")];
-    let worktree = worktree.trim();
-    if !worktree.is_empty() {
-        agents_candidates.push(Path::new(worktree).join("AGENTS.md"));
+    // 2. Structured AGENTS.md section (authoritative copy first), read via
+    // the host file API. The ticket-worktree copy is only a fallback when
+    // the main checkout has none.
+    let main_agents_source = Path::new(main_dir).join("AGENTS.md");
+    let worktree_trimmed = worktree.trim();
+    let worktree_agents_source = if worktree_trimmed.is_empty() {
+        PathBuf::from("(no ticket worktree)")
+    } else {
+        Path::new(worktree_trimmed).join("AGENTS.md")
+    };
+    let mut agents_candidates = vec![(main_dir.to_owned(), main_agents_source.clone())];
+    if !worktree_trimmed.is_empty() {
+        agents_candidates.push((
+            worktree_trimmed.to_owned(),
+            Path::new(worktree_trimmed).join("AGENTS.md"),
+        ));
     }
-    for candidate in &agents_candidates {
-        if candidate.is_file() {
-            let source = candidate.display().to_string();
-            let content = match std::fs::read_to_string(candidate) {
-                Ok(content) => content,
-                Err(err) => {
-                    return LandingDiscovery::NeedsInput {
-                        reason: format!(
-                            "could not read AGENTS.md landing instructions at {source}: {err}"
-                        ),
-                        evidence: Vec::new(),
-                        source_path: Some(source),
-                    };
-                }
-            };
-            return match parse_landing_instructions(&content, &source) {
-                Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
-                Err(err) => match infer_landing_plan(&inference_sources(main_dir, worktree)) {
+    for (dir, candidate) in &agents_candidates {
+        let source = candidate.display().to_string();
+        match state.oc_read_host_file(dir, "AGENTS.md").await {
+            Ok(Some(content)) => {
+                return match parse_landing_instructions(&content, &source) {
                     Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
-                    Err((why, evidence)) => LandingDiscovery::NeedsInput {
-                        reason: format!("{err}; inference was not confident: {why}"),
-                        evidence,
-                        source_path: Some(source),
-                    },
-                },
-            };
+                    Err(err) => {
+                        match infer_landing_plan(
+                            &inference_sources(state, main_dir, worktree).await,
+                        ) {
+                            Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
+                            Err((why, evidence)) => LandingDiscovery::NeedsInput {
+                                reason: format!("{err}; inference was not confident: {why}"),
+                                evidence,
+                                source_path: Some(source),
+                            },
+                        }
+                    }
+                };
+            }
+            Ok(None) => continue,
+            Err(err) => {
+                return LandingDiscovery::NeedsInput {
+                    reason: format!(
+                        "could not read AGENTS.md landing instructions at {source}: {err}"
+                    ),
+                    evidence: Vec::new(),
+                    source_path: Some(source),
+                };
+            }
         }
     }
 
     // No AGENTS.md anywhere: inference may still succeed from
     // main-checkout supplements (e.g. releasing docs).
-    match infer_landing_plan(&inference_sources(main_dir, worktree)) {
+    match infer_landing_plan(&inference_sources(state, main_dir, worktree).await) {
         Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
-        Err((why, evidence)) => {
-            let worktree_label = agents_candidates
-                .get(1)
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "(no ticket worktree)".to_owned());
-            LandingDiscovery::NeedsInput {
-                reason: format!(
-                    "no AGENTS.md found in the main checkout ({}) or the ticket worktree ({worktree_label}), \
-                     and no local {} landing config exists; inference was not confident: {why}",
-                    agents_candidates[0].display(),
-                    local.display()
-                ),
-                evidence,
-                source_path: None,
-            }
-        }
+        Err((why, evidence)) => LandingDiscovery::NeedsInput {
+            reason: format!(
+                "no AGENTS.md found in the main checkout ({}) or the ticket worktree ({}), \
+                 and no local {} landing config exists; inference was not confident: {why}",
+                main_agents_source.display(),
+                worktree_agents_source.display(),
+                local
+            ),
+            evidence,
+            source_path: None,
+        },
     }
 }
 
@@ -17504,19 +17626,19 @@ fn render_local_landing(instr: &LandingInstructions, provenance: &str) -> String
 /// fast-forward (or at user-choice time, before spawning), so the
 /// write can never block landing: an untracked/dirty local file in
 /// main does not overlap the landed commits.
-fn persist_local_landing(
+async fn persist_local_landing(
+    state: &AppState,
     main_dir: &str,
     instr: &LandingInstructions,
     provenance: &str,
-) -> Result<PathBuf, String> {
-    let path = local_landing_path(main_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-    }
-    std::fs::write(&path, render_local_landing(instr, provenance))
-        .map_err(|err| format!("could not write {}: {err}", path.display()))?;
-    Ok(path)
+) -> Result<String, String> {
+    let display = local_landing_display(main_dir);
+    let content = render_local_landing(instr, provenance);
+    state
+        .oc_write_host_file(main_dir, LOCAL_LANDING_REL_PATH, &content)
+        .await
+        .map_err(|err| format!("could not write {display}: {err}"))?;
+    Ok(display)
 }
 
 /// After a successful landing that used an inferred plan, record the
@@ -17525,7 +17647,8 @@ fn persist_local_landing(
 /// succeeded, so a write failure is logged as a step, never fatal.
 /// No-op for structured (local/AGENTS.md) plans, which are already
 /// recorded where the board reads them.
-fn persist_inferred_local_landing(
+async fn persist_inferred_local_landing(
+    state: &AppState,
     main_dir: &str,
     instr: &LandingInstructions,
     card_id: &str,
@@ -17540,10 +17663,9 @@ fn persist_inferred_local_landing(
         card_id8(card_id),
         Utc::now().to_rfc3339()
     );
-    match persist_local_landing(main_dir, instr, &provenance) {
+    match persist_local_landing(state, main_dir, instr, &provenance).await {
         Ok(path) => steps.push(format!(
-            "persist-local-landing: wrote inferred plan to {} (main checkout only, not committed, not in the ticket worktree)",
-            path.display()
+            "persist-local-landing: wrote inferred plan to {path} (main checkout only, not committed, not in the ticket worktree)"
         )),
         Err(err) => {
             tracing::error!("landing: could not persist local landing file: {err}");
@@ -17631,7 +17753,7 @@ async fn needs_input_landing(
     evidence: &[String],
     source_path: Option<&str>,
 ) {
-    let local = local_landing_path(main_dir);
+    let local = local_landing_display(main_dir);
     let evidence_block = if evidence.is_empty() {
         "none found".to_owned()
     } else {
@@ -17659,8 +17781,7 @@ async fn needs_input_landing(
          so future approvals are deterministic; or write {local} by hand \
          with `- strategy: ...` and `- test-command: ...` lines and \
          approve again. Nothing was merged and main was not touched; \
-         the card stays in Review.",
-        local = local.display()
+         the card stays in Review."
     );
     // Comment before flipping the status, like fail_landing. Identical
     // needs-input evidence for the same card/generation is posted
@@ -18573,7 +18694,7 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
         );
     };
 
-    let mut result = match discover_landing(&main_dir, &worktree, &project_settings) {
+    let mut result = match discover_landing(state, &main_dir, &worktree, &project_settings).await {
         LandingDiscovery::NeedsInput {
             reason,
             evidence,
@@ -18892,10 +19013,12 @@ async fn run_landing(state: AppState, card_id: String) {
         .flatten()
         .unwrap_or_default();
     let explicitly_configured = project_settings.landing.is_plan_configured()
-        || explicit_landing_plan_present(&main_dir, Some(&worktree));
+        || explicit_landing_plan_present(&state, &main_dir, Some(&worktree)).await;
     if !project_settings.acknowledged && !explicitly_configured {
-        let discovery_preview = discover_landing(&main_dir, &worktree, &project_settings);
-        let body = landing_setup_prompt_body(&project_id, &discovery_preview, &project_settings);
+        let discovery_preview =
+            discover_landing(&state, &main_dir, &worktree, &project_settings).await;
+        let body =
+            landing_setup_prompt_body(&project_id, &discovery_preview, &project_settings);
         post_landing_outcome_comment(&state.pool, &card_id, &body).await;
         let mut acknowledged_settings = project_settings.clone();
         acknowledged_settings.acknowledged = true;
@@ -18919,7 +19042,9 @@ async fn run_landing(state: AppState, card_id: String) {
     // only decides *how* an approved card lands. When nothing is
     // confident, ask the user (needs-input) rather than guessing.
     let mut steps: Vec<String> = Vec::new();
-    let instructions = match discover_landing(&main_dir, &worktree, &project_settings) {
+    let instructions = match discover_landing(&state, &main_dir, &worktree, &project_settings)
+        .await
+    {
         LandingDiscovery::Ready(instructions) => {
             match instructions.origin {
                 LandingOrigin::ProjectConfig => steps.push(format!(
@@ -18970,6 +19095,40 @@ async fn run_landing(state: AppState, card_id: String) {
             return;
         }
     };
+
+    // One-time legacy import: if discovery used a main-checkout local
+    // `.opencode/landing.md` and the project has no plan saved in
+    // `projects.settings_json` yet, persist the parsed plan into board
+    // settings (canonical config; project landing settings take precedence
+    // on subsequent approvals). This run still executes the LocalConfig
+    // plan discovered above. Best-effort: a save failure is logged without
+    // aborting landing.
+    if instructions.origin == LandingOrigin::LocalConfig
+        && !project_settings.landing.is_plan_configured()
+    {
+        let mut imported = project_settings.clone();
+        imported.landing.strategy = Some(instructions.strategy);
+        imported.landing.test_commands = instructions.test_commands.clone();
+        imported.landing.conflict_policy = instructions.conflict_policy.clone();
+        if let Some(command) = &instructions.custom_command {
+            match instructions.strategy {
+                LandingStrategy::PrOnly => imported.landing.pr_command = command.clone(),
+                LandingStrategy::Custom => imported.landing.custom_command = command.clone(),
+                _ => {}
+            }
+        }
+        match save_project_settings(&state.pool, &project_id, &imported).await {
+            Ok(()) => steps.push(format!(
+                "import-local-landing: imported legacy local landing config from {} into project landing settings (canonical for future approvals)",
+                instructions.source_path
+            )),
+            Err(err) => {
+                tracing::error!(
+                    "landing: failed to import local landing config into project settings for project {project_id}: {err}"
+                );
+            }
+        }
+    }
 
     // Per-project freeform pre-landing hook (`landing.pre_landing_command`
     // in `projects.settings_json`, human/coordinator-editable board
@@ -19374,7 +19533,8 @@ async fn run_landing(state: AppState, card_id: String) {
             &mut steps,
         )
         .await;
-        persist_inferred_local_landing(&main_dir, &instructions, &card_id, &mut steps);
+        persist_inferred_local_landing(&state, &main_dir, &instructions, &card_id, &mut steps)
+            .await;
         let first_line = match &ticket_head {
             Some(head) => format!(
                 "Landed {branch} as {} ({head}): marked done only per {} \
@@ -20279,7 +20439,7 @@ async fn run_landing(state: AppState, card_id: String) {
     // the write cannot block landing and is never part of the landed
     // commits. (User choices are persisted at choice time; structured
     // plans already live where the board reads them.)
-    persist_inferred_local_landing(&main_dir, &instructions, &card_id, &mut steps);
+    persist_inferred_local_landing(&state, &main_dir, &instructions, &card_id, &mut steps).await;
     // Comment before flipping landing_status so pollers that observe
     // "landed" also observe the outcome comment.
     let commit_kind = match instructions.strategy {
@@ -20752,7 +20912,7 @@ async fn landing_choice_card(
         .map_err(internal_error)?
         .unwrap_or_default();
     let instr = LandingInstructions {
-        source_path: local_landing_path(&main_dir).display().to_string(),
+        source_path: local_landing_display(&main_dir),
         strategy,
         test_commands: test_commands.clone(),
         conflict_policy: conflict_policy.clone(),
@@ -20769,7 +20929,8 @@ async fn landing_choice_card(
         "chosen by the user via landing-choice for ticket {} at {now}",
         card_id8(&card_id)
     );
-    let written = persist_local_landing(&main_dir, &instr, &provenance)
+    let written = persist_local_landing(&state, &main_dir, &instr, &provenance)
+        .await
         .map_err(|err| internal_error(&err))?;
     // Also persist the chosen plan as per-project board settings so the
     // choice is durable in board storage (local file remains for
@@ -20796,7 +20957,7 @@ async fn landing_choice_card(
              checkout for future approvals; landing now.",
             instr.describe(),
             instr.origin.describe(),
-            written.display()
+            written
         ),
     )
     .await;
@@ -23840,7 +24001,13 @@ async fn apply_project_settings_action(
             .fetch_optional(&state.pool)
             .await
             .map_err(|err| err.to_string())?;
-    let api = project_settings_api_json(Some(project_id), main_dir.as_deref(), &updated);
+    let api = project_settings_api_json(
+        state,
+        Some(project_id),
+        main_dir.as_deref(),
+        &updated,
+    )
+    .await;
     Ok(json!({
         "op": action_op(action),
         "status": "ok",

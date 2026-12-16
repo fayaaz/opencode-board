@@ -14,8 +14,9 @@
 //!    landing worktree.
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
@@ -275,6 +276,67 @@ fn spawn_fake_host_workflow(block: Value) {
     });
 }
 
+fn fake_query_directory(query: &HashMap<String, String>) -> String {
+    query.get("location[directory]").cloned().unwrap_or_default()
+}
+
+async fn fake_fs_read(
+    AxumPath(path): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = require_auth(&headers) {
+        return err.into_response();
+    }
+    let rel = path.trim_start_matches('/');
+    let dir = fake_query_directory(&query);
+    if dir.is_empty() || rel.is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing location/path").into_response();
+    }
+    match std::fs::read_to_string(Path::new(&dir).join(rel)) {
+        Ok(content) => (StatusCode::OK, content).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "file not found").into_response(),
+    }
+}
+
+async fn fake_fs_write(
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = require_auth(&headers) {
+        return err.into_response();
+    }
+    let dir = fake_query_directory(&query);
+    let rel = query
+        .get("path")
+        .cloned()
+        .unwrap_or_default()
+        .trim_start_matches('/')
+        .to_owned();
+    if dir.is_empty() || rel.is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing location/path").into_response();
+    }
+    let full = Path::new(&dir).join(&rel);
+    if let Some(parent) = full.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not create {}: {err}", parent.display()),
+            )
+                .into_response();
+        }
+    }
+    if let Err(err) = std::fs::write(&full, body_text(&body).as_bytes()) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not write {}: {err}", full.display()),
+        )
+            .into_response();
+    }
+    Json(json!({ "data": { "path": rel } })).into_response()
+}
+
 async fn fake_info(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     Ok(Json(json!({ "version": "2.4.5" })))
@@ -428,6 +490,8 @@ async fn spawn_fake_opencode(project_list: Value, worktree_dir: &str) -> (String
     }));
     let app = Router::new()
         .route("/api/info", get(fake_info))
+        .route("/api/fs/read/{*path}", get(fake_fs_read))
+        .route("/api/experimental/fs/write", post(fake_fs_write))
         .route("/api/project", get(fake_project))
         .route("/api/agent", get(fake_empty_list))
         .route("/api/worktree", post(fake_worktree))

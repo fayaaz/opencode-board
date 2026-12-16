@@ -47,8 +47,14 @@ left to right, project settings in the sidebar, filters above the board.*
 
 The board never talks to OpenCode models/providers itself — it proxies the
 host OpenCode service (`OPENCODE_URL`) for project sync, agent/model/provider
-lists, sessions, diffs and permission replies, and authenticates with the
-password from the host's `service.json`.
+lists, sessions, diffs, permission replies and the host OpenCode V2 **file
+API** routes (`GET /api/fs/read/{path}?location[directory]=...` and
+`POST /api/experimental/fs/write?location[directory]=...&path=...`) used for
+landing guidance, and authenticates with the password from the host's
+`service.json`. The host OpenCode V2 service must expose those file API
+routes for landing discovery, preview and persistence; landing guidance does
+not require a project-directory mount in the board container (project paths
+and git worktree/landing operations work as before).
 
 **Mounted deployment until the host file/git bridge lands.** The container
 still relies on the identity project/worktree bind mounts and on `git` (plus
@@ -207,7 +213,7 @@ OpenCode on port 49374) — override them on any other host.
 | `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — | Binary-only alternatives to the compose password mount: a JSON `{"password": …}` file path (wins) or a raw password value, used for HTTP Basic auth to OpenCode when running via `cargo run`. |
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (ticket/landing worktrees and the agent files copied into them) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved canonical project landing settings in `projects.settings_json`, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd)); landing guidance is read/written through the host OpenCode V2 file API, not container-side file reads. Optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
 | `PRE_WORKTREE_COMMAND_TIMEOUT_SECS` / `PRE_LANDING_COMMAND_TIMEOUT_SECS` / `POST_LANDING_COMMAND_TIMEOUT_SECS` / `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS` / `LANDING_TEST_COMMAND_TIMEOUT_SECS` | `300` / `120` / `120` / `300` / `1800` | Per-run wait limits (seconds) for workflow commands dispatched to host OpenCode sessions (`WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS` etc. are accepted aliases). A timeout invalidates the run's one-time callback, interrupts/removes the host session and releases the landing lock; post-landing timeout is logged but non-fatal. |
 | `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session idle/no-progress timeout and poll interval: it resets whenever the reviewer transcript makes progress (assistant texts, message parts, tool call status or completion timestamps), up to an overall cap of 10× the idle timeout from prompt start (per-project review workflows; mode `human` never starts a reviewer). |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
@@ -316,7 +322,7 @@ its pending form upstream) and redispatches fresh. **Review is a human gate:** n
 merged or marked done automatically — Approve starts landing, which
 discovers the plan from the local `.opencode/landing.md`, the project's
 AGENTS.md `## Landing` section, inference, or by asking you (see
-[Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd))
+[Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd))
 and moves the card to Done only when that landing succeeds,
 Request changes sends your feedback as a new prompt to the same session and
 returns the card to In Progress. Interrupt stops the session and returns the
@@ -980,20 +986,26 @@ showing the prompt never auto-approves anything.
 ### Landing follows the project's settings and AGENTS.md
 
 Approving a card with a worktree does not run a hardcoded board recipe.
-The serialized landing job discovers the landing plan in this precedence
+The serialized landing job first resolves **per-project landing settings in
+the board** (`projects.settings_json`, edited via the API/UI or the
+coordinator action above) — these are canonical and take precedence over
+files, are stored outside the ticket worktree, and cannot be rewritten by a
+ticket branch. Otherwise it discovers the landing plan in this precedence
 order:
 
 1. **Per-project landing settings in the board** (`projects.settings_json`,
-   edited via the API/UI or the coordinator action above). These take
-   precedence over files, are stored outside the ticket worktree, and
-   cannot be rewritten by a ticket branch.
+   the canonical config; see above).
 2. **Local `.opencode/landing.md` in the main checkout** — landing is a
    local board workflow, so the board keeps it as local state in the
    project directory (same structured keys as below, no heading
-   required). It is read from the main checkout only, never from a
-   ticket worktree, and is not committed as part of a landed branch
-   (consider gitignoring it). You, the coordinator, or the board itself
-   (below) can create/update it.
+   required). It is read via the host OpenCode V2 file API from the main
+   checkout only, never from a ticket worktree, and is not committed as
+   part of a landed branch (consider gitignoring it). You, the
+   coordinator, or the board itself (below) can create/update it. On
+   first approval, a legacy main-checkout `.opencode/landing.md` is
+   imported one-time into `projects.settings_json` landing settings
+   (settings remain canonical; the importing run still executes the
+   discovered local plan).
 3. **Structured `## Landing` section in AGENTS.md** (behaviour unchanged
    when present and unambiguous).
 4. **Inferred plan** from the whole project guidance (authoritative
@@ -1004,25 +1016,39 @@ order:
    merge commit" lands by `rebase-ff`, not a naive merge default. The
    inference is logged on the card with its evidence and commands —
    never silently — and after a successful landing the agreed plan is
-   written to the local `.opencode/landing.md` in main only, so the
-   next approval is deterministic.
+   written via the host write API to the local `.opencode/landing.md` in
+   main only, so the next approval is deterministic.
 5. **Ask you.** When none of the above is confident (conflicting
    strategies, no discernible test command, nothing to infer from),
    approval posts a "needs your decision" comment, sets
    `landing_status="needs-input"`, and offers merge / squash /
    rebase-ff / mark-done-only / custom / pr-only / cancel in the card
    drawer (or `POST /api/cards/{id}/landing-choice`, which also accepts
-   `custom_command` / `pr_command`). Your choice is persisted to
-   the local file and board project settings (main checkout only for the
-   file) and landing starts with it; cancel clears the pill. Genuinely
-   conflicting instructions are surfaced and asked, never silently
-   guessed.
+   `custom_command` / `pr_command`). Your choice is persisted via the
+   host write API to the local file and to board project settings (main
+   checkout only for the file) and landing starts with it; cancel clears
+   the pill. Genuinely conflicting instructions are surfaced and asked,
+   never silently guessed.
+
+**Host file API transport for landing guidance.** Landing guidance files
+are read and written through the host OpenCode V2 **file API** —
+`GET /api/fs/read/{path}?location[directory]=...` and
+`POST /api/experimental/fs/write?location[directory]=...&path=...` — never
+with container-side `std::fs`. That covers main-checkout `AGENTS.md`
+discovery (the ticket-worktree `AGENTS.md` is read only as a fallback when
+main has none), the local `.opencode/landing.md` read/write, and the
+main-only inference supplements (`docs/releasing.md` and
+`.opencode/memory.md`). The host OpenCode V2 service must expose these file
+API routes for landing discovery, preview and persistence; landing guidance
+does not depend on a project-directory mount in the board container, though
+project paths and git worktree/landing operations still work as before.
 
 **First-run landing setup:** the first approval in a project that has no
-saved settings, no local `.opencode/landing.md`, no valid structured
-AGENTS.md `## Landing` section and no recorded acknowledgement posts a
-landing setup prompt once (not sent to the agent) showing the discovered
-defaults/options and proceeding with them so approval is not stuck. The
+saved settings, no local `.opencode/landing.md` (read via the host OpenCode
+V2 file API), no valid structured AGENTS.md `## Landing` section and no
+recorded acknowledgement posts a landing setup prompt once (not sent to the
+agent) showing the discovered defaults/options and proceeding with them so
+approval is not stuck. The
 board UI shows the same prompt before the first Approve and offers
 "Save settings & approve" or "Use discovered defaults & approve";
 `POST /api/projects/{id}/landing-setup` with `{"use_defaults":true}`
