@@ -346,6 +346,24 @@
         <button id="clear-board-filters-btn" class="clear-board-filters-btn clear-filters-btn" type="button">Clear filters</button>
         <span id="board-filters-status" class="board-filters-status board-filter-status board-filter-count" role="status"></span>
       </div>
+      <div id="board-sort-controls" class="board-sort-controls" aria-label="Board sorting">
+        <label>Sort cards
+          <select id="board-sort-field" class="board-sort-field" aria-label="Sort board cards by field">
+            <option value="">Manual order (default)</option>
+            <option value="priority">Priority</option>
+            <option value="title">Title</option>
+            <option value="ticket_key">Ticket key</option>
+            <option value="created_at">Created</option>
+            <option value="updated_at">Updated</option>
+            <option value="agent">Agent</option>
+            <option value="model">Model</option>
+            <option value="position">Position</option>
+          </select>
+        </label>
+        <button id="board-sort-direction-btn" class="board-sort-direction-btn" type="button" aria-label="Sort direction: ascending" title="Toggle sort direction">↑ Asc</button>
+        <button id="board-sort-reset-btn" class="board-sort-reset-btn" type="button" title="Clear sort and return to manual order">Clear sort</button>
+        <span id="board-sort-status" class="board-sort-status" role="status" aria-live="polite">Manual order</span>
+      </div>
       <div id="all-projects-notice" class="all-projects-notice" hidden>All projects view: cards from every project are grouped by status and each card shows its project. Dragging is disabled in this view — open a project to move cards between lists.</div>
       <div id="board-now-strip" class="board-now-strip" hidden></div>
       <div id="board" class="board">

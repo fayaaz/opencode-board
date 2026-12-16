@@ -604,6 +604,15 @@ body.chat-modal-open { overflow: hidden; }
 .label-chip.active, .filter-chip.active, .label-filter-chip.active, .label-chip.selected, .filter-chip.selected, .label-filter-chip.selected { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
 #clear-board-filters-btn, .clear-board-filters-btn, .clear-filters-btn { white-space: nowrap; }
 #board-filters-status, .board-filters-status, .board-filter-status, .board-filter-count { color: var(--muted); font-size: 12px; align-self: center; min-height: 1em; }
+/* Board card sorting controls and column-header sort indication. */
+#board-sort-controls, .board-sort-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 12px 0; padding: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+#board-sort-controls label { flex: 0 1 220px; }
+#board-sort-field, .board-sort-field { min-width: 170px; }
+.board-sort-direction-btn, #board-sort-reset-btn { white-space: nowrap; }
+#board-sort-status, .board-sort-status { color: var(--muted); font-size: 12px; align-self: center; min-height: 1em; }
+#board-sort-status.active, .board-sort-status.active { color: var(--accent); }
+.column-sort-indicator { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; font-size: 11px; color: var(--muted); flex: none; }
+.column-sort-indicator.active { color: var(--accent); font-weight: 600; }
 #all-projects-btn, .all-projects-btn { width: 100%; text-align: left; margin-bottom: 10px; }
 #all-projects-btn.active, .all-projects-btn.active { background: var(--accent-strong); color: #fff; }
 .all-projects-notice, #all-projects-notice { margin: 0 0 12px; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; color: var(--muted); font-size: 13px; }

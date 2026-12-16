@@ -314,6 +314,8 @@ let boardFilterLabels = new Set();
 let boardFilterAgentId = "";
 let pendingFilterClearBeforeDrag = null;
 let filterText = ""; // mirror of boardFilterText, kept in sync by setBoardFilterText
+let boardSortField = "";
+let boardSortDirection = "";
 
 function $(id) { return document.getElementById(id); }
 
@@ -5221,6 +5223,305 @@ async function loadDefaultModel() {
   }
 }
 
+// BEGIN board-sort-pure
+// Pure, DOM-free board card sorting helpers. Kept self-contained (only
+// touching localStorage through the helpers below) so tests/board_sorting.rs
+// can extract and exercise them under node/gjs without a browser.
+var BOARD_SORT_STORAGE_KEY = "opencode-board-board-sort";
+var BOARD_SORT_FIELDS = [
+  "priority",
+  "title",
+  "ticket_key",
+  "created_at",
+  "updated_at",
+  "agent",
+  "model",
+  "position"
+];
+
+function normalizeBoardSortSelection(field, direction) {
+  var rawField = field === null || field === undefined ? "" : String(field).trim().toLowerCase();
+  if (rawField === "manual") rawField = "";
+  if (rawField === "created") rawField = "created_at";
+  if (rawField === "updated") rawField = "updated_at";
+  if (BOARD_SORT_FIELDS.indexOf(rawField) === -1) {
+    return { field: "", direction: "" };
+  }
+  var defaultDirection = rawField === "priority" ? "desc" : "asc";
+  var rawDirection = direction === null || direction === undefined ? "" : String(direction).trim().toLowerCase();
+  var normalizedDirection =
+    rawDirection === "asc" || rawDirection === "desc" ? rawDirection : defaultDirection;
+  return { field: rawField, direction: normalizedDirection };
+}
+
+function boardSortPreferenceKey(userId, scopeId) {
+  var userPart = userId === null || userId === undefined ? "" : String(userId);
+  var scopePart = scopeId === null || scopeId === undefined ? "" : String(scopeId);
+  return "user:" + userPart + "|scope:" + scopePart;
+}
+
+function boardSortStorage() {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) return localStorage;
+    if (typeof globalThis !== "undefined" && globalThis.localStorage) return globalThis.localStorage;
+  } catch (e) {
+    // Storage can be unavailable (private mode, disabled origin): sort in memory.
+  }
+  return null;
+}
+
+function readBoardSortMap() {
+  var storage = boardSortStorage();
+  if (!storage) return {};
+  try {
+    var raw = storage.getItem(BOARD_SORT_STORAGE_KEY);
+    if (!raw) return {};
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed;
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeBoardSortMap(map) {
+  var storage = boardSortStorage();
+  if (!storage) return;
+  try {
+    if (!map || typeof map !== "object" || Object.keys(map).length === 0) {
+      storage.removeItem(BOARD_SORT_STORAGE_KEY);
+      return;
+    }
+    storage.setItem(BOARD_SORT_STORAGE_KEY, JSON.stringify(map));
+  } catch (e) {}
+}
+
+function loadBoardSortPreference(userId, scopeId) {
+  var map = readBoardSortMap();
+  var key = boardSortPreferenceKey(userId, scopeId);
+  var entry = map && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+  if (!entry || typeof entry !== "object") return { field: "", direction: "" };
+  return normalizeBoardSortSelection(entry.field, entry.direction);
+}
+
+function saveBoardSortPreference(userId, scopeId, field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  var map = readBoardSortMap();
+  var key = boardSortPreferenceKey(userId, scopeId);
+  if (!selection.field) {
+    if (map && Object.prototype.hasOwnProperty.call(map, key)) {
+      delete map[key];
+      writeBoardSortMap(map);
+    }
+    return selection;
+  }
+  map[key] = { field: selection.field, direction: selection.direction };
+  writeBoardSortMap(map);
+  return selection;
+}
+
+function clearBoardSortPreference(userId, scopeId) {
+  var map = readBoardSortMap();
+  var key = boardSortPreferenceKey(userId, scopeId);
+  if (map && Object.prototype.hasOwnProperty.call(map, key)) {
+    delete map[key];
+    writeBoardSortMap(map);
+  }
+}
+
+function boardSortIsMissing(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value === "string") return value.trim() === "";
+  return false;
+}
+
+function boardSortFirstString(card, fields) {
+  if (!card) return "";
+  for (var i = 0; i < fields.length; i++) {
+    var value = card[fields[i]];
+    if (!boardSortIsMissing(value)) return String(value).trim();
+  }
+  return "";
+}
+
+function boardSortPriorityRank(card) {
+  var raw =
+    card && card.priority !== null && card.priority !== undefined
+      ? String(card.priority).trim().toLowerCase()
+      : "";
+  if (raw === "urgent") return 4;
+  if (raw === "high") return 3;
+  if (raw === "medium") return 2;
+  if (raw === "low") return 1;
+  return null;
+}
+
+function boardSortTimestampValue(card, field) {
+  if (!card) return null;
+  var raw = card[field];
+  if (boardSortIsMissing(raw)) return null;
+  if (typeof raw === "number" && isFinite(raw)) return raw;
+  var str = String(raw).trim();
+  var ms = Date.parse(str);
+  if (!isNaN(ms)) return ms;
+  return null;
+}
+
+function boardSortPositionValue(card) {
+  if (!card) return null;
+  var raw = card.position;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string" && raw.trim() === "") return null;
+  var num = typeof raw === "number" ? raw : Number(raw);
+  if (!isFinite(num)) return null;
+  return num;
+}
+
+function compareNaturalStrings(a, b) {
+  var left = String(a).split(/(\d+)/);
+  var right = String(b).split(/(\d+)/);
+  var len = Math.max(left.length, right.length);
+  for (var i = 0; i < len; i++) {
+    var l = i < left.length ? left[i] : "";
+    var r = i < right.length ? right[i] : "";
+    if (l === r) continue;
+    var lNum = /^\d+$/.test(l);
+    var rNum = /^\d+$/.test(r);
+    if (lNum && rNum) {
+      var ln = Number(l);
+      var rn = Number(r);
+      if (ln !== rn) return ln < rn ? -1 : 1;
+      if (l.length !== r.length) return l.length < r.length ? -1 : 1;
+    } else {
+      var lLower = l.toLowerCase();
+      var rLower = r.toLowerCase();
+      if (lLower !== rLower) return lLower < rLower ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+function compareBoardSortText(a, b) {
+  var left = String(a).toLowerCase();
+  var right = String(b).toLowerCase();
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function compareBoardSortNumbers(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function compareBoardSortValues(aValue, bValue, desc, compareFn) {
+  var aMissing = boardSortIsMissing(aValue);
+  var bMissing = boardSortIsMissing(bValue);
+  if (aMissing && bMissing) return 0;
+  if (aMissing) return 1;
+  if (bMissing) return -1;
+  var cmp = compareFn(aValue, bValue);
+  if (cmp === 0) return 0;
+  return desc ? -cmp : cmp;
+}
+
+function compareBoardCardsNormalized(a, b, field, direction) {
+  var desc = direction === "desc";
+  if (field === "priority") {
+    return compareBoardSortValues(
+      boardSortPriorityRank(a),
+      boardSortPriorityRank(b),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  if (field === "title") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["title"]),
+      boardSortFirstString(b, ["title"]),
+      desc,
+      compareBoardSortText
+    );
+  }
+  if (field === "ticket_key") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["ticket_key"]),
+      boardSortFirstString(b, ["ticket_key"]),
+      desc,
+      compareNaturalStrings
+    );
+  }
+  if (field === "created_at") {
+    return compareBoardSortValues(
+      boardSortTimestampValue(a, "created_at"),
+      boardSortTimestampValue(b, "created_at"),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  if (field === "updated_at") {
+    return compareBoardSortValues(
+      boardSortTimestampValue(a, "updated_at"),
+      boardSortTimestampValue(b, "updated_at"),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  if (field === "agent") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["agent_slug", "agent_id", "pinned_agent_id"]),
+      boardSortFirstString(b, ["agent_slug", "agent_id", "pinned_agent_id"]),
+      desc,
+      compareBoardSortText
+    );
+  }
+  if (field === "model") {
+    return compareBoardSortValues(
+      boardSortFirstString(a, ["model_id", "pinned_model_id"]),
+      boardSortFirstString(b, ["model_id", "pinned_model_id"]),
+      desc,
+      compareBoardSortText
+    );
+  }
+  if (field === "position") {
+    return compareBoardSortValues(
+      boardSortPositionValue(a),
+      boardSortPositionValue(b),
+      desc,
+      compareBoardSortNumbers
+    );
+  }
+  return 0;
+}
+
+function compareBoardCards(a, b, field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  if (!selection.field) return 0;
+  return compareBoardCardsNormalized(a, b, selection.field, selection.direction);
+}
+
+function sortBoardCards(cards, field, direction) {
+  var list = Array.isArray(cards) ? cards : [];
+  var selection = normalizeBoardSortSelection(field, direction);
+  if (!selection.field) return list.slice();
+  var decorated = list.map(function (card, index) {
+    return { card: card, index: index };
+  });
+  decorated.sort(function (left, right) {
+    var cmp = compareBoardCardsNormalized(
+      left.card,
+      right.card,
+      selection.field,
+      selection.direction
+    );
+    if (cmp !== 0) return cmp;
+    return left.index - right.index;
+  });
+  return decorated.map(function (entry) {
+    return entry.card;
+  });
+}
+// END board-sort-pure
+
 // ---------------------------------------------------------------- board filters (client-side)
 // Text search (title/description/labels), label filter chips and the
 // assigned-agent filter operate on the already-loaded board. The unfiltered
@@ -5461,6 +5762,135 @@ function renderBoardFilters() {
   refreshBoardFilterControls();
 }
 
+// Board sorting wiring: the pure normalize/sort/persistence helpers live in
+// the marked `board-sort-pure` block above; these functions connect them to
+// the toolbar controls and render state.
+function currentBoardSortUserId() {
+  if (currentUser && currentUser.id) return String(currentUser.id);
+  if (currentUser && currentUser.email) return String(currentUser.email);
+  return "anonymous";
+}
+
+function currentBoardSortScopeId() {
+  if (isAllProjectsView) return ALL_PROJECTS_VIEW_ID;
+  if (currentProjectId) return String(currentProjectId);
+  return "default";
+}
+
+function boardSortFieldLabel(field) {
+  var labels = {
+    priority: "priority",
+    title: "title",
+    ticket_key: "ticket key",
+    created_at: "created",
+    updated_at: "updated",
+    agent: "agent",
+    model: "model",
+    position: "position"
+  };
+  return labels[field] || field || "manual";
+}
+
+// Mirror the active sort onto an element as data attributes (dataset is set
+// through setAttribute so `data-sort-field`/`data-sort-direction` stay the
+// single source of truth for tests and CSS).
+function applyBoardSortAttributes(el, selection) {
+  if (!el) return;
+  el.setAttribute("data-sort-field", selection.field);
+  el.setAttribute("data-sort-direction", selection.direction);
+}
+
+function loadBoardSortForCurrentScope() {
+  var selection = loadBoardSortPreference(
+    currentBoardSortUserId(),
+    currentBoardSortScopeId()
+  );
+  boardSortField = selection.field;
+  boardSortDirection = selection.direction;
+  renderBoardSortControls();
+  return selection;
+}
+
+function applyCardSort(cards, field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  return sortBoardCards(cards, selection.field, selection.direction);
+}
+
+function renderBoardSortControls() {
+  var selection = normalizeBoardSortSelection(boardSortField, boardSortDirection);
+  var select = $("board-sort-field");
+  if (select) {
+    if (select.value !== selection.field) select.value = selection.field;
+  }
+  var directionBtn = $("board-sort-direction-btn");
+  if (directionBtn) {
+    var isDesc = selection.direction === "desc";
+    if (selection.field) {
+      directionBtn.textContent = isDesc ? "↓ Desc" : "↑ Asc";
+      directionBtn.setAttribute(
+        "aria-label",
+        "Sort direction: " + (isDesc ? "descending" : "ascending")
+      );
+      directionBtn.title =
+        "Toggle sort direction (currently " + (isDesc ? "descending" : "ascending") + ")";
+    } else {
+      directionBtn.textContent = "↕ Direction";
+      directionBtn.setAttribute("aria-label", "Sort direction: manual order");
+      directionBtn.title = "Choose a sort field first";
+    }
+    directionBtn.disabled = !selection.field;
+    directionBtn.setAttribute("data-sort-direction", selection.direction);
+  }
+  var resetBtn = $("board-sort-reset-btn");
+  if (resetBtn) {
+    resetBtn.disabled = !selection.field;
+    resetBtn.title = selection.field
+      ? "Clear sort and return to manual order"
+      : "Already using manual order";
+  }
+  var statusEl = $("board-sort-status");
+  if (statusEl) {
+    if (selection.field) {
+      statusEl.textContent =
+        "Sorted by " +
+        boardSortFieldLabel(selection.field) +
+        " (" +
+        (selection.direction === "desc" ? "descending" : "ascending") +
+        ")";
+      statusEl.classList.add("active");
+    } else {
+      statusEl.textContent = "Manual order";
+      statusEl.classList.remove("active");
+    }
+    applyBoardSortAttributes(statusEl, selection);
+  }
+}
+
+function setBoardSort(field, direction) {
+  var selection = normalizeBoardSortSelection(field, direction);
+  boardSortField = selection.field;
+  boardSortDirection = selection.direction;
+  var userId = currentBoardSortUserId();
+  var scopeId = currentBoardSortScopeId();
+  if (selection.field) {
+    saveBoardSortPreference(userId, scopeId, selection.field, selection.direction);
+  } else {
+    clearBoardSortPreference(userId, scopeId);
+  }
+  renderBoardSortControls();
+  if (currentBoard) renderBoard(currentBoard);
+  return selection;
+}
+
+function clearBoardSort() {
+  boardSortField = "";
+  boardSortDirection = "";
+  clearBoardSortPreference(currentBoardSortUserId(), currentBoardSortScopeId());
+  renderBoardSortControls();
+  if (currentBoard) renderBoard(currentBoard);
+  return true;
+}
+
 function updateBoardFiltersStatus(visibleCount, totalCount) {
   const el = $("board-filters-status");
   if (!el) return;
@@ -5674,6 +6104,7 @@ async function loadAllProjectsBoard() {
     currentBoard = mergeBoardsByKind(boards.filter(Boolean));
   }
   allProjectsBoard = currentBoard;
+  loadBoardSortForCurrentScope();
   renderBoard(currentBoard);
   renderBoardNowStrip(currentBoard);
   refreshBoardFilterControls();
@@ -5749,6 +6180,7 @@ async function loadBoard(projectId) {
     renderBoardNowStrip(null);
     return;
   }
+  loadBoardSortForCurrentScope();
   let boardData;
   try {
     boardData = await fetchJson(`/api/projects/${pid}/board`);
@@ -5805,6 +6237,9 @@ function renderBoard(data) {
   columnsEl.innerHTML = "";
   const lists = boardLists(data);
   const filtersActive = hasActiveBoardFilters();
+  const sortSelection = normalizeBoardSortSelection(boardSortField, boardSortDirection);
+  applyBoardSortAttributes($("board"), sortSelection);
+  applyBoardSortAttributes(columnsEl, sortSelection);
   let totalCount = 0;
   let visibleCount = 0;
   for (const [listIndex, list] of lists.entries()) {
@@ -5814,6 +6249,7 @@ function renderBoard(data) {
     column.dataset.kind = list.kind || "";
     column.setAttribute("data-list-id", list.id);
     column.setAttribute("data-kind", list.kind || "");
+    applyBoardSortAttributes(column, sortSelection);
     const columnProjectId = list.project_id || (isAllProjectsView ? "" : currentProjectId || "");
     if (columnProjectId) {
       column.dataset.projectId = columnProjectId;
@@ -5826,9 +6262,13 @@ function renderBoard(data) {
 
     const allCards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
     totalCount += allCards.length;
-    // Client-side filtering: only matching cards are rendered, but the
-    // underlying board data (and its ordering) is left untouched.
-    const cards = filtersActive ? filterBoardCards(allCards) : allCards;
+    // Client-side filtering and display sorting: only matching cards are
+    // rendered and sorting works on a copy, so the underlying board data
+    // (and its stored ordering) is left untouched.
+    const visibleCards = filtersActive ? filterBoardCards(allCards) : allCards;
+    const cards = sortSelection.field
+      ? applyCardSort(visibleCards, sortSelection.field, sortSelection.direction)
+      : visibleCards;
     visibleCount += cards.length;
 
     const heading = document.createElement("h3");
@@ -5842,7 +6282,23 @@ function renderBoard(data) {
     countBadge.className = "badge column-count";
     countBadge.textContent = String(allCards.length);
     countBadge.title = allCards.length + (allCards.length === 1 ? " card" : " cards");
-    heading.append(nameSpan, kindBadge, countBadge);
+    const sortIndicator = document.createElement("span");
+    sortIndicator.className = "column-sort-indicator";
+    applyBoardSortAttributes(sortIndicator, sortSelection);
+    if (sortSelection.field) {
+      sortIndicator.classList.add("active");
+      sortIndicator.textContent = sortSelection.direction === "desc" ? "↓" : "↑";
+      sortIndicator.title =
+        "Sorted by " +
+        boardSortFieldLabel(sortSelection.field) +
+        " (" +
+        (sortSelection.direction === "desc" ? "descending" : "ascending") +
+        ")";
+    } else {
+      sortIndicator.textContent = "↕";
+      sortIndicator.title = "Manual order";
+    }
+    heading.append(nameSpan, kindBadge, countBadge, sortIndicator);
 
     // Column controls: collapse to a narrow rail, inline rename, and
     // display-reorder via list position (swap positions with the
@@ -6065,6 +6521,7 @@ function renderBoard(data) {
     columnsEl.appendChild(column);
   }
   updateBoardFiltersStatus(visibleCount, totalCount);
+  renderBoardSortControls();
 }
 
 function renderBoardNowStrip(board) {
@@ -11886,6 +12343,31 @@ function wireEvents() {
     clearBoardFiltersBtn.addEventListener("click", () => {
       if (clearBoardFilters()) {
         setMessage("Filters cleared.");
+      }
+    });
+  }
+  const boardSortFieldEl = $("board-sort-field");
+  if (boardSortFieldEl) {
+    boardSortFieldEl.addEventListener("change", (event) => {
+      setBoardSort(event.target.value || "", "");
+    });
+  }
+  const boardSortDirectionBtn = $("board-sort-direction-btn");
+  if (boardSortDirectionBtn) {
+    boardSortDirectionBtn.addEventListener("click", () => {
+      if (!boardSortField) {
+        renderBoardSortControls();
+        return;
+      }
+      const nextDirection = boardSortDirection === "asc" ? "desc" : "asc";
+      setBoardSort(boardSortField, nextDirection);
+    });
+  }
+  const boardSortResetBtn = $("board-sort-reset-btn");
+  if (boardSortResetBtn) {
+    boardSortResetBtn.addEventListener("click", () => {
+      if (clearBoardSort()) {
+        setMessage("Sort cleared — showing manual order.");
       }
     });
   }
