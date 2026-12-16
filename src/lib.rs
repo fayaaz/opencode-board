@@ -2009,6 +2009,13 @@ struct LandingSettingsConfig {
     /// `custom_command` is used, else the built-in idempotent `gh` sequence
     /// is used.
     pr_command: String,
+    /// Opt-in: when true, a landing failure is automatically delivered to
+    /// the card's existing implementer session (same mechanics as the
+    /// manual "Send to agent" path: fresh card-scoped token, failure
+    /// comment marked sent, Review -> In Progress with review state
+    /// cleared). Default false keeps landing failures as unsent,
+    /// human-facing comments in Review, safely retryable.
+    send_to_agent_on_failure: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2070,6 +2077,7 @@ impl Default for LandingSettingsConfig {
             dirty_main_policy: DirtyMainPolicy::default(),
             custom_command: String::new(),
             pr_command: String::new(),
+            send_to_agent_on_failure: false,
         }
     }
 }
@@ -2099,6 +2107,7 @@ impl LandingSettingsConfig {
             "dirty_main_policy": self.dirty_main_policy.as_str(),
             "custom_command": self.custom_command,
             "pr_command": self.pr_command,
+            "send_to_agent_on_failure": self.send_to_agent_on_failure,
         })
     }
 
@@ -2127,6 +2136,8 @@ impl LandingSettingsConfig {
             "auto_clean_dirty_main": self.dirty_main_policy == DirtyMainPolicy::Clean,
             "custom_command": self.custom_command,
             "pr_command": self.pr_command,
+            "send_to_agent_on_failure": self.send_to_agent_on_failure,
+            "auto_send_to_agent_on_failure": self.send_to_agent_on_failure,
             "configured": self.is_plan_configured(),
         })
     }
@@ -3254,6 +3265,21 @@ fn normalize_landing_settings(
         next.post_landing_session = parse_post_landing_session_setting(raw)?;
     }
     if let Some(raw) = get(&[
+        "send_to_agent_on_failure",
+        "send-to-agent-on-failure",
+        "auto_send_to_agent_on_failure",
+        "auto-send-to-agent-on-failure",
+        "send_failure_to_agent",
+        "send-failure-to-agent",
+    ]) {
+        next.send_to_agent_on_failure = if raw.is_null() {
+            false
+        } else {
+            setting_bool(raw)
+                .ok_or_else(|| "send_to_agent_on_failure must be a boolean".to_owned())?
+        };
+    }
+    if let Some(raw) = get(&[
         "test_working_directory",
         "test-working-directory",
         "test_working_dir",
@@ -3512,7 +3538,7 @@ const TICKET_START_FIELD_KEYS: [&str; 44] = [
     "agent",
     "agent_slug",
 ];
-const LANDING_FIELD_KEYS: [&str; 65] = [
+const LANDING_FIELD_KEYS: [&str; 71] = [
     "strategy",
     "landing_strategy",
     "mode",
@@ -3578,6 +3604,12 @@ const LANDING_FIELD_KEYS: [&str; 65] = [
     "custom-command",
     "custom_commands",
     "custom-commands",
+    "send_to_agent_on_failure",
+    "send-to-agent-on-failure",
+    "auto_send_to_agent_on_failure",
+    "auto-send-to-agent-on-failure",
+    "send_failure_to_agent",
+    "send-failure-to-agent",
 ];
 
 fn apply_project_settings_patch(
@@ -5954,8 +5986,14 @@ async fn post_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
 /// hand-landing that Approve (which starts this board landing job,
 /// never the agent) cannot trigger. A human may still use
 /// "Send to agent" deliberately; that remains a human-directed action.
-async fn post_landing_outcome_comment(pool: &SqlitePool, card_id: &str, body: &str) {
-    post_outcome_comment_with_sent(pool, card_id, body, false).await;
+/// Returns the comment id when it was stored, so a caller (the landing
+/// failure auto-send) can mark exactly that comment delivered.
+async fn post_landing_outcome_comment(
+    pool: &SqlitePool,
+    card_id: &str,
+    body: &str,
+) -> Option<String> {
+    post_outcome_comment_with_sent(pool, card_id, body, false).await
 }
 
 /// Post a human-facing first-run workflow setup prompt on a Ready card.
@@ -6082,7 +6120,7 @@ async fn post_outcome_comment_with_sent(
     card_id: &str,
     body: &str,
     sent_to_agent: bool,
-) {
+) -> Option<String> {
     let now = Utc::now().to_rfc3339();
     let id = uuid::Uuid::new_v4().to_string();
     let sent_at: Option<String> = if sent_to_agent { Some(now.clone()) } else { None };
@@ -6101,7 +6139,9 @@ async fn post_outcome_comment_with_sent(
     .await
     {
         tracing::error!("failed to post outcome comment for card {card_id}: {err}");
+        return None;
     }
+    Some(id)
 }
 
 /// Has this exact needs-input body already been posted for the card
@@ -18387,6 +18427,8 @@ async fn landing_setup_discovered_json(
             "dirty_main_policy": settings.landing.dirty_main_policy.as_str(),
             "custom_command": settings.landing.custom_command,
             "pr_command": settings.landing.pr_command,
+            "send_to_agent_on_failure": settings.landing.send_to_agent_on_failure,
+            "auto_send_to_agent_on_failure": settings.landing.send_to_agent_on_failure,
         }),
         LandingDiscovery::NeedsInput {
             reason,
@@ -18407,6 +18449,8 @@ async fn landing_setup_discovered_json(
             "dirty_main_policy": settings.landing.dirty_main_policy.as_str(),
             "custom_command": settings.landing.custom_command,
             "pr_command": settings.landing.pr_command,
+            "send_to_agent_on_failure": settings.landing.send_to_agent_on_failure,
+            "auto_send_to_agent_on_failure": settings.landing.send_to_agent_on_failure,
         }),
     }
 }
@@ -19922,12 +19966,149 @@ async fn needs_input_landing(
     publish_board_changed(state, project_id, Some(card_id));
 }
 
+/// Post an actionable note when `landing.send_to_agent_on_failure` is
+/// enabled but the failure could not be auto-delivered: the failure comment
+/// stays unsent in Review and a human can still use "Send to agent".
+async fn post_auto_send_failure_skipped_note(state: &AppState, card_id: &str, reason: &str) {
+    let body = format!(
+        "Landing failure auto-send skipped: {reason}. The failure comment stays \
+         unsent in Review for manual handling (landing_status=\"failed\"); fix \
+         the issue and approve again, or use Send to agent from the card drawer."
+    );
+    post_outcome_comment(&state.pool, card_id, &body).await;
+}
+
+/// Deliver a landing failure comment to the card's existing implementer
+/// session when the project opted into `landing.send_to_agent_on_failure`.
+/// On any failure the comment stays unsent and the card in Review, with an
+/// actionable note (never a half-move). Returns whether the prompt was
+/// delivered.
+async fn auto_send_landing_failure_to_card_agent(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    comment_id: &str,
+    body: &str,
+) -> bool {
+    match deliver_landing_failure_to_card_agent(state, card_id, project_id, comment_id, body).await
+    {
+        Ok(()) => true,
+        Err(reason) => {
+            post_auto_send_failure_skipped_note(state, card_id, &reason).await;
+            false
+        }
+    }
+}
+
+/// The delivery half of [`auto_send_landing_failure_to_card_agent`]: mirrors
+/// the manual "Send to agent" path with a fresh card-scoped token, the
+/// failure body plus pending attachments and the board CLI section, the
+/// comment/attachments marked sent, and a Review card moved back to In
+/// Progress with review state cleared. `Err` carries the reason the
+/// auto-send was skipped.
+async fn deliver_landing_failure_to_card_agent(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    comment_id: &str,
+    body: &str,
+) -> Result<(), String> {
+    let card_row = fetch_card_row(&state.pool, card_id)
+        .await
+        .map_err(|err| format!("the card could not be loaded to find its session: {err}"))?
+        .ok_or_else(|| "the card could not be loaded to find its session".to_owned())?;
+    let list_id: String = card_row.get("list_id");
+    let Some(session_id) = card_row
+        .get::<Option<String>, _>("session_id")
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err("the card has no session to deliver the failure to".to_owned());
+    };
+    let agent_slug: Option<String> = card_row.get("agent_slug");
+    let fresh_token = mint_api_token(
+        &state.pool,
+        project_id,
+        Some(card_id),
+        Some(&session_id),
+        agent_slug.as_deref(),
+    )
+    .await
+    .map_err(|err| format!("the card session could not be authorized: {err}"))?;
+    let (attachments_section, unsent_attachment_ids) =
+        pending_attachments_prompt(state, &fresh_token, card_id)
+            .await
+            .map_err(|(_, Json(err))| format!("pending attachments could not be loaded: {err}"))?;
+    let prompt_text = format!(
+        "Card comment from Coordinator:\n{body}\n\nPlease fix the landing failure \
+         and move the card back to Review when done.{attachments_section}{}",
+        board_cli_section(state, &fresh_token, card_id, project_id)
+    );
+    state
+        .oc_post(
+            &format!("/api/session/{session_id}/prompt"),
+            &json!({ "text": prompt_text }),
+        )
+        .await
+        .map_err(|err| format!("the card session {session_id} could not be prompted ({err})"))?;
+    if let Err(err) = mark_comments_sent(&state.pool, &[comment_id.to_owned()]).await {
+        tracing::warn!("landing: failed to mark auto-sent failure comment {comment_id}: {err:?}");
+    }
+    if let Err(err) = mark_attachments_sent(&state.pool, &unsent_attachment_ids).await {
+        tracing::warn!("landing: failed to mark auto-sent attachments: {err:?}");
+    }
+    let kind = card_list_kind(&state.pool, &list_id).await.ok().flatten();
+    if kind.as_deref() == Some("review") {
+        match list_id_for_kind(&state.pool, project_id, "in_progress").await {
+            Ok(Some(in_progress_id)) => {
+                let now = Utc::now().to_rfc3339();
+                if let Err(err) = sqlx::query(
+                    "UPDATE cards SET list_id = ?, session_seen_active = 0, \
+                     review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
+                     review_error = NULL, updated_at = ? WHERE id = ?",
+                )
+                .bind(&in_progress_id)
+                .bind(&now)
+                .bind(card_id)
+                .execute(&state.pool)
+                .await
+                {
+                    tracing::warn!(
+                        "landing: failed to move card {card_id} back to in_progress: {err}"
+                    );
+                }
+            }
+            Ok(None) => {
+                tracing::warn!("landing: in_progress list missing for project {project_id}");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "landing: failed to resolve in_progress list for {project_id}: {err:?}"
+                );
+            }
+        }
+    }
+    publish_board_changed(state, project_id, Some(card_id));
+    Ok(())
+}
+
 async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &str) {
     // Post the comment before flipping the status so observers polling
     // `landing_status` never see "failed" before the explanation exists.
-    // Landing outcome comments are not sent to the agent (see
-    // `post_landing_outcome_comment`).
-    post_landing_outcome_comment(&state.pool, card_id, body).await;
+    // Landing outcome comments are human-facing by default (not sent to
+    // the agent); the project's `landing.send_to_agent_on_failure` setting
+    // opts into delivering the failure to the card's existing session.
+    let comment_id = post_landing_outcome_comment(&state.pool, card_id, body).await;
+    let send_to_agent_on_failure = fetch_project_settings(&state.pool, project_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|settings| settings.landing.send_to_agent_on_failure);
+    if send_to_agent_on_failure {
+        if let Some(comment_id) = comment_id {
+            auto_send_landing_failure_to_card_agent(state, card_id, project_id, &comment_id, body)
+                .await;
+        }
+    }
     let now = Utc::now().to_rfc3339();
     if let Err(err) =
         sqlx::query("UPDATE cards SET landing_status = 'failed', updated_at = ? WHERE id = ?")
@@ -20883,6 +21064,14 @@ async fn build_landing_preview_with_host(
         values.insert(
             "pr_command".to_owned(),
             json!(project_settings.landing.pr_command.trim()),
+        );
+        values.insert(
+            "send_to_agent_on_failure".to_owned(),
+            json!(project_settings.landing.send_to_agent_on_failure),
+        );
+        values.insert(
+            "auto_send_to_agent_on_failure".to_owned(),
+            json!(project_settings.landing.send_to_agent_on_failure),
         );
         values.insert(
             "landing_settings".to_owned(),
@@ -31408,7 +31597,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,post_landing_prompt?:string,post_landing_session?:\"existing\"|\"fresh\",test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs in the main checkout after a completed landing (failure logged, never rolls back), post_landing_prompt optionally sends an agent follow-up prompt via the host OpenCode service after a completed landing (post_landing_session \"existing\" default continues the card's existing implementation session preserving context, \"fresh\" explicitly opens a new OpenCode session; logged as a non-fatal post-landing-agent step with a fresh card-scoped board token restricted to allowlisted routes, never approve/landing-choice; custom/pr-only commands and post_landing_command receive BOARD_LANDING_COMMIT and BOARD_LANDING_STRATEGY), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,post_landing_prompt?:string,post_landing_session?:\"existing\"|\"fresh\",test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string,send_to_agent_on_failure?:bool},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs in the main checkout after a completed landing (failure logged, never rolls back), post_landing_prompt optionally sends an agent follow-up prompt via the host OpenCode service after a completed landing (post_landing_session \"existing\" default continues the card's existing implementation session preserving context, \"fresh\" explicitly opens a new OpenCode session; logged as a non-fatal post-landing-agent step with a fresh card-scoped board token restricted to allowlisted routes, never approve/landing-choice; custom/pr-only commands and post_landing_command receive BOARD_LANDING_COMMIT and BOARD_LANDING_STRATEGY), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; landing.send_to_agent_on_failure (default false) keeps landing failures as unsent human-facing comments in Review by default, and when true auto-sends the failure to the card's existing session (fresh card-scoped token, Review back to In Progress) while never auto-sending needs-input, successful or non-fatal post-landing outcomes; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         coordinator_instructions_end = Some(prompt.len());

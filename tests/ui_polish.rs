@@ -272,7 +272,7 @@ async fn html_marks_checkbox_and_chat_control_variants() {
     );
     assert_eq!(
         html.matches(r#"class="checkbox-label""#).count(),
-        5,
+        7,
         "every checkbox label in the settings forms should opt into the inline row style"
     );
 }

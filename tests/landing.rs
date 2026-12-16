@@ -107,6 +107,7 @@ use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
 use serde_json::{json, Value};
+use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7353,5 +7354,574 @@ async fn persist_local_landing_via_host_api_creates_missing_opencode_directory()
     assert!(
         writes.iter().all(|w| w.location_dir != worktree_str),
         "no host file write may target the ticket worktree {worktree_str}, got: {writes:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// landing.send_to_agent_on_failure (card 45dac2f5)
+//
+// Default-off contract: a failing landing leaves an UNSENT human-facing
+// comment and the card in Review with landing_status="failed". Opting in
+// must deliver that failure to the card's existing implementer session with
+// the same mechanics as the manual "Send to agent" path (fresh card-scoped
+// token, board CLI section, comment marked sent, Review -> In Progress with
+// review state cleared), while never auto-sending needs-input / success /
+// non-fatal post-landing outcomes and never losing the comment when the card
+// has no usable session.
+// ---------------------------------------------------------------------------
+
+fn landing_failure_comments(comments: &[Value]) -> Vec<&Value> {
+    coordinator_comments(comments)
+        .into_iter()
+        .filter(|c| {
+            c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Landing failed at step")
+        })
+        .collect()
+}
+
+fn landing_needs_input_comments(comments: &[Value]) -> Vec<&Value> {
+    coordinator_comments(comments)
+        .into_iter()
+        .filter(|c| {
+            c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Landing needs your decision")
+        })
+        .collect()
+}
+
+/// Find a boolean object field anywhere in a JSON value (the landing
+// preview exposes landing settings both as a dedicated `landing_settings`
+// object and, potentially, additively at the top level).
+fn json_find_bool(value: &Value, key: &str) -> Option<bool> {
+    match value {
+        Value::Object(map) => {
+            if let Some(found) = map.get(key).and_then(Value::as_bool) {
+                return Some(found);
+            }
+            map.values().find_map(|nested| json_find_bool(nested, key))
+        }
+        Value::Array(items) => items.iter().find_map(|nested| json_find_bool(nested, key)),
+        _ => None,
+    }
+}
+
+/// Seed non-null review state so the auto-send path has something to clear.
+async fn seed_card_review_state(s: &Setup, card_id: &str) {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool should connect to the board db");
+    sqlx::query(
+        "UPDATE cards SET session_seen_active = 1, review_status = 'reviewing', \
+         review_verdict = 'approve', review_feedback = 'earlier feedback', \
+         review_error = 'earlier error' WHERE id = ?",
+    )
+    .bind(card_id)
+    .execute(&pool)
+    .await
+    .expect("seeding review state should succeed");
+    pool.close().await;
+}
+
+async fn card_review_fields(s: &Setup, card_id: &str) -> Value {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool should connect to the board db");
+    let row = sqlx::query(
+        "SELECT session_seen_active, review_status, review_verdict, review_feedback, \
+         review_error FROM cards WHERE id = ?",
+    )
+    .bind(card_id)
+    .fetch_one(&pool)
+    .await
+    .expect("card row should exist");
+    let fields = json!({
+        "session_seen_active": row.get::<Option<i64>, _>("session_seen_active").unwrap_or(0),
+        "review_status": row.get::<Option<String>, _>("review_status"),
+        "review_verdict": row.get::<Option<String>, _>("review_verdict"),
+        "review_feedback": row.get::<Option<String>, _>("review_feedback"),
+        "review_error": row.get::<Option<String>, _>("review_error"),
+    });
+    pool.close().await;
+    fields
+}
+
+/// Wait (briefly) for the card's list kind so a delayed auto-send does not
+/// race the assertion; returns the last observed kind on timeout so the
+/// caller's assertion reports the missing behaviour clearly.
+async fn wait_for_card_kind(s: &Setup, project_id: &str, card_id: &str, want: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let kind = card_kind(s.app.clone(), &s.cookie, project_id, card_id).await;
+        if kind == want || Instant::now() >= deadline {
+            return kind;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn landing_send_to_agent_on_failure_defaults_off() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let uri = format!("/api/projects/{}/settings", env.project_id);
+
+    let (status, _h, settings) = get_json(s.app.clone(), &uri, Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(
+        settings["landing"]["send_to_agent_on_failure"],
+        json!(false),
+        "landing.send_to_agent_on_failure must default to false so landing \
+         failures stay human-facing; got landing: {}",
+        settings["landing"]
+    );
+}
+
+#[tokio::test]
+async fn landing_send_to_agent_on_failure_settings_round_trip_and_aliases() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let uri = format!("/api/projects/{}/settings", env.project_id);
+
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"send_to_agent_on_failure": true}}),
+    )
+    .await;
+    assert_eq!(
+        saved["landing"]["send_to_agent_on_failure"],
+        json!(true),
+        "PUT should persist send_to_agent_on_failure=true, got landing: {}", saved["landing"]
+    );
+
+    let (status, _h, fetched) = get_json(s.app.clone(), &uri, Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {fetched}");
+    assert_eq!(
+        fetched["landing"]["send_to_agent_on_failure"],
+        json!(true),
+        "GET settings should round-trip the setting, got landing: {}", fetched["landing"]
+    );
+
+    // Kebab-case alias is accepted (same convention as the other landing
+    // fields) and resets the canonical value to false.
+    let (status, _h, aliased) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"send-to-agent-on-failure": false}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH kebab-case alias: {aliased}");
+    assert_eq!(
+        aliased["landing"]["send_to_agent_on_failure"],
+        json!(false),
+        "KEBAB-CASE alias send-to-agent-on-failure should set the canonical \
+         field to false, got landing: {}", aliased["landing"]
+    );
+
+    // Patching an unrelated landing field must preserve the value.
+    let (status, _h, preserved) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"conflict_policy": "union for additive changes"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH unrelated landing field: {preserved}");
+    assert_eq!(
+        preserved["landing"]["send_to_agent_on_failure"],
+        json!(false),
+        "PATCH of an unrelated landing field must preserve the setting, got landing: {}", preserved["landing"]
+    );
+
+    let _ = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"send_to_agent_on_failure": true}}),
+        Some(&s.cookie),
+    )
+    .await;
+
+    // Landing setup JSON exposes the setting additively alongside the
+    // discovered plan.
+    let setup = get_landing_setup(s, &env.project_id).await;
+    assert_eq!(
+        setup["landing_setup"]["discovered"]["send_to_agent_on_failure"],
+        json!(true),
+        "landing setup JSON should expose send_to_agent_on_failure additively, \
+         got: {setup}"
+    );
+
+    // Landing preview exposes it too (top-level or in landing_settings).
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Preview auto-send setting",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let (status, _h, preview) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/landing-preview"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET landing preview: {preview}");
+    assert_eq!(
+        json_find_bool(&preview, "send_to_agent_on_failure"),
+        Some(true),
+        "landing preview should expose send_to_agent_on_failure additively, got: {preview}"
+    );
+}
+
+#[tokio::test]
+async fn landing_send_to_agent_on_failure_default_off_keeps_failure_comment_unsent() {
+    // With the default (off), a failing test gate must keep today's exact
+    // behaviour: UNSENT human-facing comment, card left in Review with
+    // landing_status="failed", and no prompt to the implementer session.
+    let agents = agents_md_with("merge", "exit 7", "union for additive changes");
+    let env = setup_git_with_agents(Some("true"), Some(&agents)).await;
+    let s = &env.s;
+
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(
+        settings["landing"]["send_to_agent_on_failure"],
+        json!(false),
+        "the default must keep landing failures human-facing, got landing: {}", settings["landing"]
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Failure stays human-facing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(failed["landing_status"], json!("failed"), "card: {failed}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "a default (auto-send off) landing failure must leave the card in Review"
+    );
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let failures = landing_failure_comments(&comments);
+    assert_eq!(failures.len(), 1, "one human-facing failure comment, got: {failures:?}");
+    assert_eq!(
+        failures[0]["sent_to_agent"],
+        json!(false),
+        "default-off failure comment must be unsent, got: {}",
+        failures[0]
+    );
+    assert!(
+        failures[0]["sent_at"].is_null(),
+        "default-off failure comment must have sent_at null, got: {}",
+        failures[0]
+    );
+    assert!(
+        prompts_containing(&s.fake, "Landing failed at step").is_empty(),
+        "default-off must not deliver the failure to any session, got: {:?}",
+        prompts_containing(&s.fake, "Landing failed at step")
+    );
+}
+
+#[tokio::test]
+async fn landing_send_to_agent_on_failure_enabled_sends_failure_to_card_session() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    // Force a deterministic test-gate failure through per-project settings
+    // (which take precedence over the fixture AGENTS.md passing gate).
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "send_to_agent_on_failure": true,
+                "strategy": "merge",
+                "test_commands": ["false"],
+                "conflict_policy": "union for additive changes"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        saved["landing"]["send_to_agent_on_failure"],
+        json!(true),
+        "project setting should be enabled, got landing: {}", saved["landing"]
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Auto-send failure to agent",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let session_id = card["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("dispatched card should have a session_id, got: {card}"))
+        .to_owned();
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    // Give the Review card non-null review state; the auto-send path must
+    // clear it when moving the card back to In Progress.
+    seed_card_review_state(s, &card_id).await;
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(failed["landing_status"], json!("failed"), "card: {failed}");
+
+    // The failure explanation must be delivered to the card's EXISTING
+    // implementer session, in exactly one prompt, with a fresh board CLI
+    // section (same mechanics as the manual "Send to agent" path).
+    let sends = prompts_containing(&s.fake, "Landing failed at step");
+    assert_eq!(
+        sends.len(),
+        1,
+        "enabled auto-send should deliver exactly one failure prompt to the card session, got: {sends:?}"
+    );
+    assert_eq!(
+        sends[0].0, session_id,
+        "the failure prompt must go to the card's existing implementer session {session_id}, got: {}",
+        sends[0].0
+    );
+    assert!(
+        sends[0].1.contains("Remedy:"),
+        "the failure prompt must include the step/remedy explanation, got:\n{}",
+        sends[0].1
+    );
+    assert!(
+        sends[0].1.contains("You can also manage this board yourself with the `board` CLI"),
+        "the failure prompt must include a fresh board CLI section, got:\n{}",
+        sends[0].1
+    );
+    let context = extract_board_context(&sends[0].1);
+    let token = context["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("failure prompt should mint a card-scoped token, got: {context}"));
+    assert!(!token.is_empty(), "minted board CLI token must be non-empty");
+
+    // Exactly one failure comment, now marked as delivered.
+    let comments = list_comments_ok(s, &card_id).await;
+    let failures = landing_failure_comments(&comments);
+    assert_eq!(
+        failures.len(),
+        1,
+        "auto-send must not duplicate the failure comment, got: {failures:?}"
+    );
+    assert_eq!(
+        failures[0]["sent_to_agent"],
+        json!(true),
+        "auto-sent failure comment must be marked sent_to_agent, got: {}",
+        failures[0]
+    );
+    assert!(
+        failures[0]["sent_at"].as_str().is_some_and(|at| !at.is_empty()),
+        "auto-sent failure comment must carry sent_at, got: {}",
+        failures[0]
+    );
+
+    // Review card goes back to In Progress with review state cleared.
+    assert_eq!(
+        wait_for_card_kind(s, &env.project_id, &card_id, "in_progress").await,
+        "in_progress",
+        "auto-sent failure should move the Review card back to In Progress"
+    );
+    let after = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    for field in [
+        "review_status",
+        "review_verdict",
+        "review_feedback",
+        "review_error",
+    ] {
+        assert!(
+            after[field].is_null(),
+            "auto-sent failure should clear {field}, got: {after}"
+        );
+    }
+    let review_fields = card_review_fields(s, &card_id).await;
+    assert_eq!(
+        review_fields["session_seen_active"],
+        json!(0),
+        "auto-sent failure should reset session_seen_active, got: {review_fields}"
+    );
+}
+
+#[tokio::test]
+async fn landing_send_to_agent_on_failure_enabled_without_session_stays_review_failed() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "send_to_agent_on_failure": true,
+                "strategy": "merge",
+                "test_commands": ["false"],
+                "conflict_policy": "union for additive changes"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Auto-send failure without session",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    clear_card_session_id(s, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(failed["landing_status"], json!("failed"), "card: {failed}");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "without a usable session the card must stay in Review (no half-move)"
+    );
+
+    let comments = list_comments_ok(s, &card_id).await;
+    let failures = landing_failure_comments(&comments);
+    assert_eq!(
+        failures.len(),
+        1,
+        "a missing session must never lose the failure comment, got: {failures:?}"
+    );
+    assert_eq!(
+        failures[0]["sent_to_agent"],
+        json!(false),
+        "without a session the failure comment stays unsent, got: {}",
+        failures[0]
+    );
+    // The generic failure comment mentions the *host* session that ran the
+    // test gate, so require an actionable note that explicitly ties the
+    // missing card session to the skipped auto-send (rather than matching
+    // incidental "session" text in the steps block / review setup prompt).
+    let actionable = coordinator_comments(&comments)
+        .into_iter()
+        .find(|comment| {
+            let body = comment["body"].as_str().unwrap_or("").to_lowercase();
+            body.contains("landing")
+                && body.contains("session")
+                && [
+                    "no session",
+                    "no usable session",
+                    "missing",
+                    "cannot",
+                    "could not",
+                    "unable",
+                    "unsent",
+                    "not sent",
+                    "not delivered",
+                    "skipped",
+                    "manual",
+                ]
+                .iter()
+                .any(|phrase| body.contains(phrase))
+        });
+    assert!(
+        actionable.is_some(),
+        "there must be an actionable note explaining the missing card session \
+         prevented auto-send (failure comment stays unsent), got: {}",
+        coordinator_comment_bodies(&comments)
+    );
+    assert!(
+        prompts_containing(&s.fake, "Landing failed at step").is_empty(),
+        "no prompt can be delivered without a session, got: {:?}",
+        prompts_containing(&s.fake, "Landing failed at step")
+    );
+}
+
+#[tokio::test]
+async fn landing_send_to_agent_on_failure_enabled_does_not_send_for_needs_input() {
+    // No landing plan (no AGENTS.md) => needs-input, which must never be
+    // auto-sent even when the setting is enabled.
+    let env = setup_git_with_agents(None, None).await;
+    let s = &env.s;
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"send_to_agent_on_failure": true}}),
+    )
+    .await;
+    assert_eq!(
+        saved["landing"]["send_to_agent_on_failure"],
+        json!(true),
+        "the setting must be persisted for this test to be meaningful, got landing: {}", saved["landing"]
+    );
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Needs-input is human-facing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let needs = poll_landing_status(s, &card_id, "needs-input").await;
+    assert_eq!(
+        needs["landing_status"],
+        json!("needs-input"),
+        "card: {needs}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "needs-input must leave the card in Review"
+    );
+    assert!(
+        prompts_containing(&s.fake, "Landing needs your decision").is_empty(),
+        "needs-input is a human decision prompt and must never be auto-sent, got: {:?}",
+        prompts_containing(&s.fake, "Landing needs your decision")
+    );
+    let comments = list_comments_ok(s, &card_id).await;
+    let needs_comments = landing_needs_input_comments(&comments);
+    assert!(
+        !needs_comments.is_empty(),
+        "a needs-input comment should be posted, got: {comments:?}"
+    );
+    assert!(
+        needs_comments
+            .iter()
+            .all(|comment| comment["sent_to_agent"] == json!(false)),
+        "needs-input comments must stay unsent even when auto-send is enabled, got: {needs_comments:?}"
     );
 }

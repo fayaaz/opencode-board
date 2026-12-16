@@ -613,7 +613,17 @@ the remedy to configure `post_landing_session=fresh` while the card stays
 landed/Done. `fresh` explicitly opens a new OpenCode session in the main
 checkout (assigning the card's agent/model when set). Success/failure is
 logged as a `post-landing-agent` landing step and failures are **non-fatal**
-(never roll back an already-completed landing). `custom_command` and
+(never roll back an already-completed landing). `send_to_agent_on_failure`
+(default `false`) keeps landing failures human-facing: by default the
+failure comment is posted unsent and the card stays in Review with
+`landing_status="failed"`; when set to `true` a landing job failure is
+automatically delivered to the card's existing implementer session with
+the same mechanics as the manual "Send to agent" path (fresh card-scoped
+token, failure step/remedy prompt, comment marked sent, Review moved back
+to In Progress with review state cleared), while needs-input, successful
+and non-fatal post-landing outcomes are never auto-sent and a missing or
+unusable session leaves the failure comment unsent in Review with an
+actionable note. `custom_command` and
 `pr_command` provide explicit command sequences for the `custom` and
 `pr-only` strategies: they are dispatched to host OpenCode sessions in main
 (300s timeout) with `BOARD_CARD_ID`, `BOARD_CARD_ID8`,
@@ -838,7 +848,11 @@ bounded host session (never the implementer session; card/list JSON's additive
 Any failure leaves the card in Review with `landing_status="failed"`, a
 comment naming the failing step and its remedy, and main untouched —
 landing is safely retryable (fix the named precondition, approve
-again). Unconfident *discovery* is not a failure: it leaves the card in
+again). When `landing.send_to_agent_on_failure` is enabled (default
+`false`, keeping failures human-facing), that same failure comment is also
+delivered to the card's existing implementer session and the Review card
+moves back to In Progress; a missing/unusable session keeps the comment
+unsent in Review with an actionable note. Unconfident *discovery* is not a failure: it leaves the card in
 Review with `landing_status="needs-input"` until the user answers (or
 writes the local file and re-approves). If the work lands by hand
 instead, `mark_landed` / `update_landing_status` (see §1) corrects the

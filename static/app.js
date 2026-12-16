@@ -2529,6 +2529,8 @@ async function loadProjectSettings(projectId) {
   if (cleanEl) cleanEl.checked = landing.require_clean_worktree !== false;
   const aheadEl = $("project-landing-require-ahead");
   if (aheadEl) aheadEl.checked = landing.require_commits_ahead !== false;
+  const sendOnFailureEl = $("project-landing-send-on-failure");
+  if (sendOnFailureEl) sendOnFailureEl.checked = landing.send_to_agent_on_failure === true;
   setValue("project-review-mode", review.mode || "human");
   setValue("project-review-agent", review.reviewer_agent || review.reviewer_agent_slug || "");
   setValue("project-review-provider", review.reviewer_provider_id || "");
@@ -2597,6 +2599,7 @@ async function saveProjectSettings(event) {
       dirty_main_policy: $("project-landing-dirty-policy")?.value || "block",
       require_clean_worktree: $("project-landing-require-clean") ? $("project-landing-require-clean").checked : true,
       require_commits_ahead: $("project-landing-require-ahead") ? $("project-landing-require-ahead").checked : true,
+      send_to_agent_on_failure: $("project-landing-send-on-failure") ? $("project-landing-send-on-failure").checked : false,
     },
     review: {
       mode: $("project-review-mode")?.value || "human",
@@ -13545,6 +13548,7 @@ function landingSetupPayload() {
     dirty_main_policy: $("landing-setup-dirty-policy")?.value || "block",
     require_clean_worktree: cleanEl ? cleanEl.checked : true,
     require_commits_ahead: commitsEl ? commitsEl.checked : true,
+    send_to_agent_on_failure: $("landing-setup-send-on-failure") ? $("landing-setup-send-on-failure").checked : false,
   };
 }
 
@@ -13611,6 +13615,10 @@ async function openLandingSetupModal(mode, preset) {
     landing.require_clean_worktree !== undefined ? !!landing.require_clean_worktree : true;
   $("landing-setup-require-commits").checked =
     landing.require_commits_ahead !== undefined ? !!landing.require_commits_ahead : true;
+  const setupSendOnFailure = $("landing-setup-send-on-failure");
+  if (setupSendOnFailure) {
+    setupSendOnFailure.checked = landing.send_to_agent_on_failure === true;
+  }
   const promptText = $("landing-setup-prompt-text");
   if (mode === "approve") {
     promptText.textContent =

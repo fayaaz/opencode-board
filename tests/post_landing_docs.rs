@@ -111,3 +111,23 @@ fn agents_md_documents_post_landing_agent_follow_up() {
         ],
     );
 }
+
+/// Guard for the opt-in `landing.send_to_agent_on_failure` setting: both
+/// operator docs must name it and state that failures are human-facing by
+/// default (the flag is opt-in, default false).
+#[test]
+fn docs_document_auto_send_to_agent_on_landing_failure() {
+    for doc in ["README.md", "AGENTS.md"] {
+        let content = read_doc(doc);
+        assert_mentions_all(
+            &content,
+            doc,
+            &[
+                "send_to_agent_on_failure",
+                "default",
+                "false",
+                "human",
+            ],
+        );
+    }
+}

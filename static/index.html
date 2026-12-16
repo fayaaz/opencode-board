@@ -143,6 +143,7 @@
           </label>
           <label class="checkbox-label"><input id="landing-setup-require-clean" type="checkbox" checked> Require a clean ticket worktree before landing</label>
           <label class="checkbox-label"><input id="landing-setup-require-commits" type="checkbox" checked> Require at least one commit ahead of main</label>
+          <label class="checkbox-label"><input id="landing-setup-send-on-failure" type="checkbox"> Send landing failures back to the card agent automatically (default off)</label>
           <p id="landing-setup-discovered" class="muted"></p>
           <div class="landing-setup-actions">
             <button id="landing-setup-save-btn" class="primary" type="button">Save settings</button>
@@ -250,6 +251,7 @@
             </label>
             <label class="checkbox-label"><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
             <label class="checkbox-label"><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
+            <label class="checkbox-label"><input id="project-landing-send-on-failure" type="checkbox"> Send landing failures back to the card agent automatically (default off)</label>
             <h3>Review workflow</h3>
             <p class="muted">Default is the human review gate. AI modes run a reviewer when a card reaches Review; human approval, Request changes and Interrupt always remain available.</p>
             <label>Review mode

@@ -192,3 +192,29 @@ async fn post_landing_agent_settings_are_exposed_in_ui() {
         &["post_landing_prompt", "post_landing_session"],
     );
 }
+
+// ---------------------------------------------------------------------------
+// landing.send_to_agent_on_failure UI surfaces (card 45dac2f5)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn landing_send_to_agent_on_failure_settings_are_exposed_in_ui() {
+    let app = test_app().await;
+    let html = get_ok_text(app.clone(), "/").await;
+    assert_contains_all(
+        &html,
+        "GET /",
+        &[
+            // Project settings form checkbox.
+            r#"id="project-landing-send-on-failure""#,
+            // First-approval landing setup modal checkbox.
+            r#"id="landing-setup-send-on-failure""#,
+        ],
+    );
+    let js = get_ok_text(app, "/app.js").await;
+    assert_contains_all(
+        &js,
+        "GET /app.js",
+        &["send_to_agent_on_failure"],
+    );
+}

@@ -2444,3 +2444,35 @@ async fn create_card_action_applies_default_agent_and_respects_explicit_pin() {
         "coordinator create_card with explicit pinned_agent_id=build should pin build, got: {fetched}"
     );
 }
+
+#[tokio::test]
+async fn coordinator_prompt_advertises_send_to_agent_on_failure() {
+    let s = setup().await;
+    queue_replies(&s.fake, vec!["All set.".to_owned()]);
+
+    let (status, body) = post_chat(&s, &s.project_id, "Show me the settings options").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed, got status {status} body: {body}"
+    );
+
+    // Scope to the update_project_settings schema segment so a settings
+    // snapshot elsewhere in the prompt cannot satisfy this accidentally.
+    let prompts = fake_prompt_texts(&s.fake);
+    let first = prompts.first().cloned().unwrap_or_default();
+    let start = first.find("update_project_settings{").unwrap_or_else(|| {
+        panic!("coordinator prompt should advertise update_project_settings: {first}")
+    });
+    let end = first[start..]
+        .find("\nProject:")
+        .map(|offset| start + offset)
+        .unwrap_or(first.len());
+    let schema = &first[start..end];
+    assert!(
+        schema.contains("send_to_agent_on_failure"),
+        "coordinator update_project_settings schema should advertise \
+         landing.send_to_agent_on_failure (auto-send landing failures to the \
+         card agent, default off); missing from schema segment: {schema}"
+    );
+}

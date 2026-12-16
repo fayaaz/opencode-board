@@ -788,6 +788,22 @@ when set) for the follow-up. Both success and failure are logged as a
 (including the host OpenCode service being unavailable) are **non-fatal**
 and never roll back or unland an already-completed landing.
 
+`send_to_agent_on_failure` (default `false`) controls what happens when a
+landing job fails. By default landing failures stay human-facing: the
+failure comment is posted unsent (`sent_to_agent=0`), the card remains in
+Review with `landing_status="failed"`, and a human decides what to do next
+(the failure is safely retryable). When set to `true`, the board
+automatically delivers the failure comment to the card's existing
+implementer session using the same mechanics as the manual "Send to agent"
+path — a fresh card-scoped board CLI token, pending attachments, the
+failure step/remedy/steps/output prompt, the comment marked as sent, and a
+Review card moved back to In Progress with review state cleared. It never
+auto-sends needs-input prompts, successful landings, or non-fatal
+post-landing failures. If the card has no usable session, the failure
+comment is never lost and the card is not half-moved: it stays in Review
+with `landing_status="failed"` and an actionable note explaining that the
+auto-send was skipped.
+
 `test_working_directory` (default `""`) controls where landing test/check
 commands run: empty, `landing` or `worktree` runs them in the isolated
 landing worktree (existing default); `main`/`main-checkout`/`project`
