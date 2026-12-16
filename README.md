@@ -577,22 +577,87 @@ onboarding below; the settings response also exposes `review_setup`
 (`configured`/`acknowledged`/`prompted`/`prompt_required`).
 
 `landing` settings hold `strategy` (`merge`/`squash`/`rebase-ff`/
-`mark-done-only`, or `null` to fall back to file discovery),
-`test_commands` (array, empty falls back to `LANDING_TEST_COMMAND`),
-`conflict_policy`, and optional `require_clean_worktree` /
-`require_commits_ahead` booleans (default `true`, matching landing
-preflight). `pre_landing_command` (default `""`) is a freeform shell
-command (multiline allowed) run via `sh -c` in the **main checkout**
-when a card is approved and the landing job runs — after landing-plan
-discovery and **before** landing preflight/merge, so prep such as
-`git pull --ff-only` updates the base main HEAD the landing then uses.
-It runs for every executing strategy, including `mark-done-only`;
-cards with no worktree never start a landing job (approval moves them
-straight to Done) and skip the hook. The command, its outcome and a
-truncated output tail are recorded in the card's landing outcome
-comment; a non-zero exit or the 120s timeout aborts landing before
-anything is merged (`landing_status="failed"`, card stays in Review,
-safely retryable). Like the other landing settings it is trusted local
+`mark-done-only`/`custom`/`pr-only`, or `null` to fall back to file
+discovery), `test_commands` (array, empty falls back to
+`LANDING_TEST_COMMAND`), `conflict_policy`, and optional
+`require_clean_worktree` / `require_commits_ahead` booleans (default
+`true`, matching landing preflight). `pre_landing_command` (default `""`)
+is a freeform shell command (multiline allowed) run via `sh -c` in the
+**main checkout** when a card is approved and the landing job runs —
+after landing-plan discovery and **before** landing preflight/merge, so
+prep such as `git pull --ff-only` updates the base main HEAD the landing
+then uses. It runs for every executing strategy, including
+`mark-done-only`; cards with no worktree never start a landing job
+(approval moves them straight to Done) and skip the hook. The command,
+its outcome and a truncated output tail are recorded in the card's
+landing outcome comment; a non-zero exit or the 120s timeout aborts
+landing before anything is merged (`landing_status="failed"`, card stays
+in Review, safely retryable). Like the other landing settings it is
+trusted local content stored outside ticket worktrees and cannot be set
+by card-scoped API tokens.
+
+`post_landing_command` (default `""`) is the symmetric post-landing hook:
+a freeform shell command run via `sh -c` in the **main checkout** after a
+successful landing (after the fast-forward/commit for merge/squash/
+rebase-ff, after the custom/PR command for `custom`/`pr-only`, and after
+marking done for `mark-done-only`). Its outcome and truncated output tail
+are logged as a `post-landing-command` step in the landing outcome
+comment. Failure or timeout (120s) is **non-fatal**: the landing has
+already completed (main may have moved), so the card stays landed and
+moved to Done, while the comment records the failed hook, exit status,
+output tail and a remedy to fix the command and run it manually if
+needed. Empty means nothing runs.
+
+`test_working_directory` (default `""`) controls where landing test/check
+commands run: empty, `landing` or `worktree` runs them in the isolated
+landing worktree (existing default); `main`/`main-checkout`/`project`
+runs them in the main checkout; any other value is a directory path
+(absolute, or relative to the main checkout), with `{main}` /
+`{landing_worktree}` placeholders supported. The resolved directory is
+logged in the test step and in the plan preview.
+
+`dirty_main_policy` (default `block`) controls dirty files in the main
+checkout that overlap the files changed by the landing commit: `block`
+keeps the existing behaviour (the fast-forward refuses and landing fails
+with a remedy); `stash` runs `git stash push -u` for **only** those
+overlapping files before the fast-forward, preserving the user's work in
+a stash named `board landing auto-stash for ticket <id8>` (restore with
+`git stash pop`); `clean` discards **only** those overlapping dirty
+tracked/untracked files before the fast-forward. Unrelated dirty files
+in main are never stashed or discarded under any policy. Booleans
+`auto_stash_dirty_main` / `auto_clean_dirty_main` are accepted as
+aliases for `stash` / `clean`.
+
+`custom_command` / `pr_command` (default `""`) define the explicit
+project-defined shell command sequences for the `custom` and `pr-only`
+strategies, executed via `sh -c` in the main checkout (300s timeout)
+instead of a built-in merge. They receive stable env vars
+`BOARD_CARD_ID`, `BOARD_CARD_ID8`, `BOARD_LANDING_BRANCH`,
+`BOARD_TICKET_BRANCH`, `BOARD_MAIN_DIR` and `BOARD_TICKET_WORKTREE`.
+Preflight still runs (clean worktree, commits ahead, main on a branch);
+no isolated landing worktree is created, the board never merges or
+fast-forwards main, built-in test commands are reported as skipped (the
+custom command owns its checks), and on success the card moves to Done
+with `landing_commit` = the ticket HEAD and the command output tail
+logged, followed by `post_landing_command`. Failure/timeout leaves the
+card in Review with `landing_status="failed"` and a comment naming the
+`custom-landing` step, exit status, output tail and remedy; approving
+again retries the command, so external side effects (e.g. PR creation)
+should be idempotent. `pr-only` uses `pr_command` when set, else
+`custom_command`, else a built-in idempotent sequence that pushes the
+ticket branch and creates a PR with `gh` only when one does not already
+exist for that head branch. A `custom` strategy with no command fails
+clearly at the `custom-landing` step.
+
+**Landing plan preview (read-only):** `GET /api/cards/{id}/landing-preview`
+(alias `/api/cards/{id}/landing-plan`) and the additive `landing_preview`
+field on Review card JSON resolve the same plan Approve will execute —
+strategy, branch, worktree requirements/state, pre/post hooks, effective
+test command(s) and working directory, custom/PR command, dirty-main
+policy, and expected `steps` / `commands` — with no side effects (no
+hooks run, no worktree created, no landing file written, no card/DB
+mutation). The card drawer shows this preview for Review cards before
+Approve. Like the other landing settings these fields are trusted local
 content stored outside ticket worktrees and cannot be set by card-scoped
 API tokens. The same coordinator action accepts partial updates and common
 field aliases, for example:
@@ -758,8 +823,9 @@ order:
    strategies, no discernible test command, nothing to infer from),
    approval posts a "needs your decision" comment, sets
    `landing_status="needs-input"`, and offers merge / squash /
-   rebase-ff / mark-done-only / cancel in the card drawer (or
-   `POST /api/cards/{id}/landing-choice`). Your choice is persisted to
+   rebase-ff / mark-done-only / custom / pr-only / cancel in the card
+   drawer (or `POST /api/cards/{id}/landing-choice`, which also accepts
+   `custom_command` / `pr_command`). Your choice is persisted to
    the local file and board project settings (main checkout only for the
    file) and landing starts with it; cancel clears the pill. Genuinely
    conflicting instructions are surfaced and asked, never silently
@@ -791,10 +857,16 @@ canonical AGENTS.md example):
 - `strategy:` is `merge` (a `--no-ff` merge commit), `squash` (one
   squashed commit), `rebase-ff` (ticket commits rebased onto main in
   the isolated worktree, tests run, then main fast-forwards — linear
-  history), or `mark-done-only` (approval alone moves the card
-  to Done: no merge and no test commands run, with any listed commands
-  reported as skipped). It defaults to `merge` when a plan lists
-  test-command(s) but no strategy.
+  history), `mark-done-only` (approval alone moves the card to Done: no
+  merge and no test commands run, with any listed commands reported as
+  skipped), `custom` (run an explicit `custom-command:` sequence instead
+  of merging), or `pr-only` (run a PR-creating `pr-command:` sequence
+  instead of merging; default pushes the ticket branch and opens a PR
+  idempotently). It defaults to `merge` when a plan lists test-command(s)
+  but no strategy. `custom-command:` / `pr-command:` may repeat and are
+  joined as a multiline shell sequence; project-settings
+  `custom_command` / `pr_command` take precedence when saved settings
+  configure the plan.
 - `test-command:` may repeat; the commands run via `sh -c`, in order, in
   an isolated landing worktree before the merge/squash commit lands
   (after the rebase, for `rebase-ff`). A plan listing no test-command
@@ -825,10 +897,13 @@ Landing then preflights step by step — ticket worktree **clean**
 merge-base (unless configured `require_commits_ahead` is false) → main
 checkout on a branch (unrelated dirty
 files in main never block; dirty *overlapping* files refuse the final
-fast-forward) — merges or squashes `--no-commit` (or rebases detached
+fast-forward by default, or are handled by `dirty_main_policy=
+stash`/`clean`) — merges or squashes `--no-commit` (or rebases detached
 for `rebase-ff`) in the isolated landing worktree (stale bases merge
 as-is for merge/squash, with no automatic rebase), runs the
-test gate, commits, and fast-forwards main if it has not moved. Cards
+test gate (in the isolated worktree or `test_working_directory`),
+commits, fast-forwards main if it has not moved, and then runs
+`post_landing_command` (non-fatal failure logged with output tail). Cards
 land one at a time in approval order (the same serialized
 `landing_lock` as before). Every outcome comment on the card lists the
 landing steps followed, the commands run, and the result; any failure

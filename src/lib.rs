@@ -1080,6 +1080,8 @@ fn api_token_route_allowed(
             | ("POST", ["api", "projects", _, "agents", "sync"])
             | ("POST", ["api", "cards"])
             | ("GET", ["api", "cards", _])
+            | ("GET", ["api", "cards", _, "landing-preview"])
+            | ("GET", ["api", "cards", _, "landing-plan"])
             | ("PATCH", ["api", "cards", _])
             | ("POST", ["api", "cards", _, "checklist", "toggle"])
             | ("POST", ["api", "cards", _, "toggle-checklist-item"])
@@ -1660,6 +1662,53 @@ struct LandingSettingsConfig {
     /// is approval prep, not part of the landing plan itself, so it
     /// does not make `is_plan_configured` true.
     pre_landing_command: String,
+    /// Optional freeform shell run via `sh -c` in the main checkout after
+    /// a successful landing (after fast-forward/commit or custom strategy
+    /// command). Empty (default) runs nothing. Failure is logged in the
+    /// landing outcome comment but never undoes an already-completed
+    /// landing.
+    post_landing_command: String,
+    /// Optional working directory for landing test/check commands.
+    /// Empty / `landing` / `worktree` (default) runs them in the isolated
+    /// landing worktree; `main` / `main-checkout` / `project` runs them in
+    /// the main checkout; any other value is a path (absolute, or relative
+    /// to the main checkout). Trusted local config.
+    test_working_directory: String,
+    /// What to do with dirty files in the main checkout that overlap the
+    /// landing commit before the final fast-forward: block (default,
+    /// existing behaviour), auto-stash (preserve in a git stash) or
+    /// auto-clean (discard only overlapping dirty files).
+    dirty_main_policy: DirtyMainPolicy,
+    /// Freeform shell command sequence for the `custom` strategy (runs in
+    /// the main checkout instead of a built-in merge).
+    custom_command: String,
+    /// Freeform PR command sequence for the `pr-only` strategy. When empty,
+    /// `custom_command` is used, else the built-in idempotent `gh` sequence
+    /// is used.
+    pr_command: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirtyMainPolicy {
+    Block,
+    Stash,
+    Clean,
+}
+
+impl DirtyMainPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            DirtyMainPolicy::Block => "block",
+            DirtyMainPolicy::Stash => "stash",
+            DirtyMainPolicy::Clean => "clean",
+        }
+    }
+}
+
+impl Default for DirtyMainPolicy {
+    fn default() -> Self {
+        Self::Block
+    }
 }
 
 impl Default for LandingSettingsConfig {
@@ -1671,6 +1720,11 @@ impl Default for LandingSettingsConfig {
             require_clean_worktree: true,
             require_commits_ahead: true,
             pre_landing_command: String::new(),
+            post_landing_command: String::new(),
+            test_working_directory: String::new(),
+            dirty_main_policy: DirtyMainPolicy::default(),
+            custom_command: String::new(),
+            pr_command: String::new(),
         }
     }
 }
@@ -1693,6 +1747,11 @@ impl LandingSettingsConfig {
             "require_clean_worktree": self.require_clean_worktree,
             "require_commits_ahead": self.require_commits_ahead,
             "pre_landing_command": self.pre_landing_command,
+            "post_landing_command": self.post_landing_command,
+            "test_working_directory": self.test_working_directory,
+            "dirty_main_policy": self.dirty_main_policy.as_str(),
+            "custom_command": self.custom_command,
+            "pr_command": self.pr_command,
         })
     }
 
@@ -1709,6 +1768,16 @@ impl LandingSettingsConfig {
             "allow_dirty_worktree": !self.require_clean_worktree,
             "allow_no_commits": !self.require_commits_ahead,
             "pre_landing_command": self.pre_landing_command,
+            "post_landing_command": self.post_landing_command,
+            "test_working_directory": self.test_working_directory,
+            "check_working_directory": self.test_working_directory,
+            "test_working_dir": self.test_working_directory,
+            "test_workdir": self.test_working_directory,
+            "dirty_main_policy": self.dirty_main_policy.as_str(),
+            "auto_stash_dirty_main": self.dirty_main_policy == DirtyMainPolicy::Stash,
+            "auto_clean_dirty_main": self.dirty_main_policy == DirtyMainPolicy::Clean,
+            "custom_command": self.custom_command,
+            "pr_command": self.pr_command,
             "configured": self.is_plan_configured(),
         })
     }
@@ -2556,7 +2625,7 @@ fn parse_strategy_setting(value: &Value) -> Result<Option<LandingStrategy>, Stri
         .map(Some)
         .ok_or_else(|| {
             format!(
-                "unknown landing strategy `{norm}` (allowed: merge, squash, rebase-ff, mark-done-only)"
+                "unknown landing strategy `{norm}` (allowed: merge, squash, rebase-ff, mark-done-only, custom, pr-only)"
             )
         })
 }
@@ -2585,10 +2654,16 @@ fn parse_test_commands_setting(value: &Value) -> Result<Vec<String>, String> {
     Ok(commands)
 }
 
-/// Maximum accepted length for the freeform pre-landing command.
+/// Maximum accepted length for a freeform landing command hook.
 const PRE_LANDING_COMMAND_MAX_CHARS: usize = 100_000;
+const POST_LANDING_COMMAND_MAX_CHARS: usize = 100_000;
+const CUSTOM_LANDING_COMMAND_MAX_CHARS: usize = 100_000;
 
-fn parse_pre_landing_command_setting(value: &Value) -> Result<String, String> {
+fn parse_freeform_command_setting(
+    value: &Value,
+    field: &str,
+    max_chars: usize,
+) -> Result<String, String> {
     let text = match value {
         Value::Null => String::new(),
         Value::String(text) => text.clone(),
@@ -2596,7 +2671,7 @@ fn parse_pre_landing_command_setting(value: &Value) -> Result<String, String> {
             let mut parts: Vec<String> = Vec::new();
             for item in items {
                 let Some(part) = item.as_str() else {
-                    return Err("pre_landing_command entries must be strings".to_owned());
+                    return Err(format!("{field} entries must be strings"));
                 };
                 if !part.trim().is_empty() {
                     parts.push(part.trim().to_owned());
@@ -2605,18 +2680,72 @@ fn parse_pre_landing_command_setting(value: &Value) -> Result<String, String> {
             parts.join("\n")
         }
         _ => {
-            return Err(
-                "pre_landing_command must be a string or null".to_owned(),
-            )
+            return Err(format!("{field} must be a string or null"));
         }
     };
     let trimmed = text.trim().to_owned();
-    if trimmed.chars().count() > PRE_LANDING_COMMAND_MAX_CHARS {
+    if trimmed.chars().count() > max_chars {
         return Err(format!(
-            "pre_landing_command must be at most {PRE_LANDING_COMMAND_MAX_CHARS} characters"
+            "{field} must be at most {max_chars} characters"
         ));
     }
     Ok(trimmed)
+}
+
+fn parse_pre_landing_command_setting(value: &Value) -> Result<String, String> {
+    parse_freeform_command_setting(value, "pre_landing_command", PRE_LANDING_COMMAND_MAX_CHARS)
+}
+
+fn parse_post_landing_command_setting(value: &Value) -> Result<String, String> {
+    parse_freeform_command_setting(value, "post_landing_command", POST_LANDING_COMMAND_MAX_CHARS)
+}
+
+fn parse_custom_landing_command_setting(value: &Value, field: &str) -> Result<String, String> {
+    parse_freeform_command_setting(value, field, CUSTOM_LANDING_COMMAND_MAX_CHARS)
+}
+
+const TEST_WORKING_DIRECTORY_MAX_CHARS: usize = 4096;
+
+fn parse_test_working_directory_setting(value: &Value) -> Result<String, String> {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.trim().to_owned(),
+        _ => return Err("test_working_directory must be a string or null".to_owned()),
+    };
+    if text.chars().count() > TEST_WORKING_DIRECTORY_MAX_CHARS {
+        return Err(format!(
+            "test_working_directory must be at most {TEST_WORKING_DIRECTORY_MAX_CHARS} characters"
+        ));
+    }
+    Ok(text)
+}
+
+fn parse_dirty_main_policy_setting(value: &Value) -> Result<DirtyMainPolicy, String> {
+    match value {
+        Value::Null => Ok(DirtyMainPolicy::Block),
+        Value::String(text) => {
+            let norm = text
+                .trim()
+                .to_ascii_lowercase()
+                .replace('_', "-")
+                .replace(' ', "-");
+            match norm.as_str() {
+                "" | "block" | "fail" | "refuse" | "error" | "none" | "default" => {
+                    Ok(DirtyMainPolicy::Block)
+                }
+                "stash" | "auto-stash" | "autostash" | "stash-overlapping" => {
+                    Ok(DirtyMainPolicy::Stash)
+                }
+                "clean" | "auto-clean" | "autoclean" | "discard" | "reset" => {
+                    Ok(DirtyMainPolicy::Clean)
+                }
+                _ => Err(format!(
+                    "unknown dirty_main_policy `{text}` (allowed: block, stash, clean)"
+                )),
+            }
+        }
+        _ => Err("dirty_main_policy must be a string or null".to_owned()),
+    }
 }
 
 fn normalize_landing_settings(
@@ -2714,6 +2843,104 @@ fn normalize_landing_settings(
         "before_landing_command",
     ]) {
         next.pre_landing_command = parse_pre_landing_command_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "post_landing_command",
+        "post-landing-command",
+        "post_landing_commands",
+        "post-landing-commands",
+        "after_landing_command",
+    ]) {
+        next.post_landing_command = parse_post_landing_command_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "test_working_directory",
+        "test-working-directory",
+        "test_working_dir",
+        "test-working-dir",
+        "test_workdir",
+        "test-workdir",
+        "check_working_directory",
+        "check-working-directory",
+        "check_working_dir",
+        "check-workdir",
+        "working_directory",
+        "workdir",
+    ]) {
+        next.test_working_directory = parse_test_working_directory_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "dirty_main_policy",
+        "dirty-main-policy",
+        "dirty_main_action",
+        "dirty-main-action",
+        "main_dirty_policy",
+        "overlapping_dirty_policy",
+        "dirty_main",
+    ]) {
+        next.dirty_main_policy = parse_dirty_main_policy_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "auto_stash_dirty_main",
+        "auto-stash-dirty-main",
+        "stash_dirty_main",
+        "stash-dirty-main",
+        "auto_stash",
+        "auto-stash",
+    ]) {
+        if raw.is_null() {
+            next.dirty_main_policy = DirtyMainPolicy::Block;
+        } else {
+            let flag = setting_bool(raw)
+                .ok_or_else(|| "auto_stash_dirty_main must be a boolean".to_owned())?;
+            next.dirty_main_policy = if flag {
+                DirtyMainPolicy::Stash
+            } else {
+                DirtyMainPolicy::Block
+            };
+        }
+    }
+    if let Some(raw) = get(&[
+        "auto_clean_dirty_main",
+        "auto-clean-dirty-main",
+        "clean_dirty_main",
+        "clean-dirty-main",
+        "auto_clean",
+        "auto-clean",
+    ]) {
+        if raw.is_null() {
+            next.dirty_main_policy = DirtyMainPolicy::Block;
+        } else {
+            let flag = setting_bool(raw)
+                .ok_or_else(|| "auto_clean_dirty_main must be a boolean".to_owned())?;
+            next.dirty_main_policy = if flag {
+                DirtyMainPolicy::Clean
+            } else {
+                DirtyMainPolicy::Block
+            };
+        }
+    }
+    if let Some(raw) = get(&[
+        "custom_command",
+        "custom-command",
+        "custom_commands",
+        "custom-commands",
+        "custom_landing_command",
+        "landing_command",
+        "landing-command",
+        "landing_commands",
+        "landing-commands",
+    ]) {
+        next.custom_command = parse_custom_landing_command_setting(raw, "custom_command")?;
+    }
+    if let Some(raw) = get(&[
+        "pr_command",
+        "pr-command",
+        "pr_commands",
+        "pr-commands",
+        "pull_request_command",
+    ]) {
+        next.pr_command = parse_custom_landing_command_setting(raw, "pr_command")?;
     }
     Ok(next)
 }
@@ -2885,7 +3112,7 @@ const TICKET_START_FIELD_KEYS: [&str; 44] = [
     "agent",
     "agent_slug",
 ];
-const LANDING_FIELD_KEYS: [&str; 25] = [
+const LANDING_FIELD_KEYS: [&str; 53] = [
     "strategy",
     "landing_strategy",
     "mode",
@@ -2911,6 +3138,34 @@ const LANDING_FIELD_KEYS: [&str; 25] = [
     "pre_landing_commands",
     "pre-landing-commands",
     "before_landing_command",
+    "post_landing_command",
+    "post-landing-command",
+    "post_landing_commands",
+    "post-landing-commands",
+    "after_landing_command",
+    "test_working_directory",
+    "test-working-directory",
+    "test_working_dir",
+    "test-working-dir",
+    "test_workdir",
+    "test-workdir",
+    "check_working_directory",
+    "check-working-directory",
+    "check_working_dir",
+    "check-workdir",
+    "working_directory",
+    "workdir",
+    "dirty_main_policy",
+    "dirty-main-policy",
+    "dirty_main_action",
+    "dirty-main-action",
+    "main_dirty_policy",
+    "overlapping_dirty_policy",
+    "dirty_main",
+    "custom_command",
+    "custom-command",
+    "custom_commands",
+    "custom-commands",
 ];
 
 fn apply_project_settings_patch(
@@ -3105,6 +3360,28 @@ fn apply_project_settings_patch(
                             | "allow_no_commits"
                             | "allow_empty_branch"
                             | "allow_zero_commits"
+                            | "auto_stash_dirty_main"
+                            | "auto-stash-dirty-main"
+                            | "stash_dirty_main"
+                            | "stash-dirty-main"
+                            | "auto_stash"
+                            | "auto-stash"
+                            | "auto_clean_dirty_main"
+                            | "auto-clean-dirty-main"
+                            | "clean_dirty_main"
+                            | "clean-dirty-main"
+                            | "auto_clean"
+                            | "auto-clean"
+                            | "custom_landing_command"
+                            | "landing_command"
+                            | "landing-command"
+                            | "landing_commands"
+                            | "landing-commands"
+                            | "pr_command"
+                            | "pr-command"
+                            | "pr_commands"
+                            | "pr-commands"
+                            | "pull_request_command"
                     )
             })
             .map(|(key, value)| (key.clone(), value.clone()))
@@ -4420,9 +4697,10 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
 }
 
 async fn card_json_with_agent(
-    pool: &SqlitePool,
+    state: &AppState,
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
+    let pool = &state.pool;
     let mut value = card_json(row);
     // Surface the list kind alongside list_id so API/CLI clients (e.g.
     // `board wait`) can branch on review/done/blocked without a board fetch.
@@ -4567,6 +4845,14 @@ async fn card_json_with_agent(
             "pinned_agent_variant".to_owned(),
             opt_string(&pinned_agent_model.variant),
         );
+    }
+    let landing_preview = if list_kind_row.as_deref() == Some("review") {
+        build_landing_preview(state, row).await
+    } else {
+        Value::Null
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("landing_preview".to_owned(), landing_preview);
     }
     Ok(value)
 }
@@ -6102,7 +6388,7 @@ async fn all_projects_board_response(
 
     let mut flat_cards: Vec<Value> = Vec::new();
     for card_row in &card_rows {
-        let mut card = card_json_with_agent(&state.pool, card_row).await?;
+        let mut card = card_json_with_agent(&state, card_row).await?;
         let project_name: Option<String> = card_row.try_get("project_name").ok().flatten();
         let list_kind: Option<String> = card_row.try_get("list_kind").ok().flatten();
         if let Some(obj) = card.as_object_mut() {
@@ -6268,7 +6554,7 @@ async fn get_board(
             .map_err(internal_error)?;
         let mut cards = Vec::new();
         for card_row in &card_rows {
-            let card = card_json_with_agent(&state.pool, card_row).await?;
+            let card = card_json_with_agent(&state, card_row).await?;
             if card_matches_board_filters(&card, &params) {
                 cards.push(card);
             }
@@ -6622,7 +6908,7 @@ async fn create_card(
     publish_board_changed(&state, &project_id, Some(&id));
     Ok((
         StatusCode::CREATED,
-        Json(card_json_with_agent(&state.pool, &row).await?),
+        Json(card_json_with_agent(&state, &row).await?),
     ))
 }
 
@@ -6639,7 +6925,7 @@ async fn get_card(
     };
     let card_project_id: String = row.get("project_id");
     user.require_project_scope(&card_project_id)?;
-    Ok(Json(card_json_with_agent(&state.pool, &row).await?))
+    Ok(Json(card_json_with_agent(&state, &row).await?))
 }
 
 async fn patch_card(
@@ -7149,7 +7435,7 @@ async fn patch_card(
     };
     let updated_project_id: String = updated.get("project_id");
     publish_board_changed(&state, &updated_project_id, Some(&card_id));
-    Ok(Json(card_json_with_agent(&state.pool, &updated).await?))
+    Ok(Json(card_json_with_agent(&state, &updated).await?))
 }
 
 /// Tick one checklist item on/off, persisting the change back into the
@@ -7211,7 +7497,7 @@ async fn toggle_card_checklist(
     };
     let project_id: String = updated.get("project_id");
     publish_board_changed(&state, &project_id, Some(&card_id));
-    Ok(Json(card_json_with_agent(&state.pool, &updated).await?))
+    Ok(Json(card_json_with_agent(&state, &updated).await?))
 }
 
 async fn delete_card(
@@ -8071,7 +8357,7 @@ async fn updated_card_json(
     let Some(row) = row else {
         return Err(not_found());
     };
-    card_json_with_agent(&state.pool, &row).await
+    card_json_with_agent(&state, &row).await
 }
 
 /// Tolerate both real permission shapes: a bare array and
@@ -14182,6 +14468,12 @@ enum LandingStrategy {
     Squash,
     RebaseFastForward,
     MarkDoneOnly,
+    /// Explicit project-defined command sequence instead of a built-in
+    /// merge strategy (runs `landing.custom_command` in the main checkout).
+    Custom,
+    /// PR-only: runs the configured PR command sequence (default: push the
+    /// ticket branch and open a PR with `gh`), never merges main.
+    PrOnly,
 }
 
 impl LandingStrategy {
@@ -14191,7 +14483,13 @@ impl LandingStrategy {
             LandingStrategy::Squash => "squash",
             LandingStrategy::RebaseFastForward => "rebase-ff",
             LandingStrategy::MarkDoneOnly => "mark-done-only",
+            LandingStrategy::Custom => "custom",
+            LandingStrategy::PrOnly => "pr-only",
         }
+    }
+
+    fn uses_custom_command(self) -> bool {
+        matches!(self, LandingStrategy::Custom | LandingStrategy::PrOnly)
     }
 }
 
@@ -14205,6 +14503,12 @@ fn landing_strategy_from_name(norm: &str) -> Option<LandingStrategy> {
         | "ff-only" => Some(LandingStrategy::RebaseFastForward),
         "mark-done-only" | "mark-done" | "markdoneonly" | "done-only" => {
             Some(LandingStrategy::MarkDoneOnly)
+        }
+        "custom" | "custom-command" | "custom-command-sequence" | "command" | "script" => {
+            Some(LandingStrategy::Custom)
+        }
+        "pr-only" | "pr" | "pull-request" | "pull-request-only" | "pr-create" => {
+            Some(LandingStrategy::PrOnly)
         }
         _ => None,
     }
@@ -14250,6 +14554,11 @@ struct LandingInstructions {
     strategy: LandingStrategy,
     test_commands: Vec<String>,
     conflict_policy: Option<String>,
+    /// Explicit command sequence for `custom` / `pr-only` strategies
+    /// (from project settings or the structured landing keys). `None`
+    /// means the strategy's default PR command applies (pr-only) or the
+    /// configuration is missing (custom -> clear failure at run time).
+    custom_command: Option<String>,
     /// Landing-relevant worktree requirements (defaults preserve the
     /// existing preflight: clean worktree + commits ahead of base).
     require_clean_worktree: bool,
@@ -14271,8 +14580,16 @@ impl LandingInstructions {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let command = if self.strategy.uses_custom_command() {
+            match self.custom_command.as_deref() {
+                Some(cmd) => format!(" custom-command=[{cmd}]"),
+                None => " custom-command=[default pr command]".to_owned(),
+            }
+        } else {
+            String::new()
+        };
         format!(
-            "strategy={} test-command(s)=[{tests}] conflict-policy={}",
+            "strategy={} test-command(s)=[{tests}] conflict-policy={}{command}",
             self.strategy.as_str(),
             self.conflict_policy.as_deref().unwrap_or("none listed")
         )
@@ -14323,6 +14640,11 @@ fn landing_setup_discovered_json(
             "require_clean_worktree": settings.landing.require_clean_worktree,
             "require_commits_ahead": settings.landing.require_commits_ahead,
             "pre_landing_command": settings.landing.pre_landing_command,
+            "post_landing_command": settings.landing.post_landing_command,
+            "test_working_directory": settings.landing.test_working_directory,
+            "dirty_main_policy": settings.landing.dirty_main_policy.as_str(),
+            "custom_command": settings.landing.custom_command,
+            "pr_command": settings.landing.pr_command,
         }),
         LandingDiscovery::NeedsInput {
             reason,
@@ -14336,6 +14658,11 @@ fn landing_setup_discovered_json(
             "require_clean_worktree": settings.landing.require_clean_worktree,
             "require_commits_ahead": settings.landing.require_commits_ahead,
             "pre_landing_command": settings.landing.pre_landing_command,
+            "post_landing_command": settings.landing.post_landing_command,
+            "test_working_directory": settings.landing.test_working_directory,
+            "dirty_main_policy": settings.landing.dirty_main_policy.as_str(),
+            "custom_command": settings.landing.custom_command,
+            "pr_command": settings.landing.pr_command,
         }),
     }
 }
@@ -14472,6 +14799,7 @@ fn parse_landing_keys(
     let mut strategies_raw: Vec<String> = Vec::new();
     let mut test_commands: Vec<String> = Vec::new();
     let mut conflict_policy: Option<String> = None;
+    let mut custom_command: Option<String> = None;
 
     for line in content.lines() {
         let trimmed_start = line.trim_start();
@@ -14545,6 +14873,22 @@ fn parse_landing_keys(
                     saw_recognised = true;
                 }
             }
+            "custom-command" | "custom-commands" | "landing-command" | "landing-commands"
+            | "pr-command" | "pr-commands" => {
+                let command = strip_wrapping_backticks(value);
+                if !command.is_empty() {
+                    match &mut custom_command {
+                        None => custom_command = Some(command),
+                        Some(existing) => {
+                            if !existing.lines().any(|line| line == command) {
+                                existing.push('\n');
+                                existing.push_str(&command);
+                            }
+                        }
+                    }
+                    saw_recognised = true;
+                }
+            }
             _ => {}
         }
     }
@@ -14577,13 +14921,13 @@ fn parse_landing_keys(
             return Err(format!(
                 "ambiguous {label} in {source_path}: \
                  a `strategy:` line in the Landing section has an empty value \
-                 (allowed: merge, squash, rebase-ff, mark-done-only)"
+                 (allowed: merge, squash, rebase-ff, mark-done-only, custom, pr-only)"
             ));
         }
         let Some(strategy) = landing_strategy_from_name(&norm) else {
             return Err(format!(
                 "ambiguous {label} in {source_path}: unknown \
-                 landing strategy `{norm}` (allowed: merge, squash, rebase-ff, mark-done-only)"
+                 landing strategy `{norm}` (allowed: merge, squash, rebase-ff, mark-done-only, custom, pr-only)"
             ));
         };
         if !distinct.contains(&strategy) {
@@ -14605,6 +14949,7 @@ fn parse_landing_keys(
         strategy,
         test_commands,
         conflict_policy,
+        custom_command,
         require_clean_worktree: true,
         require_commits_ahead: true,
         origin: LandingOrigin::AgentsMd,
@@ -14693,11 +15038,31 @@ fn discover_landing(
     // 0. Per-project landing settings stored in the board.
     if settings.landing.is_plan_configured() {
         let landing = &settings.landing;
+        let strategy = landing.strategy.unwrap_or(LandingStrategy::Merge);
+        let custom_command = match strategy {
+            LandingStrategy::Custom => {
+                let cmd = landing.custom_command.trim();
+                (!cmd.is_empty()).then(|| cmd.to_owned())
+            }
+            LandingStrategy::PrOnly => {
+                let pr = landing.pr_command.trim();
+                let custom = landing.custom_command.trim();
+                if !pr.is_empty() {
+                    Some(pr.to_owned())
+                } else if !custom.is_empty() {
+                    Some(custom.to_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         return LandingDiscovery::Ready(LandingInstructions {
             source_path: "project settings".to_owned(),
-            strategy: landing.strategy.unwrap_or(LandingStrategy::Merge),
+            strategy,
             test_commands: landing.test_commands.clone(),
             conflict_policy: landing.conflict_policy.clone(),
+            custom_command,
             require_clean_worktree: landing.require_clean_worktree,
             require_commits_ahead: landing.require_commits_ahead,
             origin: LandingOrigin::ProjectConfig,
@@ -15205,6 +15570,7 @@ fn infer_landing_plan(
         strategy,
         test_commands,
         conflict_policy,
+        custom_command: None,
         require_clean_worktree: true,
         require_commits_ahead: true,
         origin: LandingOrigin::Inferred,
@@ -15226,6 +15592,19 @@ fn render_local_landing(instr: &LandingInstructions, provenance: &str) -> String
     out.push_str(&format!("- strategy: {}\n", instr.strategy.as_str()));
     for command in &instr.test_commands {
         out.push_str(&format!("- test-command: {command}\n"));
+    }
+    if let Some(command) = instr.custom_command.as_deref() {
+        let key = if instr.strategy == LandingStrategy::PrOnly {
+            "pr-command"
+        } else {
+            "custom-command"
+        };
+        for line in command.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                out.push_str(&format!("- {key}: {line}\n"));
+            }
+        }
     }
     if let Some(policy) = &instr.conflict_policy {
         out.push_str(&format!("- conflict-policy: {policy}\n"));
@@ -15458,6 +15837,10 @@ async fn cleanup_landing_worktree(main_dir: &str, landing_dir: &str) {
 
 /// Timeout for the per-project freeform pre-landing command hook.
 const PRE_LANDING_COMMAND_TIMEOUT_SECS: u64 = 120;
+/// Timeout for the per-project freeform post-landing command hook.
+const POST_LANDING_COMMAND_TIMEOUT_SECS: u64 = 120;
+/// Timeout for a custom / PR-only landing command sequence.
+const CUSTOM_LANDING_COMMAND_TIMEOUT_SECS: u64 = 300;
 /// How much of a hook command's combined output tail is kept for the
 /// card outcome comment.
 const PRE_LANDING_OUTPUT_TAIL_CHARS: usize = 2000;
@@ -15479,20 +15862,23 @@ struct PreLandingCommandOutcome {
     output_tail: String,
 }
 
-/// Run the configured pre-landing hook via `sh -c` in the main
-/// checkout, capturing combined stdout+stderr. The child is killed on
-/// timeout (`kill_on_drop`), so a hanging hook cannot wedge the
-/// serialized landing lock forever.
-async fn run_pre_landing_command(
-    main_dir: &str,
+/// Run a shell command via `sh -c` in `dir`, capturing combined
+/// stdout+stderr. The child is killed on timeout (`kill_on_drop`), so a
+/// hanging hook cannot wedge the serialized landing lock forever.
+async fn run_shell_command(
+    dir: &str,
     command: &str,
     timeout: std::time::Duration,
+    envs: &[(&str, String)],
 ) -> Result<PreLandingCommandOutcome, std::io::Error> {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         .arg(command)
-        .current_dir(main_dir)
+        .current_dir(dir)
         .kill_on_drop(true);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     let child = cmd.spawn()?;
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => {
@@ -15513,6 +15899,680 @@ async fn run_pre_landing_command(
             output_tail: String::new(),
         }),
     }
+}
+
+/// Run the configured pre-landing hook via `sh -c` in the main
+/// checkout, capturing combined stdout+stderr.
+async fn run_pre_landing_command(
+    main_dir: &str,
+    command: &str,
+    timeout: std::time::Duration,
+) -> Result<PreLandingCommandOutcome, std::io::Error> {
+    run_shell_command(main_dir, command, timeout, &[]).await
+}
+
+/// Default PR-only command sequence: push the ticket branch and create a
+/// PR if one does not already exist for that head branch (idempotent when
+/// a previous attempt created the PR but the board failed to finalize).
+const DEFAULT_PR_ONLY_COMMAND: &str = "git push -u origin \"$BOARD_LANDING_BRANCH\"\nif [ \"$(gh pr list --head \"$BOARD_LANDING_BRANCH\" --json number --jq 'length' 2>/dev/null)\" = \"0\" ] || ! gh pr list --head \"$BOARD_LANDING_BRANCH\" --json number --jq 'length' >/dev/null 2>&1; then\n  gh pr create --fill --head \"$BOARD_LANDING_BRANCH\"\nfi";
+
+fn effective_custom_landing_command(instr: &LandingInstructions) -> Option<String> {
+    match instr.strategy {
+        LandingStrategy::Custom => instr
+            .custom_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        LandingStrategy::PrOnly => Some(
+            instr
+                .custom_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| DEFAULT_PR_ONLY_COMMAND.to_owned()),
+        ),
+        _ => None,
+    }
+}
+
+/// Append the post-landing hook outcome as a logged step. The landing has
+/// already completed (main moved / custom command succeeded) when this
+/// runs, so failure/timeout is reported in the outcome comment with the
+/// output tail and remedy but never rolls back or fails the landing.
+async fn append_post_landing_command_step(
+    settings: &ProjectSettings,
+    main_dir: &str,
+    card_id: &str,
+    branch: &str,
+    steps: &mut Vec<String>,
+) {
+    let command = settings.landing.post_landing_command.trim();
+    if command.is_empty() {
+        return;
+    }
+    let timeout = std::time::Duration::from_secs(POST_LANDING_COMMAND_TIMEOUT_SECS);
+    let envs = landing_command_env(card_id, branch, main_dir, "");
+    match run_shell_command(main_dir, command, timeout, &envs).await {
+        Ok(outcome) if outcome.success => {
+            let tail = if outcome.output_tail.is_empty() {
+                String::new()
+            } else {
+                format!("; output tail: {}", outcome.output_tail)
+            };
+            steps.push(format!(
+                "post-landing-command: `landing.post_landing_command` `{command}` passed \
+                 in main checkout ({}){tail}",
+                outcome.status
+            ));
+        }
+        Ok(outcome) => {
+            let tail = if outcome.output_tail.is_empty() {
+                String::new()
+            } else {
+                format!("; output tail: {}", outcome.output_tail)
+            };
+            steps.push(format!(
+                "post-landing-command: `landing.post_landing_command` `{command}` {} in \
+                 main checkout ({}){tail}; the landing itself already completed and stays \
+                 landed (remedy: fix the command configured as `landing.post_landing_command` \
+                 in project settings and run it manually if needed)",
+                if outcome.timed_out { "timed out" } else { "failed" },
+                outcome.status
+            ));
+        }
+        Err(err) => {
+            steps.push(format!(
+                "post-landing-command: `landing.post_landing_command` `{command}` could not \
+                 run in the main checkout: {err}; the landing itself already completed and \
+                 stays landed (remedy: make the command runnable with `sh -c` in the main \
+                 checkout)"
+            ));
+        }
+    }
+}
+
+fn landing_command_env(
+    card_id: &str,
+    branch: &str,
+    main_dir: &str,
+    worktree_dir: &str,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("BOARD_CARD_ID", card_id.to_owned()),
+        ("BOARD_CARD_ID8", card_id8(card_id)),
+        ("BOARD_LANDING_BRANCH", branch.to_owned()),
+        ("BOARD_TICKET_BRANCH", branch.to_owned()),
+        ("BOARD_MAIN_DIR", main_dir.to_owned()),
+        ("BOARD_TICKET_WORKTREE", worktree_dir.to_owned()),
+    ]
+}
+
+/// Resolve `landing.test_working_directory` for a landing run. Empty /
+/// `landing` / `worktree` uses the isolated landing worktree (default);
+/// `main` / `main-checkout` uses the main checkout; any other value is a
+/// path (absolute or relative to the main checkout), supporting
+/// `{main}` / `{landing_worktree}` placeholders.
+fn resolve_test_working_directory(
+    raw: &str,
+    main_dir: &str,
+    landing_dir: &str,
+) -> String {
+    let trimmed = raw.trim();
+    let norm = trimmed.to_ascii_lowercase().replace(['_', ' '], "-");
+    match norm.as_str() {
+        "" | "landing" | "landing-worktree" | "worktree" | "isolated" => {
+            return landing_dir.to_owned();
+        }
+        "main" | "main-checkout" | "project" | "project-root" | "repository" | "repo" => {
+            return main_dir.to_owned();
+        }
+        _ => {}
+    }
+    let expanded = trimmed
+        .replace("{main}", main_dir)
+        .replace("{landing_worktree}", landing_dir);
+    let path = Path::new(&expanded);
+    if path.is_absolute() {
+        expanded
+    } else {
+        Path::new(main_dir).join(path).display().to_string()
+    }
+}
+
+/// Paths relative to the repo root that are dirty (modified/staged/
+/// untracked) in `main_dir`. Read-only helper shared by the dirty-main
+/// tolerance handling and the preview.
+async fn dirty_main_paths(main_dir: &str) -> Result<Vec<String>, String> {
+    let (ok, out) = run_git(main_dir, &["status", "--porcelain"]).await;
+    if !ok {
+        return Err(out.trim().to_owned());
+    }
+    let mut paths = Vec::new();
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let path = line.get(3..).unwrap_or(line).trim();
+        let path = path.trim_matches('"');
+        let path = match path.rsplit_once(" -> ") {
+            Some((_, renamed)) => renamed.trim().trim_matches('"'),
+            None => path,
+        };
+        if !path.is_empty() && !paths.iter().any(|p| p == path) {
+            paths.push(path.to_owned());
+        }
+    }
+    Ok(paths)
+}
+
+/// Files changed by the landing commit relative to the main base it was
+/// applied on (read-only).
+async fn landing_commit_changed_paths(
+    main_dir: &str,
+    main_head: &str,
+    landing_commit: &str,
+) -> Result<Vec<String>, String> {
+    let (ok, out) = run_git(main_dir, &["diff", "--name-only", main_head, landing_commit]).await;
+    if !ok {
+        return Err(out.trim().to_owned());
+    }
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Handle dirty files in the main checkout that would block the final
+/// fast-forward according to `dirty_main_policy`. Returns the list of
+/// handled overlapping paths on success (empty when nothing overlapped),
+/// or an error string naming the offending dirty files for `block`.
+async fn prepare_dirty_main_for_fast_forward(
+    main_dir: &str,
+    main_head: &str,
+    landing_commit: &str,
+    card_id: &str,
+    policy: DirtyMainPolicy,
+    steps: &mut Vec<String>,
+) -> Result<(), String> {
+    let dirty = dirty_main_paths(main_dir).await?;
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let changed = landing_commit_changed_paths(main_dir, main_head, landing_commit).await?;
+    let overlapping: Vec<String> = dirty
+        .into_iter()
+        .filter(|path| changed.iter().any(|changed| changed == path))
+        .collect();
+    if overlapping.is_empty() {
+        return Ok(());
+    }
+    match policy {
+        DirtyMainPolicy::Block => Err(format!(
+            "overlapping dirty file(s) in main checkout: {}",
+            overlapping.join(", ")
+        )),
+        DirtyMainPolicy::Stash => {
+            let message = format!("board landing auto-stash for ticket {}", card_id8(card_id));
+            let mut args: Vec<String> = vec![
+                "stash".to_owned(),
+                "push".to_owned(),
+                "-u".to_owned(),
+                "-m".to_owned(),
+                message,
+                "--".to_owned(),
+            ];
+            args.extend(overlapping.iter().cloned());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (ok, out) = run_git(main_dir, &arg_refs).await;
+            if !ok {
+                return Err(format!(
+                    "could not auto-stash overlapping dirty files ({}) in main checkout: {}",
+                    overlapping.join(", "),
+                    out.trim()
+                ));
+            }
+            steps.push(format!(
+                "dirty-main: auto-stash (`dirty_main_policy=stash`) stashed overlapping dirty \
+                 file(s) {} in main checkout before fast-forward (message: `board landing \
+                 auto-stash for ticket {}`; restore with `git stash pop` when ready)",
+                overlapping.join(", "),
+                card_id8(card_id)
+            ));
+            Ok(())
+        }
+        DirtyMainPolicy::Clean => {
+            let mut cleaned: Vec<String> = Vec::new();
+            for path in &overlapping {
+                let full = Path::new(main_dir).join(path);
+                let tracked = run_git(main_dir, &["ls-files", "--error-unmatch", "--", path])
+                    .await
+                    .0;
+                if tracked {
+                    let (ok, out) =
+                        run_git(main_dir, &["restore", "--staged", "--worktree", "--", path]).await;
+                    if !ok {
+                        return Err(format!(
+                            "could not auto-clean overlapping dirty file `{path}` in main \
+                             checkout: {}",
+                            out.trim()
+                        ));
+                    }
+                } else if full.is_dir() {
+                    std::fs::remove_dir_all(&full).map_err(|err| {
+                        format!("could not auto-clean untracked directory `{path}`: {err}")
+                    })?;
+                } else if full.exists() {
+                    std::fs::remove_file(&full).map_err(|err| {
+                        format!("could not auto-clean untracked file `{path}`: {err}")
+                    })?;
+                }
+                cleaned.push(path.clone());
+            }
+            steps.push(format!(
+                "dirty-main: auto-clean (`dirty_main_policy=clean`) discarded overlapping dirty \
+                 file(s) {} in main checkout before fast-forward",
+                cleaned.join(", ")
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// Build the read-only landing-plan preview for a card: what Approve will
+/// resolve and execute, without any side effects (no hooks, no worktree,
+/// no local landing file writes, no card/DB mutations). Used both by
+/// `GET /api/cards/{id}/landing-preview` and the embedded `landing_preview`
+/// field on Review card JSON.
+async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value {
+    let card_id: String = row
+        .try_get("id")
+        .unwrap_or_default();
+    let project_id: String = row
+        .try_get("project_id")
+        .unwrap_or_default();
+    let worktree_dir: Option<String> = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let worktree = worktree_dir.clone().unwrap_or_default();
+    let main_dir: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT directory FROM projects WHERE id = ?",
+    )
+    .bind(&project_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    let Some(main_dir) = main_dir else {
+        return json!({
+            "read_only": true,
+            "available": false,
+            "status": "unavailable",
+            "card_id": card_id,
+            "project_id": project_id,
+            "reason": "project directory unavailable",
+        });
+    };
+    let project_settings = fetch_project_settings(&state.pool, &project_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let id8 = card_id8(&card_id);
+    let mut branch = String::new();
+    let mut branch_will_be_created = false;
+    let main_head: Option<String> = {
+        let (ok, out) = run_git(&main_dir, &["rev-parse", "HEAD"]).await;
+        (ok && !out.trim().is_empty()).then(|| out.trim().to_owned())
+    };
+    if !worktree.is_empty() && Path::new(&worktree).is_dir() {
+        let (ok, out) = run_git(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+        if ok {
+            let current = out.trim().to_owned();
+            if current == "HEAD" || current.is_empty() {
+                branch = format!("board/{id8}");
+                branch_will_be_created = true;
+            } else {
+                branch = current;
+            }
+        }
+    }
+    if branch.is_empty() {
+        let stored: Option<String> = row
+            .try_get::<Option<String>, _>("landing_branch")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        branch = stored.unwrap_or_else(|| format!("board/{id8}"));
+        branch_will_be_created = true;
+    }
+    let (worktree_clean, dirty_worktree_files) = if !worktree.is_empty()
+        && Path::new(&worktree).is_dir()
+    {
+        match dirty_main_paths(&worktree).await {
+            Ok(files) => (Some(files.is_empty()), files),
+            Err(_) => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
+    let commits_ahead: Option<i64> = match main_head.as_deref() {
+        Some(head) if !worktree.is_empty() && Path::new(&worktree).is_dir() => {
+            let (ok, base) = run_git(&main_dir, &["merge-base", head, &branch]).await;
+            if ok && !base.trim().is_empty() {
+                let range = format!("{}..{branch}", base.trim());
+                let (ok, count) = run_git(&main_dir, &["rev-list", "--count", &range]).await;
+                ok.then(|| count.trim().parse::<i64>().ok()).flatten()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let (landing_parent, main_basename) = match (
+        Path::new(&main_dir).parent(),
+        Path::new(&main_dir).file_name(),
+    ) {
+        (Some(parent), Some(basename)) => (
+            parent.to_path_buf(),
+            basename.to_string_lossy().into_owned(),
+        ),
+        _ => (Path::new(&main_dir).to_path_buf(), "main".to_owned()),
+    };
+    let landing_dir = landing_parent
+        .join(".board-landings")
+        .join(format!("{main_basename}-{id8}"))
+        .display()
+        .to_string();
+    let working_dir_raw = project_settings
+        .landing
+        .test_working_directory
+        .trim()
+        .to_owned();
+    let working_dir_resolved =
+        resolve_test_working_directory(&working_dir_raw, &main_dir, &landing_dir);
+    let settings_json = project_settings.landing.to_api_json();
+    let base_common = |values: &mut serde_json::Map<String, Value>| {
+        values.insert("read_only".to_owned(), json!(true));
+        values.insert("card_id".to_owned(), json!(card_id));
+        values.insert("project_id".to_owned(), json!(project_id));
+        values.insert("branch".to_owned(), json!(branch));
+        values.insert(
+            "branch_will_be_created".to_owned(),
+            json!(branch_will_be_created),
+        );
+        values.insert("worktree".to_owned(), json!(worktree_dir));
+        values.insert("worktree_clean".to_owned(), json!(worktree_clean));
+        values.insert(
+            "dirty_worktree_files".to_owned(),
+            json!(dirty_worktree_files),
+        );
+        values.insert("commits_ahead".to_owned(), json!(commits_ahead));
+        values.insert(
+            "require_clean_worktree".to_owned(),
+            json!(project_settings.landing.require_clean_worktree),
+        );
+        values.insert(
+            "require_commits_ahead".to_owned(),
+            json!(project_settings.landing.require_commits_ahead),
+        );
+        values.insert(
+            "pre_landing_command".to_owned(),
+            json!(project_settings.landing.pre_landing_command.trim()),
+        );
+        values.insert(
+            "post_landing_command".to_owned(),
+            json!(project_settings.landing.post_landing_command.trim()),
+        );
+        values.insert(
+            "test_working_directory".to_owned(),
+            json!(working_dir_raw),
+        );
+        values.insert(
+            "check_working_directory".to_owned(),
+            json!(working_dir_raw),
+        );
+        values.insert(
+            "test_working_directory_resolved".to_owned(),
+            json!(working_dir_resolved),
+        );
+        values.insert(
+            "dirty_main_policy".to_owned(),
+            json!(project_settings.landing.dirty_main_policy.as_str()),
+        );
+        values.insert(
+            "auto_stash_dirty_main".to_owned(),
+            json!(project_settings.landing.dirty_main_policy == DirtyMainPolicy::Stash),
+        );
+        values.insert(
+            "auto_clean_dirty_main".to_owned(),
+            json!(project_settings.landing.dirty_main_policy == DirtyMainPolicy::Clean),
+        );
+        values.insert(
+            "custom_command".to_owned(),
+            json!(project_settings.landing.custom_command.trim()),
+        );
+        values.insert(
+            "pr_command".to_owned(),
+            json!(project_settings.landing.pr_command.trim()),
+        );
+        values.insert(
+            "landing_settings".to_owned(),
+            settings_json.clone(),
+        );
+    };
+
+    let mut result = match discover_landing(&main_dir, &worktree, &project_settings) {
+        LandingDiscovery::NeedsInput {
+            reason,
+            evidence,
+            source_path,
+        } => {
+            let mut commands: Vec<String> = Vec::new();
+            for field in [
+                project_settings.landing.pre_landing_command.trim(),
+                project_settings.landing.post_landing_command.trim(),
+            ] {
+                if !field.is_empty() {
+                    commands.push(field.to_owned());
+                }
+            }
+            let mut value = json!({
+                "available": false,
+                "status": "needs-input",
+                "strategy": Value::Null,
+                "source": source_path,
+                "origin": Value::Null,
+                "reason": reason,
+                "evidence": evidence,
+                "test_commands": [],
+                "effective_test_commands": [],
+                "commands": commands,
+                "steps": [
+                    format!("discover-landing-instructions: needs your decision ({reason})"),
+                ],
+            });
+            if let Some(obj) = value.as_object_mut() {
+                base_common(obj);
+            }
+            value
+        }
+        LandingDiscovery::Ready(instr) => {
+            let fallback = instr.test_commands.is_empty();
+            let effective_test_commands: Vec<String> = if fallback {
+                vec![state.landing_test_command.clone()]
+            } else {
+                instr.test_commands.clone()
+            };
+            let custom_cmd = effective_custom_landing_command(&instr);
+            let mut steps: Vec<String> = Vec::new();
+            steps.push(format!(
+                "discover-landing-instructions: {} ({})",
+                instr.origin.describe(),
+                instr.describe()
+            ));
+            let pre = project_settings.landing.pre_landing_command.trim();
+            if !pre.is_empty() {
+                steps.push(format!(
+                    "pre-landing-command: run `{pre}` in the main checkout"
+                ));
+            }
+            steps.push(format!(
+                "preflight-ticket-worktree: {} (branch {branch})",
+                if instr.require_clean_worktree {
+                    "ticket worktree must be clean"
+                } else {
+                    "dirty ticket worktree allowed"
+                }
+            ));
+            steps.push(
+                "preflight-ticket-branch: ticket branch must have commits ahead of merge-base"
+                    .to_owned(),
+            );
+            steps.push(format!(
+                "preflight-main-checkout: main checkout must be on a branch (base {})",
+                main_head
+                    .as_deref()
+                    .map(short_commit_hash)
+                    .unwrap_or_else(|| "unknown".to_owned())
+            ));
+            let mut commands: Vec<String> = Vec::new();
+            if !pre.is_empty() {
+                commands.push(pre.to_owned());
+            }
+            match instr.strategy {
+                LandingStrategy::MarkDoneOnly => {
+                    steps.push(
+                        "strategy: mark-done-only — no merge, no fast-forward, no test commands run"
+                            .to_owned(),
+                    );
+                    if !instr.test_commands.is_empty() {
+                        steps.push(format!(
+                            "test-command(s) skipped for mark-done-only: {}",
+                            instr.test_commands.join(", ")
+                        ));
+                    }
+                }
+                LandingStrategy::Custom | LandingStrategy::PrOnly => {
+                    let cmd = custom_cmd.clone().unwrap_or_default();
+                    steps.push(format!(
+                        "strategy: {} — run `{cmd}` in the main checkout (no board merge/fast-forward)",
+                        instr.strategy.as_str()
+                    ));
+                    if !instr.test_commands.is_empty() {
+                        steps.push(format!(
+                            "test-command(s) skipped for {} (custom command owns its checks): {}",
+                            instr.strategy.as_str(),
+                            instr.test_commands.join(", ")
+                        ));
+                    }
+                    if !cmd.is_empty() {
+                        commands.push(cmd);
+                    }
+                }
+                LandingStrategy::Merge
+                | LandingStrategy::Squash
+                | LandingStrategy::RebaseFastForward => {
+                    steps.push(match instr.strategy {
+                        LandingStrategy::Squash => format!(
+                            "merge: git merge --squash --no-commit {branch} in isolated landing worktree {landing_dir}"
+                        ),
+                        LandingStrategy::RebaseFastForward => format!(
+                            "rebase: git rebase <main> {branch} in isolated landing worktree {landing_dir}"
+                        ),
+                        _ => format!(
+                            "merge: git merge --no-ff --no-commit {branch} in isolated landing worktree {landing_dir}"
+                        ),
+                    });
+                    if fallback {
+                        steps.push(format!(
+                            "test-gate: no test-command listed; using board LANDING_TEST_COMMAND fallback `{}`",
+                            state.landing_test_command
+                        ));
+                    }
+                    for command in &effective_test_commands {
+                        steps.push(format!(
+                            "test: `{command}` (working directory: {working_dir_resolved})"
+                        ));
+                        commands.push(command.clone());
+                    }
+                    match instr.strategy {
+                        LandingStrategy::RebaseFastForward => {
+                            steps.push("commit: rebased ticket commits fast-forward to main".to_owned());
+                        }
+                        LandingStrategy::Squash => {
+                            steps.push(format!(
+                                "commit: squashed landing commit in isolated landing worktree"
+                            ));
+                        }
+                        _ => {
+                            steps.push(format!(
+                                "commit: merge landing commit in isolated landing worktree"
+                            ));
+                        }
+                    }
+                    match project_settings.landing.dirty_main_policy {
+                        DirtyMainPolicy::Block => steps.push(
+                            "fast-forward-main: git merge --ff-only <landing-commit> in main checkout (overlapping dirty files block)"
+                                .to_owned(),
+                        ),
+                        DirtyMainPolicy::Stash => steps.push(
+                            "fast-forward-main: auto-stash overlapping dirty files in main checkout, then git merge --ff-only <landing-commit>"
+                                .to_owned(),
+                        ),
+                        DirtyMainPolicy::Clean => steps.push(
+                            "fast-forward-main: auto-clean overlapping dirty files in main checkout, then git merge --ff-only <landing-commit>"
+                                .to_owned(),
+                        ),
+                    }
+                }
+            }
+            let post = project_settings.landing.post_landing_command.trim();
+            if !post.is_empty() {
+                steps.push(format!(
+                    "post-landing-command: run `{post}` in the main checkout after landing"
+                ));
+                commands.push(post.to_owned());
+            }
+            steps.push("move-to-done: move the card to Done".to_owned());
+            let mut value = json!({
+                "available": true,
+                "status": "ready",
+                "source": instr.source_path,
+                "origin": instr.origin.describe(),
+                "strategy": instr.strategy.as_str(),
+                "test_commands": instr.test_commands,
+                "test_command": instr.test_commands.first(),
+                "effective_test_commands": effective_test_commands,
+                "test_commands_from_fallback": fallback,
+                "conflict_policy": instr.conflict_policy,
+                "effective_custom_command": custom_cmd,
+                "evidence": instr.evidence,
+                "steps": steps,
+                "commands": commands,
+                "reason": Value::Null,
+            });
+            if let Some(obj) = value.as_object_mut() {
+                base_common(obj);
+            }
+            value
+        }
+    };
+    if let Some(obj) = result.as_object_mut() {
+        let steps = obj.get("steps").cloned().unwrap_or_else(|| json!([]));
+        let commands = obj.get("commands").cloned().unwrap_or_else(|| json!([]));
+        obj.insert("expected_steps".to_owned(), steps);
+        obj.insert("expected_commands".to_owned(), commands);
+        obj.insert("dry_run".to_owned(), json!(true));
+    }
+    result
 }
 
 async fn run_landing(state: AppState, card_id: String) {
@@ -16045,6 +17105,14 @@ async fn run_landing(state: AppState, card_id: String) {
             return;
         }
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        append_post_landing_command_step(
+            &project_settings,
+            &main_dir,
+            &card_id,
+            &branch,
+            &mut steps,
+        )
+        .await;
         persist_inferred_local_landing(&main_dir, &instructions, &card_id, &mut steps);
         let first_line = match &ticket_head {
             Some(head) => format!(
@@ -16165,6 +17233,233 @@ async fn run_landing(state: AppState, card_id: String) {
         ));
     }
 
+    // Custom / PR-only strategies: run the explicit project-defined
+    // command sequence in the main checkout instead of a built-in merge.
+    // Preflight (clean worktree, commits ahead, main on a branch) still
+    // applies; no landing worktree is created, main is not merged by the
+    // board, and any listed test commands are reported as skipped (the
+    // custom command owns its checks). The command receives stable env
+    // vars (BOARD_CARD_ID, BOARD_LANDING_BRANCH, ...); its output tail is
+    // logged as a step. Failure leaves the card in Review with a failed
+    // pill and remedy; retrying after a human Approve re-runs the command.
+    if instructions.strategy.uses_custom_command() {
+        let strategy = instructions.strategy;
+        let command = effective_custom_landing_command(&instructions)
+            .filter(|cmd| !cmd.trim().is_empty());
+        let Some(command) = command else {
+            fail_landing_step(
+                &state,
+                &card_id,
+                &project_id,
+                "custom-landing",
+                &format!(
+                    "landing strategy `{}` requires a configured command sequence \
+                     (`landing.custom_command`{}), but none is set",
+                    strategy.as_str(),
+                    if strategy == LandingStrategy::PrOnly {
+                        " or `landing.pr_command`"
+                    } else {
+                        ""
+                    }
+                ),
+                "configure `landing.custom_command` (custom) or `landing.pr_command` \
+                 (pr-only) in project landing settings, then approve again; nothing \
+                 was merged and main was not touched",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        };
+        steps.push(format!(
+            "strategy: {} — explicit project-defined command sequence in the main \
+             checkout (no board merge/fast-forward of main)",
+            strategy.as_str()
+        ));
+        if !instructions.test_commands.is_empty() {
+            steps.push(format!(
+                "test-command(s) listed in the landing instructions are skipped for {} \
+                 (the custom command owns its checks): {}",
+                strategy.as_str(),
+                instructions
+                    .test_commands
+                    .iter()
+                    .map(|c| format!("`{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let (ok, out) = run_git(&worktree, &["rev-parse", "HEAD"]).await;
+        let ticket_head = if ok && !out.trim().is_empty() {
+            Some(out.trim().to_owned())
+        } else {
+            None
+        };
+        let timeout = std::time::Duration::from_secs(CUSTOM_LANDING_COMMAND_TIMEOUT_SECS);
+        let envs = landing_command_env(&card_id, &branch, &main_dir, &worktree);
+        match run_shell_command(&main_dir, &command, timeout, &envs).await {
+            Ok(outcome) if outcome.success => {
+                let tail = if outcome.output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; output tail: {}", outcome.output_tail)
+                };
+                steps.push(format!(
+                    "custom-landing: `{command}` passed in main checkout ({}){tail}",
+                    outcome.status
+                ));
+            }
+            Ok(outcome) => {
+                let tail = if outcome.output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; output tail: {}", outcome.output_tail)
+                };
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "custom-landing",
+                    &format!(
+                        "custom landing command `{command}` {} in the main checkout ({}){tail}",
+                        if outcome.timed_out { "timed out" } else { "failed" },
+                        outcome.status
+                    ),
+                    "fix the cause reported by the custom landing command, then approve \
+                     again (the command is re-run on retry; make external side effects such \
+                     as PR creation idempotent); landing is safely retryable",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "custom-landing",
+                    &format!(
+                        "custom landing command `{command}` could not run in the main \
+                         checkout: {err}"
+                    ),
+                    "check the configured custom/pr landing command is runnable with \
+                     `sh -c` in the main checkout, then approve again; landing is safely \
+                     retryable",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+        }
+        let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "move-to-done",
+                    "done list missing",
+                    "restore the board lists for this project, then approve again",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                tracing::error!("landing: failed to find done list for {card_id}: {err:?}");
+                fail_landing_step(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "move-to-done",
+                    "done list missing",
+                    "restore the board lists for this project, then approve again",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+        };
+        let now = Utc::now().to_rfc3339();
+        if let Err(err) = sqlx::query(
+            "UPDATE cards SET list_id = ?, landing_branch = ?, landing_commit = ?, \
+             permission_pending = 0, permission_request_id = NULL, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&done_id)
+        .bind(&branch)
+        .bind(&ticket_head)
+        .bind(&now)
+        .bind(&card_id)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::error!("landing: failed to move card {card_id} to done: {err}");
+            fail_landing_step(
+                &state,
+                &card_id,
+                &project_id,
+                "move-to-done",
+                "could not move custom-landed card to done",
+                "approve again once the board database is writable",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        append_post_landing_command_step(
+            &project_settings,
+            &main_dir,
+            &card_id,
+            &branch,
+            &mut steps,
+        )
+        .await;
+        let first_line = match &ticket_head {
+            Some(head) => format!(
+                "Landed {branch} as {} via {} landing strategy for ticket {} \
+                 (ticket HEAD {head}; main HEAD not advanced by the board, was {}).",
+                short_commit_hash(head),
+                strategy.as_str(),
+                card_id8(&card_id),
+                short_commit_hash(&main_head0)
+            ),
+            None => format!(
+                "Landed {branch} via {} landing strategy for ticket {} \
+                 (main HEAD not advanced by the board, was {}).",
+                strategy.as_str(),
+                card_id8(&card_id),
+                short_commit_hash(&main_head0)
+            ),
+        };
+        post_landing_outcome_comment(
+            &state.pool,
+            &card_id,
+            &landing_success_body(&first_line, &steps, &instructions),
+        )
+        .await;
+        let now = Utc::now().to_rfc3339();
+        if let Err(err) =
+            sqlx::query("UPDATE cards SET landing_status = 'landed', updated_at = ? WHERE id = ?")
+                .bind(&now)
+                .bind(&card_id)
+                .execute(&state.pool)
+                .await
+        {
+            tracing::error!("landing: failed to mark card {card_id} landed: {err}");
+        }
+        publish_board_changed(&state, &project_id, Some(&card_id));
+        return;
+    }
+
     // The test gate comes from AGENTS.md. Only a landing section
     // that lists no test-command at all falls back to the board's
     // `LANDING_TEST_COMMAND` — and that fallback is logged as a
@@ -16218,6 +17513,17 @@ async fn run_landing(state: AppState, card_id: String) {
         .join(".board-landings")
         .join(format!("{main_basename}-{id8}"));
     let landing_dir = landing_dir_path.display().to_string();
+    let test_working_dir = resolve_test_working_directory(
+        &project_settings.landing.test_working_directory,
+        &main_dir,
+        &landing_dir,
+    );
+    if !project_settings.landing.test_working_directory.trim().is_empty() {
+        steps.push(format!(
+            "test_working_directory: `{}` resolved to {test_working_dir}",
+            project_settings.landing.test_working_directory.trim()
+        ));
+    }
 
     // Clean up a stale landing worktree/dir from a previous attempt.
     if landing_dir_path.exists() {
@@ -16336,12 +17642,14 @@ async fn run_landing(state: AppState, card_id: String) {
         let test_output = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(command)
-            .current_dir(&landing_dir)
+            .current_dir(&test_working_dir)
             .output()
             .await;
         match test_output {
             Ok(output) if output.status.success() => {
-                steps.push(format!("test: `{command}` passed"));
+                steps.push(format!(
+                    "test: `{command}` passed (working directory: {test_working_dir})"
+                ));
             }
             Ok(output) => {
                 let _ = run_git(&landing_dir, &["merge", "--abort"]).await;
@@ -16355,13 +17663,14 @@ async fn run_landing(state: AppState, card_id: String) {
                     &project_id,
                     "test",
                     &format!(
-                        "landing test command failed: `{command}` (test exit {}): {}",
+                        "landing test command failed: `{command}` (test exit {} in \
+                         working directory {test_working_dir}): {}",
                         output.status,
                         snippet.trim()
                     ),
                     "fix the failure on the ticket branch so the AGENTS.md \
-                     test-command passes in the landing worktree, then \
-                     approve again; main was not touched",
+                     test-command passes in the configured landing test working \
+                     directory, then approve again; main was not touched",
                     &steps,
                     Some(&instructions),
                 )
@@ -16376,9 +17685,13 @@ async fn run_landing(state: AppState, card_id: String) {
                     &card_id,
                     &project_id,
                     "test",
-                    &format!("landing test command could not run: `{command}` (test): {err}"),
-                    "check the AGENTS.md test-command is runnable with `sh -c`, \
-                     then approve again; main was not touched",
+                    &format!(
+                        "landing test command could not run: `{command}` (test in working \
+                         directory {test_working_dir}): {err}"
+                    ),
+                    "check the AGENTS.md test-command and configured landing test \
+                     working directory are runnable with `sh -c`, then approve again; \
+                     main was not touched",
                     &steps,
                     Some(&instructions),
                 )
@@ -16483,6 +17796,43 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
+    if let Err(detail) = prepare_dirty_main_for_fast_forward(
+        &main_dir,
+        &main_head0,
+        &landing_commit,
+        &card_id,
+        project_settings.landing.dirty_main_policy,
+        &mut steps,
+    )
+    .await
+    {
+        cleanup_landing_worktree(&main_dir, &landing_dir).await;
+        fail_landing_step(
+            &state,
+            &card_id,
+            &project_id,
+            "fast-forward-main",
+            &format!(
+                "main checkout is dirty and the fast-forward would overwrite overlapping \
+                 work: {detail}; refusing to land. {}",
+                if project_settings.landing.dirty_main_policy == DirtyMainPolicy::Block {
+                    "Set `landing.dirty_main_policy` to `stash` or `clean` to have the board \
+                     handle overlapping dirty files automatically, or clear/commit them."
+                } else {
+                    ""
+                }
+            ),
+            "clear or commit the overlapping dirty files in the main checkout, or configure \
+             `landing.dirty_main_policy` (`stash` preserves them in a git stash, `clean` \
+             discards only overlapping dirty files), then approve again; unrelated dirty \
+             files in main do not block landing",
+            &steps,
+            Some(&instructions),
+        )
+        .await;
+        return;
+    }
+
     let (ok, out) = run_git(&main_dir, &["merge", "--ff-only", &landing_commit]).await;
     if !ok {
         cleanup_landing_worktree(&main_dir, &landing_dir).await;
@@ -16514,6 +17864,14 @@ async fn run_landing(state: AppState, card_id: String) {
 
     // Main now points at the merge commit; the landing worktree is done.
     cleanup_landing_worktree(&main_dir, &landing_dir).await;
+    append_post_landing_command_step(
+        &project_settings,
+        &main_dir,
+        &card_id,
+        &branch,
+        &mut steps,
+    )
+    .await;
 
     let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
         Ok(Some(id)) => id,
@@ -16702,6 +18060,33 @@ async fn approve_card(
     Ok((status, Json(body)).into_response())
 }
 
+/// Read-only preview of the resolved landing plan for a card: the
+/// strategy, branch, worktree requirements, hooks, test command(s) and
+/// expected steps/commands Approve will execute. Performs no landing
+/// side effects (no hooks, no worktree, no landing file writes, no card
+/// mutation).
+async fn get_card_landing_preview(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
+    let preview = build_landing_preview(&state, &row).await;
+    let mut response = preview.clone();
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("preview".to_owned(), preview);
+        obj.insert("card_id".to_owned(), json!(card_id));
+    }
+    Ok(Json(response))
+}
+
 /// Answer a landing `needs-input` prompt: persist the user's choice
 /// to the main checkout's local `.opencode/landing.md` (server-side,
 /// never the ticket worktree, never committed as part of the branch)
@@ -16795,9 +18180,19 @@ async fn landing_choice_card(
         .replace(['_', ' '], "-");
     let Some(strategy) = landing_strategy_from_name(&norm) else {
         return Err(bad_request(
-            "strategy is required (merge, squash, rebase-ff or mark-done-only), or cancel:true",
+            "strategy is required (merge, squash, rebase-ff, mark-done-only, custom or pr-only), or cancel:true",
         ));
     };
+    let custom_command = payload
+        .get("custom_command")
+        .or_else(|| payload.get("custom-command"))
+        .or_else(|| payload.get("landing_command"))
+        .or_else(|| payload.get("pr_command"))
+        .or_else(|| payload.get("pr-command"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let mut test_commands: Vec<String> = Vec::new();
     for key in ["test_commands", "test-commands", "tests"] {
@@ -16843,6 +18238,7 @@ async fn landing_choice_card(
         strategy,
         test_commands: test_commands.clone(),
         conflict_policy: conflict_policy.clone(),
+        custom_command: custom_command.clone(),
         require_clean_worktree: project_settings.landing.require_clean_worktree,
         require_commits_ahead: project_settings.landing.require_commits_ahead,
         origin: LandingOrigin::LocalConfig,
@@ -16863,6 +18259,13 @@ async fn landing_choice_card(
     project_settings.landing.strategy = Some(strategy);
     project_settings.landing.test_commands = test_commands;
     project_settings.landing.conflict_policy = conflict_policy;
+    if let Some(command) = custom_command {
+        if strategy == LandingStrategy::PrOnly {
+            project_settings.landing.pr_command = command;
+        } else {
+            project_settings.landing.custom_command = command;
+        }
+    }
     project_settings.acknowledged = true;
     save_project_settings(&state.pool, &project_id, &project_settings)
         .await
@@ -23283,7 +24686,7 @@ async fn post_coordinator_chat(
              delete_card{card_id}, \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs after a completed landing (failure logged, never rolls back), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
@@ -24116,6 +25519,14 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             post(toggle_card_checklist),
         )
         .route("/api/cards/{id}/approve", post(approve_card))
+        .route(
+            "/api/cards/{id}/landing-preview",
+            get(get_card_landing_preview),
+        )
+        .route(
+            "/api/cards/{id}/landing-plan",
+            get(get_card_landing_preview),
+        )
         .route("/api/cards/{id}/landing-choice", post(landing_choice_card))
         .route(
             "/api/cards/{id}/comments",
@@ -24491,6 +25902,7 @@ mod landing_instructions_tests {
             strategy: LandingStrategy::RebaseFastForward,
             test_commands: vec!["make engine-test".to_owned()],
             conflict_policy: None,
+            custom_command: None,
             require_clean_worktree: true,
             require_commits_ahead: true,
             origin: LandingOrigin::Inferred,

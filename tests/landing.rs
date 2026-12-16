@@ -4290,3 +4290,648 @@ async fn configured_ai_review_projects_not_prompted_at_first_review() {
         "configured AI/hybrid review projects must not be prompted at first Review"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Landing/approval follow-ups: preview, post-landing hook, check working
+// directory, PR-only/custom strategy, dirty-main tolerance options.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn landing_preview_describes_resolved_plan_without_side_effects() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let hook_pre = "printf pre > preview-pre-marker.txt";
+    let hook_post = "printf post > preview-post-marker.txt";
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "squash",
+                "test_commands": ["echo preview-test-command"],
+                "conflict_policy": "union for additive changes",
+                "require_clean_worktree": true,
+                "require_commits_ahead": true,
+                "pre_landing_command": hook_pre,
+                "post_landing_command": hook_post,
+                "test_working_directory": "checks",
+                "dirty_main_policy": "stash"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Preview landing plan",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let head_before = git_head(&env.main_dir);
+
+    let (status, _h, preview) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/landing-preview"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET landing preview should succeed, got: {preview}"
+    );
+    assert_eq!(preview["available"], json!(true), "preview: {preview}");
+    assert_eq!(preview["strategy"], json!("squash"), "preview: {preview}");
+    assert_eq!(
+        preview["branch"],
+        json!(format!("board/{}", card_id8(&card_id))),
+        "preview should resolve the ticket branch, got: {preview}"
+    );
+    assert_eq!(preview["require_clean_worktree"], json!(true));
+    assert_eq!(preview["require_commits_ahead"], json!(true));
+    assert_eq!(preview["pre_landing_command"], json!(hook_pre));
+    assert_eq!(preview["post_landing_command"], json!(hook_post));
+    assert_eq!(preview["test_commands"], json!(["echo preview-test-command"]));
+    assert_eq!(preview["effective_test_commands"], json!(["echo preview-test-command"]));
+    assert_eq!(preview["test_working_directory"], json!("checks"));
+    assert!(
+        preview["test_working_directory_resolved"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("/checks")),
+        "preview should resolve relative test working directory against main, got: {preview}"
+    );
+    assert_eq!(preview["dirty_main_policy"], json!("stash"));
+    assert_eq!(preview["conflict_policy"], json!("union for additive changes"));
+    let steps = preview["steps"].as_array().expect("preview.steps array");
+    assert!(
+        steps.iter().any(|step| step.as_str().is_some_and(|s| s.contains("pre-landing-command"))),
+        "preview steps should include the pre-landing hook, got: {steps:?}"
+    );
+    assert!(
+        steps.iter().any(|step| step.as_str().is_some_and(|s| s.contains("test:"))),
+        "preview steps should include the test gate, got: {steps:?}"
+    );
+    assert!(
+        steps.iter().any(|step| step.as_str().is_some_and(|s| s.contains("post-landing-command"))),
+        "preview steps should include the post-landing hook, got: {steps:?}"
+    );
+    let commands = preview["commands"].as_array().expect("preview.commands array");
+    assert!(commands.contains(&json!(hook_pre)), "preview commands: {commands:?}");
+    assert!(
+        commands.contains(&json!("echo preview-test-command")),
+        "preview commands: {commands:?}"
+    );
+    assert!(commands.contains(&json!(hook_post)), "preview commands: {commands:?}");
+
+    // Embedded preview in the card JSON as well (additive field).
+    let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert_eq!(
+        card["landing_preview"]["strategy"],
+        json!("squash"),
+        "card JSON should embed the landing preview: {card}"
+    );
+
+    // Read-only preview: no side effects, no hooks, no landing started,
+    // no local landing file written, main HEAD unchanged.
+    assert_eq!(git_head(&env.main_dir), head_before);
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "review");
+    assert!(fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await["landing_status"].is_null());
+    assert!(!env.main_dir.join("preview-pre-marker.txt").exists());
+    assert!(!env.main_dir.join("preview-post-marker.txt").exists());
+    assert!(!env.main_dir.join(".opencode").join("landing.md").exists());
+}
+
+#[tokio::test]
+async fn post_landing_command_settings_validation_and_landing_success() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let uri = format!("/api/projects/{}/settings", env.project_id);
+
+    let (status, _h, defaults) = get_json(s.app.clone(), &uri, Some(&s.cookie)).await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {defaults}");
+    assert_eq!(defaults["landing"]["post_landing_command"], json!(""));
+    assert_eq!(defaults["landing"]["test_working_directory"], json!(""));
+    assert_eq!(defaults["landing"]["dirty_main_policy"], json!("block"));
+    assert_eq!(defaults["landing"]["auto_stash_dirty_main"], json!(false));
+    assert_eq!(defaults["landing"]["auto_clean_dirty_main"], json!(false));
+
+    let hook = "echo post-stdout-marker\necho post-stderr-marker >&2\nprintf post > post-marker.txt";
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_command": hook}}),
+    )
+    .await;
+    assert_eq!(saved["landing"]["post_landing_command"], json!(hook));
+
+    let (status, _h, patched) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"test_commands": ["true"]}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH settings: {patched}");
+    assert_eq!(patched["landing"]["post_landing_command"], json!(hook));
+
+    let (status, _h, bad) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"post_landing_command": 123}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "numeric post hook: {bad}");
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Post landing hook work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert!(
+        env.main_dir.join("feature.txt").exists(),
+        "ticket work should land in main"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("post-marker.txt"))
+            .expect("post hook marker should exist in main"),
+        "post"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("post-landing-command")
+            && bodies.contains("post-stdout-marker")
+            && bodies.contains("post-stderr-marker"),
+        "outcome comment should record the post hook and output tail, got: {bodies}"
+    );
+
+    // Clear and reset behavior.
+    let (status, _h, cleared) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"post_landing_command": ""}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear post hook: {cleared}");
+    assert_eq!(cleared["landing"]["post_landing_command"], json!(""));
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_command": hook}}),
+    )
+    .await;
+    let (status, _h, reset) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"reset": ["landing"]}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reset landing: {reset}");
+    assert_eq!(reset["landing"]["post_landing_command"], json!(""));
+}
+
+#[tokio::test]
+async fn post_landing_command_failure_is_logged_but_landing_stays_landed() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let failing = "echo post-failure-marker >&2; exit 6";
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"post_landing_command": failing}}),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Post hook failure work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(landed["landing_status"], json!("landed"));
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert!(env.main_dir.join("feature.txt").exists());
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("post-landing-command")
+            && bodies.contains("post-failure-marker")
+            && bodies.contains("6"),
+        "failure should be logged with command output and exit status, got: {bodies}"
+    );
+    assert!(
+        bodies.contains("Landing") || bodies.contains("Landed"),
+        "landing outcome comment should still report the landing, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn test_working_directory_runs_checks_outside_landing_worktree() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    std::fs::create_dir_all(env.main_dir.join("checks")).expect("checks dir");
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["printf ran > ran-in-working-dir.txt"],
+                "test_working_directory": "checks"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Custom working dir landing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    let marker = env.main_dir.join("checks").join("ran-in-working-dir.txt");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap_or_default(),
+        "ran",
+        "test command should run in the configured relative working directory under main"
+    );
+    assert!(
+        env.main_dir.join("feature.txt").exists(),
+        "ticket work should still land after the test passes"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("test_working_directory") || bodies.contains("checks"),
+        "outcome comment should log the configured working directory, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn dirty_main_policy_stash_lands_and_preserves_overlapping_work_in_stash() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    write_and_commit(&env.main_dir, "unrelated.txt", "original unrelated\n", "add unrelated");
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["true"],
+                "dirty_main_policy": "stash"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Dirty main stash landing",
+        "Changes base.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "base.txt", "ticket version\n", "ticket change");
+    std::fs::write(env.main_dir.join("base.txt"), "main dirty overlap\n").expect("dirty base");
+    std::fs::write(env.main_dir.join("unrelated.txt"), "main dirty unrelated\n")
+        .expect("dirty unrelated");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("base.txt")).expect("base.txt"),
+        "ticket version\n",
+        "ticket version should be landed in main after stashing the overlapping dirty file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("unrelated.txt")).expect("unrelated.txt"),
+        "main dirty unrelated\n",
+        "unrelated dirty file must remain untouched"
+    );
+    let stashes = git_ok(&env.main_dir, &["stash", "list"]);
+    assert!(
+        stashes.contains("board landing auto-stash") && stashes.contains(&card_id8(&card_id)),
+        "overlapping dirty work should be preserved in an auto-stash, got: {stashes:?}"
+    );
+    let stashed_files = git_ok(&env.main_dir, &["stash", "show", "--name-only", "stash@{0}"]);
+    assert!(stashed_files.contains("base.txt"), "stash should contain base.txt: {stashed_files:?}");
+    assert!(
+        !stashed_files.contains("unrelated.txt"),
+        "unrelated dirty file should not be stashed: {stashed_files:?}"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("auto-stash") || bodies.contains("dirty-main"),
+        "outcome comment should record the dirty-main stash step, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn dirty_main_policy_clean_discards_only_overlapping_dirty_files() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    write_and_commit(&env.main_dir, "unrelated.txt", "original unrelated\n", "add unrelated");
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["true"],
+                "dirty_main_policy": "clean"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Dirty main clean landing",
+        "Changes base.txt and adds feature.txt",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "base.txt", "ticket base\n", "ticket base change");
+    write_and_commit(&env.worktree, "feature.txt", "ticket feature\n", "add feature");
+    std::fs::write(env.main_dir.join("base.txt"), "discard me\n").expect("dirty base");
+    std::fs::write(env.main_dir.join("feature.txt"), "discard me too\n").expect("untracked feature");
+    std::fs::write(env.main_dir.join("unrelated.txt"), "keep me\n").expect("dirty unrelated");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("base.txt")).expect("base.txt"),
+        "ticket base\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("feature.txt")).expect("feature.txt"),
+        "ticket feature\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("unrelated.txt")).expect("unrelated.txt"),
+        "keep me\n",
+        "unrelated dirty file must survive auto-clean"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("dirty-main") || bodies.contains("auto-clean"),
+        "outcome comment should record the dirty-main clean step, got: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn custom_strategy_runs_command_sequence_without_merging_and_supports_post_hook() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let head_before = git_head(&env.main_dir);
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "custom",
+                "test_commands": ["exit 9"],
+                "custom_command": "printf '%s:%s\\n' \"$BOARD_CARD_ID\" \"$BOARD_LANDING_BRANCH\" >> custom-events.txt\necho custom-output-marker",
+                "post_landing_command": "echo post >> custom-events.txt"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Custom strategy landing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(landed["landing_branch"], json!(format!("board/{}", card_id8(&card_id))));
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        git_head(&env.main_dir),
+        head_before,
+        "custom strategy must not merge into main"
+    );
+    assert!(!env.main_dir.join("feature.txt").exists());
+    let events = std::fs::read_to_string(env.main_dir.join("custom-events.txt"))
+        .expect("custom and post commands should write events");
+    assert_eq!(
+        events,
+        format!("{}:board/{}\npost\n", card_id, card_id8(&card_id)),
+        "custom command should receive card env vars and run before the post hook"
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("custom-output-marker"),
+        "custom output should be logged: {bodies}"
+    );
+    assert!(
+        bodies.contains("custom") && bodies.contains("exit 9"),
+        "built-in test command should be reported as skipped for custom strategy: {bodies}"
+    );
+}
+
+#[tokio::test]
+async fn custom_strategy_failure_is_reported_and_safely_retryable() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let head_before = git_head(&env.main_dir);
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "custom",
+                "custom_command": "if [ ! -f allow-custom.txt ]; then echo custom-failure-marker >&2; exit 5; fi\necho custom-ran >> custom-log.txt"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Custom strategy retry",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let failed = poll_landing_status(s, &card_id, "failed").await;
+    assert_eq!(failed["landing_status"], json!("failed"));
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "review");
+    assert_eq!(git_head(&env.main_dir), head_before);
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("custom-landing") || bodies.contains("custom-command"),
+        "failure should name the custom landing step: {bodies}"
+    );
+    assert!(
+        bodies.contains("custom-failure-marker") && bodies.contains("5"),
+        "failure should include output tail and exit status: {bodies}"
+    );
+
+    // Fix the precondition and retry: succeeds once, no duplicate side effect.
+    std::fs::write(env.main_dir.join("allow-custom.txt"), "ok\n").expect("allow file");
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("custom-log.txt")).unwrap_or_default(),
+        "custom-ran\n"
+    );
+}
+
+#[tokio::test]
+async fn pr_only_strategy_runs_configured_pr_command() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let head_before = git_head(&env.main_dir);
+    let _ = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({
+            "landing": {
+                "strategy": "pr-only",
+                "pr_command": "printf 'pr:%s\\n' \"$BOARD_LANDING_BRANCH\" > pr-marker.txt\necho pr-output-marker"
+            }
+        }),
+    )
+    .await;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "PR-only landing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(git_head(&env.main_dir), head_before, "pr-only must not merge main");
+    assert_eq!(
+        std::fs::read_to_string(env.main_dir.join("pr-marker.txt")).unwrap_or_default(),
+        format!("pr:board/{}\n", card_id8(&card_id))
+    );
+    let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
+    assert!(
+        bodies.contains("pr-only") && bodies.contains("pr-output-marker"),
+        "outcome should name the strategy and log PR command output: {bodies}"
+    );
+    let preview = {
+        let (status, _h, body) = get_json(
+            s.app.clone(),
+            &format!("/api/cards/{card_id}/landing-preview"),
+            Some(&s.cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    };
+    assert_eq!(preview["strategy"], json!("pr-only"));
+    assert!(preview["effective_custom_command"]
+        .as_str()
+        .is_some_and(|s| s.contains("pr-marker.txt")));
+}
+
+#[tokio::test]
+async fn dirty_main_policy_settings_aliases_and_validation() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let uri = format!("/api/projects/{}/settings", env.project_id);
+
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"auto_stash_dirty_main": true}}),
+    )
+    .await;
+    assert_eq!(saved["landing"]["dirty_main_policy"], json!("stash"));
+    assert_eq!(saved["landing"]["auto_stash_dirty_main"], json!(true));
+
+    let saved = put_project_settings(
+        s,
+        &env.project_id,
+        &json!({"landing": {"auto_clean_dirty_main": true}}),
+    )
+    .await;
+    assert_eq!(saved["landing"]["dirty_main_policy"], json!("clean"));
+    assert_eq!(saved["landing"]["auto_clean_dirty_main"], json!(true));
+
+    let (status, _h, bad) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"dirty_main_policy": "explode"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown policy should be rejected: {bad}");
+
+    let (status, _h, cleared) = patch_json(
+        s.app.clone(),
+        &uri,
+        &json!({"landing": {"dirty_main_policy": "block", "test_working_directory": "main"}}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "set block/main: {cleared}");
+    assert_eq!(cleared["landing"]["dirty_main_policy"], json!("block"));
+    assert_eq!(cleared["landing"]["test_working_directory"], json!("main"));
+}

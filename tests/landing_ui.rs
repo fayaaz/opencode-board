@@ -126,3 +126,38 @@ async fn css_landing_badge() {
     let body = get_ok_text(app, "/style.css").await;
     assert_contains_all(&body, "GET /style.css", &[".landing-badge"]);
 }
+
+#[tokio::test]
+async fn landing_preview_and_followup_settings_are_exposed_in_ui() {
+    let app = test_app().await;
+    let html = get_ok_text(app.clone(), "/").await;
+    assert_contains_all(
+        &html,
+        "GET /",
+        &[
+            r#"id="drawer-landing-preview-row""#,
+            r#"id="drawer-landing-preview-text""#,
+            r#"id="project-landing-post-command""#,
+            r#"id="project-landing-test-workdir""#,
+            r#"id="project-landing-dirty-policy""#,
+            r#"id="project-landing-custom-command""#,
+            r#"id="project-landing-pr-command""#,
+        ],
+    );
+    let js = get_ok_text(app.clone(), "/app.js").await;
+    assert_contains_all(
+        &js,
+        "GET /app.js",
+        &[
+            "landing-preview",
+            "landingPreviewText",
+            "post_landing_command",
+            "test_working_directory",
+            "dirty_main_policy",
+            "custom_command",
+            "pr_command",
+        ],
+    );
+    let css = get_ok_text(app, "/style.css").await;
+    assert_contains_all(&css, "GET /style.css", &[".drawer-landing-preview"]);
+}

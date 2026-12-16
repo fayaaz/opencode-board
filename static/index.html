@@ -106,16 +106,37 @@
               <option value="squash">Squash</option>
               <option value="rebase-ff">Rebase + fast-forward</option>
               <option value="mark-done-only">Mark done only (no merge, no tests)</option>
+              <option value="custom">Custom command sequence (no merge)</option>
+              <option value="pr-only">PR only (push + create PR, no merge)</option>
             </select>
           </label>
           <label>Test commands (one per line)
             <textarea id="project-landing-test-commands" rows="2" placeholder="cargo test"></textarea>
+          </label>
+          <label>Test/check working directory (optional; blank = isolated landing worktree, <code>main</code> = main checkout)
+            <input id="project-landing-test-workdir" type="text" placeholder="landing (default) or main or relative/path">
           </label>
           <label>Conflict policy
             <input id="project-landing-conflict-policy" type="text" placeholder="e.g. union for additive changes">
           </label>
           <label>Pre-landing command (optional, runs in the main checkout on approval before landing)
             <textarea id="project-landing-pre-command" rows="2" placeholder="git pull --ff-only"></textarea>
+          </label>
+          <label>Post-landing command (optional, runs in the main checkout after a successful landing)
+            <textarea id="project-landing-post-command" rows="2" placeholder="e.g. deploy or notify"></textarea>
+          </label>
+          <label>Custom landing command (used by custom strategy)
+            <textarea id="project-landing-custom-command" rows="2" placeholder="e.g. ./scripts/custom-landing.sh"></textarea>
+          </label>
+          <label>PR command (used by pr-only strategy; blank = default git push + gh pr create)
+            <textarea id="project-landing-pr-command" rows="2" placeholder="git push -u origin &quot;$BOARD_LANDING_BRANCH&quot; &amp;&amp; gh pr create --fill"></textarea>
+          </label>
+          <label>Dirty main checkout policy (overlapping dirty files before fast-forward)
+            <select id="project-landing-dirty-policy">
+              <option value="block">Block landing (default, safest)</option>
+              <option value="stash">Auto-stash overlapping dirty files</option>
+              <option value="clean">Auto-clean (discard) overlapping dirty files</option>
+            </select>
           </label>
           <label><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
           <label><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
@@ -221,10 +242,24 @@
               <option value="squash">Squash</option>
               <option value="rebase-ff">Rebase + fast-forward</option>
               <option value="mark-done-only">Mark done only (no merge, no tests)</option>
+              <option value="custom">Custom command sequence (no merge)</option>
+              <option value="pr-only">PR only (push + create PR, no merge)</option>
             </select>
           </label>
           <label>Test command(s) <input id="landing-setup-test-commands" type="text" placeholder="e.g. cargo test (comma-separated)"></label>
+          <label>Test working directory <input id="landing-setup-test-workdir" type="text" placeholder="blank = landing worktree, main, or path"></label>
           <label>Conflict policy <input id="landing-setup-conflict-policy" type="text" placeholder="e.g. additive changes resolve as a union"></label>
+          <label>Pre-landing command <textarea id="landing-setup-pre-command" rows="2" placeholder="optional; e.g. git pull --ff-only"></textarea></label>
+          <label>Post-landing command <textarea id="landing-setup-post-command" rows="2" placeholder="optional; runs after a successful landing"></textarea></label>
+          <label>Custom command <textarea id="landing-setup-custom-command" rows="2" placeholder="optional; for custom strategy"></textarea></label>
+          <label>PR command <textarea id="landing-setup-pr-command" rows="2" placeholder="optional; for pr-only strategy"></textarea></label>
+          <label>Dirty main policy
+            <select id="landing-setup-dirty-policy">
+              <option value="block">Block (default)</option>
+              <option value="stash">Auto-stash overlapping dirty files</option>
+              <option value="clean">Auto-clean overlapping dirty files</option>
+            </select>
+          </label>
           <label><input id="landing-setup-require-clean" type="checkbox" checked> Require a clean ticket worktree before landing</label>
           <label><input id="landing-setup-require-commits" type="checkbox" checked> Require at least one commit ahead of main</label>
           <p id="landing-setup-discovered" class="muted"></p>
@@ -478,6 +513,7 @@
       <div id="drawer-warning-row" hidden><dt>Warning</dt><dd id="drawer-warning"></dd></div>
       <div id="drawer-permission-row" hidden><dt>Permission</dt><dd id="drawer-permission"></dd></div>
       <div id="drawer-landing-row" hidden><dt>Landing</dt><dd><span id="drawer-landing-text"></span></dd></div>
+      <div id="drawer-landing-preview-row" hidden><dt>Landing plan preview</dt><dd><pre id="drawer-landing-preview-text" class="drawer-landing-preview"></pre></dd></div>
       <div id="drawer-review-row" hidden><dt>Review</dt><dd><span id="drawer-review-text"></span></dd></div>
     </dl>
 
@@ -488,9 +524,12 @@
           <option value="squash">Squash</option>
           <option value="rebase-ff">Rebase + fast-forward</option>
           <option value="mark-done-only">Mark done only (no merge, no tests)</option>
+          <option value="custom">Custom command sequence (no merge)</option>
+          <option value="pr-only">PR only (push + create PR, no merge)</option>
         </select>
       </label>
       <label>Test command <input id="drawer-landing-test-command" type="text" placeholder="e.g. cargo test (blank = board fallback)"></label>
+      <label>Custom / PR command <textarea id="drawer-landing-custom-command" rows="2" placeholder="optional; required for custom, default PR command for pr-only"></textarea></label>
       <button id="drawer-landing-choice-btn" type="button">Land with this choice</button>
       <button id="drawer-landing-cancel-btn" type="button">Cancel landing</button>
       <p class="muted">The board could not confidently infer how to land this card (see the landing comment). Your choice is saved to <code>.opencode/landing.md</code> in the main checkout — local board state, not committed — so future approvals are deterministic.</p>
