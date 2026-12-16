@@ -1020,9 +1020,10 @@ async fn seed_project_lists(
 struct ApiTokenScope {
     project_id: String,
     card_id: Option<String>,
-    #[allow(dead_code)]
     session_id: Option<String>,
     agent_slug: Option<String>,
+    token_kind: String,
+    review_round: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -1101,13 +1102,17 @@ fn bearer_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> 
 /// Agent definitions are file-defined (.opencode/agents/*.md): tokens
 /// may list agents and trigger the read-only ingestion sync, but the
 /// former create/import routes are 410 stubs and are not allowlisted.
-fn api_token_route_allowed(
-    method: &axum::http::Method,
-    path: &str,
-    card_id: Option<&str>,
-) -> bool {
+fn api_token_route_allowed(method: &axum::http::Method, path: &str, token_kind: &str) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if matches!(
+    if token_kind == "review" {
+        // A review-scoped token may only submit its structured verdict; the
+        // handler additionally pins the path card to the token's card.
+        return matches!(
+            (method.as_str(), segs.as_slice()),
+            ("POST", ["api", "cards", _, "review-verdict"])
+        );
+    }
+    matches!(
         (method.as_str(), segs.as_slice()),
         ("GET", ["api", "projects"])
             | ("GET", ["api", "projects", _, "board"])
@@ -1125,13 +1130,6 @@ fn api_token_route_allowed(
             | ("GET", ["api", "cards", _, "attachments"])
             | ("POST", ["api", "cards", _, "attachments"])
             | ("GET", ["api", "cards", _, "attachments", _])
-    ) {
-        return true;
-    }
-    let _ = card_id;
-    matches!(
-        (method.as_str(), segs.as_slice()),
-        ("POST", ["api", "projects", _, "agents", "sync"])
     )
 }
 
@@ -1151,7 +1149,8 @@ impl FromRequestParts<AppState> for AuthUser {
             let token_hash = sha256_hex(raw_token.as_bytes());
             let now = Utc::now().to_rfc3339();
             let row = sqlx::query(
-                "SELECT id, project_id, card_id, session_id, agent_slug, expires_at, revoked_at \
+                "SELECT id, project_id, card_id, session_id, agent_slug, token_kind, review_round, \
+                 expires_at, revoked_at \
                  FROM api_tokens WHERE token_hash = ?",
             )
             .bind(&token_hash)
@@ -1168,11 +1167,15 @@ impl FromRequestParts<AppState> for AuthUser {
             if expires_at <= now {
                 return Err(unauthorized());
             }
-            if !api_token_route_allowed(
-                &parts.method,
-                parts.uri.path(),
-                row.get::<Option<String>, _>("card_id").as_deref(),
-            ) {
+            let token_kind: String = row
+                .try_get::<Option<String>, _>("token_kind")
+                .ok()
+                .flatten()
+                .filter(|kind| !kind.trim().is_empty())
+                .unwrap_or_else(|| "agent".to_owned());
+            let review_round: Option<i64> =
+                row.try_get::<Option<i64>, _>("review_round").ok().flatten();
+            if !api_token_route_allowed(&parts.method, parts.uri.path(), &token_kind) {
                 return Err(forbidden());
             }
             let agent_slug: Option<String> = row.get("agent_slug");
@@ -1191,6 +1194,8 @@ impl FromRequestParts<AppState> for AuthUser {
                     card_id: row.get("card_id"),
                     session_id: row.get("session_id"),
                     agent_slug,
+                    token_kind,
+                    review_round,
                 }),
             });
         }
@@ -1344,6 +1349,66 @@ async fn revoke_api_tokens_for_card_best_effort(pool: &SqlitePool, card_id: &str
     if let Err(err) = revoke_api_tokens_for_card(pool, card_id).await {
         tracing::error!("failed to revoke api tokens for card {card_id}: {err}");
     }
+}
+
+/// Revoke only the review-scoped tokens for a card (never the implementer /
+/// card dispatch token).
+async fn revoke_review_tokens_for_card(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE api_tokens SET revoked_at = ? \
+         WHERE card_id = ? AND token_kind = 'review' AND revoked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn revoke_review_tokens_for_card_best_effort(pool: &SqlitePool, card_id: &str) {
+    if let Err(err) = revoke_review_tokens_for_card(pool, card_id).await {
+        tracing::error!("failed to revoke review tokens for card {card_id}: {err}");
+    }
+}
+
+/// Mint a short-lived review-scoped token bound to one card review round and
+/// reviewer session. It may only submit the structured verdict for that
+/// review and is revoked/expires when the review ends. Only prior review
+/// tokens for the card are rotated; the implementer token is untouched.
+async fn mint_review_token(
+    pool: &SqlitePool,
+    project_id: &str,
+    card_id: &str,
+    session_id: &str,
+    review_round: i64,
+    ttl_secs: i64,
+) -> Result<String, sqlx::Error> {
+    revoke_review_tokens_for_card(pool, card_id).await?;
+    let token = hex_encode(&random_bytes::<32>());
+    let token_hash = sha256_hex(token.as_bytes());
+    let now = Utc::now();
+    let expires_at = now + Duration::seconds(ttl_secs.max(1));
+    sqlx::query(
+        "INSERT INTO api_tokens \
+         (id, token_hash, project_id, card_id, session_id, agent_slug, token_kind, \
+          review_round, created_at, expires_at, revoked_at) \
+         VALUES (?, ?, ?, ?, ?, NULL, 'review', ?, ?, ?, NULL)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&token_hash)
+    .bind(project_id)
+    .bind(card_id)
+    .bind(session_id)
+    .bind(review_round)
+    .bind(now.to_rfc3339())
+    .bind(expires_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(token)
 }
 
 /// Mint a fresh API token scoped to `project_id` (and bound to the given
@@ -11488,7 +11553,12 @@ fn build_ai_review_prompt(
     test_context: &str,
     settings: &ReviewSettings,
 ) -> String {
-    let verdict_instructions = "Respond with your final structured verdict in this exact format:\n\
+    let verdict_instructions = "Submit your final structured verdict through the authenticated board tool \
+before finishing: call the `board_review_verdict` plugin tool (or run \
+`board review-verdict <card_id> --verdict approve|request_changes|needs_human --feedback \"...\"` \
+with the review-scoped board token from the board-context block below) and include concise, \
+actionable feedback. Do not only describe the verdict in prose.\n\n\
+Fallback only if the tool is unavailable: respond with your final structured verdict in this exact format:\n\
 REVIEW_VERDICT: approve | request_changes | needs_human\n\
 REVIEW_FEEDBACK: <concise, actionable feedback>\n\n\
 Use `approve` only when the card is complete and correct, `request_changes` for concrete \
@@ -11571,9 +11641,83 @@ Test context:\n{}\n",
     )
 }
 
+/// Appended to the reviewer prompt: carries the review-scoped token and
+/// instructs the reviewer to submit its verdict through the authenticated
+/// board tool/CLI rather than only describing it in streamed text.
+fn review_tool_prompt_section(
+    state: &AppState,
+    token: &str,
+    card_id: &str,
+    project_id: &str,
+) -> String {
+    let prefix = board_cli_prefix(state, token);
+    let context_block = board_context_block(
+        state.board_url.trim_end_matches('/'),
+        token,
+        Some(card_id),
+        project_id,
+    );
+    format!(
+        "{context_block}\n\
+         Submit your structured verdict through the authenticated board review tool before \
+         finishing — do not only describe the verdict in prose. Submit exactly one verdict \
+         for this review round:\n\
+         - Plugin tool: `board_review_verdict` with `verdict` one of `approve`, \
+         `request_changes` or `needs_human`, plus concise `feedback`.\n\
+         - CLI: `{prefix} board review-verdict {card_id} --verdict approve|request_changes|needs_human --feedback \"...\"`\n\
+         This review-scoped token only works for this card's review-verdict endpoint, expires \
+         when the review ends, and cannot approve landing or modify cards.\n\n\
+         Fallback only if the tool is unavailable: end your response with exactly \
+         `REVIEW_VERDICT: approve | request_changes | needs_human` and \
+         `REVIEW_FEEDBACK: <feedback>`.\n"
+    )
+}
+
+/// Outcome of a reviewer session: either the streamed assistant text (the
+/// legacy path) or a structured verdict the reviewer submitted through its
+/// scoped board tool.
+enum ReviewerResult {
+    Texts(Vec<String>),
+    Submitted { verdict: String, feedback: String },
+}
+
+/// Per-run inputs of a reviewer session that are not part of the audit or
+/// the prompt itself.
+#[derive(Clone, Copy)]
+struct ReviewerRun {
+    /// Review round the scoped verdict token is bound to.
+    round: u32,
+    /// Project-level timeout override; falls back to the board default.
+    timeout_override_secs: Option<u64>,
+}
+
 enum ReviewerRunError {
     Aborted,
     Failed(String),
+}
+
+/// The one-shot tool-submitted verdict recorded for `(card, review round)`,
+/// if the reviewer already submitted one.
+async fn review_verdict_submission(
+    pool: &SqlitePool,
+    card_id: &str,
+    review_round: i64,
+) -> Option<ReviewerResult> {
+    match sqlx::query(
+        "SELECT verdict, feedback FROM review_verdict_submissions \
+         WHERE card_id = ? AND review_round = ?",
+    )
+    .bind(card_id)
+    .bind(review_round)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(row)) => Some(ReviewerResult::Submitted {
+            verdict: row.get("verdict"),
+            feedback: row.get("feedback"),
+        }),
+        _ => None,
+    }
 }
 
 fn transcript_has_running_tool_part(value: &Value) -> bool {
@@ -11612,6 +11756,25 @@ fn reviewer_reply_is_terminal(value: &Value) -> bool {
     false
 }
 
+/// Whether the reviewer's latest assistant reply is still streaming, so a
+/// repeated text snapshot must not be taken as a finished reply.
+///
+/// A non-terminal reply is in flight when its newest item is an active step
+/// (`assistant_step_in_flight`: `finish:"tool-calls"`, an unfinished tool
+/// part, or real-shaped parts without `time.completed`) or carries a `time`
+/// object (e.g. `time.created` while streaming, with no `time.completed`
+/// yet). Legacy timestamp-less, progress-less text-only items carry none of
+/// these signals and may still finalize via the stability fallback.
+fn reviewer_reply_is_in_flight(value: &Value) -> bool {
+    if reviewer_reply_is_terminal(value) {
+        return false;
+    }
+    sorted_assistant_items(value)
+        .last()
+        .copied()
+        .is_some_and(|item| assistant_step_in_flight(item) || item.get("time").is_some())
+}
+
 async fn run_reviewer_session(
     state: &AppState,
     card_id: &str,
@@ -11619,8 +11782,8 @@ async fn run_reviewer_session(
     audit: &mut ReviewAudit,
     directory: &str,
     prompt: &str,
-    timeout_override_secs: Option<u64>,
-) -> Result<Vec<String>, (Option<String>, ReviewerRunError)> {
+    run: ReviewerRun,
+) -> Result<ReviewerResult, (Option<String>, ReviewerRunError)> {
     let session_resp = state
         .oc_post(
             "/api/session",
@@ -11683,17 +11846,40 @@ async fn run_reviewer_session(
             .await
             .map_err(|err| fail(format!("could not assign reviewer model: {err}"), &session_id))?;
     }
+    let timeout_secs = run
+        .timeout_override_secs
+        .unwrap_or(state.review_timeout_secs)
+        .max(1);
+    // The scoped token lives at most as long as the reviewer's overall cap.
+    let review_token_ttl_secs =
+        i64::try_from(timeout_secs.saturating_mul(10)).unwrap_or(API_TOKEN_TTL_SECS);
+    let review_token = mint_review_token(
+        &state.pool,
+        project_id,
+        card_id,
+        &session_id,
+        i64::from(run.round),
+        review_token_ttl_secs,
+    )
+    .await
+    .map_err(|err| fail(format!("could not mint review token: {err}"), &session_id))?;
+    let reviewer_prompt = format!(
+        "{prompt}{}",
+        review_tool_prompt_section(state, &review_token, card_id, project_id)
+    );
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": prompt }),
+            &json!({ "text": reviewer_prompt }),
         )
         .await
-        .map_err(|err| fail(format!("could not prompt reviewer session: {err}"), &session_id))?;
+        .map_err(|err| {
+            fail(
+                format!("could not prompt reviewer session: {err}"),
+                &session_id,
+            )
+        })?;
 
-    let timeout_secs = timeout_override_secs
-        .unwrap_or(state.review_timeout_secs)
-        .max(1);
     // The reviewer timeout is an idle/no-progress window (reset by transcript
     // progress), bounded by an overall hard cap of 10x from prompt start.
     let idle_timeout = std::time::Duration::from_secs(timeout_secs);
@@ -11743,6 +11929,11 @@ async fn run_reviewer_session(
             }
             Err(_) => {}
         }
+        if let Some(result) =
+            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+        {
+            return Ok(result);
+        }
         let now_instant = tokio::time::Instant::now();
         let sleep_for = idle_deadline
             .saturating_duration_since(now_instant)
@@ -11753,6 +11944,11 @@ async fn run_reviewer_session(
             .await
         {
             Ok(value) => {
+                if let Some(result) =
+                    review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+                {
+                    return Ok(result);
+                }
                 let texts = extract_assistant_texts(&value);
                 let transcript_snapshot = chat_messages_snapshot(&value, &texts.join("\n"));
                 if !transcript_snapshot.is_empty()
@@ -11772,19 +11968,26 @@ async fn run_reviewer_session(
                         .map(|set| set.contains(&session_id))
                         .unwrap_or(false);
                     if !is_active {
-                        return Ok(texts);
+                        return Ok(ReviewerResult::Texts(texts));
                     }
                     let running_tool = transcript_has_running_tool_part(&value);
                     let terminal = reviewer_reply_is_terminal(&value);
+                    let in_flight = reviewer_reply_is_in_flight(&value);
                     let snapshot = texts.join("\n");
-                    let stable = previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
+                    let stable =
+                        !in_flight && previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
                     if !running_tool && (terminal || stable) {
-                        return Ok(texts);
+                        return Ok(ReviewerResult::Texts(texts));
                     }
                     previous_reply_snapshot = Some(snapshot);
                 }
             }
             Err(_err) => {}
+        }
+        if let Some(result) =
+            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+        {
+            return Ok(result);
         }
         let now_after_fetch = tokio::time::Instant::now();
         if now_after_fetch >= idle_deadline {
@@ -11862,6 +12065,20 @@ async fn finish_ai_review_failure(
     publish_board_changed(state, project_id, Some(card_id));
 }
 
+/// Last few assistant texts of a reviewer reply, newest last, trimmed and
+/// joined for verdict parsing and failure excerpts.
+fn review_text_excerpt(texts: &[String]) -> String {
+    let mut recent: Vec<&str> = texts
+        .iter()
+        .rev()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .take(4)
+        .collect();
+    recent.reverse();
+    recent.join("\n\n")
+}
+
 async fn apply_ai_review_outcome(
     state: &AppState,
     card_id: &str,
@@ -11869,7 +12086,7 @@ async fn apply_ai_review_outcome(
     settings: &ReviewSettings,
     round: u32,
     audit: &ReviewAudit,
-    texts: &[String],
+    output: ReviewerResult,
 ) {
     let row = match fetch_card_row(&state.pool, card_id).await {
         Ok(Some(row)) => row,
@@ -11897,25 +12114,22 @@ async fn apply_ai_review_outcome(
     {
         return;
     }
-    let combined: String = texts
-        .iter()
-        .rev()
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let Some((verdict, feedback)) = parse_review_verdict_text(&combined) else {
+    let (submitted_verdict, combined) = match output {
+        ReviewerResult::Submitted { verdict, feedback } => {
+            (Some((verdict, feedback)), String::new())
+        }
+        ReviewerResult::Texts(texts) => (None, review_text_excerpt(&texts)),
+    };
+    let parsed = submitted_verdict.or_else(|| parse_review_verdict_text(&combined));
+    let Some((verdict, feedback)) = parsed else {
         finish_ai_review_failure(
             state,
             card_id,
             project_id,
             audit,
             round,
-            "reviewer response did not contain a recognised verdict (approve, request_changes or needs_human)",
+            "reviewer response did not contain a recognised verdict (approve, request_changes or needs_human); \
+             the reviewer must submit its verdict via board_review_verdict / board review-verdict",
             Some(&combined),
         )
         .await;
@@ -12427,13 +12641,15 @@ async fn run_ai_review(
         &mut audit,
         &review_directory,
         &prompt,
-        settings.timeout_secs,
+        ReviewerRun {
+            round: review_round,
+            timeout_override_secs: settings.timeout_secs,
+        },
     )
     .await;
+    revoke_review_tokens_for_card_best_effort(&state.pool, &card_id).await;
     match session_result {
-        Err((_session_id, ReviewerRunError::Aborted)) => {
-            return;
-        }
+        Err((_session_id, ReviewerRunError::Aborted)) => {}
         Err((_session_id, ReviewerRunError::Failed(error))) => {
             finish_ai_review_failure(
                 &state,
@@ -12446,7 +12662,7 @@ async fn run_ai_review(
             )
             .await;
         }
-        Ok(texts) => {
+        Ok(output) => {
             apply_ai_review_outcome(
                 &state,
                 &card_id,
@@ -12454,7 +12670,7 @@ async fn run_ai_review(
                 &settings,
                 review_round,
                 &audit,
-                &texts,
+                output,
             )
             .await;
         }
@@ -19844,6 +20060,159 @@ async fn approve_card(
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let (status, body) = start_landing_for_review_card(&state, &card_id).await?;
     Ok((status, Json(body)).into_response())
+}
+
+/// Structured verdict submission from the reviewer session's short-lived
+/// review-scoped token. Records the one-shot verdict for the matching
+/// (card, review round, reviewer session); the review poll loop observes it
+/// and applies the normal review outcome.
+async fn submit_review_verdict(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let Some(scope) = user.api_token.as_ref() else {
+        return Err(forbidden());
+    };
+    if scope.token_kind != "review" {
+        return Err(forbidden());
+    }
+    if scope.card_id.as_deref() != Some(card_id.as_str()) {
+        return Err(forbidden());
+    }
+    let verdict_raw = payload
+        .get("verdict")
+        .or_else(|| payload.get("review_verdict"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(verdict) = normalize_review_verdict_token(verdict_raw) else {
+        return Err(bad_request(
+            "verdict is required (approve, request_changes or needs_human)",
+        ));
+    };
+    let feedback = ["feedback", "reason", "summary"]
+        .iter()
+        .find_map(|key| payload.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim();
+    let feedback = truncate_chars_text(feedback, 4000);
+
+    if let Some(round_value) = payload
+        .get("round")
+        .or_else(|| payload.get("review_round"))
+        .filter(|value| !value.is_null())
+    {
+        let requested_round = round_value.as_i64().or_else(|| {
+            round_value
+                .as_str()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        });
+        if requested_round != scope.review_round {
+            return Err(conflict(
+                "verdict submission review round does not match the active review",
+            ));
+        }
+    }
+    if let Some(session_value) = payload
+        .get("session_id")
+        .or_else(|| payload.get("review_session_id"))
+        .filter(|value| !value.is_null())
+    {
+        if session_value.as_str() != scope.session_id.as_deref() {
+            return Err(conflict(
+                "verdict submission reviewer session does not match the active review",
+            ));
+        }
+    }
+
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
+    let list_id: String = row.get("list_id");
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    let review_status: Option<String> = row
+        .try_get::<Option<String>, _>("review_status")
+        .ok()
+        .flatten();
+    let landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    if kind.as_deref() != Some("review")
+        || review_status.as_deref() != Some("reviewing")
+        || matches!(
+            landing_status.as_deref(),
+            Some("landing" | "landed" | "needs-input")
+        )
+    {
+        return Err(conflict("card is not currently in AI review"));
+    }
+    let card_round: i64 = row
+        .try_get::<Option<i64>, _>("review_rounds")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let Some(token_round) = scope.review_round else {
+        return Err(conflict("review token is not bound to a review round"));
+    };
+    if token_round != card_round {
+        return Err(conflict("verdict submission is for a stale review round"));
+    }
+    let card_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("review_session_id")
+        .ok()
+        .flatten();
+    let Some(token_session_id) = scope.session_id.as_deref() else {
+        return Err(conflict("review token is not bound to a reviewer session"));
+    };
+    if card_session_id.as_deref() != Some(token_session_id) {
+        return Err(conflict(
+            "verdict submission is for a different reviewer session",
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO review_verdict_submissions \
+         (id, card_id, project_id, review_round, session_id, verdict, feedback, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(card_id, review_round) DO NOTHING",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&card_id)
+    .bind(&project_id)
+    .bind(token_round)
+    .bind(token_session_id)
+    .bind(verdict)
+    .bind(&feedback)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if inserted.rows_affected() == 0 {
+        return Err(conflict("verdict already submitted for this review round"));
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "recorded": true,
+            "card_id": card_id,
+            "project_id": project_id,
+            "review_round": token_round,
+            "session_id": token_session_id,
+            "verdict": verdict,
+            "feedback": feedback,
+            "created_at": now,
+        })),
+    )
+        .into_response())
 }
 
 /// Read-only preview of the resolved landing plan for a card: the
@@ -28011,6 +28380,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             get(get_card_landing_preview),
         )
         .route("/api/cards/{id}/landing-choice", post(landing_choice_card))
+        .route(
+            "/api/cards/{id}/review-verdict",
+            post(submit_review_verdict),
+        )
         .route(
             "/api/cards/{id}/comments",
             get(list_card_comments).post(create_card_comment),

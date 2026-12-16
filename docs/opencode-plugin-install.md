@@ -6,6 +6,7 @@ It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_create_card`, `board_update_card`, `board_move_card`,
 `board_comment_card`, `board_assign_card`, `board_list_attachments`,
 `board_upload_attachment`, `board_download_attachment`, `board_wait`,
+`board_download_attachment`, `board_wait`, `board_review_verdict`,
 `board_status`), host workflow tools (`board_run_workflow_command`,
 `board_report_workflow_command`), a read-only `/board` command, and an
 embedded `opencode-board` skill — over the same HTTP API and per-card token
