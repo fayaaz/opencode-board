@@ -210,21 +210,40 @@ Project workflow shell commands (`ticket_start.pre_worktree_command`,
 `landing.pre_landing_command`, `landing.test_commands`,
 `landing.custom_command`/`pr_command`, `landing.post_landing_command`) are
 never executed by the board container. The board executes each command
-through a host OpenCode session's shell API:
+through the real OpenCode **v2.4.5** session shell API, inside a host
+session and under that session agent's shell permissions:
 
 ```text
 POST /api/session/{sessionID}/shell
 {
-  "command": "<exact shell command>",
-  "cwd": "<explicit working directory>",
-  "env": { "BOARD_CARD_ID": "<id>", ... },
-  "timeout_seconds": 1800
+  "id": "<optional Session.Message.ID (msg_...)>",
+  "command": "<exact shell command>"
 }
 ```
 
-OpenCode returns the structured shell result (`data.id`, `status`,
-`exit_code`, `output`, `stderr`, `timed_out`, `duration_ms`), which the board
-trusts directly as the command outcome (never free-form assistant prose).
+The request body accepts only optional `id` and required `command`
+(`additionalProperties: false`); there are no `cwd`, `env`, or
+`timeout_seconds` fields. The call runs in the target session's working
+directory and returns **204 No Content** with an empty body. The board
+obtains the structured outcome from the session shell message
+(`type: "shell"`, `shellID`, `status` `running`/`exited`/`timeout`/`killed`,
+`exit`, merged `output`) and/or `GET /api/shell/{id}` plus
+`GET /api/shell/{id}/output`, polling until a terminal status or the
+configured workflow timeout. It trusts that structured shell message result
+(exit code, timeout/killed status, output), never free-form assistant prose.
+
+Explicit command working directories are reconciled because the session
+shell takes no `cwd` field: the board creates a short-lived session in the
+required working directory, or moves/repoints the reused session there
+before running the shell. `BOARD_*` environment variables (including
+`BOARD_CARD_ID`, `BOARD_MAIN_DIR`, `BOARD_TICKET_WORKTREE`,
+`BOARD_LANDING_STRATEGY` and `BOARD_LANDING_COMMIT`) are propagated in the
+shell command text itself using shell-safe `export` assignments prefixed to
+the configured command, preserving the original command intact. Workflow
+timeouts are enforced by the board with a dedicated client rather than the
+shared 15s request client: landing test commands can be long-running (up to
+1800s by default), and timeout/killed statuses fail cleanly.
+
 The call is made with the board's configured OpenCode Basic-auth
 credentials, inside the target session, so the command runs under that
 session agent's shell permissions and inherits the host OpenCode process
@@ -232,7 +251,7 @@ environment (`$HOME`, `SSH_AUTH_SOCK`, git credentials, `PATH`). The board
 container never falls back to `sh -c`, never bypasses agent permissions via
 subagents/Code Mode/plugin host shells, and does not require plugin workflow
 tools or per-run callback tokens. This requires a host OpenCode **V2**
-version (2.x) that exposes the session `/shell` API; if the endpoint is
+version (v2.4.5+) that exposes the session `/shell` API; if the endpoint is
 missing (e.g. an older OpenCode version) the board fails closed with an
 actionable shell-API/version error. Post-landing failures are logged
 non-fatally.
@@ -265,15 +284,15 @@ or implementer prompt is created. Approval/landing commands
 `pr_command`, `post_landing_command`) reuse the implementer's existing card
 session when it still exists and is usable (waiting briefly if busy/running
 or waiting on a permission/question, falling back to a new short-lived
-session in the project main checkout with the `build` agent when
+session in the required working directory with the `build` agent when
 archived/deleted/busy, and logging which session kind ran the step plus any
 fallback reason and the OpenCode shell id); post-landing uses the same
 routing, preferring the implementer session again if it is usable by then.
-Each call carries an explicit per-command `cwd` (the implementer session's
-own directory is the ticket worktree, while landing hooks/tests may target
-main or the landing worktree), env, and timeout. Short-lived sessions are
-cleaned up, not counted as card attempts, and every landing step logs the
-executing session id, session kind and shell id.
+Because the session shell runs in the session's working directory, reusing
+the implementer session moves it to the command's required working directory
+(main or the isolated landing worktree) before each command. Short-lived
+sessions are cleaned up, not counted as card attempts, and every landing
+step logs the executing session id, session kind and shell id.
 
 ### Non-goals (explicit)
 

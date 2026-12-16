@@ -1,23 +1,22 @@
-//! RED-phase contract for OpenCode API workflow shell execution.
+//! RED-phase contract for OpenCode v2.4.5 API workflow shell execution.
 //!
 //! Board workflow shell commands (`ticket_start.pre_worktree_command`,
 //! `landing.pre_landing_command`, landing `test_commands`,
 //! `landing.custom_command`/`pr_command`, `landing.post_landing_command`) must
-//! be executed through the host OpenCode chat/session shell API:
+//! be executed through the real host OpenCode chat/session shell API:
 //!
 //!   POST /api/session/{sessionID}/shell
-//!   {
-//!     "command": "<exact shell command>",
-//!     "cwd": "<explicit working directory>",
-//!     "env": { "BOARD_CARD_ID": "...", ... },
-//!     "timeout_seconds": <configured timeout>
-//!   }
+//!   { "id"?: "msg_...", "command": "<shell command>" }
 //!
-//! The fake OpenCode responds with the structured result shape:
-//!
-//!   { "data": { "id": "sh_N", "status": "completed",
-//!               "exit_code": 0, "output": "...", "stderr": "...",
-//!               "timed_out": false, "duration_ms": 12 } }
+//! The request body is `additionalProperties: false`: the session shell takes
+//! no `cwd`, `env`, or `timeout_seconds`; it runs in the session's working
+//! directory and returns `204 No Content` with an empty body. The result is
+//! read from the session shell message (`type: "shell"`, `shellID`, `status`
+//! `running|exited|timeout|killed`, `exit`, merged `output`) and/or the shell
+//! endpoints (`GET /api/shell/{id}`, `GET /api/shell/{id}/output`). Explicit
+//! command cwd is reconciled by creating/moving the target session into that
+//! working directory, and `BOARD_*` environment variables are propagated via
+//! the command text rather than a forbidden request-body field.
 //!
 //! The shell call is made inside the selected OpenCode session and therefore
 //! runs under that session agent's shell permissions: a 403 permission denial
@@ -29,7 +28,7 @@
 //! `board-workflow` LLM prompt or plugin workflow tools/callback tokens.
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -98,10 +97,33 @@ struct ShellCall {
     session_id: String,
     agent: String,
     command: String,
+    /// Effective working directory of the target session when the shell ran
+    /// (the real session shell has no per-request `cwd` field).
     cwd: String,
-    env: Value,
-    timeout_seconds: Value,
     raw: String,
+    accepted_body: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FakeSession {
+    directory: String,
+    agent: String,
+}
+
+#[derive(Clone, Debug)]
+struct FakeShellRecord {
+    id: String,
+    message_id: String,
+    session_id: String,
+    command: String,
+    cwd: String,
+    status: String,
+    exit: Option<i64>,
+    output: String,
+    started_ms: i64,
+    completed_ms: Option<i64>,
+    complete_after: Option<std::time::Instant>,
+    completed_output: String,
 }
 
 #[derive(Default)]
@@ -109,9 +131,11 @@ struct FakeState {
     calls: Vec<String>,
     prompts: Vec<(String, String)>,
     shell_calls: Vec<ShellCall>,
-    session_agents: HashMap<String, String>,
+    sessions: HashMap<String, FakeSession>,
     session_counter: usize,
     shell_counter: usize,
+    shells: HashMap<String, FakeShellRecord>,
+    shell_order: Vec<String>,
     active: HashSet<String>,
     created_session_directories: Vec<String>,
     worktree_dir: String,
@@ -128,6 +152,16 @@ struct FakeState {
     permission_denied_agent: Option<String>,
     /// `(command substring, exit_code, stdout, stderr)` overrides.
     exit_overrides: Vec<(String, i64, String, String)>,
+    /// `(command substring, status, exit, output)` overrides for real shell
+    /// states such as `timeout` and `killed`.
+    status_overrides: Vec<(String, String, Option<i64>, String)>,
+    /// Keep matching commands in the `running` state for the given duration
+    /// before reporting `exited` with output `long-running shell completed`.
+    long_running_command: Option<(String, Duration)>,
+    /// When false (default) successful commands return a canned result without
+    /// executing a real shell; when true the fake executes the command in the
+    /// session working directory.
+    execute_shell_commands: bool,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -168,9 +202,16 @@ async fn fake_create_session(
     st.calls.push(format!("POST /api/session {raw}"));
     st.session_counter += 1;
     let id = format!("wf_ses_{}", st.session_counter);
-    st.created_session_directories.push(directory);
+    st.created_session_directories.push(directory.clone());
+    st.sessions.insert(
+        id.clone(),
+        FakeSession {
+            directory,
+            agent: String::new(),
+        },
+    );
     st.active.insert(id.clone());
-    Ok(Json(json!({ "data": { "id": id } })))
+    Ok(Json(json!({ "data": { "id": id, "projectID": "oc-1" } })))
 }
 
 async fn fake_session_agent(
@@ -190,7 +231,14 @@ async fn fake_session_agent(
     let mut st = state.lock().expect("fake lock");
     st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
     if !agent.is_empty() {
-        st.session_agents.insert(id, agent);
+        let default_directory = st.worktree_dir.clone();
+        st.sessions
+            .entry(id)
+            .or_insert_with(|| FakeSession {
+                directory: default_directory,
+                agent: String::new(),
+            })
+            .agent = agent;
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -211,12 +259,93 @@ async fn fake_session_model(
     Ok(Json(json!({ "data": {} })))
 }
 
+fn session_directory(st: &mut FakeState, id: &str) -> String {
+    if let Some(session) = st.sessions.get(id) {
+        return session.directory.clone();
+    }
+    let directory = st.worktree_dir.clone();
+    st.sessions.insert(
+        id.to_owned(),
+        FakeSession {
+            directory: directory.clone(),
+            agent: String::new(),
+        },
+    );
+    directory
+}
+
+fn refresh_shell(record: &mut FakeShellRecord) {
+    if record.status == "running"
+        && record
+            .complete_after
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    {
+        record.status = "exited".to_owned();
+        record.exit = Some(0);
+        record.output = record.completed_output.clone();
+        record.completed_ms = Some(now_ms());
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn shell_message_json(record: &FakeShellRecord) -> Value {
+    let output_len = record.output.len();
+    json!({
+        "id": record.message_id,
+        "time": {
+            "created": record.started_ms as f64,
+            "completed": record.completed_ms.map(|v| v as f64),
+        },
+        "type": "shell",
+        "shellID": record.id,
+        "command": record.command,
+        "status": record.status,
+        "exit": record.exit,
+        "output": {
+            "output": record.output,
+            "cursor": output_len,
+            "size": output_len,
+            "truncated": false,
+        }
+    })
+}
+
+fn shell_info_json(record: &FakeShellRecord) -> Value {
+    let mut info = json!({
+        "id": record.id,
+        "status": record.status,
+        "command": record.command,
+        "cwd": record.cwd,
+        "shell": "bash",
+        "file": format!("/tmp/{}.out", record.id),
+        "metadata": {},
+        "time": {
+            "started": record.started_ms as f64,
+            "completed": record.completed_ms.map(|v| v as f64),
+        }
+    });
+    if let Some(exit) = record.exit {
+        info["exit"] = json!(exit);
+    }
+    info
+}
+
+/// Real OpenCode v2.4.5 session shell endpoint:
+/// `POST /api/session/{sessionID}/shell` accepts `{id?, command}` ONLY
+/// (`additionalProperties: false`), runs in the session's own working
+/// directory, and returns `204 No Content` with an empty body.
 async fn fake_session_shell(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     let raw = body_text(&body);
     let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -225,40 +354,111 @@ async fn fake_session_shell(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let cwd = value
-        .get("cwd")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let env = value.get("env").cloned().unwrap_or_else(|| json!({}));
-    let timeout_seconds = value.get("timeout_seconds").cloned().unwrap_or(Value::Null);
+    let mut body_error = None;
+    match value.as_object() {
+        None => body_error = Some("request body must be a JSON object".to_owned()),
+        Some(obj) => {
+            if let Some(extra) = obj
+                .keys()
+                .find(|key| !matches!(key.as_str(), "id" | "command"))
+            {
+                body_error = Some(format!(
+                    "InvalidRequestError: unexpected property `{extra}` (additionalProperties: false)"
+                ));
+            } else if obj
+                .get("command")
+                .and_then(Value::as_str)
+                .map_or(true, str::is_empty)
+            {
+                body_error =
+                    Some("InvalidRequestError: required property `command` is missing".to_owned());
+            } else if let Some(id_value) = obj.get("id") {
+                if !id_value.is_null()
+                    && !id_value.as_str().is_some_and(|id| id.starts_with("msg_"))
+                {
+                    body_error = Some(
+                        "InvalidRequestError: property `id` must be a Session.Message.ID (`msg_...`) or null"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
 
-    let mut st = state.lock().expect("fake lock");
-    let agent = st.session_agents.get(&id).cloned().unwrap_or_default();
-    st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
-    st.shell_calls.push(ShellCall {
-        session_id: id.clone(),
-        agent: agent.clone(),
-        command: command.clone(),
-        cwd,
-        env,
-        timeout_seconds,
-        raw,
-    });
-    st.shell_counter += 1;
-    let shell_id = format!("sh_{}", st.shell_counter);
+    let (
+        route_missing,
+        denied_agent,
+        session_cwd,
+        agent,
+        long_running,
+        status_override,
+        exit_override,
+        execute_shell_commands,
+    ) = {
+        let mut st = state.lock().expect("fake lock");
+        let session_cwd = session_directory(&mut st, &id);
+        let agent = st
+            .sessions
+            .get(&id)
+            .map(|session| session.agent.clone())
+            .unwrap_or_default();
+        st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
+        st.shell_calls.push(ShellCall {
+            session_id: id.clone(),
+            agent: agent.clone(),
+            command: command.clone(),
+            cwd: session_cwd.clone(),
+            raw: raw.clone(),
+            accepted_body: body_error.is_none(),
+        });
+        let route_missing = st.shell_route_missing;
+        let denied_agent = st.permission_denied_agent.clone();
+        let long_running = st
+            .long_running_command
+            .as_ref()
+            .filter(|(needle, _)| command.contains(needle))
+            .map(|(_, duration)| *duration);
+        let status_override = st
+            .status_overrides
+            .iter()
+            .find(|(needle, _, _, _)| command.contains(needle))
+            .cloned();
+        let exit_override = st
+            .exit_overrides
+            .iter()
+            .find(|(needle, _, _, _)| command.contains(needle))
+            .cloned();
+        let execute_shell_commands = st.execute_shell_commands;
+        (
+            route_missing,
+            denied_agent,
+            session_cwd,
+            agent,
+            long_running,
+            status_override,
+            exit_override,
+            execute_shell_commands,
+        )
+    };
 
-    if st.shell_route_missing {
+    if route_missing {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "shell endpoint not found" })),
+            Json(json!({ "_tag": "NotFound", "message": "shell endpoint not found" })),
         ));
     }
-    if st.permission_denied_agent.as_deref() == Some(agent.as_str()) {
+    if let Some(message) = body_error {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "_tag": "InvalidRequestError", "message": message })),
+        ));
+    }
+    if denied_agent.as_deref() == Some(agent.as_str()) {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "permission denied: shell",
+                "_tag": "PermissionDeniedError",
+                "message": "permission denied: shell",
                 "permission": "shell",
                 "command": command,
                 "agent": agent,
@@ -267,27 +467,214 @@ async fn fake_session_shell(
         ));
     }
 
-    let mut exit_code = 0_i64;
-    let mut output = "shell command succeeded".to_owned();
-    let mut stderr = String::new();
-    for (needle, code, out, err) in &st.exit_overrides {
-        if command.contains(needle) {
-            exit_code = *code;
-            output = out.clone();
-            stderr = err.clone();
-            break;
+    let started_ms = now_ms();
+    let (status, exit, output, complete_after, completed_output) =
+        if let Some(duration) = long_running {
+            (
+                "running".to_owned(),
+                None,
+                String::new(),
+                Some(std::time::Instant::now() + duration),
+                "long-running shell completed".to_owned(),
+            )
+        } else if let Some((_, status, exit, output)) = status_override {
+            (status, exit, output, None, String::new())
+        } else if let Some((_, code, out, err)) = exit_override {
+            let mut combined = out;
+            if !err.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&err);
+            }
+            (
+                "exited".to_owned(),
+                Some(code),
+                combined,
+                None,
+                String::new(),
+            )
+        } else if execute_shell_commands {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(&command)
+                .current_dir(&session_cwd)
+                .kill_on_drop(true);
+            match cmd.output().await {
+                Ok(out) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    (
+                        "exited".to_owned(),
+                        Some(out.status.code().unwrap_or(1) as i64),
+                        combined,
+                        None,
+                        String::new(),
+                    )
+                }
+                Err(err) => (
+                    "exited".to_owned(),
+                    Some(1),
+                    err.to_string(),
+                    None,
+                    String::new(),
+                ),
+            }
+        } else {
+            (
+                "exited".to_owned(),
+                Some(0),
+                "shell command succeeded".to_owned(),
+                None,
+                String::new(),
+            )
+        };
+
+    let mut st = state.lock().expect("fake lock");
+    st.shell_counter += 1;
+    let counter = st.shell_counter;
+    let shell_id = format!("sh_{counter}");
+    let message_id = format!("msg_shell_{counter}");
+    let completed_ms = if status == "running" {
+        None
+    } else {
+        Some(now_ms())
+    };
+    let record = FakeShellRecord {
+        id: shell_id.clone(),
+        message_id,
+        session_id: id,
+        command,
+        cwd: session_cwd,
+        status,
+        exit,
+        output: output.clone(),
+        started_ms,
+        completed_ms,
+        complete_after,
+        completed_output,
+    };
+    st.shell_order.push(shell_id.clone());
+    st.shells.insert(shell_id, record);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fake_shell_get(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake lock");
+    let Some(record) = st.shells.get_mut(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "ShellNotFoundError",
+                "id": shell_id,
+                "message": "shell not found",
+            })),
+        ));
+    };
+    refresh_shell(record);
+    let directory = record.cwd.clone();
+    let info = shell_info_json(record);
+    Ok(Json(json!({
+        "location": { "directory": directory },
+        "data": info,
+    })))
+}
+
+async fn fake_shell_output(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake lock");
+    let Some(record) = st.shells.get_mut(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "ShellNotFoundError",
+                "id": shell_id,
+                "message": "shell not found",
+            })),
+        ));
+    };
+    refresh_shell(record);
+    let directory = record.cwd.clone();
+    let output = record.output.clone();
+    let size = output.len();
+    Ok(Json(json!({
+        "location": { "directory": directory },
+        "data": {
+            "output": output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    })))
+}
+
+async fn fake_shell_list(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake lock");
+    let mut data = Vec::new();
+    for shell_id in st.shell_order.clone() {
+        if let Some(record) = st.shells.get_mut(&shell_id) {
+            refresh_shell(record);
+            if record.status == "running" {
+                data.push(shell_info_json(record));
+            }
         }
     }
     Ok(Json(json!({
-        "data": {
-            "id": shell_id,
-            "status": "completed",
-            "exit_code": exit_code,
-            "output": output,
-            "stderr": stderr,
-            "timed_out": false,
-            "duration_ms": 12,
+        "location": { "directory": st.worktree_dir },
+        "data": data,
+    })))
+}
+
+/// Real session message endpoint: includes `Session.Message.Shell` messages
+/// (`type: "shell"`, `shellID`, `status`, `exit`, merged `output` object).
+async fn fake_session_messages(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut st = state.lock().expect("fake lock");
+    if params.get("type").is_some_and(|kind| kind != "shell") {
+        return Ok(Json(json!({
+            "data": [],
+            "cursor": { "previous": null, "next": null }
+        })));
+    }
+    let mut messages = Vec::new();
+    for shell_id in st.shell_order.clone() {
+        if let Some(record) = st.shells.get_mut(&shell_id) {
+            refresh_shell(record);
+            if record.session_id == id {
+                messages.push(shell_message_json(record));
+            }
         }
+    }
+    if params.get("order").map(String::as_str) == Some("desc") {
+        messages.reverse();
+    }
+    Ok(Json(json!({
+        "data": messages,
+        "cursor": { "previous": null, "next": null }
     })))
 }
 
@@ -331,7 +718,15 @@ async fn fake_session_move(
         .unwrap_or_default();
     let mut st = state.lock().expect("fake lock");
     st.calls.push(format!("POST /api/session/{id}/move {raw}"));
-    st.moved_sessions.push((id, directory));
+    st.moved_sessions.push((id.clone(), directory.clone()));
+    let default_directory = st.worktree_dir.clone();
+    st.sessions
+        .entry(id)
+        .or_insert_with(|| FakeSession {
+            directory: default_directory,
+            agent: String::new(),
+        })
+        .directory = directory;
     Ok(Json(json!({ "data": {} })))
 }
 
@@ -433,9 +828,13 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         .route("/api/session/{id}/move", post(fake_session_move))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
         .route("/api/session/{id}/shell", post(fake_session_shell))
+        .route("/api/session/{id}/message", get(fake_session_messages))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
         .route("/api/session/{id}/form", get(fake_empty_data))
         .route("/api/session/{id}/permission", get(fake_empty_data))
+        .route("/api/shell", get(fake_shell_list))
+        .route("/api/shell/{id}", get(fake_shell_get))
+        .route("/api/shell/{id}/output", get(fake_shell_output))
         .route("/api/project", get(fake_project))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -722,6 +1121,67 @@ fn shell_calls(fake: &Arc<Mutex<FakeState>>) -> Vec<ShellCall> {
     fake.lock().expect("fake lock").shell_calls.clone()
 }
 
+/// Assert the board called the real OpenCode v2.4.5 session shell endpoint:
+/// POST body contains only optional `id` + required `command`
+/// (`additionalProperties: false`), never the invented `cwd`/`env`/
+/// `timeout_seconds` fields, and was accepted with HTTP 204.
+fn assert_real_session_shell_body(call: &ShellCall) {
+    let value: Value = serde_json::from_str(&call.raw)
+        .unwrap_or_else(|err| panic!("shell request body must be JSON ({err}): {}", call.raw));
+    let obj = value
+        .as_object()
+        .unwrap_or_else(|| panic!("shell request body must be an object: {}", call.raw));
+    for key in obj.keys() {
+        assert!(
+            key == "command" || key == "id",
+            "POST /api/session/{{sessionID}}/shell body must contain only `command` and \
+             optional `id` (additionalProperties:false); got `{key}` in body {}",
+            call.raw
+        );
+    }
+    for forbidden in ["cwd", "env", "timeout_seconds", "timeout"] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "session shell request must not send `{forbidden}` (real v2.4.5 shape has \
+             additionalProperties:false): {}",
+            call.raw
+        );
+    }
+    assert!(
+        obj.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| !command.is_empty()),
+        "session shell request must carry a non-empty command: {}",
+        call.raw
+    );
+    assert!(
+        call.accepted_body,
+        "session shell request body was rejected by the real v2.4.5 fake: {}",
+        call.raw
+    );
+}
+
+/// Assert `BOARD_*` environment variables are propagated through the command
+/// text (the session shell accepts no `env` field) while preserving the
+/// original configured command.
+fn assert_command_carries_env(call: &ShellCall, key: &str, value: &str, original: &str) {
+    assert!(
+        call.command.contains(key),
+        "command must propagate `{key}` for session shell execution: {}",
+        call.command
+    );
+    assert!(
+        call.command.contains(value),
+        "command must carry `{key}` value `{value}`: {}",
+        call.command
+    );
+    assert!(
+        call.command.contains(original),
+        "original command `{original}` must remain intact: {}",
+        call.command
+    );
+}
+
 fn prompts(fake: &Arc<Mutex<FakeState>>) -> Vec<(String, String)> {
     fake.lock().expect("fake lock").prompts.clone()
 }
@@ -758,6 +1218,7 @@ async fn prepare_landing_card_with_db(
     card_session: Option<&str>,
     session_list: Value,
     settings: Value,
+    landing_test_timeout_secs: u64,
 ) -> (Setup, PathBuf, PathBuf, String, String, String) {
     let root = temp_root();
     let main = root.join("repo");
@@ -794,7 +1255,7 @@ async fn prepare_landing_card_with_db(
     config.pre_landing_command_timeout_secs = 1;
     config.post_landing_command_timeout_secs = 1;
     config.custom_landing_command_timeout_secs = 1;
-    config.landing_test_command_timeout_secs = 1;
+    config.landing_test_command_timeout_secs = landing_test_timeout_secs;
     let app = build_app(config).await.expect("build app");
     let serve_app = app.clone();
     tokio::spawn(async move {
@@ -905,25 +1366,19 @@ async fn pre_worktree_command_uses_opencode_session_shell_api_and_reuses_same_se
         prompts(&s.fake)
     );
     let call = &calls[0];
-    assert_eq!(
-        call.command, "git pull --ff-only",
-        "raw shell request: {}",
-        call.raw
+    assert_real_session_shell_body(call);
+    assert_command_carries_env(call, "BOARD_CARD_ID", &card_id, "git pull --ff-only");
+    assert_command_carries_env(
+        call,
+        "BOARD_MAIN_DIR",
+        &main.display().to_string(),
+        "git pull --ff-only",
     );
     assert_eq!(
         call.cwd,
         main.display().to_string(),
-        "shell cwd must be the project main checkout"
-    );
-    assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
-    assert_eq!(
-        call.env["BOARD_MAIN_DIR"],
-        json!(main.display().to_string())
-    );
-    assert_eq!(
-        call.timeout_seconds,
-        json!(1),
-        "shell timeout must match configured pre-worktree timeout"
+        "the card-start session whose shell is invoked must have working directory == the \
+         project main checkout (the session shell takes no cwd field)"
     );
     assert_eq!(
         call.agent, "workflow-shell-ok",
@@ -1086,10 +1541,10 @@ async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable
          prompts={:?}",
         prompts(&s.fake)
     );
-    assert_eq!(calls[0].command, "git pull --ff-only");
+    assert_real_session_shell_body(&calls[0]);
+    assert_command_carries_env(&calls[0], "BOARD_CARD_ID", &card_id, "git pull --ff-only");
     assert_eq!(calls[0].agent, "tdd-go-orchestrator");
     assert_eq!(calls[0].cwd, main.display().to_string());
-    assert_eq!(calls[0].timeout_seconds, json!(1));
     assert_eq!(tick_body["failed"], json!(1), "tick: {tick_body}");
     assert_eq!(tick_body["dispatched"], json!(0), "tick: {tick_body}");
 
@@ -1153,7 +1608,7 @@ async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable
 }
 
 #[tokio::test]
-async fn landing_commands_use_opencode_session_shell_api_with_explicit_cwd_env_timeout() {
+async fn landing_commands_use_opencode_session_shell_api_reconciles_cwd_and_command_env() {
     let existing = "implementer_shell_reuse";
     let (s, main, worktree, _project_id, card_id, _db) = prepare_landing_card_with_db(
         "reuse-shell",
@@ -1167,6 +1622,7 @@ async fn landing_commands_use_opencode_session_shell_api_with_explicit_cwd_env_t
                 "post_landing_command": "printf post"
             }
         }),
+        1,
     )
     .await;
 
@@ -1188,57 +1644,79 @@ async fn landing_commands_use_opencode_session_shell_api_with_explicit_cwd_env_t
         .enumerate()
     {
         let call = &calls[index];
-        assert_eq!(
-            &call.command, expected_command,
-            "call {index}: {}",
-            call.raw
+        assert_real_session_shell_body(call);
+        assert!(
+            call.command.contains(expected_command),
+            "call {index} must run command `{expected_command}` intact: {}",
+            call.command
         );
         assert_eq!(
             call.session_id, existing,
             "landing commands must reuse the usable implementer session (call {index})"
         );
-        assert_eq!(
-            call.timeout_seconds,
-            json!(1),
-            "shell timeout must match the configured landing timeout (call {index})"
-        );
-        assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
-        assert_eq!(
-            call.env["BOARD_MAIN_DIR"],
-            json!(main.display().to_string())
+        assert_command_carries_env(call, "BOARD_CARD_ID", &card_id, expected_command);
+        assert_command_carries_env(
+            call,
+            "BOARD_MAIN_DIR",
+            &main.display().to_string(),
+            expected_command,
         );
     }
     assert_eq!(
         calls[0].cwd,
         main.display().to_string(),
-        "pre_landing_command shell cwd must be the project main checkout"
+        "pre_landing_command must execute in a session whose working directory is the project \
+         main checkout (the session shell takes no cwd field)"
     );
     assert!(
         calls[1].cwd.contains(".board-landings"),
-        "landing test command shell cwd must be the isolated landing worktree: {}",
+        "landing test command must execute in a session whose working directory is the isolated \
+         landing worktree: {}",
         calls[1].cwd
     );
     assert_eq!(
         calls[2].cwd,
         main.display().to_string(),
-        "post_landing_command shell cwd must be the project main checkout"
-    );
-    assert_eq!(
-        calls[0].env["BOARD_TICKET_WORKTREE"],
-        json!(worktree.display().to_string())
-    );
-    assert_eq!(
-        calls[2].env["BOARD_LANDING_STRATEGY"],
-        json!("merge"),
-        "post_landing_command env must carry BOARD_LANDING_STRATEGY"
+        "post_landing_command must execute in a session whose working directory is the project \
+         main checkout"
     );
     assert!(
-        calls[2].env["BOARD_LANDING_COMMIT"]
-            .as_str()
-            .is_some_and(|commit| !commit.is_empty()),
-        "post_landing_command env must carry BOARD_LANDING_COMMIT: {:?}",
-        calls[2].env
+        calls[0].command.contains("BOARD_TICKET_WORKTREE")
+            && calls[0].command.contains(&worktree.display().to_string()),
+        "pre_landing_command command text must carry BOARD_TICKET_WORKTREE: {}",
+        calls[0].command
     );
+    assert!(
+        calls[2].command.contains("BOARD_LANDING_STRATEGY") && calls[2].command.contains("merge"),
+        "post_landing_command command text must carry BOARD_LANDING_STRATEGY=merge: {}",
+        calls[2].command
+    );
+    assert!(
+        calls[2].command.contains("BOARD_LANDING_COMMIT"),
+        "post_landing_command command text must carry BOARD_LANDING_COMMIT: {}",
+        calls[2].command
+    );
+    {
+        let st = s.fake.lock().expect("fake lock");
+        assert!(
+            st.moved_sessions
+                .iter()
+                .any(|(session_id, directory)| session_id == existing
+                    && directory == &main.display().to_string()),
+            "reusing the implementer session must repoint/move it to the command working \
+             directory (main): {:?}",
+            st.moved_sessions
+        );
+        assert!(
+            st.moved_sessions
+                .iter()
+                .any(|(session_id, directory)| session_id == existing
+                    && directory.contains(".board-landings")),
+            "reusing the implementer session must move it to the isolated landing worktree for \
+             landing test commands: {:?}",
+            st.moved_sessions
+        );
+    }
 
     {
         let st = s.fake.lock().expect("fake lock");
@@ -1285,6 +1763,7 @@ async fn landing_shell_failure_uses_short_lived_fallback_cleans_up_and_reports_s
                 "test_commands": ["failing landing test"]
             }
         }),
+        1,
     )
     .await;
     s.fake.lock().expect("fake lock").exit_overrides.push((
@@ -1313,14 +1792,14 @@ async fn landing_shell_failure_uses_short_lived_fallback_cleans_up_and_reports_s
         call.agent, "build",
         "a short-lived fallback session must be assigned the configured shell-capable agent"
     );
-    assert_eq!(call.command, "failing landing test");
+    assert_real_session_shell_body(call);
+    assert_command_carries_env(call, "BOARD_CARD_ID", &card_id, "failing landing test");
     assert!(
         call.cwd.contains(".board-landings"),
-        "test command cwd must be the isolated landing worktree: {}",
+        "the fallback session's working directory for the landing test command must be the \
+         isolated landing worktree (created there or moved there): {}",
         call.cwd
     );
-    assert_eq!(call.timeout_seconds, json!(1));
-    assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
     assert_eq!(card["list_kind"], json!("review"), "card: {card}");
     assert_eq!(card["landing_status"], json!("failed"), "card: {card}");
 
@@ -1363,11 +1842,21 @@ async fn landing_shell_failure_uses_short_lived_fallback_cleans_up_and_reports_s
         "no legacy workflow prompt may be sent when using the shell API: {:?}",
         st.prompts
     );
-    assert_eq!(
+    assert!(
+        st.created_session_directories
+            .iter()
+            .any(|dir| dir.contains(".board-landings"))
+            || st
+                .moved_sessions
+                .iter()
+                .any(|(session_id, dir)| session_id == &call.session_id
+                    && dir.contains(".board-landings")),
+        "short-lived fallback session must be created in or moved to the required command \
+         working directory (isolated landing worktree): created={:?} moved={:?}",
         st.created_session_directories,
-        vec![main.display().to_string()],
-        "short-lived fallback session must be created in the project main checkout"
+        st.moved_sessions
     );
+    let _ = main;
 }
 
 #[tokio::test]
@@ -1383,6 +1872,7 @@ async fn post_landing_command_failure_via_shell_api_is_non_fatal() {
                 "post_landing_command": "post-fail-cmd"
             }
         }),
+        1,
     )
     .await;
     s.fake.lock().expect("fake lock").exit_overrides.push((
@@ -1403,12 +1893,28 @@ async fn post_landing_command_failure_via_shell_api_is_non_fatal() {
         comments_text(&s, &card_id).await
     );
     let call = &calls[0];
-    assert_eq!(call.command, "post-fail-cmd");
+    assert_real_session_shell_body(call);
+    assert_command_carries_env(call, "BOARD_CARD_ID", &card_id, "post-fail-cmd");
+    assert_command_carries_env(
+        call,
+        "BOARD_LANDING_STRATEGY",
+        "mark-done-only",
+        "post-fail-cmd",
+    );
     assert_eq!(call.session_id, existing);
     assert_eq!(call.cwd, main.display().to_string());
-    assert_eq!(call.timeout_seconds, json!(1));
-    assert_eq!(call.env["BOARD_CARD_ID"], json!(card_id));
-    assert_eq!(call.env["BOARD_LANDING_STRATEGY"], json!("mark-done-only"));
+    {
+        let st = s.fake.lock().expect("fake lock");
+        assert!(
+            st.moved_sessions
+                .iter()
+                .any(|(session_id, directory)| session_id == existing
+                    && directory == &main.display().to_string()),
+            "reused implementer session must be moved to the post_landing_command working \
+             directory (main): {:?}",
+            st.moved_sessions
+        );
+    }
     assert_eq!(
         card["list_kind"],
         json!("done"),
@@ -1482,6 +1988,7 @@ async fn missing_opencode_shell_api_fails_closed_with_actionable_shell_api_versi
          fail closed if the endpoint is unavailable; tick={tick_body} prompts={:?}",
         prompts(&s.fake)
     );
+    assert_real_session_shell_body(&calls[0]);
     assert_eq!(tick_body["failed"], json!(1), "tick: {tick_body}");
     let card = fetch_card(&s, &card_id).await;
     assert_eq!(card["list_kind"], json!("blocked"), "card: {card}");
@@ -1523,6 +2030,147 @@ async fn missing_opencode_shell_api_fails_closed_with_actionable_shell_api_versi
     );
 }
 
+#[tokio::test]
+async fn pre_worktree_shell_timeout_and_killed_statuses_block_cleanly() {
+    for (status, expected_error_fragment) in [("timeout", "timed out"), ("killed", "killed")] {
+        let root = temp_root();
+        let main = root.join("repo");
+        std::fs::create_dir_all(&main).expect("repo dir");
+        git_ok(&main, &["init", "-b", "master"]);
+        git_ok(&main, &["config", "user.email", "test@example.com"]);
+        git_ok(&main, &["config", "user.name", "Test User"]);
+        write_commit(&main, "base.txt", "base\n", "base");
+        let main = std::fs::canonicalize(&main).expect("canonicalize");
+        let worktree = root.join("wt").join(format!("task-{status}"));
+        let worktree_str = worktree.display().to_string();
+
+        let s = bootstrap(root.clone(), worktree_str, |_| {}).await;
+        s.fake.lock().expect("fake lock").status_overrides.push((
+            "git pull --ff-only".to_owned(),
+            status.to_owned(),
+            None,
+            format!("{status}-output-marker"),
+        ));
+        let project_id = create_synced_project(&s, &main).await;
+        let agent_id = create_project_agent(
+            &s,
+            &main,
+            &project_id,
+            &format!("workflow-shell-{status}"),
+            "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n  - action: shell\n    resource: \"git pull --ff-only\"\n    effect: allow",
+        )
+        .await;
+        let card_id = create_card(&s, &project_id, &format!("Pre worktree shell {status}")).await;
+        pin_card(&s, &card_id, &agent_id).await;
+        move_card_ready(&s, &card_id).await;
+        put_project_settings(
+            &s,
+            &project_id,
+            &json!({
+                "ticket_start": {
+                    "worktree": "opencode",
+                    "pre_worktree_command": "git pull --ff-only"
+                }
+            }),
+        )
+        .await;
+
+        let tick_body = tick(&s).await;
+        let calls = shell_calls(&s.fake);
+        assert_eq!(
+            calls.len(),
+            1,
+            "{status}: expected one shell call: {tick_body}"
+        );
+        assert_real_session_shell_body(&calls[0]);
+        assert_eq!(tick_body["failed"], json!(1), "{status}: tick={tick_body}");
+        let card = fetch_card(&s, &card_id).await;
+        assert_eq!(card["list_kind"], json!("blocked"), "{status}: card={card}");
+        assert_eq!(
+            card["attempts"],
+            json!(0),
+            "{status}: timeout/killed setup failure must not count an attempt: {card}"
+        );
+        let err = card["last_error"].as_str().unwrap_or("").to_lowercase();
+        assert!(
+            err.contains(expected_error_fragment),
+            "{status}: error must surface the real shell status (`{expected_error_fragment}`): {err}"
+        );
+        let st = s.fake.lock().expect("fake lock");
+        assert_eq!(
+            st.worktree_calls, 0,
+            "{status}: no worktree may be created after shell failure"
+        );
+        assert!(
+            st.prompts.is_empty(),
+            "{status}: no implementer prompt may be sent: {:?}",
+            st.prompts
+        );
+        assert!(
+            st.deleted.contains(&calls[0].session_id)
+                || st.interrupted.contains(&calls[0].session_id),
+            "{status}: card-start session must be cleaned up: deleted={:?} interrupted={:?}",
+            st.deleted,
+            st.interrupted
+        );
+    }
+}
+
+#[tokio::test]
+async fn long_running_landing_shell_exceeding_shared_15s_client_timeout_still_succeeds() {
+    let existing = "implementer_long";
+    let (s, _main, _worktree, _project_id, card_id, _db) = prepare_landing_card_with_db(
+        "long-shell",
+        Some(existing),
+        json!({ "data": [{ "id": existing, "title": "Implementer", "archived": false }] }),
+        json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["cargo-long-test"]
+            }
+        }),
+        30,
+    )
+    .await;
+    s.fake.lock().expect("fake lock").long_running_command =
+        Some(("cargo-long-test".to_owned(), Duration::from_secs(16)));
+
+    approve_card(&s, &card_id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    let card = loop {
+        let card = fetch_card(&s, &card_id).await;
+        match card["landing_status"].as_str() {
+            Some("landed") => break card,
+            Some("failed") => panic!(
+                "long-running landing shell was killed before the configured 30s timeout: \
+                 {card}\ncomments: {}",
+                comments_text(&s, &card_id).await
+            ),
+            Some("needs-input") => panic!("unexpected needs-input: {card}"),
+            _ => {}
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "long-running landing shell did not finish: {card}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(card["list_kind"], json!("done"), "card: {card}");
+    let calls = shell_calls(&s.fake);
+    assert_eq!(calls.len(), 1, "expected one landing shell call: {calls:?}");
+    assert_real_session_shell_body(&calls[0]);
+    assert!(
+        calls[0].command.contains("cargo-long-test"),
+        "command preserved: {}",
+        calls[0].command
+    );
+    let comments = comments_text(&s, &card_id).await;
+    assert!(
+        comments.contains("long-running shell completed"),
+        "long-running output should be reported after completion: {comments}"
+    );
+}
+
 #[test]
 fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_tools() {
     let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
@@ -1546,6 +2194,81 @@ fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_to
         !source.contains("Command::new(\"sh\")"),
         "workflow commands must never be executed with sh -c in the board container"
     );
+    // Real v2.4.5 session shell request body is `{id?, command}` only
+    // (`additionalProperties: false`); never send the invented cwd/env/
+    // timeout_seconds fields.
+    for stale_body_field in [
+        "\"cwd\": req.cwd",
+        "\"env\": Value::Object(env_obj)",
+        "\"timeout_seconds\": timeout_secs",
+    ] {
+        assert!(
+            !source.contains(stale_body_field),
+            "session shell request must not send invented field `{stale_body_field}`"
+        );
+    }
+    // POST /shell returns 204 with no body; the result must be obtained from
+    // the session shell message and/or the real GET /api/shell endpoints.
+    assert!(
+        source.contains("/api/shell/") || source.contains("\"shellID\""),
+        "board must read the shell result via the session shell message (shellID) or \
+         GET /api/shell/{{id}} + /output rather than a synchronous POST JSON body"
+    );
+}
+
+#[test]
+fn workflow_shell_execution_uses_dedicated_or_per_request_timeout_not_shared_15s_oc_client() {
+    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+        .expect("src/lib.rs readable");
+    // The shared oc_client has a hard 15s total timeout; workflow shell
+    // execution must use a dedicated client or a per-request timeout bounded
+    // by the configured workflow timeout (up to 1800s for landing tests).
+    let client_builders = source.matches("reqwest::Client::builder()").count();
+    let timeout_calls = source.matches(".timeout(").count();
+    assert!(
+        client_builders >= 3 || timeout_calls >= 2,
+        "workflow shell execution must use a dedicated reqwest client or a per-request \
+         timeout instead of relying on the shared 15s oc_client \
+         (client_builders={client_builders}, timeout_calls={timeout_calls})"
+    );
+    // ...and the dedicated client itself must carry no total request timeout,
+    // and must be the client the workflow shell executor actually uses.
+    let workflow_client = source
+        .split_once("let oc_workflow_client = reqwest::Client::builder()")
+        .and_then(|(_, rest)| rest.split_once(".build()?"))
+        .map(|(block, _)| block)
+        .expect("src/lib.rs must build a dedicated oc_workflow_client");
+    assert!(
+        !workflow_client.contains(".timeout("),
+        "the dedicated workflow client must not set a total request timeout (landing tests \
+         can run up to 1800s): {workflow_client}"
+    );
+    let workflow_executor = source
+        .split_once("async fn run_host_workflow_command")
+        .and_then(|(_, rest)| rest.split_once("async fn move_workflow_session_to_directory"))
+        .map(|(region, _)| region)
+        .expect("src/lib.rs must define run_host_workflow_command");
+    assert!(
+        workflow_executor.contains("oc_workflow_client"),
+        "run_host_workflow_command must execute/poll through the dedicated oc_workflow_client"
+    );
+}
+
+#[test]
+fn plugin_skill_no_longer_instructs_legacy_workflow_tools() {
+    let skill = read_repo_file("plugin/src/skill.ts");
+    for stale in [
+        "board_run_workflow_command",
+        "board_report_workflow_command",
+        "board-workflow",
+    ] {
+        assert!(
+            !skill.contains(stale),
+            "plugin/src/skill.ts must not instruct agents to rely on retired workflow \
+             prompt/callback tool `{stale}` (workflow commands use the host OpenCode session \
+             shell API)"
+        );
+    }
 }
 
 fn read_repo_file(name: &str) -> String {
@@ -1624,6 +2347,82 @@ fn docs_document_agent_shell_permissions_and_opencode_shell_api_requirement() {
         assert!(
             !plugin_note.contains(stale),
             "docs/opencode-plugin.md must not require plugin workflow tools/callback flow: {stale}"
+        );
+    }
+}
+
+#[test]
+fn docs_document_real_v2_4_5_session_shell_contract() {
+    for doc in [
+        "README.md",
+        "AGENTS.md",
+        "docs/opencode-plugin.md",
+        "docs/opencode-plugin-install.md",
+    ] {
+        let content = read_repo_file(doc);
+        let lower = normalized_lower(&content);
+        assert!(
+            lower.contains("204"),
+            "{doc} must document that POST /api/session/{{sessionID}}/shell returns 204 No Content"
+        );
+        assert!(
+            lower.contains("working directory") && lower.contains("session"),
+            "{doc} must document that the session shell runs in the session's working directory"
+        );
+        assert!(
+            lower.contains("/api/shell")
+                || lower.contains("shell message")
+                || lower.contains("shell.ended")
+                || lower.contains("session.message.shell"),
+            "{doc} must document obtaining the result from the session shell message or \
+             GET /api/shell/{{id}} + /api/shell/{{id}}/output"
+        );
+        assert!(
+            lower.contains("board_card_id"),
+            "{doc} must document BOARD_* environment propagation for workflow commands"
+        );
+        assert!(
+            lower.contains("propagat")
+                || lower.contains("export")
+                || lower.contains("assignment")
+                || lower.contains("prefix")
+                || lower.contains("command text")
+                || lower.contains("in the command"),
+            "{doc} must explain how BOARD_* env vars are propagated (via the shell command \
+             text, since the session shell accepts no env field)"
+        );
+        assert!(
+            lower.contains("cargo test *"),
+            "{doc} must include the `cargo test *` workflow shell permission example"
+        );
+        assert!(
+            lower.contains("id") && (lower.contains("command")),
+            "{doc} must document the session shell request body contract"
+        );
+        for stale in [
+            "explicit cwd/env/timeout",
+            "explicit per-command `cwd`",
+            "\"timeout_seconds\": 1800",
+            "\"cwd\": \"<explicit working directory>\"",
+            "opencode returns the structured shell result",
+            "`data.id`, `status`, `exit_code`, `output`, `stderr`, `timed_out`, `duration_ms`",
+        ] {
+            assert!(
+                !lower.contains(stale),
+                "{doc} must not document the invented synchronous shell request/response \
+                 shape/stale explicit-cwd contract: {stale}"
+            );
+        }
+    }
+    for doc in ["README.md", "AGENTS.md", "docs/opencode-plugin.md"] {
+        let lower = normalized_lower(&read_repo_file(doc));
+        assert!(
+            lower.contains("1800") || lower.contains("long-running"),
+            "{doc} must document long-running workflow timeouts (e.g. 1800s landing tests)"
+        );
+        assert!(
+            lower.contains("timeout") || lower.contains("long-running"),
+            "{doc} must document workflow command timeout behavior"
         );
     }
 }

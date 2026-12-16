@@ -11,15 +11,24 @@ embedded `opencode-board` skill — over the same HTTP API and per-card token
 the `board` CLI already uses. The plugin is optional and is **not** required
 for project workflow shell commands (`pre_worktree_command`,
 `pre_landing_command`, `post_landing_command`, landing `test_commands`,
-`custom_command`/`pr_command`): the board executes those through the host
-OpenCode session shell API (`POST /api/session/{sessionID}/shell`) inside the
-OpenCode session, under that session agent's shell permissions, with
-explicit cwd/env/timeout and a structured result. This requires a host
-OpenCode V2 version with the session shell API and agent shell permissions
-that allow the configured commands (for example `git pull --ff-only` and
-`cargo test *`); a denied permission or missing shell API fails closed with
-an actionable error, never container `sh -c`, and does not require plugin
-workflow tools or callbacks. Packaging, versioning,
+`custom_command`/`pr_command`): the board executes those through the real
+OpenCode v2.4.5 session shell API inside the OpenCode session, under that
+session agent's shell permissions. `POST /api/session/{sessionID}/shell`
+accepts only optional `id` and required `command` in its JSON body
+(`additionalProperties: false`), runs in the session's working directory,
+and returns `204 No Content` with no body; the board reconciles the target
+session's working directory (creating or moving the session), propagates
+`BOARD_*` environment variables such as `BOARD_CARD_ID` in the shell command
+text via shell-safe `export` assignments, and polls the session shell message
+and/or `GET /api/shell/{id}` plus `/api/shell/{id}/output` for the
+structured result (`status` running/exited/timeout/killed, `exit`, merged
+`output`) within the configured timeout (long-running landing tests can take
+up to 1800s). This requires a host OpenCode V2 (v2.4.5+) version with the
+session shell API and agent shell permissions that allow the configured
+commands (for example `git pull --ff-only` and `cargo test *`); a denied
+permission or missing shell API fails closed with an actionable error, never
+container `sh -c`, and does not require plugin workflow tools or callbacks.
+Packaging, versioning,
 and scope are designed in [`docs/opencode-plugin.md`](opencode-plugin.md);
 this page is the install/verify/update/troubleshoot procedure. An agent or
 human following only this page should succeed on the first try.
@@ -75,13 +84,21 @@ the fallback for shell calls.
    agent and dev toolchains are visible (avoid mounting `~/.ssh` into the
    board container). The board does not run workflow commands itself.
 5. **OpenCode session shell API and agent shell permissions:** workflow
-   commands run via `POST /api/session/{sessionID}/shell`, so the host must
-   be a V2 OpenCode version that exposes the session shell API. The agent
-   used for card-start/implementation/landing must allow the configured
-   workflow commands in its file permissions, for example `action: shell`,
+   commands run via `POST /api/session/{sessionID}/shell` with a body
+   containing only optional `id` and required `command`
+   (`additionalProperties: false`), returning `204 No Content` and running
+   in the session's working directory, so the host must be an OpenCode
+   V2 version (v2.4.5+) that exposes the session shell API. Results are
+   retrieved from the session shell message and/or `GET /api/shell/{id}` +
+   `/api/shell/{id}/output`; `BOARD_*` vars like `BOARD_CARD_ID` are
+   propagated in the command text. The agent used for
+   card-start/implementation/landing must allow the configured workflow
+   commands in its file permissions, for example `action: shell`,
    `resource: "git pull --ff-only"`, `effect: allow` and an allow rule for
    `cargo test *`. A permission denial fails closed with an actionable
    permission error naming the command and agent setting to update.
+   Long-running landing tests (up to 1800s) are bounded by the configured
+   workflow timeout, not a short shared HTTP timeout.
 
 ## Install
 
@@ -197,8 +214,12 @@ Work through these in order; each step has an expected result.
 ### Workflow shell commands fail
 
 Workflow commands run through OpenCode's session shell API (`POST
-/api/session/{sessionID}/shell`) under the session agent's shell permissions —
-the `opencode-board` plugin is not required for them.
+/api/session/{sessionID}/shell`, body `{id?, command}` only, `204 No
+Content`, running in the session's working directory) under the session
+agent's shell permissions — the `opencode-board` plugin is not required for
+them. The board reads the outcome from the session shell message or
+`GET /api/shell/{id}` + `/api/shell/{id}/output`, polling until a terminal
+`exited`/`timeout`/`killed` status or the configured timeout.
 
 - **Permission denied (`opencode 403`, "permission denied: shell")**: the
   agent's shell permission setting denied the command. Add an allow rule to

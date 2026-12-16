@@ -1,21 +1,23 @@
-//! Host-side workflow command execution through the OpenCode session shell API.
+//! Host-side workflow command execution through the real OpenCode v2.4.5
+//! session shell API.
 //!
 //! Board workflow shell commands (`pre_worktree_command`,
 //! `pre_landing_command`, landing `test_commands`, `custom_command` /
 //! `pr_command`, `post_landing_command`) are executed via
-//! `POST /api/session/{id}/shell` inside the host OpenCode session (never by
-//! the board container's `sh -c`), with the structured shell result trusted as
-//! the command outcome.
+//! `POST /api/session/{id}/shell` with body `{id?, command}` only (runs in
+//! the session working directory, returns 204 No Content). The outcome is
+//! read from the session shell message / `GET /api/shell/{id}` +
+//! `/api/shell/{id}/output`; never by the board container's `sh -c`.
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -77,10 +79,23 @@ struct ShellCall {
     session_id: String,
     shell_id: String,
     command: String,
+    /// Effective working directory of the target session when the shell ran.
     cwd: String,
-    env: Value,
-    timeout_seconds: Value,
     raw: String,
+    accepted_body: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FakeShellRecord {
+    id: String,
+    message_id: String,
+    session_id: String,
+    command: String,
+    cwd: String,
+    status: String,
+    exit: Option<i64>,
+    output: String,
+    started_ms: i64,
 }
 
 #[derive(Default)]
@@ -88,17 +103,19 @@ struct FakeState {
     prompts: Vec<(String, String)>,
     shell_calls: Vec<ShellCall>,
     shell_counter: usize,
+    shells: HashMap<String, FakeShellRecord>,
+    shell_order: Vec<String>,
     sessions: usize,
+    session_dirs: HashMap<String, String>,
     active: HashSet<String>,
     worktree_dir: String,
     project_list: Value,
     session_list: Value,
     created_session_directories: Vec<String>,
-    /// When true, the fake shell endpoint hangs (simulates a timed-out host
-    /// shell command/OpenCode call).
+    /// When true, the fake shell stays `running` forever (the board-side
+    /// configured timeout must fire; simulates a hung host command).
     manual_workflow: bool,
-    /// When true, report a structured timed_out result unless manual hang is
-    /// requested.
+    /// When true, report a real `timeout` shell status.
     shell_timed_out: bool,
     /// When true, the fake shell endpoint returns 404 (older OpenCode without
     /// the session shell API).
@@ -109,6 +126,58 @@ struct FakeState {
     interrupted: Vec<String>,
     deleted: Vec<String>,
     moved_sessions: Vec<(String, String)>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn session_directory(st: &mut FakeState, id: &str) -> String {
+    if let Some(directory) = st.session_dirs.get(id) {
+        return directory.clone();
+    }
+    let directory = st.worktree_dir.clone();
+    st.session_dirs.insert(id.to_owned(), directory.clone());
+    directory
+}
+
+fn shell_message_json(record: &FakeShellRecord) -> Value {
+    let output_len = record.output.len();
+    json!({
+        "id": record.message_id,
+        "time": { "created": record.started_ms as f64 },
+        "type": "shell",
+        "shellID": record.id,
+        "command": record.command,
+        "status": record.status,
+        "exit": record.exit,
+        "output": {
+            "output": record.output,
+            "cursor": output_len,
+            "size": output_len,
+            "truncated": false,
+        }
+    })
+}
+
+fn shell_info_json(record: &FakeShellRecord) -> Value {
+    let mut info = json!({
+        "id": record.id,
+        "status": record.status,
+        "command": record.command,
+        "cwd": record.cwd,
+        "shell": "bash",
+        "file": format!("/tmp/{}.out", record.id),
+        "metadata": {},
+        "time": { "started": record.started_ms as f64 },
+    });
+    if let Some(exit) = record.exit {
+        info["exit"] = json!(exit);
+    }
+    info
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -149,10 +218,11 @@ async fn fake_create_session(
         .unwrap_or_default();
     let mut st = state.lock().expect("fake lock");
     st.sessions += 1;
-    st.created_session_directories.push(directory);
+    st.created_session_directories.push(directory.clone());
     let id = format!("wf_ses_{}", st.sessions);
+    st.session_dirs.insert(id.clone(), directory);
     st.active.insert(id.clone());
-    Ok(Json(json!({ "data": { "id": id } })))
+    Ok(Json(json!({ "data": { "id": id, "projectID": "oc-1" } })))
 }
 
 async fn fake_session_agent(
@@ -170,7 +240,7 @@ async fn fake_session_shell(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     let raw = body_text(&body);
     let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -179,105 +249,205 @@ async fn fake_session_shell(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let cwd = value
-        .get("cwd")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let env = value.get("env").cloned().unwrap_or_else(|| json!({}));
-    let timeout_seconds = value.get("timeout_seconds").cloned().unwrap_or(Value::Null);
-    let timeout_secs = value
-        .get("timeout_seconds")
-        .and_then(Value::as_u64)
-        .unwrap_or(300)
-        .max(1);
+    let mut body_error = None;
+    match value.as_object() {
+        None => body_error = Some("request body must be a JSON object".to_owned()),
+        Some(obj) => {
+            if let Some(extra) = obj
+                .keys()
+                .find(|key| !matches!(key.as_str(), "id" | "command"))
+            {
+                body_error = Some(format!(
+                    "InvalidRequestError: unexpected property `{extra}` (additionalProperties: false)"
+                ));
+            } else if obj
+                .get("command")
+                .and_then(Value::as_str)
+                .map_or(true, str::is_empty)
+            {
+                body_error =
+                    Some("InvalidRequestError: required property `command` is missing".to_owned());
+            }
+        }
+    }
 
-    let (shell_id, manual, route_missing, timed_out_override, skip_shell) = {
+    let (route_missing, session_cwd, manual, timed_out_override, skip_shell) = {
         let mut st = state.lock().expect("fake lock");
+        let session_cwd = session_directory(&mut st, &id);
         st.shell_counter += 1;
-        let shell_id = format!("sh_{}", st.shell_counter);
+        let shell_counter = st.shell_counter;
+        let shell_id = format!("sh_{shell_counter}");
         st.shell_calls.push(ShellCall {
             session_id: id.clone(),
             shell_id: shell_id.clone(),
             command: command.clone(),
-            cwd: cwd.clone(),
-            env: env.clone(),
-            timeout_seconds,
+            cwd: session_cwd.clone(),
             raw: raw.clone(),
+            accepted_body: body_error.is_none(),
         });
+        let route_missing = st.shell_route_missing;
+        let manual = st.manual_workflow;
+        let timed_out_override = st.shell_timed_out;
+        let skip_shell = st.skip_workflow_shell;
+        if route_missing {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "_tag": "NotFound", "message": "shell endpoint not found" })),
+            ));
+        }
+        if let Some(message) = body_error {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "_tag": "InvalidRequestError", "message": message })),
+            ));
+        }
         (
-            shell_id,
-            st.manual_workflow,
-            st.shell_route_missing,
-            st.shell_timed_out,
-            st.skip_workflow_shell,
+            route_missing,
+            session_cwd,
+            manual,
+            timed_out_override,
+            skip_shell,
         )
     };
-    if route_missing {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "shell endpoint not found" })),
-        ));
-    }
-    if manual {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-    }
-    if timed_out_override {
-        return Ok(Json(json!({
-            "data": {
-                "id": shell_id,
-                "status": "timed_out",
-                "exit_code": Value::Null,
-                "output": "",
-                "stderr": "",
-                "timed_out": true,
-                "duration_ms": 1,
-            }
-        })));
-    }
-    let started = std::time::Instant::now();
-    let (exit_code, stdout, stderr, timed_out) = if skip_shell {
+    let _ = route_missing;
+
+    let started_ms = now_ms();
+    let (status, exit, output) = if manual {
+        ("running".to_owned(), None, String::new())
+    } else if timed_out_override {
+        ("timeout".to_owned(), None, String::new())
+    } else if skip_shell {
         (
+            "exited".to_owned(),
             Some(0),
             "simulated host result".to_owned(),
-            String::new(),
-            false,
         )
     } else {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c")
             .arg(&command)
-            .current_dir(&cwd)
+            .current_dir(&session_cwd)
             .kill_on_drop(true);
-        if let Some(env_map) = env.as_object() {
-            for (k, v) in env_map {
-                if let Some(v) = v.as_str() {
-                    cmd.env(k, v);
+        match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
                 }
+                (
+                    "exited".to_owned(),
+                    Some(out.status.code().unwrap_or(1) as i64),
+                    combined,
+                )
             }
-        }
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
-            Ok(Ok(out)) => (
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-                false,
-            ),
-            Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
-            Err(_) => (None, String::new(), String::new(), true),
+            Ok(Err(err)) => ("exited".to_owned(), Some(1), err.to_string()),
+            Err(_) => ("timeout".to_owned(), None, String::new()),
         }
     };
-    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let mut st = state.lock().expect("fake lock");
+    let shell_counter = st.shell_counter;
+    let shell_id = format!("sh_{shell_counter}");
+    let record = FakeShellRecord {
+        id: shell_id.clone(),
+        message_id: format!("msg_shell_{shell_counter}"),
+        session_id: id,
+        command,
+        cwd: session_cwd,
+        status,
+        exit,
+        output,
+        started_ms,
+    };
+    st.shell_order.push(shell_id.clone());
+    st.shells.insert(shell_id, record);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fake_shell_get(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "ShellNotFoundError",
+                "id": shell_id,
+                "message": "shell not found",
+            })),
+        ));
+    };
+    let directory = record.cwd.clone();
     Ok(Json(json!({
+        "location": { "directory": directory },
+        "data": shell_info_json(record),
+    })))
+}
+
+async fn fake_shell_output(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "ShellNotFoundError",
+                "id": shell_id,
+                "message": "shell not found",
+            })),
+        ));
+    };
+    let size = record.output.len();
+    Ok(Json(json!({
+        "location": { "directory": record.cwd },
         "data": {
-            "id": shell_id,
-            "status": if timed_out { "timed_out" } else { "completed" },
-            "exit_code": exit_code,
-            "output": stdout,
-            "stderr": stderr,
-            "timed_out": timed_out,
-            "duration_ms": duration_ms,
+            "output": record.output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
         }
+    })))
+}
+
+async fn fake_session_messages(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake lock");
+    if params.get("type").is_some_and(|kind| kind != "shell") {
+        return Ok(Json(json!({
+            "data": [],
+            "cursor": { "previous": null, "next": null }
+        })));
+    }
+    let mut messages: Vec<Value> = st
+        .shell_order
+        .iter()
+        .filter_map(|shell_id| st.shells.get(shell_id))
+        .filter(|record| record.session_id == id)
+        .map(shell_message_json)
+        .collect();
+    if params.get("order").map(String::as_str) == Some("desc") {
+        messages.reverse();
+    }
+    Ok(Json(json!({
+        "data": messages,
+        "cursor": { "previous": null, "next": null }
     })))
 }
 
@@ -315,11 +485,9 @@ async fn fake_session_move(
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    state
-        .lock()
-        .expect("fake lock")
-        .moved_sessions
-        .push((id, directory));
+    let mut st = state.lock().expect("fake lock");
+    st.moved_sessions.push((id.clone(), directory.clone()));
+    st.session_dirs.insert(id, directory);
     Ok(Json(json!({ "data": {} })))
 }
 
@@ -405,7 +573,10 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         .route("/api/session/{id}/move", post(fake_session_move))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
         .route("/api/session/{id}/shell", post(fake_session_shell))
+        .route("/api/session/{id}/message", get(fake_session_messages))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
+        .route("/api/shell/{id}", get(fake_shell_get))
+        .route("/api/shell/{id}/output", get(fake_shell_output))
         .route("/api/project", get(fake_project))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -628,6 +799,52 @@ fn shell_calls(fake: &Arc<Mutex<FakeState>>) -> Vec<ShellCall> {
     fake.lock().expect("fake lock").shell_calls.clone()
 }
 
+fn assert_real_session_shell_body(call: &ShellCall) {
+    let value: Value = serde_json::from_str(&call.raw)
+        .unwrap_or_else(|err| panic!("shell request body must be JSON ({err}): {}", call.raw));
+    let obj = value
+        .as_object()
+        .unwrap_or_else(|| panic!("shell request body must be an object: {}", call.raw));
+    for key in obj.keys() {
+        assert!(
+            key == "command" || key == "id",
+            "POST /api/session/{{sessionID}}/shell body must contain only `command` and \
+             optional `id` (additionalProperties:false); got `{key}` in body {}",
+            call.raw
+        );
+    }
+    assert!(
+        obj.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| !command.is_empty()),
+        "session shell request must carry a non-empty command: {}",
+        call.raw
+    );
+    assert!(
+        call.accepted_body,
+        "session shell request body was rejected by the real v2.4.5 fake: {}",
+        call.raw
+    );
+}
+
+fn assert_command_carries_env(call: &ShellCall, key: &str, value: &str, original: &str) {
+    assert!(
+        call.command.contains(key),
+        "command must propagate `{key}` for session shell execution: {}",
+        call.command
+    );
+    assert!(
+        call.command.contains(value),
+        "command must carry `{key}` value `{value}`: {}",
+        call.command
+    );
+    assert!(
+        call.command.contains(original),
+        "original command `{original}` must remain intact: {}",
+        call.command
+    );
+}
+
 #[tokio::test]
 async fn pre_worktree_command_is_sent_to_host_session_not_container_shell() {
     let root = temp_root();
@@ -669,16 +886,14 @@ async fn pre_worktree_command_is_sent_to_host_session_not_container_shell() {
     let calls = shell_calls(&s.fake);
     assert_eq!(calls.len(), 1, "expected one session shell call: {calls:?}");
     let p = &calls[0];
-    assert_eq!(p.command, command);
-    assert!(
-        p.raw.contains(command),
-        "shell request body should carry the command: {}",
-        p.raw
+    assert_real_session_shell_body(p);
+    assert_command_carries_env(p, "BOARD_CARD_ID", &card_id, command);
+    assert_command_carries_env(p, "BOARD_MAIN_DIR", &main.display().to_string(), command);
+    assert_eq!(
+        p.cwd,
+        main.display().to_string(),
+        "pre_worktree command must run in a session whose working directory is the main checkout"
     );
-    assert_eq!(p.cwd, main.display().to_string());
-    assert_eq!(p.env["BOARD_CARD_ID"], json!(card_id));
-    assert_eq!(p.env["BOARD_MAIN_DIR"], json!(main.display().to_string()));
-    assert_eq!(p.timeout_seconds, json!(300));
     assert!(
         !main.join("pre-worktree-marker.txt").exists(),
         "marker must not be created by the board process itself"
@@ -784,7 +999,11 @@ async fn shell_result_output_tail_is_truncated_and_keeps_card_start_session() {
     let calls = shell_calls(&s.fake);
     assert_eq!(calls.len(), 1, "expected one shell call: {calls:?}");
     let p = &calls[0];
-    assert_eq!(p.command, command);
+    assert!(
+        p.command.ends_with(command),
+        "original command `{command}` must remain intact at the end of the shell command: {}",
+        p.command
+    );
     let comments = comments_text(&s, &card_id).await;
     assert!(
         comments.contains("tail-marker"),
@@ -845,7 +1064,7 @@ async fn pre_worktree_shell_timeout_blocks_dispatch_and_cleans_up_session() {
     assert_eq!(tick_body["failed"], json!(1), "tick: {tick_body}");
     let calls = shell_calls(&s.fake);
     assert_eq!(calls.len(), 1, "expected one shell call: {calls:?}");
-    assert_eq!(calls[0].timeout_seconds, json!(1));
+    assert_real_session_shell_body(&calls[0]);
     let card = fetch_card(&s, &card_id).await;
     assert_eq!(card["list_kind"], json!("blocked"), "card: {card}");
     let err = card["last_error"].as_str().unwrap_or("");
@@ -887,6 +1106,9 @@ async fn workflow_shell_api_missing_fails_closed_with_actionable_shell_api_error
     let card_id = create_ready_card(&s, &project_id, "Shell API missing").await;
     let body = tick(&s).await;
     assert_eq!(body["failed"], json!(1), "tick: {body}");
+    let calls = shell_calls(&s.fake);
+    assert_eq!(calls.len(), 1, "expected one shell call: {calls:?}");
+    assert_real_session_shell_body(&calls[0]);
     let card = fetch_card(&s, &card_id).await;
     assert_eq!(card["list_kind"], json!("blocked"), "card: {card}");
     let err = card["last_error"].as_str().unwrap_or("");
@@ -1191,15 +1413,28 @@ async fn mark_done_only_runs_pre_and_post_hooks_host_side_in_order_and_skips_tes
         2,
         "expected pre + post host shell calls: {calls:?}"
     );
-    assert_eq!(calls[0].command, "printf pre >> hooks.txt");
-    assert_eq!(calls[0].cwd, main.display().to_string());
-    assert_eq!(calls[1].command, "printf post >> hooks.txt");
-    assert_eq!(calls[1].cwd, main.display().to_string());
-    assert_eq!(calls[1].env["BOARD_CARD_ID"], json!(card_id));
-    assert_eq!(
-        calls[1].env["BOARD_TICKET_WORKTREE"],
-        json!(worktree.display().to_string())
+    assert_real_session_shell_body(&calls[0]);
+    assert_real_session_shell_body(&calls[1]);
+    assert_command_carries_env(
+        &calls[0],
+        "BOARD_CARD_ID",
+        &card_id,
+        "printf pre >> hooks.txt",
     );
+    assert_eq!(calls[0].cwd, main.display().to_string());
+    assert_command_carries_env(
+        &calls[1],
+        "BOARD_CARD_ID",
+        &card_id,
+        "printf post >> hooks.txt",
+    );
+    assert_command_carries_env(
+        &calls[1],
+        "BOARD_TICKET_WORKTREE",
+        &worktree.display().to_string(),
+        "printf post >> hooks.txt",
+    );
+    assert_eq!(calls[1].cwd, main.display().to_string());
 }
 
 #[test]
@@ -1359,20 +1594,40 @@ async fn landing_reuses_usable_implementer_session_for_pre_tests_post_and_logs_i
         "expected pre/test/post shell calls: {calls:?}"
     );
     for p in &calls {
+        assert_real_session_shell_body(p);
         assert_eq!(
             p.session_id, existing,
             "all landing commands should reuse the usable implementer session: {p:?}"
         );
     }
-    // Explicit command cwd is preserved even though the implementer session's
-    // own cwd is the ticket worktree.
+    // The real session shell has no cwd field: command cwd is reconciled by
+    // moving the reused session to the required working directory.
     assert_eq!(calls[0].cwd, main.display().to_string());
     assert!(
         calls[1].cwd.contains(".board-landings"),
-        "test command should run in the isolated landing worktree: {}",
+        "test command should run in a session whose working directory is the isolated landing \
+         worktree: {}",
         calls[1].cwd
     );
     assert_eq!(calls[2].cwd, main.display().to_string());
+    assert_command_carries_env(
+        &calls[0],
+        "BOARD_CARD_ID",
+        &card_id,
+        "printf pre >> hooks.txt",
+    );
+    assert_command_carries_env(
+        &calls[1],
+        "BOARD_CARD_ID",
+        &card_id,
+        "printf test > test-marker.txt",
+    );
+    assert_command_carries_env(
+        &calls[2],
+        "BOARD_CARD_ID",
+        &card_id,
+        "printf post >> hooks.txt",
+    );
     let comments = comments_text(&s, &card_id).await;
     assert!(
         comments.contains(&format!("host session {existing} (implementer session)")),
@@ -1472,9 +1727,26 @@ async fn run_fallback_scenario(kind: &str) -> (Vec<ShellCall>, Vec<String>, Vec<
     assert!(
         st.created_session_directories
             .iter()
-            .all(|dir| dir == &main.display().to_string()),
-        "{kind}: short-lived fallback sessions should be created in the project main checkout: {:?}",
+            .all(|dir| dir == &main.display().to_string() || dir.contains(".board-landings")),
+        "{kind}: short-lived fallback sessions should be created in main or the landing \
+         worktree (matching the command cwd): {:?}",
         st.created_session_directories
+    );
+    assert!(
+        prompts
+            .iter()
+            .all(|p| p.cwd == main.display().to_string() || p.cwd.contains(".board-landings")),
+        "{kind}: every shell command must run in a session whose working directory matches the \
+         requested cwd: {:?}",
+        prompts
+    );
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.command.contains("BOARD_CARD_ID") && p.cwd.contains(".board-landings")),
+        "{kind}: landing test command must run in the landing-worktree session cwd with env \
+         propagated via the command: {:?}",
+        prompts
     );
     (prompts, deleted, interrupted, comments)
 }
@@ -1545,7 +1817,13 @@ async fn pre_worktree_session_is_repointed_to_ticket_worktree_and_same_session_r
         1,
         "expected one pre-worktree shell call: {calls:?}"
     );
-    assert_eq!(calls[0].command, "printf pre > marker.txt");
+    assert_real_session_shell_body(&calls[0]);
+    assert_command_carries_env(
+        &calls[0],
+        "BOARD_CARD_ID",
+        &card_id,
+        "printf pre > marker.txt",
+    );
     assert_eq!(calls[0].cwd, main.display().to_string());
     let setup_session = calls[0].session_id.clone();
     let card = fetch_card(&s, &card_id).await;
