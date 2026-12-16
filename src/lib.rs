@@ -7921,6 +7921,85 @@ async fn fetch_opencode_agents(
     Err("opencode agent response missing data array".to_owned())
 }
 
+/// Project-local agents from OpenCode's catalog: entries in the
+/// directory-scoped listing that the unscoped listing does not also return
+/// (the latter covers builtins and host-global agents). Empty when the
+/// service is unreachable, so callers fall back to the file scan.
+async fn fetch_project_local_agents(state: &AppState, directory: &str) -> Vec<Value> {
+    let scoped = fetch_opencode_agents(state, Some(directory)).await;
+    let unscoped = fetch_opencode_agents(state, None).await;
+    let (Ok(scoped), Ok(unscoped)) = (scoped, unscoped) else {
+        return Vec::new();
+    };
+    let global_ids: HashSet<&str> = unscoped
+        .iter()
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+        .collect();
+    scoped
+        .into_iter()
+        .filter(|entry| match entry.get("id").and_then(Value::as_str) {
+            Some(id) => !global_ids.contains(id),
+            None => true,
+        })
+        .collect()
+}
+
+/// Normalised fields of an upstream `GET /api/agent` catalog entry, shared by
+/// the import route and the read-model sync so both parse entries the same way.
+struct CatalogAgentFields {
+    name: String,
+    description: String,
+    mode: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    system: String,
+    color: Option<String>,
+}
+
+impl CatalogAgentFields {
+    fn from_entry(slug: &str, entry: &Value) -> Self {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slug.to_owned());
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mode = entry
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "primary".to_owned());
+        let (provider_id, model_id, variant) = parse_agent_model(entry);
+        let system = entry
+            .get("system")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let color = entry
+            .get("color")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self {
+            name,
+            description,
+            mode,
+            provider_id,
+            model_id,
+            variant,
+            system,
+            color,
+        }
+    }
+}
+
 fn parse_agent_model(entry: &Value) -> (Option<String>, Option<String>, Option<String>) {
     fn cleaned(value: Option<&str>) -> Option<String> {
         value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
@@ -7994,34 +8073,7 @@ async fn materialize_opencode_agent(
     if duplicate > 0 {
         return Err(conflict("agent slug already exists"));
     }
-    let name = entry
-        .get("name")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| slug.to_owned());
-    let description = entry
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mode = entry
-        .get("mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "primary".to_owned());
-    let (provider_id, model_id, variant) = parse_agent_model(entry);
-    let system = entry
-        .get("system")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let color = entry
-        .get("color")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let fields = CatalogAgentFields::from_entry(slug, entry);
     let file_path: Option<String> = None;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -8035,14 +8087,14 @@ async fn materialize_opencode_agent(
     .bind(&id)
     .bind(project_id)
     .bind(slug)
-    .bind(&name)
-    .bind(&description)
-    .bind(&mode)
-    .bind(&provider_id)
-    .bind(&model_id)
-    .bind(&variant)
-    .bind(&system)
-    .bind(&color)
+    .bind(&fields.name)
+    .bind(&fields.description)
+    .bind(&fields.mode)
+    .bind(&fields.provider_id)
+    .bind(&fields.model_id)
+    .bind(&fields.variant)
+    .bind(&fields.system)
+    .bind(&fields.color)
     .bind(file_path)
     .bind(&now)
     .bind(&now)
@@ -8287,19 +8339,169 @@ struct AgentSyncReport {
     agent_files: Vec<Value>,
 }
 
-/// Scan `<project>/.opencode/agents/*.md` and upsert the board's
-/// read-model agent rows from the files (the single source of truth).
+/// One `agent_files` entry: `synced` when `error` is `None`, else `error`.
+fn agent_file_entry(slug: &str, file_path: &str, error: Option<String>) -> Value {
+    json!({
+        "slug": slug,
+        "file_path": file_path,
+        "status": if error.is_some() { "error" } else { "synced" },
+        "error": error,
+    })
+}
+
+/// Upsert one OpenCode catalog entry into the agent read-model, returning
+/// `true` when a new row was created. The catalog exposes no
+/// steps/max_concurrent/enabled or file path, so an existing row keeps its DB
+/// id and those local columns.
+async fn upsert_catalog_agent(
+    state: &AppState,
+    project_id: &str,
+    slug: &str,
+    fields: &CatalogAgentFields,
+    file_path: &str,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    let now = Utc::now().to_rfc3339();
+    let existing_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(project_id)
+            .bind(slug)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let Some(row_id) = existing_id else {
+        sqlx::query(
+            "INSERT INTO agents \
+             (id, project_id, slug, name, description, mode, provider_id, model_id, \
+              variant, system, color, steps, tags, max_concurrent, enabled, file_path, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', 3, 1, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(project_id)
+        .bind(slug)
+        .bind(&fields.name)
+        .bind(&fields.description)
+        .bind(&fields.mode)
+        .bind(&fields.provider_id)
+        .bind(&fields.model_id)
+        .bind(&fields.variant)
+        .bind(&fields.system)
+        .bind(&fields.color)
+        .bind(file_path)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        return Ok(true);
+    };
+    sqlx::query(
+        "UPDATE agents SET name = ?, description = ?, mode = ?, provider_id = ?, \
+         model_id = ?, variant = ?, system = ?, color = ?, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&fields.name)
+    .bind(&fields.description)
+    .bind(&fields.mode)
+    .bind(&fields.provider_id)
+    .bind(&fields.model_id)
+    .bind(&fields.variant)
+    .bind(&fields.system)
+    .bind(&fields.color)
+    .bind(&now)
+    .bind(&row_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(false)
+}
+
+/// File-backed rows whose slug no longer appears in the sync source: kept so
+/// pinned cards still resolve, but reported as orphaned (never deleted).
+async fn orphaned_file_agent_slugs(
+    state: &AppState,
+    project_id: &str,
+    present_slugs: &HashSet<String>,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let rows =
+        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND file_path IS NOT NULL")
+            .bind(project_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get::<String, _>("slug"))
+        .filter(|slug| !present_slugs.contains(slug))
+        .map(|slug| json!(slug))
+        .collect())
+}
+
+/// Sync the board's read-model agent rows for a project.
 ///
-/// Every existing row for a slug tracks its file, keeping its DB id
-/// stable across edits; the board never writes agent files. Deleted
-/// files keep their row and surface as orphaned, never a silent delete.
-/// Malformed files are reported per-file, never fatal.
+/// When the project directory is visible, scan
+/// `<project>/.opencode/agents/*.md` and upsert from the files (the single
+/// source of truth). When it is not visible (a container path mismatch),
+/// OpenCode's agent catalog is the source instead: project-local catalog
+/// entries are upserted and departed ones are reported orphaned, falling back
+/// to the file scan when the catalog is empty or unreachable.
+///
+/// Every existing row for a slug keeps its DB id stable across edits; the
+/// board never writes agent files. Departed agents keep their row and surface
+/// as orphaned, never a silent delete. Malformed files/entries are reported
+/// per item, never fatal.
 async fn sync_project_agent_files(
     state: &AppState,
     project_id: &str,
     directory: &str,
 ) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
     let mut report = AgentSyncReport::default();
+
+    // When the board cannot see the project directory at all (a container
+    // path mismatch), scanning `.opencode/agents` yields nothing, so fall
+    // back to OpenCode's agent catalog instead. A visible directory keeps the
+    // file scan below as the single source of truth; when the catalog lists
+    // no project-local agents (or the service is unreachable) the scan runs.
+    if !Path::new(directory).exists() {
+        let project_local_agents = fetch_project_local_agents(state, directory).await;
+        if !project_local_agents.is_empty() {
+            let mut present_slugs: HashSet<String> = HashSet::new();
+            for entry in &project_local_agents {
+                let slug = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                present_slugs.insert(slug.clone());
+                // The catalog carries no file path; the conventional location
+                // doubles as the sync-owned marker orphan detection reads.
+                let file_path = format!("{directory}/.opencode/agents/{slug}.md");
+                if !valid_slug(&slug) {
+                    let entry = agent_file_entry(
+                        &slug,
+                        &file_path,
+                        Some(format!("invalid agent slug: {slug}")),
+                    );
+                    report.errors.push(entry.clone());
+                    report.agent_files.push(entry);
+                    continue;
+                }
+                let fields = CatalogAgentFields::from_entry(&slug, entry);
+                if upsert_catalog_agent(state, project_id, &slug, &fields, &file_path).await? {
+                    report.created += 1;
+                } else {
+                    report.updated += 1;
+                }
+                report
+                    .agent_files
+                    .push(agent_file_entry(&slug, &file_path, None));
+            }
+            report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
+            return Ok(report);
+        }
+    }
+
     let agents_dir = Path::new(directory).join(".opencode").join("agents");
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&agents_dir) {
@@ -8320,16 +8522,12 @@ async fn sync_project_agent_files(
             .unwrap_or_default();
         present_slugs.insert(slug.clone());
         let file_path = path.display().to_string();
-        let error_entry = |message: String| {
-            json!({
-                "slug": slug,
-                "file_path": file_path,
-                "status": "error",
-                "error": message,
-            })
-        };
         if !valid_slug(&slug) {
-            let entry = error_entry(format!("invalid agent slug: {slug}"));
+            let entry = agent_file_entry(
+                &slug,
+                &file_path,
+                Some(format!("invalid agent slug: {slug}")),
+            );
             report.errors.push(entry.clone());
             report.agent_files.push(entry);
             continue;
@@ -8340,7 +8538,7 @@ async fn sync_project_agent_files(
         {
             Ok(parsed) => parsed,
             Err(message) => {
-                let entry = error_entry(message);
+                let entry = agent_file_entry(&slug, &file_path, Some(message));
                 report.errors.push(entry.clone());
                 report.agent_files.push(entry);
                 continue;
@@ -8386,12 +8584,9 @@ async fn sync_project_agent_files(
             .await
             .map_err(internal_error)?;
             report.created += 1;
-            report.agent_files.push(json!({
-                "slug": slug,
-                "file_path": file_path,
-                "status": "synced",
-                "error": Value::Null,
-            }));
+            report
+                .agent_files
+                .push(agent_file_entry(&slug, &file_path, None));
             continue;
         };
 
@@ -8434,26 +8629,12 @@ async fn sync_project_agent_files(
             .map_err(internal_error)?;
             report.updated += 1;
         }
-        report.agent_files.push(json!({
-            "slug": slug,
-            "file_path": file_path,
-            "status": "synced",
-            "error": Value::Null,
-        }));
+        report
+            .agent_files
+            .push(agent_file_entry(&slug, &file_path, None));
     }
 
-    let file_rows =
-        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND file_path IS NOT NULL")
-            .bind(project_id)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    for row in &file_rows {
-        let slug: String = row.get("slug");
-        if !present_slugs.contains(&slug) {
-            report.orphaned.push(json!(slug));
-        }
-    }
+    report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
     Ok(report)
 }
 

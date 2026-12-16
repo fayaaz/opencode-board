@@ -1213,6 +1213,220 @@ async fn project_agents_scoped_to_their_project() {
     );
 }
 
+/// `.opencode/agents` sync uses OpenCode's agent API as the source of truth
+/// instead of scanning project files in the container. The board project
+/// directory does not exist on disk at all (there is no `.opencode` tree to
+/// scan), yet a directory-scoped upstream agent must still land in the
+/// read-model, and must be kept (same DB id) as `orphaned` once it disappears
+/// from the upstream catalog.
+#[tokio::test]
+async fn sync_uses_opencode_agent_api_when_project_dir_missing() {
+    let root = temp_project_root();
+    // Intentionally NOT created on disk: no `.opencode/agents` directory.
+    let ghost_dir = root.join("ghost-project");
+    assert!(
+        !ghost_dir.exists(),
+        "test premise: project directory must not exist on disk, got: {}",
+        ghost_dir.display()
+    );
+
+    let worktree_dir = root.join("worktree-task-y").display().to_string();
+    let (fake_url, fake) = spawn_fake_opencode(&root, &worktree_dir).await;
+    {
+        let mut st = fake.lock().expect("fake state lock");
+        st.project_agents.push((
+            ghost_dir.display().to_string(),
+            json!({
+                "id": "project-only",
+                "name": "Project Only",
+                "mode": "subagent",
+                "description": "Defined only in OpenCode's catalog",
+                "model": {
+                    "id": "muse-ember-1.1-free",
+                    "providerID": "opencode-go",
+                    "variant": "high"
+                }
+            }),
+        ));
+    }
+
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![root.clone()];
+    let app = build_app(config).await.expect("build_app should succeed");
+
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
+    let cookie = session_cookie_pair(&headers);
+
+    let (status, _h, project) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Ghost", "directory": ghost_dir.display().to_string() }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project with a not-on-disk directory should succeed, got: {project}"
+    );
+    let project_id = project["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
+        .to_owned();
+
+    // --- first sync: the upstream catalog is the only source of the agent ---
+    let (status, _h, sync_body) = request_json(
+        app.clone(),
+        "POST",
+        &format!("/api/projects/{project_id}/agents/sync"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "POST /agents/sync should return 200, got status={status} body={sync_body}"
+    );
+    assert!(
+        sync_body["created"].as_i64().unwrap_or(0) >= 1,
+        "sync must create the project-local agent from the OpenCode catalog even though \
+         the project directory has no files, got: {sync_body}"
+    );
+    let agent_files = sync_body["agent_files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agent_files should be an array, got: {sync_body}"));
+    assert!(
+        agent_files
+            .iter()
+            .any(|f| f["slug"] == json!("project-only") && f["status"] == json!("synced")),
+        "project-only should be reported synced from the catalog, got: {sync_body}"
+    );
+    assert!(
+        !agent_files
+            .iter()
+            .any(|f| f["slug"] == json!("project-only") && f["status"] == json!("error")),
+        "project-only should not be an error entry, got: {sync_body}"
+    );
+
+    // Evidence for HOW the catalog was read: one directory-scoped and one
+    // unscoped `GET /api/agent` call (project-local = scoped minus unscoped).
+    let calls = fake.lock().expect("fake state lock").calls.clone();
+    let scoped = format!("GET /api/agent dir={}", ghost_dir.display());
+    assert!(
+        calls.iter().any(|call| call == &scoped),
+        "sync should fetch the agent catalog scoped to the project directory ({scoped:?}), \
+         got calls: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call == "GET /api/agent dir="),
+        "sync should also fetch the unscoped agent catalog to tell project-local agents \
+         apart from builtins/globals, got calls: {calls:?}"
+    );
+
+    let (status, _h, listed) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents after sync should succeed, got: {listed}"
+    );
+    let agents = listed["agents"].as_array().expect("agents array");
+    let profile = agents
+        .iter()
+        .find(|a| a["slug"] == json!("project-only"))
+        .unwrap_or_else(|| {
+            panic!("project-only should be in the agents list after sync, got: {listed}")
+        })
+        .clone();
+    assert_eq!(profile["name"], json!("Project Only"), "profile: {profile}");
+    assert_eq!(
+        profile["description"],
+        json!("Defined only in OpenCode's catalog"),
+        "profile: {profile}"
+    );
+    assert_eq!(profile["mode"], json!("subagent"), "profile: {profile}");
+    assert_eq!(
+        profile["provider_id"],
+        json!("opencode-go"),
+        "profile: {profile}"
+    );
+    assert_eq!(
+        profile["model_id"],
+        json!("muse-ember-1.1-free"),
+        "profile: {profile}"
+    );
+    assert_eq!(profile["variant"], json!("high"), "profile: {profile}");
+    let first_id = agent_id_of(&profile);
+
+    // --- second sync: the agent vanished upstream -> kept, reported orphaned ---
+    {
+        let mut st = fake.lock().expect("fake state lock");
+        st.project_agents
+            .retain(|(_, entry)| entry["id"] != json!("project-only"));
+    }
+    let (status, _h, sync_body) = request_json(
+        app.clone(),
+        "POST",
+        &format!("/api/projects/{project_id}/agents/sync"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second sync should return 200, got status={status} body={sync_body}"
+    );
+    let orphaned = sync_body["orphaned"]
+        .as_array()
+        .unwrap_or_else(|| panic!("orphaned should be an array, got: {sync_body}"));
+    assert!(
+        orphaned.iter().any(|slug| slug == &json!("project-only")),
+        "project-only should be reported orphaned after vanishing upstream, got: {sync_body}"
+    );
+
+    let (status, _h, listed) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {listed}"
+    );
+    let agents = listed["agents"].as_array().expect("agents array");
+    let kept = agents
+        .iter()
+        .find(|a| a["slug"] == json!("project-only"))
+        .unwrap_or_else(|| panic!("orphaned agent row must be kept, not deleted, got: {listed}"));
+    assert_eq!(
+        agent_id_of(kept),
+        first_id,
+        "the kept orphan must keep its DB id, got: {kept}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. import_global_agent_profile_fields (+409 duplicate, 404 unknown, 401 unauth)
 // ---------------------------------------------------------------------------
