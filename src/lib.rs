@@ -244,6 +244,12 @@ struct AppState {
     review_timeout_secs: u64,
     review_poll_interval_ms: u64,
     host_bridge: HostBridgeMode,
+    /// Process-instance id recorded on claimed AI review rows so a restarted
+    /// process can tell a dead owner's 'reviewing' row from its own live run.
+    instance_id: String,
+    /// Card ids with a live in-process review task/run; reconciliation never
+    /// starts a second poller for a review this process already owns.
+    review_runs: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 fn publish_json(state: &AppState, payload: Value) {
@@ -5299,6 +5305,49 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             review_session_id.clone(),
         );
         obj.insert("review_round".to_owned(), review_rounds.clone());
+        // Additive in-flight review run ownership/lease surfacing: expose the
+        // owner + lease, the heartbeat age and a computed `stale` flag so the
+        // API/UI can distinguish an abandoned 'reviewing' run (dead board
+        // process, missing owner or expired lease) from a healthy one.
+        let review_owner = row
+            .try_get::<Option<String>, _>("review_owner")
+            .ok()
+            .flatten();
+        let review_lease_expires_at = row
+            .try_get::<Option<String>, _>("review_lease_expires_at")
+            .ok()
+            .flatten();
+        let now = Utc::now();
+        let review_age_secs = if review_status
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        {
+            review_updated_at
+                .as_str()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| {
+                    now.signed_duration_since(dt.with_timezone(&Utc))
+                        .num_seconds()
+                        .max(0)
+                })
+                .map(|secs| json!(secs))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let review_stale = review_status.as_str() == Some("reviewing") && {
+            let owner_missing = review_owner
+                .as_deref()
+                .map(|owner| owner.trim().is_empty())
+                .unwrap_or(true);
+            let lease_expired = review_lease_expires_at
+                .as_deref()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc) <= now)
+                .unwrap_or(true);
+            owner_missing || lease_expired
+        };
         let mut review = serde_json::Map::new();
         review.insert("status".to_owned(), review_status);
         review.insert("verdict".to_owned(), review_verdict);
@@ -5311,6 +5360,22 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         review.insert("rounds".to_owned(), review_rounds.clone());
         review.insert("error".to_owned(), review_error);
         review.insert("updated_at".to_owned(), review_updated_at);
+        review.insert(
+            "owner".to_owned(),
+            review_owner
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        review.insert(
+            "lease_expires_at".to_owned(),
+            review_lease_expires_at
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        review.insert("age_secs".to_owned(), review_age_secs);
+        review.insert("stale".to_owned(), json!(review_stale));
         // Additive reviewer-session identity/status object for the UI: the
         // same audit data as `review`, plus the `id`/`round` alias keys so
         // the drawer can open the reviewer transcript by session id.
@@ -12879,6 +12944,87 @@ enum ReviewerRunError {
     Failed(String),
 }
 
+/// Guard for an in-process review run. Dropping it removes the card id from
+/// the live-run registry so reconciliation may recover the row if the task
+/// exits without finalizing the review.
+struct ReviewRunGuard {
+    registry: Arc<std::sync::Mutex<HashSet<String>>>,
+    card_id: String,
+}
+
+impl Drop for ReviewRunGuard {
+    fn drop(&mut self) {
+        match self.registry.lock() {
+            Ok(mut runs) => {
+                runs.remove(&self.card_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(&self.card_id);
+            }
+        }
+    }
+}
+
+fn claim_review_run(state: &AppState, card_id: &str) -> Option<ReviewRunGuard> {
+    let mut runs = match state.review_runs.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !runs.insert(card_id.to_owned()) {
+        return None;
+    }
+    Some(ReviewRunGuard {
+        registry: state.review_runs.clone(),
+        card_id: card_id.to_owned(),
+    })
+}
+
+fn review_lease_expiry(timeout_secs: u64) -> String {
+    let lease_secs = timeout_secs.saturating_mul(10).clamp(60, 24 * 60 * 60);
+    (Utc::now() + chrono::Duration::seconds(lease_secs as i64)).to_rfc3339()
+}
+
+async fn touch_review_heartbeat(
+    pool: &SqlitePool,
+    card_id: &str,
+    session_id: &str,
+    timeout_secs: u64,
+) {
+    let now = Utc::now().to_rfc3339();
+    let lease = review_lease_expiry(timeout_secs);
+    let _ = sqlx::query(
+        "UPDATE cards SET review_updated_at = ?, review_lease_expires_at = ? \
+         WHERE id = ? AND review_status = 'reviewing' AND review_session_id = ?",
+    )
+    .bind(&now)
+    .bind(&lease)
+    .bind(card_id)
+    .bind(session_id)
+    .execute(pool)
+    .await;
+}
+
+/// Clear a stale in-flight review marker when a human action (approve /
+/// landing) supersedes it, so a late reviewer result cannot overwrite it.
+async fn clear_stale_review_marker_for_action(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<(), sqlx::Error> {
+    let cleared = sqlx::query(
+        "UPDATE cards SET review_status = NULL, review_verdict = NULL, \
+         review_feedback = NULL, review_error = NULL, review_updated_at = NULL, \
+         review_owner = NULL, review_lease_expires_at = NULL \
+         WHERE id = ? AND review_status = 'reviewing'",
+    )
+    .bind(card_id)
+    .execute(pool)
+    .await?;
+    if cleared.rows_affected() > 0 {
+        revoke_review_tokens_for_card_best_effort(pool, card_id).await;
+    }
+    Ok(())
+}
+
 /// The one-shot tool-submitted verdict recorded for `(card, review round)`,
 /// if the reviewer already submitted one.
 async fn review_verdict_submission(
@@ -13060,6 +13206,22 @@ async fn run_reviewer_session(
 
     // The reviewer timeout is an idle/no-progress window (reset by transcript
     // progress), bounded by an overall hard cap of 10x from prompt start.
+    poll_reviewer_session(state, card_id, &session_id, run.round, timeout_secs)
+        .await
+        .map_err(|err| (Some(session_id), err))
+}
+
+/// Poll an existing reviewer session for its terminal verdict (or structured
+/// submission), with the idle/no-progress timeout and overall 10x hard cap.
+/// Shared by freshly started reviews and re-attached reviews recovered after
+/// a board restart.
+async fn poll_reviewer_session(
+    state: &AppState,
+    card_id: &str,
+    session_id: &str,
+    round: u32,
+    timeout_secs: u64,
+) -> Result<ReviewerResult, ReviewerRunError> {
     let idle_timeout = std::time::Duration::from_secs(timeout_secs);
     let started = tokio::time::Instant::now();
     let mut idle_deadline = started + idle_timeout;
@@ -13093,7 +13255,7 @@ async fn run_reviewer_session(
                             &json!({}),
                         )
                         .await;
-                    return Err((Some(session_id), ReviewerRunError::Aborted));
+                    return Err(ReviewerRunError::Aborted);
                 }
             }
             Ok(None) => {
@@ -13103,12 +13265,12 @@ async fn run_reviewer_session(
                         &json!({}),
                     )
                     .await;
-                return Err((Some(session_id), ReviewerRunError::Aborted));
+                return Err(ReviewerRunError::Aborted);
             }
             Err(_) => {}
         }
         if let Some(result) =
-            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+            review_verdict_submission(&state.pool, card_id, i64::from(round)).await
         {
             return Ok(result);
         }
@@ -13123,7 +13285,7 @@ async fn run_reviewer_session(
         {
             Ok(value) => {
                 if let Some(result) =
-                    review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+                    review_verdict_submission(&state.pool, card_id, i64::from(round)).await
                 {
                     return Ok(result);
                 }
@@ -13134,6 +13296,7 @@ async fn run_reviewer_session(
                 {
                     idle_deadline =
                         (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
+                    touch_review_heartbeat(&state.pool, card_id, session_id, timeout_secs).await;
                 }
                 previous_transcript_snapshot = Some(transcript_snapshot);
                 if !texts.is_empty() {
@@ -13143,18 +13306,19 @@ async fn run_reviewer_session(
                     };
                     let is_active = active
                         .as_ref()
-                        .map(|set| set.contains(&session_id))
+                        .map(|set| set.contains(session_id))
                         .unwrap_or(false);
-                    if !is_active {
-                        return Ok(ReviewerResult::Texts(texts));
-                    }
                     let running_tool = transcript_has_running_tool_part(&value);
                     let terminal = reviewer_reply_is_terminal(&value);
                     let in_flight = reviewer_reply_is_in_flight(&value);
                     let snapshot = texts.join("\n");
                     let stable =
                         !in_flight && previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
-                    if !running_tool && (terminal || stable) {
+                    // An inactive session counts as finished unless its
+                    // transcript still shows a running tool/in-flight step
+                    // (e.g. re-attached recovery where the active list no
+                    // longer enumerates the existing reviewer session).
+                    if !running_tool && (terminal || stable || !is_active) {
                         return Ok(ReviewerResult::Texts(texts));
                     }
                     previous_reply_snapshot = Some(snapshot);
@@ -13163,7 +13327,7 @@ async fn run_reviewer_session(
             Err(_err) => {}
         }
         if let Some(result) =
-            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+            review_verdict_submission(&state.pool, card_id, i64::from(round)).await
         {
             return Ok(result);
         }
@@ -13182,7 +13346,7 @@ async fn run_reviewer_session(
             } else {
                 format!("reviewer session timed out after {timeout_secs}s")
             };
-            return Err((Some(session_id), ReviewerRunError::Failed(error)));
+            return Err(ReviewerRunError::Failed(error));
         }
     }
 }
@@ -13201,7 +13365,8 @@ async fn finish_ai_review_failure(
         "UPDATE cards SET review_status = 'failed', review_verdict = 'needs_human', \
          review_feedback = ?, review_error = ?, review_session_id = COALESCE(?, review_session_id), \
          review_agent = ?, review_provider_id = ?, review_model = ?, review_variant = ?, \
-         review_updated_at = ?, updated_at = ? \
+         review_updated_at = ?, review_owner = NULL, review_lease_expires_at = NULL, \
+         updated_at = ? \
          WHERE id = ? AND review_status = 'reviewing'",
     )
     .bind(feedback_excerpt)
@@ -13329,7 +13494,8 @@ async fn apply_ai_review_outcome(
                  review_feedback = ?, review_error = NULL, review_agent = ?, \
                  review_provider_id = ?, review_model = ?, review_variant = ?, \
                  review_session_id = COALESCE(?, review_session_id), \
-                 review_updated_at = ?, updated_at = ? \
+                 review_updated_at = ?, review_owner = NULL, review_lease_expires_at = NULL, \
+                 updated_at = ? \
                  WHERE id = ? AND review_status = 'reviewing'",
             )
             .bind(&feedback)
@@ -13457,7 +13623,8 @@ async fn apply_ai_review_outcome(
                          review_feedback = ?, review_error = NULL, review_agent = ?, \
                          review_provider_id = ?, review_model = ?, review_variant = ?, \
                          review_session_id = COALESCE(?, review_session_id), \
-                         review_updated_at = ?, updated_at = ? \
+                         review_updated_at = ?, review_owner = NULL, \
+                         review_lease_expires_at = NULL, updated_at = ? \
                          WHERE id = ? AND review_status = 'reviewing' AND list_id = ?",
                     )
                     .bind(&in_progress_id)
@@ -13507,7 +13674,8 @@ async fn apply_ai_review_outcome(
                          review_error = ?, review_agent = ?, review_provider_id = ?, \
                          review_model = ?, review_variant = ?, \
                          review_session_id = COALESCE(?, review_session_id), \
-                         review_updated_at = ?, updated_at = ? \
+                         review_updated_at = ?, review_owner = NULL, \
+                         review_lease_expires_at = NULL, updated_at = ? \
                          WHERE id = ? AND review_status = 'reviewing'",
                     )
                     .bind(&feedback)
@@ -13558,7 +13726,8 @@ async fn apply_ai_review_outcome(
                      review_error = NULL, review_agent = ?, review_provider_id = ?, \
                      review_model = ?, review_variant = ?, \
                      review_session_id = COALESCE(?, review_session_id), \
-                     review_updated_at = ?, updated_at = ? \
+                     review_updated_at = ?, review_owner = NULL, \
+                     review_lease_expires_at = NULL, updated_at = ? \
                      WHERE id = ? AND review_status = 'reviewing'",
                 )
                 .bind(&feedback)
@@ -13599,7 +13768,8 @@ async fn apply_ai_review_outcome(
                  review_verdict = 'needs_human', review_feedback = ?, review_error = NULL, \
                  review_agent = ?, review_provider_id = ?, review_model = ?, \
                  review_variant = ?, review_session_id = COALESCE(?, review_session_id), \
-                 review_updated_at = ?, updated_at = ? \
+                 review_updated_at = ?, review_owner = NULL, review_lease_expires_at = NULL, \
+                 updated_at = ? \
                  WHERE id = ? AND review_status = 'reviewing'",
             )
             .bind(&feedback)
@@ -13875,6 +14045,7 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
          FROM cards c JOIN lists l ON l.id = c.list_id \
          WHERE l.kind = 'review' \
          AND (c.review_status IS NULL OR c.review_status = 'pending') \
+         AND (c.landing_status IS NULL OR c.landing_status NOT IN ('landing', 'landed', 'needs-input')) \
          ORDER BY c.updated_at ASC, c.rowid ASC",
     )
     .fetch_all(&state.pool)
@@ -13891,15 +14062,27 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
         if !settings.review.is_ai_mode() || settings.review.trigger != "review" {
             continue;
         }
+        let Some(run_guard) = claim_review_run(state, &card_id) else {
+            continue;
+        };
+        let timeout_secs = settings
+            .review
+            .timeout_secs
+            .unwrap_or(state.review_timeout_secs)
+            .max(1);
+        let lease = review_lease_expiry(timeout_secs);
         let now = Utc::now().to_rfc3339();
         let claimed = sqlx::query(
             "UPDATE cards SET review_status = 'reviewing', review_verdict = NULL, \
              review_feedback = NULL, review_error = NULL, \
              review_agent = NULL, review_provider_id = NULL, review_model = NULL, \
              review_variant = NULL, review_session_id = NULL, \
+             review_owner = ?, review_lease_expires_at = ?, \
              review_rounds = review_rounds + 1, review_updated_at = ?, updated_at = ? \
              WHERE id = ? AND (review_status IS NULL OR review_status = 'pending')",
         )
+        .bind(&state.instance_id)
+        .bind(&lease)
         .bind(&now)
         .bind(&now)
         .bind(&card_id)
@@ -13915,6 +14098,7 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
         let review_project_id = project_id.clone();
         let review_settings = settings.review;
         tokio::spawn(async move {
+            let _run_guard = run_guard;
             run_ai_review(
                 review_state,
                 review_card_id,
@@ -13926,6 +14110,293 @@ async fn process_pending_ai_reviews(state: &AppState) -> Result<usize, (StatusCo
         started += 1;
     }
     Ok(started)
+}
+
+async fn review_audit_for_recovery(
+    state: &AppState,
+    row: &sqlx::sqlite::SqliteRow,
+    project_id: &str,
+    settings: &ReviewSettings,
+) -> ReviewAudit {
+    let mut audit = resolve_review_audit(state, project_id, settings).await;
+    let text_col = |name: &str| -> Option<String> {
+        row.try_get::<Option<String>, _>(name)
+            .ok()
+            .flatten()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(agent) = text_col("review_agent") {
+        audit.agent = agent;
+    }
+    if let Some(value) = text_col("review_provider_id") {
+        audit.provider_id = Some(value);
+    }
+    if let Some(value) = text_col("review_model") {
+        audit.model = Some(value);
+    }
+    if let Some(value) = text_col("review_variant") {
+        audit.variant = Some(value);
+    }
+    audit.session_id = text_col("review_session_id");
+    audit
+}
+
+/// Re-attach to an existing reviewer session after a board restart: poll the
+/// same session/transcript without creating a new session or re-prompting it.
+async fn resume_reviewer_session(
+    state: AppState,
+    card_id: String,
+    project_id: String,
+    session_id: String,
+    settings: ReviewSettings,
+    _guard: ReviewRunGuard,
+) {
+    let row = match fetch_card_row(&state.pool, &card_id).await {
+        Ok(Some(row)) => row,
+        _ => return,
+    };
+    let round: u32 = row
+        .try_get::<Option<i64>, _>("review_rounds")
+        .ok()
+        .flatten()
+        .unwrap_or(1)
+        .max(1) as u32;
+    let audit = review_audit_for_recovery(&state, &row, &project_id, &settings).await;
+    let timeout_secs = settings
+        .timeout_secs
+        .unwrap_or(state.review_timeout_secs)
+        .max(1);
+    let poll_result =
+        poll_reviewer_session(&state, &card_id, &session_id, round, timeout_secs).await;
+    revoke_review_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    match poll_result {
+        Err(ReviewerRunError::Aborted) => {}
+        Err(ReviewerRunError::Failed(error)) => {
+            finish_ai_review_failure(&state, &card_id, &project_id, &audit, round, &error, None)
+                .await;
+        }
+        Ok(output) => {
+            apply_ai_review_outcome(
+                &state,
+                &card_id,
+                &project_id,
+                &settings,
+                round,
+                &audit,
+                output,
+            )
+            .await;
+        }
+    }
+}
+
+/// Reconcile persisted `review_status='reviewing'` rows left behind by a dead
+/// board process: recover a persisted submission/terminal transcript verdict,
+/// re-attach a poller to a still-live reviewer session, or finalize with an
+/// actionable needs-human/failed reason. Rows owned by a live in-process run
+/// are skipped; cleared/finalized rows never overwrite human actions.
+async fn reconcile_stale_ai_reviews(state: &AppState) -> Result<usize, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT c.id AS id, c.project_id AS project_id, l.kind AS kind, \
+                c.review_rounds AS review_rounds, \
+                c.review_session_id AS review_session_id, \
+                c.landing_status AS landing_status \
+         FROM cards c JOIN lists l ON l.id = c.list_id \
+         WHERE c.review_status = 'reviewing' \
+         ORDER BY c.review_updated_at ASC, c.rowid ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    let mut reconciled = 0usize;
+    for row in rows {
+        let card_id: String = row.get("id");
+        let project_id: String = row.get("project_id");
+        let kind: String = row.get("kind");
+        let landing_status: Option<String> = row
+            .try_get::<Option<String>, _>("landing_status")
+            .ok()
+            .flatten();
+        // A review run owned by a live in-process task is never reconciled.
+        {
+            let runs = match state.review_runs.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if runs.contains(&card_id) {
+                continue;
+            }
+        }
+        // Claim this stale card for in-process reconciliation so concurrent
+        // startup/tick passes cannot double-apply the verdict.
+        let Some(guard) = claim_review_run(state, &card_id) else {
+            continue;
+        };
+        let landing_active = matches!(
+            landing_status.as_deref(),
+            Some("landing" | "landed" | "needs-input")
+        );
+        if kind != "review" || landing_active {
+            // Card already left Review or a human landing is in progress:
+            // clear the orphaned marker without applying any verdict/comment.
+            let now = Utc::now().to_rfc3339();
+            let cleared = sqlx::query(
+                "UPDATE cards SET review_status = NULL, review_verdict = NULL, \
+                 review_feedback = NULL, review_error = NULL, \
+                 review_updated_at = NULL, review_owner = NULL, \
+                 review_lease_expires_at = NULL, updated_at = ? \
+                 WHERE id = ? AND review_status = 'reviewing'",
+            )
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await;
+            if let Ok(done) = cleared {
+                if done.rows_affected() > 0 {
+                    revoke_review_tokens_for_card_best_effort(&state.pool, &card_id).await;
+                    publish_board_changed(state, &project_id, Some(&card_id));
+                    reconciled += 1;
+                }
+            }
+            continue;
+        }
+        let settings = match fetch_project_settings(&state.pool, &project_id).await {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(_) => continue,
+        };
+        let round_i: i64 = row
+            .try_get::<Option<i64>, _>("review_rounds")
+            .ok()
+            .flatten()
+            .unwrap_or(1)
+            .max(1);
+        let round = round_i as u32;
+        let mut audit = review_audit_for_recovery(state, &row, &project_id, &settings.review).await;
+        // 1) A structured verdict submission recorded before the restart.
+        if let Some(output) = review_verdict_submission(&state.pool, &card_id, round_i).await {
+            apply_ai_review_outcome(
+                state,
+                &card_id,
+                &project_id,
+                &settings.review,
+                round,
+                &audit,
+                output,
+            )
+            .await;
+            reconciled += 1;
+            continue;
+        }
+        let session_id = row
+            .try_get::<Option<String>, _>("review_session_id")
+            .ok()
+            .flatten()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let Some(session_id) = session_id else {
+            let error = "AI review was interrupted by a board restart before a reviewer session was recorded; no reviewer transcript or verdict exists to recover. Retry by moving the card out of Review and back, or approve/request changes manually.";
+            finish_ai_review_failure(state, &card_id, &project_id, &audit, round, error, None)
+                .await;
+            reconciled += 1;
+            continue;
+        };
+        audit.session_id = Some(session_id.clone());
+        let active = match state.oc_get_value("/api/session/active").await {
+            Ok(value) => parse_active_sessions(&value),
+            Err(_) => None,
+        };
+        let is_active = active
+            .as_ref()
+            .map(|set| set.contains(&session_id))
+            .unwrap_or(false);
+        let transcript = state
+            .oc_get_value(&format!("/api/session/{session_id}/message"))
+            .await
+            .ok();
+        if let Some(value) = transcript.as_ref() {
+            let texts = extract_assistant_texts(value);
+            let running_tool = transcript_has_running_tool_part(value);
+            let in_flight = reviewer_reply_is_in_flight(value);
+            if !is_active && !running_tool && !in_flight {
+                if !texts.is_empty() {
+                    // Session ended with a transcript: apply its terminal
+                    // text verdict (or actionable no-verdict failure).
+                    apply_ai_review_outcome(
+                        state,
+                        &card_id,
+                        &project_id,
+                        &settings.review,
+                        round,
+                        &audit,
+                        ReviewerResult::Texts(texts),
+                    )
+                    .await;
+                    reconciled += 1;
+                    continue;
+                }
+                let error = format!(
+                    "AI reviewer session {session_id} is missing/unavailable after a board restart (no transcript or verdict was found); the review could not be recovered. Retry by moving the card out of Review and back, or approve/request changes manually."
+                );
+                finish_ai_review_failure(state, &card_id, &project_id, &audit, round, &error, None)
+                    .await;
+                reconciled += 1;
+                continue;
+            }
+            // Session still live (active or showing an in-progress step):
+            // re-attach the poller to the existing session below.
+        } else if !is_active {
+            let error = format!(
+                "AI reviewer session {session_id} is missing/unavailable after a board restart (its transcript could not be loaded); the review could not be recovered. Retry by moving the card out of Review and back, or approve/request changes manually."
+            );
+            finish_ai_review_failure(state, &card_id, &project_id, &audit, round, &error, None)
+                .await;
+            reconciled += 1;
+            continue;
+        }
+        let timeout_secs = settings
+            .review
+            .timeout_secs
+            .unwrap_or(state.review_timeout_secs)
+            .max(1);
+        let now = Utc::now().to_rfc3339();
+        let lease = review_lease_expiry(timeout_secs);
+        let attached = sqlx::query(
+            "UPDATE cards SET review_owner = ?, review_lease_expires_at = ?, \
+             review_updated_at = ? WHERE id = ? AND review_status = 'reviewing' \
+             AND review_session_id = ?",
+        )
+        .bind(&state.instance_id)
+        .bind(&lease)
+        .bind(&now)
+        .bind(&card_id)
+        .bind(&session_id)
+        .execute(&state.pool)
+        .await;
+        // The conditional UPDATE lost the row (e.g. a human action cleared the
+        // marker meanwhile): never attach a poller to a superseded review.
+        match attached {
+            Ok(done) if done.rows_affected() == 0 => continue,
+            _ => {}
+        }
+        let resume_state = state.clone();
+        let resume_card_id = card_id.clone();
+        let resume_project_id = project_id.clone();
+        let resume_settings = settings.review.clone();
+        tokio::spawn(async move {
+            resume_reviewer_session(
+                resume_state,
+                resume_card_id,
+                resume_project_id,
+                session_id,
+                resume_settings,
+                guard,
+            )
+            .await;
+        });
+        reconciled += 1;
+    }
+    Ok(reconciled)
 }
 
 /// Clear per-generation review verdict/status when a card enters Review so
@@ -13942,7 +14413,8 @@ async fn reset_card_review_generation(
     if entering_review || leaving_review {
         sqlx::query(
             "UPDATE cards SET review_status = NULL, review_verdict = NULL, \
-             review_feedback = NULL, review_error = NULL, review_updated_at = NULL \
+             review_feedback = NULL, review_error = NULL, review_updated_at = NULL, \
+             review_owner = NULL, review_lease_expires_at = NULL \
              WHERE id = ?",
         )
         .bind(card_id)
@@ -15137,6 +15609,10 @@ async fn coordinator_tick_inner(
     // AI/hybrid reviewer and start each reviewer in the background. The
     // default `human` mode never matches, so behaviour is unchanged.
     let _ = process_pending_ai_reviews(state).await?;
+    // Reconcile stale 'reviewing' markers left by a dead/restarted board
+    // process (re-attach live reviewer sessions, recover verdicts, or
+    // finalize with an actionable reason); never double-runs live reviews.
+    let _ = reconcile_stale_ai_reviews(state).await?;
 
     if dispatched + completed + failed + accepted > 0 || permission_changed {
         for affected_project_id in &affected_project_ids {
@@ -22337,6 +22813,9 @@ async fn start_landing_for_review_card(
         if let Some(mut host) = approval_host.take() {
             host.cleanup().await;
         }
+        clear_stale_review_marker_for_action(&state.pool, &card_id)
+            .await
+            .map_err(internal_error)?;
         let done_id = list_id_for_kind(&state.pool, &project_id, "done")
             .await?
             .ok_or_else(|| internal_error("done list missing"))?;
@@ -22363,6 +22842,9 @@ async fn start_landing_for_review_card(
         }
         return Err(conflict("landing already in progress"));
     }
+    clear_stale_review_marker_for_action(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
     let branch = format!("board/{}", card_id8(&card_id));
     let now = Utc::now().to_rfc3339();
     if let Err(err) = sqlx::query(
@@ -23582,7 +24064,8 @@ async fn request_changes_card(
     sqlx::query(
         "UPDATE cards SET list_id = ?, session_seen_active = 0, \
          review_status = NULL, review_verdict = NULL, review_feedback = NULL, \
-         review_error = NULL, updated_at = ? WHERE id = ?",
+         review_error = NULL, review_owner = NULL, review_lease_expires_at = NULL, \
+         updated_at = ? WHERE id = ?",
     )
     .bind(&in_progress_id)
     .bind(&now)
@@ -30642,6 +31125,8 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         acceptance_grace_secs: config.acceptance_grace_secs,
         review_timeout_secs: config.review_timeout_secs,
         review_poll_interval_ms: config.review_poll_interval_ms,
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        review_runs: Arc::new(std::sync::Mutex::new(HashSet::new())),
         chat_reply_timeout_secs: config.chat_reply_timeout_secs,
         board_url,
         tx,
@@ -30677,6 +31162,15 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     .bind(Utc::now().to_rfc3339())
     .execute(&state.pool)
     .await;
+
+    // Startup AI review reconciliation: recover `review_status='reviewing'`
+    // rows left by a dead/restarted board process once at startup even when
+    // the coordinator loop is disabled (the coordinator tick also runs it).
+    match reconcile_stale_ai_reviews(&state).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "reconciled stale AI reviews on startup"),
+        Err(err) => tracing::error!("startup AI review reconciliation failed: {err:?}"),
+    }
 
     {
         let relay_state = state.clone();
