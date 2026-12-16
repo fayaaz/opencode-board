@@ -23911,10 +23911,6 @@ fn format_coordinator_snapshot_lines(snapshot: &CoordinatorBoardSnapshot) -> Str
         "Project settings: {}\n",
         snapshot.settings.to_storage_json()
     ));
-    out.push_str(&format!(
-        "Review workflow settings: {}\n",
-        snapshot.settings.review.to_storage_json()
-    ));
     out
 }
 
@@ -24803,15 +24799,14 @@ async fn post_coordinator_chat(
                         "Agents: {}\n",
                         board_snapshot.agents.join(", ")
                     ));
+                    // With no stored snapshot the coordinator has no prior
+                    // settings context to diff against, so send them once.
+                    followup_context.push_str(&format!(
+                        "Project settings: {}\n",
+                        board_snapshot.settings.to_storage_json()
+                    ));
                 }
             }
-            // Always carry the current project settings (including
-            // ticket_start.default_agent) so a follow-up never acts on a
-            // stale default agent or workflow configuration.
-            followup_context.push_str(&format!(
-                "Project settings: {}\n",
-                board_snapshot.settings.to_storage_json()
-            ));
         }
         if token_expiry_note {
             followup_context.push_str(
@@ -25261,9 +25256,19 @@ async fn post_coordinator_chat(
     // Refresh the primed snapshot now that this turn's actions are
     // applied: the next turn's delta is computed against the board as
     // the coordinator last saw it (its own actions included), so only
-    // genuinely external changes are reported then.
+    // genuinely external changes are reported then (settings are the
+    // exception, handled below).
     match fetch_coordinator_board_snapshot(&state, &project_id).await {
-        Ok(fresh_snapshot) => {
+        Ok(mut fresh_snapshot) => {
+            if fresh_snapshot.settings != board_snapshot.settings {
+                // Settings are the exception to "own actions are already
+                // seen": keep the pre-turn settings in the persisted
+                // snapshot so a change made during this turn (by its own
+                // actions or an external edit) is surfaced once on the next
+                // turn as a compact "Project settings changed" delta
+                // instead of being silently dropped.
+                fresh_snapshot.settings = board_snapshot.settings.clone();
+            }
             persist_primed_coordinator_snapshot(
                 &state,
                 &project_id,

@@ -2047,9 +2047,18 @@ async fn chat_update_review_settings_alias_and_context() {
         first.contains("update_project_settings{") && first.contains("review?:"),
         "coordinator prompt advertises review settings: {first}"
     );
+    let first_compact: String = first.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        first.contains("Review workflow settings:") && first.contains("\"mode\":\"human\""),
-        "coordinator context includes current review settings: {first}"
+        first.contains("Project settings:")
+            && first_compact.contains("\"review\":{")
+            && first_compact.contains("\"mode\":\"human\""),
+        "coordinator context includes current review settings inside the single \
+         Project settings block: {first}"
+    );
+    assert!(
+        !first.contains("Review workflow settings:"),
+        "coordinator context must not duplicate review settings under a separate \
+         'Review workflow settings:' key: {first}"
     );
 
     let (status, _h, settings) = get_json(
