@@ -6,14 +6,14 @@
 //! host bridge is unavailable).
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -532,6 +532,9 @@ struct FakeState {
     from_prefix: String,
     to_prefix: String,
     host_operations: Vec<String>,
+    sessions: HashMap<String, String>,
+    shell_counter: u32,
+    shell_messages: Vec<(String, Value)>,
 }
 
 async fn fake_create_session(
@@ -545,6 +548,22 @@ async fn fake_create_session(
     st.calls.push(format!("POST /api/session {raw}"));
     st.session_counter += 1;
     let id = format!("host_ses_{}", st.session_counter);
+    let directory = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("location")
+                .and_then(|loc| loc.get("directory"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let directory = if !st.from_prefix.is_empty() {
+        directory.replace(&st.from_prefix, &st.to_prefix)
+    } else {
+        directory
+    };
+    st.sessions.insert(id.clone(), directory);
     Ok(Json(
         json!({ "data": { "id": id, "projectID": "oc-host" } }),
     ))
@@ -666,6 +685,102 @@ async fn fake_session_prompt(
     Ok(Json(json!({ "data": {} })))
 }
 
+async fn fake_session_move(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let directory = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("directory")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut st = state.lock().expect("fake state lock");
+    st.calls.push(format!("POST /api/session/{id}/move {raw}"));
+    let directory = if !st.from_prefix.is_empty() {
+        directory.replace(&st.from_prefix, &st.to_prefix)
+    } else {
+        directory
+    };
+    st.sessions.insert(id, directory);
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let cwd = {
+        let mut st = state.lock().expect("fake state lock");
+        st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
+        st.sessions.get(&id).cloned().unwrap_or_default()
+    };
+    let output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .current_dir(&cwd)
+        .kill_on_drop(true)
+        .output()
+        .await;
+    let (status, exit, combined) = match output {
+        Ok(out) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            (
+                "exited".to_owned(),
+                Some(out.status.code().unwrap_or(1) as i64),
+                combined,
+            )
+        }
+        Err(err) => ("exited".to_owned(), Some(1), err.to_string()),
+    };
+    let mut st = state.lock().expect("fake state lock");
+    st.shell_counter += 1;
+    let shell_id = format!("sh_{}", st.shell_counter);
+    let message_id = format!("msg_shell_{}", st.shell_counter);
+    let size = combined.len();
+    let message = json!({
+        "id": message_id,
+        "time": { "created": 1.0 },
+        "type": "shell",
+        "shellID": shell_id,
+        "command": command,
+        "status": status,
+        "exit": exit,
+        "output": {
+            "output": combined,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    });
+    st.shell_messages.push((id, message));
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn fake_session_interrupt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -697,15 +812,22 @@ async fn fake_delete_session(
 async fn fake_session_messages(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    state
-        .lock()
-        .expect("fake state lock")
-        .calls
-        .push(format!("GET /api/session/{id}/message"));
-    Ok(Json(json!({ "data": [] })))
+    let mut st = state.lock().expect("fake state lock");
+    st.calls.push(format!("GET /api/session/{id}/message"));
+    let mut messages: Vec<Value> = st
+        .shell_messages
+        .iter()
+        .filter(|(session_id, _)| params.get("type").map(String::as_str) == Some("shell") && session_id == &id)
+        .map(|(_, message)| message.clone())
+        .collect();
+    if params.get("order").map(String::as_str) == Some("desc") {
+        messages.reverse();
+    }
+    Ok(Json(json!({ "data": messages })))
 }
 
 async fn fake_info(
@@ -774,6 +896,9 @@ async fn spawn_fake_opencode(
         from_prefix,
         to_prefix,
         host_operations: Vec::new(),
+        sessions: HashMap::new(),
+        shell_counter: 0,
+        shell_messages: Vec::new(),
     }));
     let app = Router::new()
         .route(
@@ -785,6 +910,8 @@ async fn spawn_fake_opencode(
         .route("/api/session/{id}/agent", post(fake_session_agent))
         .route("/api/session/{id}/model", post(fake_session_model))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/move", post(fake_session_move))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
         .route("/api/session/{id}/message", get(fake_session_messages))
         .route("/api/info", get(fake_info))

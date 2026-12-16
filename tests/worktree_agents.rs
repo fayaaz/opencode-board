@@ -50,14 +50,14 @@
 //!   (normal = [summary text], no_output = [], fail = 500).
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config, HostBridgeMode};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
@@ -208,6 +208,71 @@ async fn setup_real_git_project(s: &Setup) -> (PathBuf, String) {
 // Fake OpenCode server (merged real shapes)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+struct FakeShellRecord {
+    id: String,
+    message_id: String,
+    session_id: String,
+    command: String,
+    cwd: String,
+    status: String,
+    exit: Option<i64>,
+    output: String,
+    started_ms: i64,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn shell_message_json(record: &FakeShellRecord) -> Value {
+    let size = record.output.len();
+    json!({
+        "id": record.message_id,
+        "time": { "created": record.started_ms as f64 },
+        "type": "shell",
+        "shellID": record.id,
+        "command": record.command,
+        "status": record.status,
+        "exit": record.exit,
+        "output": {
+            "output": record.output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    })
+}
+
+fn shell_info_json(record: &FakeShellRecord) -> Value {
+    let mut info = json!({
+        "id": record.id,
+        "status": record.status,
+        "command": record.command,
+        "cwd": record.cwd,
+        "shell": "bash",
+        "file": format!("/tmp/{}.out", record.id),
+        "metadata": {},
+        "time": { "started": record.started_ms as f64 },
+    });
+    if let Some(exit) = record.exit {
+        info["exit"] = json!(exit);
+    }
+    info
+}
+
+fn session_directory(st: &mut FakeState, id: &str) -> String {
+    if let Some(directory) = st.session_dirs.get(id) {
+        return directory.clone();
+    }
+    let directory = st.worktree_dir.clone();
+    st.session_dirs.insert(id.to_owned(), directory.clone());
+    directory
+}
+
 struct FakeState {
     calls: Vec<String>,
     agent_bodies: Vec<String>,
@@ -219,6 +284,10 @@ struct FakeState {
     session_directory_moves: Vec<(String, String)>,
     active: HashSet<String>,
     session_counter: u32,
+    shell_counter: u32,
+    session_dirs: HashMap<String, String>,
+    shells: HashMap<String, FakeShellRecord>,
+    shell_order: Vec<String>,
     /// Default true: newly created sessions are immediately active.
     activate_on_create: bool,
     worktree_calls: usize,
@@ -384,10 +453,11 @@ async fn fake_create_session(
     let id = {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push(format!("POST /api/session {raw}"));
-        st.session_directories
-            .push(session_directory_from_body(&raw));
+        let directory = session_directory_from_body(&raw);
+        st.session_directories.push(directory.clone());
         st.session_counter += 1;
         let id = format!("ses_{}", st.session_counter);
+        st.session_dirs.insert(id.clone(), directory);
         if st.activate_on_create {
             st.active.insert(id.clone());
         }
@@ -838,6 +908,147 @@ fn spawn_fake_host_operation(block: Value) {
     });
 }
 
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut body_error = None;
+    match value.as_object() {
+        None => body_error = Some("request body must be a JSON object".to_owned()),
+        Some(obj) => {
+            if let Some(extra) = obj
+                .keys()
+                .find(|key| !matches!(key.as_str(), "id" | "command"))
+            {
+                body_error = Some(format!(
+                    "InvalidRequestError: unexpected property `{extra}` (additionalProperties: false)"
+                ));
+            } else if obj
+                .get("command")
+                .and_then(Value::as_str)
+                .map_or(true, str::is_empty)
+            {
+                body_error =
+                    Some("InvalidRequestError: required property `command` is missing".to_owned());
+            }
+        }
+    }
+    let session_cwd = {
+        let mut st = state.lock().expect("fake state lock");
+        let cwd = session_directory(&mut st, &id);
+        st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
+        st.shell_counter += 1;
+        if let Some(message) = body_error {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "_tag": "InvalidRequestError", "message": message })),
+            ));
+        }
+        cwd
+    };
+    let started_ms = now_ms();
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(&command)
+        .current_dir(&session_cwd)
+        .kill_on_drop(true);
+    let (status, exit, output) =
+        match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                (
+                    "exited".to_owned(),
+                    Some(out.status.code().unwrap_or(1) as i64),
+                    combined,
+                )
+            }
+            Ok(Err(err)) => ("exited".to_owned(), Some(1), err.to_string()),
+            Err(_) => ("timeout".to_owned(), None, String::new()),
+        };
+    let mut st = state.lock().expect("fake state lock");
+    let shell_counter = st.shell_counter;
+    let shell_id = format!("sh_{shell_counter}");
+    let record = FakeShellRecord {
+        id: shell_id.clone(),
+        message_id: format!("msg_shell_{shell_counter}"),
+        session_id: id,
+        command,
+        cwd: session_cwd,
+        status,
+        exit,
+        output,
+        started_ms,
+    };
+    st.shell_order.push(shell_id.clone());
+    st.shells.insert(shell_id, record);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fake_shell_get(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({ "_tag": "ShellNotFoundError", "id": shell_id, "message": "shell not found" }),
+            ),
+        ));
+    };
+    Ok(Json(json!({
+        "location": { "directory": record.cwd },
+        "data": shell_info_json(record),
+    })))
+}
+
+async fn fake_shell_output(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({ "_tag": "ShellNotFoundError", "id": shell_id, "message": "shell not found" }),
+            ),
+        ));
+    };
+    let size = record.output.len();
+    Ok(Json(json!({
+        "location": { "directory": record.cwd },
+        "data": {
+            "output": record.output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    })))
+}
+
 async fn fake_session_prompt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -901,7 +1112,9 @@ async fn fake_session_move(
         .unwrap_or_default();
     let mut st = state.lock().expect("fake state lock");
     st.calls.push(format!("POST /api/session/{id}/move {raw}"));
-    st.session_directory_moves.push((id, directory));
+    st.session_directory_moves
+        .push((id.clone(), directory.clone()));
+    st.session_dirs.insert(id, directory);
     Ok(Json(json!({ "data": {} })))
 }
 
@@ -970,17 +1183,26 @@ async fn fake_session_list(
 async fn fake_session_messages(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let (fail, texts, running_tool, task_child) = {
+    let (fail, texts, running_tool, task_child, shell_messages) = {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push(format!("GET /api/session/{id}/message "));
+        let shells: Vec<Value> = st
+            .shell_order
+            .iter()
+            .filter_map(|shell_id| st.shells.get(shell_id))
+            .filter(|record| record.session_id == id)
+            .map(shell_message_json)
+            .collect();
         (
             st.fail_messages,
             st.assistant_texts.clone(),
             st.running_tool,
             st.task_child_session_id.clone(),
+            shells,
         )
     };
     if fail {
@@ -988,6 +1210,16 @@ async fn fake_session_messages(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "boom" })),
         ));
+    }
+    if params.get("type").map(String::as_str) == Some("shell") {
+        let mut shell_messages = shell_messages;
+        if params.get("order").map(String::as_str) == Some("desc") {
+            shell_messages.reverse();
+        }
+        return Ok(Json(json!({ "data": shell_messages })));
+    }
+    if params.get("type").is_some() {
+        return Ok(Json(json!({ "data": [] })));
     }
     let mut data = vec![json!({
         "role": "user",
@@ -1022,6 +1254,10 @@ async fn fake_session_messages(
             "role": "assistant",
             "content": content
         }));
+    }
+    data.extend(shell_messages);
+    if params.get("order").map(String::as_str) == Some("desc") {
+        data.reverse();
     }
     Ok(Json(json!({ "data": data })))
 }
@@ -1106,6 +1342,10 @@ async fn spawn_fake_opencode(root: &Path, worktree_dir: &str) -> (String, Arc<Mu
         session_directory_moves: Vec::new(),
         active: HashSet::new(),
         session_counter: 0,
+        shell_counter: 0,
+        session_dirs: HashMap::new(),
+        shells: HashMap::new(),
+        shell_order: Vec::new(),
         activate_on_create: true,
         worktree_calls: 0,
         worktree_dir: worktree_dir.to_owned(),
@@ -1130,8 +1370,11 @@ async fn spawn_fake_opencode(root: &Path, worktree_dir: &str) -> (String, Arc<Mu
         .route("/api/session/{id}/model", post(fake_session_model))
         .route("/api/session/{id}/move", post(fake_session_move))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
         .route("/api/session/{id}/message", get(fake_session_messages))
+        .route("/api/shell/{id}", get(fake_shell_get))
+        .route("/api/shell/{id}/output", get(fake_shell_output))
         .route("/api/info", get(fake_info))
         .route("/api/project", get(fake_project))
         .route("/api/model/default", get(fake_default_model))

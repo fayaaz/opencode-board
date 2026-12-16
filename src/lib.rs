@@ -138,17 +138,17 @@ pub struct Config {
     /// landing configuration.
     pub landing_test_command: String,
     /// Host-side workflow command timeouts (seconds). Workflow shell
-    /// commands are dispatched to host OpenCode sessions rather than run
-    /// in the board container; these bound how long the board waits for
-    /// the authenticated structured callback before abandoning the run.
+    /// commands are executed inside host OpenCode sessions rather than run
+    /// in the board container; these bound how long the board waits for the
+    /// session shell result before treating the run as timed out.
     pub pre_worktree_command_timeout_secs: u64,
     pub pre_landing_command_timeout_secs: u64,
     pub post_landing_command_timeout_secs: u64,
     pub custom_landing_command_timeout_secs: u64,
     pub landing_test_command_timeout_secs: u64,
-    /// Optional public board URL override used in workflow prompts for the
-    /// callback URL. When `None`, build_app falls back to BOARD_URL /
-    /// BOARD_PUBLIC_URL / http://127.0.0.1:$PORT as before.
+    /// Optional public board URL override advertised to dispatched agents in
+    /// their board CLI instructions. When `None`, build_app falls back to
+    /// BOARD_URL / BOARD_PUBLIC_URL / http://127.0.0.1:$PORT as before.
     pub board_url: Option<String>,
     /// AI review reviewer-session *idle/no-progress* timeout (env
     /// `REVIEW_TIMEOUT_SECS`, default 300): resets whenever the reviewer
@@ -214,6 +214,11 @@ struct AppState {
     cookie_secure: bool,
     project_roots: Vec<PathBuf>,
     oc_client: reqwest::Client,
+    /// Dedicated client for host workflow shell POSTs and result polling. It
+    /// has no shared 15s total request timeout, so long-running landing test
+    /// commands (up to 1800s) are bounded by the configured per-command
+    /// workflow timeout instead.
+    oc_workflow_client: reqwest::Client,
     /// Long-lived streaming client for the upstream `/api/event` SSE relay.
     /// It must NOT set a total request timeout: reqwest's `.timeout` also
     /// covers reading the response body, which would abort a healthy SSE
@@ -235,7 +240,8 @@ struct AppState {
     post_landing_command_timeout_secs: u64,
     custom_landing_command_timeout_secs: u64,
     landing_test_command_timeout_secs: u64,
-    /// In-process waiters for host workflow command callbacks, keyed by run id.
+    /// In-process waiters for host-operation workflow command callbacks,
+    /// keyed by run id.
     workflow_waiters: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>>,
     /// In-process waiters for host operation callbacks, keyed by run id.
     host_operation_waiters:
@@ -10156,8 +10162,8 @@ async fn ensure_ticket_branch_with_host(
     Ok(true)
 }
 
-/// Result of one host-side workflow command run reported through the
-/// authenticated per-run callback. `status` is a human-readable exit/timeout
+/// Result of one host-side workflow command run reported structurally by
+/// the OpenCode session shell API. `status` is a human-readable exit/timeout
 /// summary (e.g. `exit status: 7` or `timed out after 120 second(s)`).
 #[derive(Clone, Debug)]
 struct WorkflowCommandResult {
@@ -10168,6 +10174,8 @@ struct WorkflowCommandResult {
     session_id: Option<String>,
     session_kind: String,
     fallback_reason: Option<String>,
+    /// OpenCode session shell id returned by `POST /api/session/{id}/shell`.
+    shell_id: Option<String>,
     /// Whether the resolved session was created short-lived by the workflow
     /// runner and would normally be cleaned up after the run.
     session_ephemeral: bool,
@@ -10187,15 +10195,19 @@ struct WorkflowRunSnapshot {
 }
 
 /// Human-readable audit suffix naming the host session that ran a workflow
-/// command and whether it was the implementer session, a card-start session,
-/// or a short-lived fallback (plus why a fallback was needed).
+/// command (implementer/card-start vs short-lived fallback, plus fallback
+/// reason) and the OpenCode shell execution id.
 fn workflow_session_label(outcome: &WorkflowCommandResult) -> String {
     let sid = outcome.session_id.as_deref().unwrap_or("?");
-    match outcome.fallback_reason.as_deref() {
+    let base = match outcome.fallback_reason.as_deref() {
         Some(reason) if !reason.is_empty() => {
             format!("host session {sid} ({}; {reason})", outcome.session_kind)
         }
         _ => format!("host session {sid} ({})", outcome.session_kind),
+    };
+    match outcome.shell_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(shell_id) => format!("{base}, OpenCode shell {shell_id}"),
+        None => base,
     }
 }
 
@@ -10236,8 +10248,10 @@ struct WorkflowCommandRequest {
     cwd: String,
     env: Vec<(String, String)>,
     timeout_secs: u64,
-    /// Directory for a newly created short-lived host session (the project
-    /// main checkout); the command's own cwd is passed explicitly in `cwd`.
+    /// Directory an existing target session was created in; used to avoid a
+    /// redundant move when it already matches the command `cwd`. Short-lived
+    /// fallback sessions are created directly in `cwd` because the real
+    /// session shell runs in the session's own working directory.
     session_directory: String,
     session_target: WorkflowSessionTarget,
     /// When true, a short-lived session resolved for this run is not cleaned
@@ -10270,67 +10284,52 @@ fn sanitize_workflow_output(combined: &str) -> String {
 
 const WORKFLOW_OUTPUT_TAIL_CHARS: usize = 2000;
 
-fn workflow_command_prompt(
+fn shell_json_error_text(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .map(|value| {
+            let data = value.get("data").unwrap_or(&value);
+            for key in ["error", "message", "detail"] {
+                if let Some(text) = data.get(key).and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        return text.trim().to_owned();
+                    }
+                }
+            }
+            let truncated: String = body.trim().chars().take(500).collect();
+            truncated
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| body.trim().chars().take(500).collect())
+}
+
+fn shell_api_unavailable_error(command: &str, session_id: &str, status: u16, body: &str) -> String {
+    let detail = shell_json_error_text(body);
+    format!(
+        "OpenCode session shell API is unavailable (POST /api/session/{session_id}/shell \
+         returned HTTP {status}: {detail}); command `{command}` was not run. The host \
+         OpenCode version must support the V2 session shell API (/shell); upgrade OpenCode \
+         to a V2 build exposing the session shell API and retry. There is no container \
+         shell fallback."
+    )
+}
+
+/// Prompt for a fixed deterministic host operation executed by the plugin's
+/// `board_run_host_operation` tool and reported through the authenticated
+/// per-run callback. Shell workflow commands do not use this prompt; they
+/// execute directly through the OpenCode session shell API.
+fn host_operation_prompt(
     run_id: &str,
     token: &str,
     board_url: &str,
     callback_url: &str,
     req: &WorkflowCommandRequest,
 ) -> String {
-    if let Some(host_operation) = &req.host_operation {
-        let block = json!({
-            "kind": "host-operation",
-            "run_id": run_id,
-            "token": token,
-            "url": board_url,
-            "callback_url": callback_url,
-            "card_id": req.card_id,
-            "project_id": req.project_id,
-            "purpose": req.purpose,
-            "operation": host_operation.operation,
-            "args": host_operation.args,
-            "timeout_seconds": req.timeout_secs,
-        });
-        let args_pretty = serde_json::to_string_pretty(&host_operation.args)
-            .unwrap_or_else(|_| host_operation.args.to_string());
-        return format!(
-            "OpenCode Board host operation (run {run_id}, purpose: {purpose}).\n\n\
-             Execute this fixed deterministic host operation on the HOST and report its \
-             structured result to the board. It is a fixed plumbing operation: do not \
-             decide, replace, or modify git commands, and do not do any other work before \
-             reporting the result.\n\n\
-             Operation: {operation}\n\
-             Arguments:\n```json\n{args_pretty}\n```\n\n\
-             Timeout: {timeout_secs} seconds\n\n\
-             Call `board_run_host_operation` with {{\"run_id\":\"{run_id}\"}}; it executes \
-             exactly this fixed operation on the host and posts the structured result for \
-             you. The board accepts only the authenticated structured callback for this \
-             run (per-run token below); plain assistant text is ignored.\n\n\
-             ```board-workflow\n{block}\n```\n",
-            purpose = req.purpose,
-            operation = host_operation.operation,
-            args_pretty = args_pretty,
-            timeout_secs = req.timeout_secs,
-            run_id = run_id,
-            block = block,
-        );
-    }
-    let mut env_obj = serde_json::Map::new();
-    for (key, value) in &req.env {
-        env_obj.insert(key.clone(), Value::String(value.clone()));
-    }
-    let env_value = Value::Object(env_obj);
-    let env_lines = if req.env.is_empty() {
-        "(none beyond the host shell environment)".to_owned()
-    } else {
-        req.env
-            .iter()
-            .map(|(k, v)| format!("export {k}={v:?}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+    let Some(host_operation) = &req.host_operation else {
+        return String::new();
     };
     let block = json!({
-        "kind": "workflow-command",
+        "kind": "host-operation",
         "run_id": run_id,
         "token": token,
         "url": board_url,
@@ -10338,35 +10337,311 @@ fn workflow_command_prompt(
         "card_id": req.card_id,
         "project_id": req.project_id,
         "purpose": req.purpose,
-        "command": req.command,
-        "cwd": req.cwd,
-        "env": env_value,
+        "operation": host_operation.operation,
+        "args": host_operation.args,
         "timeout_seconds": req.timeout_secs,
     });
+    let args_pretty = serde_json::to_string_pretty(&host_operation.args)
+        .unwrap_or_else(|_| host_operation.args.to_string());
     format!(
-        "OpenCode Board host workflow command (run {run_id}, purpose: {purpose}).\n\n\
-         Execute this exact shell command on the HOST, in the given working directory, \
-         with the given environment variables. Do not modify, shorten, or re-quote the \
-         command, and do not do any other work before reporting the result.\n\n\
-         Command:\n```sh\n{command}\n```\n\n\
-         Working directory: {cwd}\n\
-         Environment:\n{env_lines}\n\
+        "OpenCode Board host operation (run {run_id}, purpose: {purpose}).\n\n\
+         Execute this fixed deterministic host operation on the HOST and report its \
+         structured result to the board. It is a fixed plumbing operation: do not \
+         decide, replace, or modify git commands, and do not do any other work before \
+         reporting the result.\n\n\
+         Operation: {operation}\n\
+         Arguments:\n```json\n{args_pretty}\n```\n\n\
          Timeout: {timeout_secs} seconds\n\n\
-         Run it with your host shell tool and then call `board_report_workflow_command` \
-         with run_id, exit_code, stdout, stderr, duration_ms and timed_out; or call \
-         `board_run_workflow_command` with {{\"run_id\":\"{run_id}\"}} and it will execute \
-         exactly this command on the host and report the structured result for you. \
-         The board accepts only the authenticated structured callback for this run \
-         (per-run token below); plain assistant text is ignored.\n\n\
+         Call `board_run_host_operation` with {{\"run_id\":\"{run_id}\"}}; it executes \
+         exactly this fixed operation on the host and posts the structured result for \
+         you. The board accepts only the authenticated structured callback for this \
+         run (per-run token below); plain assistant text is ignored.\n\n\
          ```board-workflow\n{block}\n```\n",
         purpose = req.purpose,
-        command = req.command,
-        cwd = req.cwd,
-        env_lines = env_lines,
+        operation = host_operation.operation,
+        args_pretty = args_pretty,
         timeout_secs = req.timeout_secs,
         run_id = run_id,
         block = block,
     )
+}
+
+/// Quote one value for a POSIX shell assignment (`export KEY='value'`).
+fn shell_quote_assignment(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The real OpenCode session shell API accepts only `{id?, command}` in its
+/// request body (`additionalProperties: false`) and runs in the target
+/// session's own working directory. Propagate workflow env vars through the
+/// command text itself.
+fn build_workflow_shell_command(command: &str, env: &[(String, String)]) -> String {
+    if env.is_empty() {
+        return command.to_owned();
+    }
+    let assignments = env
+        .iter()
+        .map(|(key, value)| format!("{key}={}", shell_quote_assignment(value)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("export {assignments}\n{command}")
+}
+
+const WORKFLOW_SHELL_POLL_INTERVAL_MS: u64 = 100;
+
+#[derive(Clone, Debug)]
+struct WorkflowShellMessage {
+    shell_id: Option<String>,
+    message_id: Option<String>,
+    command: Option<String>,
+    status: String,
+    exit_code: Option<i64>,
+    output: String,
+    timed_out_flag: bool,
+}
+
+impl WorkflowShellMessage {
+    fn identifier(&self) -> Option<&str> {
+        self.shell_id.as_deref().or(self.message_id.as_deref())
+    }
+
+    fn is_terminal(&self) -> bool {
+        let status = self.status.trim().to_ascii_lowercase();
+        !matches!(
+            status.as_str(),
+            "" | "running" | "pending" | "started" | "queued"
+        )
+    }
+}
+
+fn value_string_field(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn parse_workflow_shell_messages(value: &Value) -> Vec<WorkflowShellMessage> {
+    let items: &[Value] = if let Some(array) = value.as_array() {
+        array.as_slice()
+    } else if let Some(array) = value.get("data").and_then(Value::as_array) {
+        array.as_slice()
+    } else if let Some(array) = value.get("messages").and_then(Value::as_array) {
+        array.as_slice()
+    } else {
+        &[]
+    };
+    let mut messages = Vec::new();
+    for item in items {
+        let is_shell = item.get("type").and_then(Value::as_str) == Some("shell")
+            || item.get("shellID").is_some()
+            || item.get("shellId").is_some()
+            || item.get("shell_id").is_some();
+        if !is_shell {
+            continue;
+        }
+        let shell_id = value_string_field(item, &["shellID", "shellId", "shell_id"]);
+        let message_id = value_string_field(item, &["id"]);
+        let command = value_string_field(item, &["command", "cmd"]);
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let exit_code = item
+            .get("exit")
+            .or_else(|| item.get("exitCode"))
+            .or_else(|| item.get("exit_code"))
+            .and_then(Value::as_i64);
+        let mut output = match item.get("output") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Object(map)) => map
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            _ => String::new(),
+        };
+        if let Some(stderr) = item
+            .get("stderr")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(stderr);
+        }
+        let timed_out_flag = item
+            .get("timed_out")
+            .or_else(|| item.get("timedOut"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        messages.push(WorkflowShellMessage {
+            shell_id,
+            message_id,
+            command,
+            status,
+            exit_code,
+            output,
+            timed_out_flag,
+        });
+    }
+    messages
+}
+
+/// Query the session's shell messages (real OpenCode v2.4.5 exposes the
+/// session shell message with `shellID`, `status`, `exit` and output).
+async fn fetch_workflow_shell_messages(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Vec<WorkflowShellMessage>, String> {
+    let path = format!(
+        "/api/session/{}/message?type=shell&order=desc",
+        encode_path_segment(session_id)
+    );
+    let request = state
+        .oc_workflow_client
+        .get(format!("{}{}", state.opencode_url, path));
+    let (status, text) = state.oc_send(request).await?;
+    if !status.is_success() {
+        let detail: String = text.chars().take(300).collect();
+        return Err(format!("opencode {status}: {detail}"));
+    }
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|err| format!("opencode returned invalid JSON: {err}"))?;
+    Ok(parse_workflow_shell_messages(&value))
+}
+
+fn find_new_workflow_shell_message<'a>(
+    messages: &'a [WorkflowShellMessage],
+    snapshot: &HashSet<String>,
+    expected_command: &str,
+) -> Option<&'a WorkflowShellMessage> {
+    let new_messages: Vec<&WorkflowShellMessage> = messages
+        .iter()
+        .filter(|message| {
+            message
+                .identifier()
+                .is_some_and(|id| !snapshot.contains(id))
+        })
+        .collect();
+    new_messages
+        .iter()
+        .copied()
+        .find(|message| {
+            message
+                .command
+                .as_deref()
+                .is_none_or(|command| command == expected_command)
+        })
+        .or_else(|| new_messages.first().copied())
+}
+
+fn workflow_shell_outcome(
+    message: &WorkflowShellMessage,
+    timeout_secs: u64,
+    session_id: String,
+    session_kind: String,
+    fallback_reason: Option<String>,
+) -> WorkflowCommandResult {
+    let status_text = message.status.trim().to_owned();
+    let status_lower = status_text.to_ascii_lowercase();
+    let timed_out = message.timed_out_flag
+        || matches!(
+            status_lower.as_str(),
+            "timed_out" | "timed-out" | "timeout" | "timedout"
+        );
+    let output_tail = sanitize_workflow_output(&message.output);
+    let failed_status = matches!(
+        status_lower.as_str(),
+        "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "aborted"
+            | "killed"
+            | "timed_out"
+            | "timed-out"
+            | "timeout"
+            | "timedout"
+    );
+    let success = !timed_out && !failed_status && message.exit_code == Some(0);
+    let status = if timed_out {
+        format!("timed out after {timeout_secs} second(s)")
+    } else if status_lower == "killed" {
+        match message.exit_code {
+            Some(code) => format!("killed (exit status: {code})"),
+            None => "killed".to_owned(),
+        }
+    } else if let Some(code) = message.exit_code {
+        format!("exit status: {code}")
+    } else if !status_text.is_empty() {
+        format!("shell status: {status_text}")
+    } else {
+        "exit status: 1".to_owned()
+    };
+    WorkflowCommandResult {
+        status,
+        success,
+        timed_out,
+        output_tail,
+        session_id: Some(session_id),
+        session_kind,
+        fallback_reason,
+        shell_id: message.shell_id.clone(),
+        session_ephemeral: false,
+        result: json!({}),
+    }
+}
+
+fn workflow_command_timed_out(
+    timeout_secs: u64,
+    session_id: String,
+    session_kind: String,
+    fallback_reason: Option<String>,
+    shell_id: Option<String>,
+) -> WorkflowCommandResult {
+    WorkflowCommandResult {
+        status: format!("timed out after {timeout_secs} second(s)"),
+        success: false,
+        timed_out: true,
+        output_tail: String::new(),
+        session_id: Some(session_id),
+        session_kind,
+        fallback_reason,
+        shell_id,
+        session_ephemeral: false,
+        result: json!({}),
+    }
+}
+
+async fn interrupt_or_cleanup_workflow_session(
+    state: &AppState,
+    session_id: &str,
+    ephemeral: bool,
+    retain_ephemeral: bool,
+) {
+    if ephemeral {
+        if !retain_ephemeral {
+            cleanup_workflow_session(state, session_id).await;
+        }
+    } else {
+        let _ = state
+            .oc_post(
+                &format!("/api/session/{}/interrupt", encode_path_segment(session_id)),
+                &json!({}),
+            )
+            .await;
+    }
 }
 
 async fn cleanup_workflow_session(state: &AppState, session_id: &str) {
@@ -10613,8 +10888,7 @@ async fn resolve_workflow_target_session(
                             purpose = req.purpose,
                             "implementer card session is busy; falling back to a short-lived host workflow session"
                         );
-                        let session_id =
-                            create_workflow_host_session(state, &req.session_directory).await?;
+                        let session_id = create_workflow_host_session(state, &req.cwd).await?;
                         return Ok(ResolvedWorkflowSession {
                             session_id,
                             ephemeral: true,
@@ -10631,8 +10905,7 @@ async fn resolve_workflow_target_session(
                             purpose = req.purpose,
                             "implementer card session is missing or archived; starting a short-lived host workflow session"
                         );
-                        let session_id =
-                            create_workflow_host_session(state, &req.session_directory).await?;
+                        let session_id = create_workflow_host_session(state, &req.cwd).await?;
                         return Ok(ResolvedWorkflowSession {
                             session_id,
                             ephemeral: true,
@@ -10647,7 +10920,7 @@ async fn resolve_workflow_target_session(
             }
         }
     }
-    let session_id = create_workflow_host_session(state, &req.session_directory).await?;
+    let session_id = create_workflow_host_session(state, &req.cwd).await?;
     Ok(ResolvedWorkflowSession {
         session_id,
         ephemeral: true,
@@ -10663,8 +10936,8 @@ async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<Str
         .map_err(|err| {
             format!(
                 "could not create host OpenCode session for workflow command: {err} \
-                 (ensure the host OpenCode service is reachable and the opencode-board \
-                 plugin with workflow command support is installed)"
+                 (ensure the host OpenCode V2 service is reachable and supports the \
+                 session shell API)"
             )
         })?;
     let session_id = opencode_session_id_from_value(&resp).ok_or_else(|| {
@@ -10699,12 +10972,203 @@ async fn mark_workflow_run_failed(pool: &SqlitePool, run_id: &str) {
     .await;
 }
 
-/// Dispatch one workflow shell command to a host OpenCode session in `cwd`
-/// and wait for the authenticated structured callback. The board itself
-/// never spawns `sh`; a timeout marks the run timed out, invalidates the
-/// one-time callback, and interrupts/removes the host session before
-/// returning (so the serialized landing lock is always released).
+/// Execute one workflow shell command inside a host OpenCode session via the
+/// real OpenCode v2.4.5 session shell API:
+/// `POST /api/session/{session_id}/shell` with a `{ "command": ... }` body
+/// only (`additionalProperties: false`), which runs in the target session's
+/// own working directory and returns `204 No Content`. Explicit command cwd
+/// is reconciled by creating the short-lived session there or moving the
+/// reused session to it, env vars are propagated in the command text, and the
+/// structured result is read from the session shell message (`shellID`,
+/// `status`, `exit`, output) until it reaches a terminal state or the
+/// configured timeout. The board container never spawns `sh -c` for workflow
+/// commands.
 async fn run_host_workflow_command(
+    state: &AppState,
+    req: WorkflowCommandRequest,
+) -> Result<WorkflowCommandResult, String> {
+    if req.host_operation.is_some() {
+        return run_host_operation_command(state, req).await;
+    }
+    let timeout_secs = req.timeout_secs.max(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let resolved = resolve_workflow_target_session(state, &req).await?;
+    let session_id = resolved.session_id;
+    let ephemeral_session = resolved.ephemeral;
+    let session_kind = resolved.session_kind.to_owned();
+    let fallback_reason = resolved.fallback_reason;
+    let should_reconcile_cwd = match &req.session_target {
+        // A reused implementer session may live in the ticket worktree or any
+        // previous command directory; move it to the command cwd.
+        WorkflowSessionTarget::ReuseOrNew(_) => !ephemeral_session,
+        // Existing card-start sessions are created in the project directory;
+        // move only if the requested cwd differs.
+        WorkflowSessionTarget::Existing(_) => req.session_directory != req.cwd,
+        // A cached session shared from a host-operation bridge lives in its
+        // recorded directory; move it when the shell needs a different cwd.
+        WorkflowSessionTarget::Resolved { .. } => req.session_directory != req.cwd,
+    };
+    if should_reconcile_cwd {
+        if let Err(err) = move_workflow_session_to_directory(state, &session_id, &req.cwd).await {
+            if ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
+            }
+            return Err(format!(
+                "could not set host workflow session {session_id} working directory to {} \
+                 for command `{}`: {err}",
+                req.cwd, req.command
+            ));
+        }
+    }
+    let built_command = build_workflow_shell_command(&req.command, &req.env);
+    // The real session shell POST returns 204 with no body, so snapshot the
+    // existing shell messages first to identify the shell created below.
+    let snapshot: HashSet<String> = {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            HashSet::new()
+        } else {
+            match tokio::time::timeout(
+                remaining.min(std::time::Duration::from_secs(5)),
+                fetch_workflow_shell_messages(state, &session_id),
+            )
+            .await
+            {
+                Ok(Ok(messages)) => messages
+                    .into_iter()
+                    .filter_map(|message| message.identifier().map(str::to_owned))
+                    .collect(),
+                _ => HashSet::new(),
+            }
+        }
+    };
+    let path = format!("/api/session/{}/shell", encode_path_segment(&session_id));
+    let request = state
+        .oc_workflow_client
+        .post(format!("{}{}", state.opencode_url, path))
+        .json(&json!({ "command": built_command.clone() }));
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let post_result = if remaining.is_zero() {
+        None
+    } else {
+        tokio::time::timeout(remaining, state.oc_send(request))
+            .await
+            .ok()
+    };
+    let (status, body) = match post_result {
+        None => {
+            interrupt_or_cleanup_workflow_session(
+                state,
+                &session_id,
+                ephemeral_session,
+                req.retain_ephemeral_session,
+            )
+            .await;
+            return Ok(workflow_command_timed_out(
+                timeout_secs,
+                session_id,
+                session_kind,
+                fallback_reason,
+                None,
+            ));
+        }
+        Some(Err(err)) => {
+            if ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
+            }
+            return Err(format!(
+                "OpenCode session shell API request failed for command `{}` on session \
+                 {session_id} (POST /api/session/{session_id}/shell): {err}; the host OpenCode \
+                 version must support the V2 session shell API and be reachable (there is no \
+                 container shell fallback)",
+                req.command
+            ));
+        }
+        Some(Ok((status, body))) => (status.as_u16(), body),
+    };
+    if status == 404 || status == 405 {
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
+        return Err(shell_api_unavailable_error(
+            &req.command,
+            &session_id,
+            status,
+            &body,
+        ));
+    }
+    if !(200..300).contains(&status) {
+        if ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
+        let detail = shell_json_error_text(&body);
+        return Err(format!(
+            "OpenCode session shell API request failed for command `{}` on session \
+             {session_id} (POST /api/session/{session_id}/shell returned HTTP {status}): \
+             {detail} (ensure the host OpenCode V2 session shell API is available; there is \
+             no container shell fallback)",
+            req.command
+        ));
+    }
+    let mut last_shell_id: Option<String> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let messages = if remaining.is_zero() {
+            Vec::new()
+        } else {
+            match tokio::time::timeout(remaining, fetch_workflow_shell_messages(state, &session_id))
+                .await
+            {
+                Ok(Ok(messages)) => messages,
+                _ => Vec::new(),
+            }
+        };
+        if let Some(message) = find_new_workflow_shell_message(&messages, &snapshot, &built_command)
+        {
+            if let Some(shell_id) = &message.shell_id {
+                last_shell_id = Some(shell_id.clone());
+            }
+            if message.is_terminal() {
+                if ephemeral_session && !req.retain_ephemeral_session {
+                    cleanup_workflow_session(state, &session_id).await;
+                }
+                return Ok(workflow_shell_outcome(
+                    message,
+                    timeout_secs,
+                    session_id,
+                    session_kind,
+                    fallback_reason,
+                ));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(
+            WORKFLOW_SHELL_POLL_INTERVAL_MS,
+        )))
+        .await;
+    }
+    interrupt_or_cleanup_workflow_session(
+                state,
+                &session_id,
+                ephemeral_session,
+                req.retain_ephemeral_session,
+            )
+            .await;
+    Ok(workflow_command_timed_out(
+        timeout_secs,
+        session_id,
+        session_kind,
+        fallback_reason,
+        last_shell_id,
+    ))
+}
+
+/// Execute a fixed deterministic host operation through the plugin's
+/// `board_run_host_operation` tool and authenticated one-time callback.
+async fn run_host_operation_command(
     state: &AppState,
     req: WorkflowCommandRequest,
 ) -> Result<WorkflowCommandResult, String> {
@@ -10790,7 +11254,7 @@ async fn run_host_workflow_command(
 
     let board_url = state.board_url.trim_end_matches('/');
     let callback_url = format!("{board_url}/api/workflow-commands/{run_id}/complete");
-    let prompt = workflow_command_prompt(&run_id, &token, board_url, &callback_url, &req);
+    let prompt = host_operation_prompt(&run_id, &token, board_url, &callback_url, &req);
     let allow_prompt_fallback = matches!(
         req.session_target,
         WorkflowSessionTarget::ReuseOrNew(_)
@@ -10947,6 +11411,7 @@ async fn run_host_workflow_command(
             session_id: Some(session_id),
             session_kind,
             fallback_reason,
+            shell_id: None,
             session_ephemeral: ephemeral_session,
             result: json!({}),
         });
@@ -10985,6 +11450,7 @@ async fn run_host_workflow_command(
                 session_id: Some(session_id),
                 session_kind,
                 fallback_reason,
+                shell_id: None,
                 session_ephemeral: ephemeral_session,
                 result: result_value,
             })
@@ -11006,6 +11472,7 @@ async fn run_host_workflow_command(
                 session_id: Some(session_id),
                 session_kind,
                 fallback_reason,
+                shell_id: None,
                 session_ephemeral: ephemeral_session,
                 result: json!({}),
             })
@@ -11022,7 +11489,6 @@ async fn run_host_workflow_command(
         }
     }
 }
-
 /// Host-operation bridge used by landing discovery, preview, execution and
 /// choice persistence. Each fixed operation runs through the same
 /// authenticated workflow-command callback contract with `kind =
@@ -11506,9 +11972,9 @@ async fn workflow_command_callback(
 
 /// Run the optional per-project `ticket_start.pre_worktree_command` hook in
 /// the project main checkout inside the card-start session that will become
-/// the implementer session. The command is dispatched to that host OpenCode
-/// session in the main checkout (never run by the board container) and the
-/// structured result arrives through the authenticated per-run callback.
+/// the implementer session. The command is executed through the host OpenCode
+/// session shell API in the main checkout (never run by the board container)
+/// and the structured shell result is trusted directly.
 /// Runs in both worktree modes (`opencode` and `none`) and regardless of
 /// git-ness. Empty/unset command is a no-op. On success a human-facing
 /// Coordinator comment records the command; on non-zero exit, dispatch
@@ -11558,9 +12024,8 @@ async fn run_pre_worktree_command(
         )),
         Ok(outcome) if outcome.timed_out => Err(format!(
             "pre-worktree command timed out after {timeout_secs} seconds: `{command}` \
-             ({}, cwd {project_directory}, did not report a result; ensure the \
-             opencode-board plugin with workflow command support is installed and can \
-             reach the board callback URL)",
+             ({}, cwd {project_directory}, did not finish via the OpenCode session shell \
+             API; ensure the host OpenCode V2 session shell API is reachable and retry)",
             workflow_session_label(&outcome)
         )),
         Ok(outcome) if outcome.success => {
@@ -19586,7 +20051,7 @@ async fn append_post_landing_command_step(
                 "post-landing-command: `landing.post_landing_command` `{command}` could not \
                  run in the main checkout: {err}; the landing itself already completed and \
                  stays landed (remedy: make the command runnable by the host OpenCode \
-                 session/plugin shell and ensure the opencode-board plugin is installed)"
+                 session shell API)"
             ));
         }
     }
@@ -21136,10 +21601,9 @@ async fn run_landing_with_host(
                          `{pre_landing_command}` could not run in the main checkout: {err}"
                     ),
                     "check the command configured as `landing.pre_landing_command` in the \
-                     project settings is runnable by a host OpenCode session in the main \
-                     checkout (ensure the opencode-board plugin with workflow command \
-                     support is installed, or clear it), then approve again; landing is \
-                     safely retryable and nothing was merged",
+                     project settings is runnable via the host OpenCode session shell API \
+                     (or clear it), then approve again; landing is safely retryable and \
+                     nothing was merged",
                     &steps,
                     Some(&instructions),
                 )
@@ -21877,10 +22341,9 @@ async fn run_landing_with_host(
                         "custom landing command `{command}` could not run in the main \
                          checkout: {err}"
                     ),
-                    "check the configured custom/pr landing command is runnable by a \
-                     host OpenCode session in the main checkout (ensure the \
-                     opencode-board plugin with workflow command support is installed), \
-                     then approve again; landing is safely retryable",
+                    "check the configured custom/pr landing command is runnable via the \
+                     host OpenCode session shell API, then approve again; landing is \
+                     safely retryable",
                     &steps,
                     Some(&instructions),
                 )
@@ -22266,8 +22729,13 @@ async fn run_landing_with_host(
         .await;
         match test_result {
             Ok(outcome) if outcome.success => {
+                let tail = if outcome.output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; output tail: {}", outcome.output_tail)
+                };
                 steps.push(format!(
-                    "test: `{command}` passed (working directory: {test_working_dir}, {})",
+                    "test: `{command}` passed (working directory: {test_working_dir}, {}){tail}",
                     workflow_session_label(&outcome)
                 ));
             }
@@ -22322,9 +22790,8 @@ async fn run_landing_with_host(
                          directory {test_working_dir}): {err}"
                     ),
                     "check the AGENTS.md test-command and configured landing test \
-                     working directory are runnable by a host OpenCode session (ensure \
-                     the opencode-board plugin with workflow command support is \
-                     installed), then approve again; main was not touched",
+                     working directory are runnable via the host OpenCode session shell \
+                     API, then approve again; main was not touched",
                     &steps,
                     Some(&instructions),
                 )
@@ -28826,17 +29293,6 @@ fn normalize_session_timestamp(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn session_string_field(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        value
-            .get(*key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })
-}
-
 /// Normalize an upstream V2 session payload (`{"data": {...}}` or a raw
 /// session object) into the additive board session-info shape. Never
 /// fabricates data: missing upstream fields stay null.
@@ -28845,7 +29301,7 @@ fn normalize_session_info(session_id: &str, value: &Value) -> Value {
         .get("data")
         .filter(|data| data.is_object())
         .unwrap_or(value);
-    let id = session_string_field(session, &["id", "sessionID", "session_id"])
+    let id = value_string_field(session, &["id", "sessionID", "session_id"])
         .unwrap_or_else(|| session_id.to_owned());
     let model_raw = session.get("model");
     let model_obj = model_raw.filter(|model| model.is_object());
@@ -28853,8 +29309,8 @@ fn normalize_session_info(session_id: &str, value: &Value) -> Value {
     // session; the nested form wins when both are present.
     let model_field = |keys: &[&str]| {
         model_obj
-            .and_then(|model| session_string_field(model, keys))
-            .or_else(|| session_string_field(session, keys))
+            .and_then(|model| value_string_field(model, keys))
+            .or_else(|| value_string_field(session, keys))
     };
     let provider_id = model_field(&["providerID", "provider_id", "provider"]);
     let model_id = model_field(&["id", "modelID", "model_id"]).or_else(|| {
@@ -28884,7 +29340,7 @@ fn normalize_session_info(session_id: &str, value: &Value) -> Value {
     };
     let agent = match session.get("agent") {
         Some(agent @ Value::String(_)) => agent.clone(),
-        Some(agent) if agent.is_object() => session_string_field(agent, &["slug", "id", "name"])
+        Some(agent) if agent.is_object() => value_string_field(agent, &["slug", "id", "name"])
             .map(Value::String)
             .unwrap_or_else(|| agent.clone()),
         _ => Value::Null,
@@ -31073,6 +31529,12 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     let oc_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
+    // Dedicated client for host workflow shell execution/polling: no total
+    // request timeout (landing tests can run up to 1800s), only a connect
+    // timeout; the command timeout bounds the overall workflow operation.
+    let oc_workflow_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()?;
     // Separate client for the long-lived SSE relay: no total request timeout
     // (it would abort the streaming body every 15s), only a connect timeout.
     let oc_event_client = reqwest::Client::builder()
@@ -31116,6 +31578,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         cookie_secure: config.cookie_secure,
         project_roots: config.project_roots,
         oc_client,
+        oc_workflow_client,
         oc_event_client,
         opencode_url,
         opencode_password: config.opencode_password,
@@ -32057,5 +32520,115 @@ mod stream_event_tests {
         assert_eq!(relayed["event_type"], "session.inbox.enqueued");
         assert_eq!(relayed["session_id"], "ses_inbox");
         assert_eq!(relayed["seq"], 1);
+    }
+}
+
+#[cfg(test)]
+mod workflow_shell_tests {
+    use super::*;
+
+    #[test]
+    fn env_is_propagated_as_shell_safe_export_assignments() {
+        let env = vec![
+            ("BOARD_CARD_ID".to_owned(), "card-1".to_owned()),
+            ("BOARD_MAIN_DIR".to_owned(), "/tmp/it's here".to_owned()),
+        ];
+        assert_eq!(
+            build_workflow_shell_command("git pull --ff-only", &env),
+            "export BOARD_CARD_ID='card-1' BOARD_MAIN_DIR='/tmp/it'\\''s here'\n\
+             git pull --ff-only"
+        );
+    }
+
+    #[test]
+    fn empty_env_keeps_the_command_verbatim() {
+        assert_eq!(
+            build_workflow_shell_command("cargo test", &[]),
+            "cargo test"
+        );
+    }
+
+    /// Shape captured from the real host OpenCode v2.4.5
+    /// (`GET /api/session/{id}/message?type=shell&order=desc`).
+    fn real_shell_message(status: &str, exit: Value, output: &str) -> Value {
+        json!({
+            "data": [{
+                "id": "msg_27f4a91e70024ZRpdEa9umrUU0",
+                "metadata": { "background": true },
+                "time": { "created": 1797431923175_i64, "completed": 1797431923501_i64 },
+                "type": "shell",
+                "shellID": "sh_27f4a91c7001oAvS6shqncFumo",
+                "command": "export BOARD_CARD_ID='card-test'\necho done",
+                "status": status,
+                "exit": exit,
+                "output": {
+                    "output": output,
+                    "cursor": output.len(),
+                    "size": output.len(),
+                    "truncated": false,
+                }
+            }],
+            "cursor": { "previous": null, "next": null }
+        })
+    }
+
+    #[test]
+    fn parses_real_v2_4_5_exited_shell_message_as_success() {
+        let value = real_shell_message("exited", json!(0), "done\n");
+        let messages = parse_workflow_shell_messages(&value);
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(
+            message.shell_id.as_deref(),
+            Some("sh_27f4a91c7001oAvS6shqncFumo")
+        );
+        assert_eq!(message.status, "exited");
+        assert_eq!(message.exit_code, Some(0));
+        assert_eq!(message.output, "done\n");
+        assert!(message.is_terminal());
+        let outcome = workflow_shell_outcome(
+            message,
+            30,
+            "ses_test".to_owned(),
+            "short-lived session".to_owned(),
+            None,
+        );
+        assert!(outcome.success);
+        assert!(!outcome.timed_out);
+        assert_eq!(
+            outcome.shell_id.as_deref(),
+            Some("sh_27f4a91c7001oAvS6shqncFumo")
+        );
+    }
+
+    #[test]
+    fn timeout_and_killed_shell_statuses_are_terminal_failures() {
+        let timeout = real_shell_message("timeout", Value::Null, "");
+        let message = &parse_workflow_shell_messages(&timeout)[0];
+        assert!(message.is_terminal());
+        let outcome = workflow_shell_outcome(
+            message,
+            5,
+            "ses_test".to_owned(),
+            "short-lived session".to_owned(),
+            None,
+        );
+        assert!(!outcome.success);
+        assert!(outcome.timed_out);
+        assert!(outcome.status.contains("timed out after 5 second(s)"));
+
+        let killed = real_shell_message("killed", json!(137), "");
+        let message = &parse_workflow_shell_messages(&killed)[0];
+        assert!(message.is_terminal());
+        let outcome = workflow_shell_outcome(
+            message,
+            5,
+            "ses_test".to_owned(),
+            "short-lived session".to_owned(),
+            None,
+        );
+        assert!(!outcome.success);
+        assert!(!outcome.timed_out);
+        assert!(outcome.status.contains("killed"));
     }
 }
