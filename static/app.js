@@ -3859,19 +3859,26 @@ function renderCoordinatorChatMessage(message) {
   el.appendChild(meta);
   const body = document.createElement("div");
   body.className = "coordinator-chat-body";
+  const isUser = message.role === "user";
+  // A stored user body may be the raw upstream coordinator prompt (the
+  // direct-sync import or a recovered turn): show only the user's own text,
+  // never the board-added priming instructions, and use the same text for
+  // Edit/Retry.
+  const parsedPrompt = isUser ? parseCoordinatorUserPrompt(message.body || "") : null;
+  const displayText = parsedPrompt ? parsedPrompt.userText : (message.body || "");
   // Stored turns carry their full upstream parts: render them through
   // the shared session message renderer (tool/reasoning/step parts)
   // so the fallback history matches the live transcript even when
   // the upstream transcript fetch fails.
   const storedParts = Array.isArray(message.parts) ? message.parts : null;
-  if (storedParts && storedParts.length && message.role !== "user") {
+  if (storedParts && storedParts.length && !isUser) {
     const rendered = sessionMessageElement(
       { type: "assistant", content: storedParts },
       null
     );
-    body.innerHTML = rendered ? rendered.innerHTML : chatMessageHtml(message.body || "");
+    body.innerHTML = rendered ? rendered.innerHTML : chatMessageHtml(displayText);
   } else {
-    body.innerHTML = chatMessageHtml(message.body || "");
+    body.innerHTML = chatMessageHtml(displayText);
     // Stored user turns keep metadata-only file parts: render them so the
     // fallback history still shows attachments when the upstream
     // transcript fetch is unavailable.
@@ -3879,7 +3886,7 @@ function renderCoordinatorChatMessage(message) {
     if (files.length) body.insertAdjacentHTML("beforeend", sessionFilesHtml(files));
   }
   el.appendChild(body);
-  if (message.role === "user") {
+  if (isUser) {
     const contextHtml = systemContextNoteHtml(
       message.system_context || message.systemContext || ""
     );
@@ -3890,13 +3897,13 @@ function renderCoordinatorChatMessage(message) {
       if (contextEl) el.appendChild(contextEl);
     }
   }
-  if (message.role === "user") {
+  if (isUser) {
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "coordinator-chat-edit-btn chat-message-edit-btn";
     editBtn.textContent = "Edit";
     editBtn.addEventListener("click", () => {
-      editChatMessage("coordinator", message.body || "");
+      editChatMessage("coordinator", displayText);
     });
     el.appendChild(editBtn);
     const retryBtn = document.createElement("button");
@@ -3904,7 +3911,7 @@ function renderCoordinatorChatMessage(message) {
     retryBtn.className = "coordinator-chat-retry-btn chat-message-retry-btn";
     retryBtn.textContent = "Retry";
     retryBtn.addEventListener("click", () => {
-      resendChatMessage(message.body || "");
+      resendChatMessage(displayText);
     });
     el.appendChild(retryBtn);
   }
