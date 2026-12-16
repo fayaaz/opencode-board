@@ -99,6 +99,11 @@ struct FakeState {
     /// only returns them when the request's `x-opencode-directory` header
     /// matches, mirroring the real host API.
     project_agents: Vec<(String, Value)>,
+    /// When set, only the UNSCOPED `GET /api/agent` call (no
+    /// `x-opencode-directory` header) fails with 500, while the scoped call
+    /// keeps succeeding. Models a catalog whose global baseline is
+    /// unavailable.
+    fail_unscoped_agent: bool,
     // chat (coordinator_chat pattern)
     replies: VecDeque<String>,
     messages: Vec<(String, String)>,
@@ -426,6 +431,12 @@ async fn fake_agent_catalog(
             "GET /api/agent dir={}",
             requested_dir.as_deref().unwrap_or("")
         ));
+        if requested_dir.is_none() && st.fail_unscoped_agent {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "unscoped agent catalog unavailable" })),
+            ));
+        }
         let location = requested_dir
             .clone()
             .unwrap_or_else(|| st.agent_location_dir.clone());
@@ -470,6 +481,7 @@ async fn spawn_fake_opencode(
         project_list: json!([]),
         agent_location_dir: root.display().to_string(),
         project_agents: Vec::new(),
+        fail_unscoped_agent: false,
         replies: VecDeque::new(),
         messages: Vec::new(),
         fail_prompt: false,
@@ -750,6 +762,86 @@ async fn setup() -> Setup {
         fake,
         worktree_dir,
     }
+}
+
+/// Fresh app + project rooted at `root` whose project directory is `dir`
+/// (created on disk by `project_dir`, or a not-on-disk "ghost" path). Unlike
+/// `setup` this registers no project-local agents in the fake catalog, so
+/// tests can decide exactly what the scoped listing returns.
+async fn setup_project_in(root: PathBuf, dir: PathBuf, name: &str) -> Setup {
+    let worktree_dir = root.join("worktree-task-x").display().to_string();
+    let (fake_url, fake) = spawn_fake_opencode(&root, &worktree_dir).await;
+
+    let db_url = temp_database_url();
+    let mut config = Config::for_test(&db_url);
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![root.clone()];
+    let app = build_app(config).await.expect("build_app should succeed");
+
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
+    let cookie = session_cookie_pair(&headers);
+
+    let (status, _h, project) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": name, "directory": dir.display().to_string() }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project {name} should succeed, got: {project}"
+    );
+    let project_id = project["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
+        .to_owned();
+
+    Setup {
+        app,
+        cookie,
+        root,
+        dir,
+        project_id,
+        db_url,
+        fake,
+        worktree_dir,
+    }
+}
+
+/// `POST /api/projects/{id}/agents/sync`, returning status + JSON body.
+async fn sync_agents(app: Router, cookie: &str, project_id: &str) -> (StatusCode, Value) {
+    let (status, _h, body) = request_json(
+        app,
+        "POST",
+        &format!("/api/projects/{project_id}/agents/sync"),
+        Some(cookie),
+        None,
+    )
+    .await;
+    (status, body)
+}
+
+/// The DB-backed agent row for `slug`, if the listing has one.
+fn agent_by_slug(listing: &Value, slug: &str) -> Option<Value> {
+    listing["agents"]
+        .as_array()?
+        .iter()
+        .find(|agent| agent["slug"] == json!(slug))
+        .cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1764,3 +1856,230 @@ async fn frontend_hooks() {
         "app.js must not offer board-side agent import"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. catalog-first sync: visible directory, id-collision overrides,
+//    unavailable vs empty catalog
+// ---------------------------------------------------------------------------
+
+/// A: the directory-scoped OpenCode catalog wins even when the project
+/// directory is visible on disk. The `.opencode/agents` file scan is only a
+/// fallback for when the catalog is unavailable or lists no project-local
+/// agents, so a catalog-only project agent must be synced while the
+/// file-defined agent is not.
+#[tokio::test]
+async fn sync_prefers_scoped_catalog_over_visible_agent_files() {
+    let s = setup().await;
+
+    // The project directory IS visible, with a file-defined agent...
+    let agents_dir = s.dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(
+        agents_dir.join("file-only.md"),
+        "---\ndescription: File only\nmode: subagent\n---\n\nFile only.\n",
+    )
+    .expect("agent file should be writable");
+
+    // ...but the scoped catalog also returns a project-local agent that has no
+    // file on disk and no global counterpart.
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.project_agents.push((
+            s.dir.display().to_string(),
+            json!({
+                "id": "project-only",
+                "name": "Project Only",
+                "mode": "subagent",
+                "description": "Defined only in the scoped catalog",
+            }),
+        ));
+    }
+
+    let (status, sync_body) = sync_agents(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "sync should succeed, got: {sync_body}"
+    );
+    let agent_files = sync_body["agent_files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agent_files should be an array, got: {sync_body}"));
+    assert!(
+        agent_files
+            .iter()
+            .any(|f| f["slug"] == json!("project-only") && f["status"] == json!("synced")),
+        "the catalog project-local agent must be synced even though the project \
+         directory is visible, got: {sync_body}"
+    );
+
+    let listing = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let project_only = agent_by_slug(&listing, "project-only").unwrap_or_else(|| {
+        panic!("project-only should be a board agent after sync, got: {listing}")
+    });
+    assert_eq!(
+        project_only["description"],
+        json!("Defined only in the scoped catalog"),
+        "agent: {project_only}"
+    );
+
+    // Catalog wins: the file scan is only a fallback, so the file-defined
+    // agent is never synced when the catalog yields project-local agents.
+    assert!(
+        agent_by_slug(&listing, "file-only").is_none(),
+        "the file scan must not run when the catalog yields project-local agents, got: {listing}"
+    );
+}
+
+/// B: a scoped entry whose id also exists globally but whose metadata
+/// DIFFERS is a project override and counts as project-local; an identical
+/// same-id entry stays global.
+#[tokio::test]
+async fn sync_treats_scoped_id_collision_with_different_metadata_as_project_override() {
+    let root = temp_project_root();
+    // Not on disk: the catalog is the only sync source under the current
+    // implementation, isolating the id-collision rule from behaviour A.
+    let dir = root.join("ghost-override");
+    let s = setup_project_in(root, dir.clone(), "Override").await;
+
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        // Same id as the global `build`, different metadata -> override.
+        st.project_agents.push((
+            dir.display().to_string(),
+            json!({
+                "id": "build",
+                "name": "Project Build",
+                "mode": "primary",
+                "description": "Project-custom build",
+                "system": "You are the project build agent.",
+                "model": { "id": "muse-ember-1.1-free", "providerID": "opencode-go" }
+            }),
+        ));
+        // Same id AND identical metadata as the global `deep-reviewer` ->
+        // still global, never a project row.
+        st.project_agents.push((
+            dir.display().to_string(),
+            json!({
+                "id": "deep-reviewer",
+                "name": "Deep Reviewer",
+                "mode": "all",
+                "description": "Thorough reviewer",
+                "model": { "id": "claude-sonnet-5",
+                           "providerID": "anthropic", "variant": "high" },
+                "system": "Review deeply.",
+                "color": "#3366ff"
+            }),
+        ));
+    }
+
+    let (status, sync_body) = sync_agents(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "sync should succeed, got: {sync_body}"
+    );
+
+    let listing = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let build = agent_by_slug(&listing, "build").unwrap_or_else(|| {
+        panic!("the scoped `build` override should be synced as a project agent, got: {listing}")
+    });
+    assert_eq!(
+        build["name"],
+        json!("Project Build"),
+        "scoped override name, got: {build}"
+    );
+    assert_eq!(
+        build["description"],
+        json!("Project-custom build"),
+        "scoped override description, got: {build}"
+    );
+    assert_eq!(
+        build["system"],
+        json!("You are the project build agent."),
+        "scoped override system, got: {build}"
+    );
+    assert_eq!(
+        build["model_id"],
+        json!("muse-ember-1.1-free"),
+        "scoped override model, got: {build}"
+    );
+    assert!(
+        agent_by_slug(&listing, "deep-reviewer").is_none(),
+        "an identical same-id scoped entry must remain global, got: {listing}"
+    );
+}
+
+/// C: a scoped listing that succeeds while the UNSCOPED listing fails is an
+/// UNAVAILABLE catalog, not an empty global baseline. It must never drive the
+/// project-local set / orphan computation (which would mark every scoped
+/// builtin project-local) and existing file-backed rows stay untouched.
+#[tokio::test]
+async fn sync_does_not_orphan_file_agents_when_unscoped_catalog_unavailable() {
+    let root = temp_project_root();
+    let dir = project_dir(&root, "gamma");
+    let s = setup_project_in(root.clone(), dir.clone(), "Gamma").await;
+
+    let agents_dir = dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(
+        agents_dir.join("file-only.md"),
+        "---\ndescription: File only\nmode: subagent\n---\n\nFile only.\n",
+    )
+    .expect("agent file should be writable");
+
+    // First sync: no fake project-local agents, so the file scan creates the
+    // file-backed row.
+    let (status, sync_body) = sync_agents(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "first sync should succeed, got: {sync_body}"
+    );
+    let listing = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let before = agent_by_slug(&listing, "file-only")
+        .unwrap_or_else(|| panic!("file-only should sync from its file, got: {listing}"));
+
+    // Make the project directory invisible to the board (a container path
+    // mismatch) so the catalog path is consulted...
+    let stash = root.join("gamma-stashed");
+    std::fs::rename(&dir, &stash).expect("project dir should be movable");
+    // ...and make only the UNSCOPED catalog call fail: the scoped listing
+    // still succeeds, but without a global baseline it must be treated as
+    // UNAVAILABLE, never as "everything scoped is project-local".
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.fail_unscoped_agent = true;
+    }
+
+    let (status, sync_body) = sync_agents(s.app.clone(), &s.cookie, &s.project_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "sync must stay 200 when the unscoped catalog call fails, got: {sync_body}"
+    );
+    let orphaned = sync_body["orphaned"]
+        .as_array()
+        .unwrap_or_else(|| panic!("orphaned should be an array, got: {sync_body}"));
+    assert!(
+        !orphaned.iter().any(|slug| slug == &json!("file-only")),
+        "an unavailable catalog must never orphan existing file-backed rows, got: {sync_body}"
+    );
+
+    // Restore the directory: the row is still there, keeps its id, and is not
+    // surfaced as orphaned.
+    std::fs::rename(&stash, &dir).expect("project dir should be restorable");
+    let listing = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let after = agent_by_slug(&listing, "file-only")
+        .unwrap_or_else(|| panic!("the file-only row must be kept, got: {listing}"));
+    assert_eq!(
+        agent_id_of(&after),
+        agent_id_of(&before),
+        "the kept row must keep its DB id, got: {after}"
+    );
+    assert_eq!(
+        after["orphaned"],
+        json!(false),
+        "file-only should not be orphaned, got: {after}"
+    );
+}
+

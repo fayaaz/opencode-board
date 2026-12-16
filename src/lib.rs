@@ -3718,7 +3718,9 @@ async fn save_project_settings(
 /// DB cache stays authoritative when the project directory is unavailable.
 async fn sync_project_agent_files_best_effort(state: &AppState, project_id: &str) {
     if let Ok(Some(directory)) = state.project_directory(project_id).await {
-        let _ = sync_project_agent_files(state, project_id, &directory).await;
+        let _ =
+            sync_project_agent_files(state, project_id, &directory, CatalogPrecedence::FileFirst)
+                .await;
     }
 }
 
@@ -7921,31 +7923,88 @@ async fn fetch_opencode_agents(
     Err("opencode agent response missing data array".to_owned())
 }
 
+/// Result of consulting OpenCode's agent catalog for project-local agents.
+struct ProjectLocalAgents {
+    /// Whether the catalog could be consulted at all: both the scoped and the
+    /// unscoped listing succeeded. A scoped listing without a global baseline
+    /// is UNAVAILABLE, never an empty catalog.
+    available: bool,
+    /// Project-local catalog entries (see [`fetch_project_local_agents`]).
+    agents: Vec<Value>,
+}
+
+impl ProjectLocalAgents {
+    /// The catalog could not be consulted, so it proves nothing about which
+    /// agents are project-local.
+    fn unavailable() -> Self {
+        Self {
+            available: false,
+            agents: Vec::new(),
+        }
+    }
+}
+
 /// Project-local agents from OpenCode's catalog: entries in the
 /// directory-scoped listing that the unscoped listing does not also return
-/// (the latter covers builtins and host-global agents). Empty when the
-/// service is unreachable, so callers fall back to the file scan.
-async fn fetch_project_local_agents(state: &AppState, directory: &str) -> Vec<Value> {
+/// (the latter covers builtins and host-global agents) or that override a
+/// global entry's id with different agent-defining metadata.
+///
+/// `available` is false when either listing fails, so callers fall back to
+/// the file scan without treating the missing global baseline as "everything
+/// scoped is project-local".
+async fn fetch_project_local_agents(state: &AppState, directory: &str) -> ProjectLocalAgents {
     let scoped = fetch_opencode_agents(state, Some(directory)).await;
     let unscoped = fetch_opencode_agents(state, None).await;
-    let (Ok(scoped), Ok(unscoped)) = (scoped, unscoped) else {
-        return Vec::new();
+    let (scoped, unscoped) = match (scoped, unscoped) {
+        (Ok(scoped), Ok(unscoped)) => (scoped, unscoped),
+        (Err(err), _) => {
+            tracing::debug!("scoped agent catalog unavailable for {directory}: {err}");
+            return ProjectLocalAgents::unavailable();
+        }
+        (_, Err(err)) => {
+            tracing::debug!("unscoped agent catalog unavailable for {directory}: {err}");
+            return ProjectLocalAgents::unavailable();
+        }
     };
-    let global_ids: HashSet<&str> = unscoped
+    let global_by_id: HashMap<&str, &Value> = unscoped
         .iter()
-        .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| (id, entry))
+        })
         .collect();
-    scoped
+    let agents = scoped
         .into_iter()
         .filter(|entry| match entry.get("id").and_then(Value::as_str) {
-            Some(id) => !global_ids.contains(id),
+            Some(id) => match global_by_id.get(id) {
+                // A same-id scoped entry is a project override only when its
+                // agent-defining metadata differs from the global entry.
+                // Identical metadata stays global.
+                Some(global) => {
+                    CatalogAgentFields::from_entry(id, entry)
+                        != CatalogAgentFields::from_entry(id, global)
+                }
+                None => true,
+            },
             None => true,
         })
-        .collect()
+        .collect();
+    ProjectLocalAgents {
+        available: true,
+        agents,
+    }
 }
 
 /// Normalised fields of an upstream `GET /api/agent` catalog entry, shared by
 /// the import route and the read-model sync so both parse entries the same way.
+///
+/// Equality is the agent's identity: two entries with equal fields describe the
+/// same agent regardless of unrelated location/transport fields, which is how a
+/// project override (same id, different definition) is told apart from a global
+/// agent that merely also appears in the directory-scoped listing.
+#[derive(PartialEq, Eq)]
 struct CatalogAgentFields {
     name: String,
     description: String,
@@ -8437,14 +8496,92 @@ async fn orphaned_file_agent_slugs(
         .collect())
 }
 
+/// Slugs of the agent read-model rows for a project.
+async fn project_agent_slugs(
+    state: &AppState,
+    project_id: &str,
+) -> Result<HashSet<String>, (StatusCode, Json<Value>)> {
+    let slugs: Vec<String> = sqlx::query_scalar("SELECT slug FROM agents WHERE project_id = ?")
+        .bind(project_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal_error)?;
+    Ok(slugs.into_iter().collect())
+}
+
+/// Upsert OpenCode's project-local catalog entries into the read model and
+/// report the departed file-backed rows as orphaned.
+async fn mirror_project_local_agents(
+    state: &AppState,
+    project_id: &str,
+    directory: &str,
+    agents: &[Value],
+    report: &mut AgentSyncReport,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let mut present_slugs: HashSet<String> = HashSet::new();
+    for entry in agents {
+        let slug = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        present_slugs.insert(slug.clone());
+        // The catalog carries no file path; the conventional location
+        // doubles as the sync-owned marker orphan detection reads.
+        let file_path = format!("{directory}/.opencode/agents/{slug}.md");
+        if !valid_slug(&slug) {
+            let entry = agent_file_entry(
+                &slug,
+                &file_path,
+                Some(format!("invalid agent slug: {slug}")),
+            );
+            report.errors.push(entry.clone());
+            report.agent_files.push(entry);
+            continue;
+        }
+        let fields = CatalogAgentFields::from_entry(&slug, entry);
+        if upsert_catalog_agent(state, project_id, &slug, &fields, &file_path).await? {
+            report.created += 1;
+        } else {
+            report.updated += 1;
+        }
+        report
+            .agent_files
+            .push(agent_file_entry(&slug, &file_path, None));
+    }
+    report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
+    Ok(())
+}
+
+/// Which sync source wins when OpenCode's catalog and the project's
+/// `.opencode/agents` files disagree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogPrecedence {
+    /// The explicit sync endpoint: the catalog wins even for a project
+    /// directory visible on disk, and the file scan is only a fallback.
+    CatalogFirst,
+    /// Listing and best-effort syncs: a visible project directory keeps the
+    /// file scan as the source of truth, except once the catalog is fully
+    /// mirrored in the read model.
+    FileFirst,
+}
+
 /// Sync the board's read-model agent rows for a project.
 ///
-/// When the project directory is visible, scan
-/// `<project>/.opencode/agents/*.md` and upsert from the files (the single
-/// source of truth). When it is not visible (a container path mismatch),
-/// OpenCode's agent catalog is the source instead: project-local catalog
-/// entries are upserted and departed ones are reported orphaned, falling back
-/// to the file scan when the catalog is empty or unreachable.
+/// `precedence` selects how the two sync sources compete. With
+/// [`CatalogPrecedence::CatalogFirst`] (the explicit sync endpoint), OpenCode's
+/// agent catalog is consulted first even if the project directory is visible on
+/// disk: project-local catalog entries are upserted and departed ones are
+/// reported orphaned, and the `<project>/.opencode/agents/*.md` scan runs only
+/// when the catalog is unavailable or lists no project-local agents.
+///
+/// With [`CatalogPrecedence::FileFirst`] (listing and best-effort syncs), a
+/// visible project directory keeps the file scan as the source of truth, and
+/// the catalog is consulted only when the directory is not visible. Exception:
+/// once the catalog's project-local entries are all mirrored in the read model,
+/// the catalog is authoritative and the file scan is skipped (it would
+/// otherwise resurrect stale file agents and orphan the catalog-backed rows).
 ///
 /// Every existing row for a slug keeps its DB id stable across edits; the
 /// board never writes agent files. Departed agents keep their row and surface
@@ -8454,57 +8591,38 @@ async fn sync_project_agent_files(
     state: &AppState,
     project_id: &str,
     directory: &str,
+    precedence: CatalogPrecedence,
 ) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
     let mut report = AgentSyncReport::default();
 
-    // When the board cannot see the project directory at all (a container
-    // path mismatch), scanning `.opencode/agents` yields nothing, so fall
-    // back to OpenCode's agent catalog instead. A visible directory keeps the
-    // file scan below as the single source of truth; when the catalog lists
-    // no project-local agents (or the service is unreachable) the scan runs.
-    if !Path::new(directory).exists() {
-        let project_local_agents = fetch_project_local_agents(state, directory).await;
-        if !project_local_agents.is_empty() {
-            let mut present_slugs: HashSet<String> = HashSet::new();
-            for entry in &project_local_agents {
-                let slug = entry
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                present_slugs.insert(slug.clone());
-                // The catalog carries no file path; the conventional location
-                // doubles as the sync-owned marker orphan detection reads.
-                let file_path = format!("{directory}/.opencode/agents/{slug}.md");
-                if !valid_slug(&slug) {
-                    let entry = agent_file_entry(
-                        &slug,
-                        &file_path,
-                        Some(format!("invalid agent slug: {slug}")),
-                    );
-                    report.errors.push(entry.clone());
-                    report.agent_files.push(entry);
-                    continue;
-                }
-                let fields = CatalogAgentFields::from_entry(&slug, entry);
-                if upsert_catalog_agent(state, project_id, &slug, &fields, &file_path).await? {
-                    report.created += 1;
-                } else {
-                    report.updated += 1;
-                }
-                report
-                    .agent_files
-                    .push(agent_file_entry(&slug, &file_path, None));
-            }
-            report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
+    let catalog = fetch_project_local_agents(state, directory).await;
+    let catalog_authoritative =
+        precedence == CatalogPrecedence::CatalogFirst || !Path::new(directory).exists();
+    if catalog_authoritative && !catalog.agents.is_empty() {
+        mirror_project_local_agents(state, project_id, directory, &catalog.agents, &mut report)
+            .await?;
+        return Ok(report);
+    }
+    // In the file-first mode, a catalog that is already fully mirrored must
+    // not be overridden by the file scan.
+    if !catalog_authoritative && !catalog.agents.is_empty() {
+        let known = project_agent_slugs(state, project_id).await?;
+        let fully_mirrored = catalog.agents.iter().all(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|slug| known.contains(slug))
+        });
+        if fully_mirrored {
             return Ok(report);
         }
     }
 
     let agents_dir = Path::new(directory).join(".opencode").join("agents");
     let mut paths: Vec<PathBuf> = Vec::new();
+    let mut agents_dir_read = false;
     if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+        agents_dir_read = true;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|ext| ext == "md").unwrap_or(false) {
@@ -8634,7 +8752,14 @@ async fn sync_project_agent_files(
             .push(agent_file_entry(&slug, &file_path, None));
     }
 
-    report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
+    // Only positive evidence that rows were deleted may orphan them: a
+    // successfully read `.opencode/agents` directory, or a successfully
+    // consulted catalog (which already established the project-local set).
+    // A missing/unreadable directory proves nothing, and neither does an
+    // unavailable catalog (a scoped listing without a global baseline).
+    if agents_dir_read || catalog.available {
+        report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
+    }
     Ok(report)
 }
 
@@ -8647,7 +8772,13 @@ async fn sync_agent_files(
     let Some(directory) = state.project_directory(&project_id).await? else {
         return Err(not_found());
     };
-    let report = sync_project_agent_files(&state, &project_id, &directory).await?;
+    let report = sync_project_agent_files(
+        &state,
+        &project_id,
+        &directory,
+        CatalogPrecedence::CatalogFirst,
+    )
+    .await?;
     publish_board_changed(&state, &project_id, None);
     Ok(Json(json!({
         "created": report.created,
@@ -8670,7 +8801,13 @@ async fn list_agents(
     // File-defined agents appear instantly: sync .opencode/agents/*.md into
     // board rows before listing (best-effort per file; malformed files are
     // reported in agent_files rather than failing the list).
-    let sync_report = sync_project_agent_files(&state, &project_id, &directory).await?;
+    let sync_report = sync_project_agent_files(
+        &state,
+        &project_id,
+        &directory,
+        CatalogPrecedence::FileFirst,
+    )
+    .await?;
     let rows =
         sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
             .bind(&project_id)
@@ -13813,7 +13950,13 @@ async fn coordinator_tick_inner(
         // Ingest .opencode/agents/*.md first: agent files are the single
         // source of truth, so dispatch must see files created/edited
         // since the agents list was last loaded. Read-only w.r.t. files.
-        let _ = sync_project_agent_files(state, &project_id, &project_directory).await;
+        let _ = sync_project_agent_files(
+            state,
+            &project_id,
+            &project_directory,
+            CatalogPrecedence::FileFirst,
+        )
+        .await;
 
         // Fetch project settings once so the configured default agent can
         // steer dispatch selection and ticket_start is reused for the prompt.
