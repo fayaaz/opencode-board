@@ -271,6 +271,11 @@ struct HostFileWrite {
     location_dir: String,
     path: String,
     content: String,
+    /// Whether the target file's parent directory existed before the host
+    /// API created it (the real `/api/experimental/fs/write` creates
+    /// missing parent directories). Used to prove the board relies on the
+    /// host write API rather than pre-creating `.opencode/` container-side.
+    parent_existed_before: bool,
 }
 
 impl FakeState {
@@ -769,6 +774,8 @@ async fn fake_fs_write(
         return invalid_request().into_response();
     }
     let content = body_text(&body);
+    let full = Path::new(&location_dir).join(&rel);
+    let parent_existed_before = full.parent().is_some_and(|parent| parent.exists());
     {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push(format!(
@@ -778,9 +785,9 @@ async fn fake_fs_write(
             location_dir: location_dir.clone(),
             path: rel.clone(),
             content: content.clone(),
+            parent_existed_before,
         });
     }
-    let full = Path::new(&location_dir).join(&rel);
     if let Some(parent) = full.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             return (
@@ -6373,5 +6380,275 @@ async fn post_landing_agent_empty_prompt_leaves_default_behaviour_unchanged() {
     assert!(
         !bodies.contains("post-landing-agent"),
         "default outcome comment must not contain a post-landing-agent step, got: {bodies}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 21. Legacy local `.opencode/landing.md` one-time import + host write parent
+//     directory creation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn legacy_local_landing_plan_is_imported_once_and_becomes_canonical() {
+    let env = setup_git(None).await;
+    let s = &env.s;
+
+    // No saved landing settings yet: discovery starts from the main
+    // checkout's local `.opencode/landing.md`.
+    let (status, _h, before) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET settings before import: {before}"
+    );
+    assert_eq!(
+        before["landing"]["configured"],
+        json!(false),
+        "project should start with no saved landing plan: {before}"
+    );
+
+    write_file(
+        &env.main_dir,
+        ".opencode/landing.md",
+        "# Landing\n- strategy: squash\n- test-command: true\n- conflict-policy: legacy-union\n",
+    );
+
+    let card1 = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Legacy local landing import",
+        "Adds feature1.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card1).await;
+    write_and_commit(&env.worktree, "feature1.txt", "one\n", "add feature1");
+
+    let (status, body) = approve_card(s, &card1).await;
+    assert_landing_started(status, &body, &card1);
+    let landed = poll_landing_status(s, &card1, "landed").await;
+    assert_eq!(
+        landed["landing_status"],
+        json!("landed"),
+        "card1 should land using the local plan: {landed}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card1).await,
+        "done",
+        "card1 should reach Done after landing"
+    );
+
+    // The legacy local plan is imported once into board project settings.
+    let (status, _h, imported) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET settings after import: {imported}"
+    );
+    assert_eq!(
+        imported["landing"]["strategy"],
+        json!("squash"),
+        "legacy local landing strategy should be imported into project settings: {imported}"
+    );
+    assert_eq!(
+        imported["landing"]["test_commands"],
+        json!(["true"]),
+        "legacy local landing test-command should be imported into project settings: {imported}"
+    );
+    assert_eq!(
+        imported["landing"]["conflict_policy"],
+        json!("legacy-union"),
+        "legacy local landing conflict-policy should be imported into project settings: {imported}"
+    );
+
+    // The import must be observable in the outcome comment as a landing
+    // step naming the local file and the destination project settings.
+    let bodies1 = coordinator_comment_bodies(&list_comments_ok(s, &card1).await);
+    assert!(
+        bodies1.contains("import-local-landing")
+            && bodies1.contains(".opencode/landing.md")
+            && bodies1.contains("project landing settings"),
+        "card1 outcome comment should log the one-time legacy import step (`import-local-landing`, `.opencode/landing.md`, `project landing settings`), got:\n{bodies1}"
+    );
+
+    // Change the local file to a plan that would fail (exit 9) and use a
+    // merge strategy if the saved project settings were not canonical.
+    write_file(
+        &env.main_dir,
+        ".opencode/landing.md",
+        "# Landing\n- strategy: merge\n- test-command: exit 9\n- conflict-policy: changed-after-import\n",
+    );
+
+    let card2 = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Canonical imported landing settings",
+        "Adds feature2.txt in the worktree",
+    )
+    .await;
+    // The fake reuses one worktree path across cards, so reset it onto a
+    // fresh ticket branch at the current main HEAD before committing.
+    drive_to_review_manually(s, &env.project_id, &card2).await;
+    let card2_branch = format!("board/{}", card_id8(&card2));
+    let main_head = git_head(&env.main_dir);
+    git_ok(
+        &env.worktree,
+        &["checkout", "-B", &card2_branch, &main_head],
+    );
+    write_and_commit(&env.worktree, "feature2.txt", "two\n", "add feature2");
+
+    let (status, body) = approve_card(s, &card2).await;
+    assert_landing_started(status, &body, &card2);
+    let landed2 = poll_landing_status(s, &card2, "landed").await;
+    assert_eq!(
+        landed2["landing_status"],
+        json!("landed"),
+        "card2 should land via canonical saved project settings: {landed2}"
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card2).await,
+        "done",
+        "card2 should reach Done using the saved squash plan"
+    );
+
+    // Saved squash strategy still wins: single-parent commit, no merge.
+    let parents = git_ok(&env.main_dir, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "saved squash setting should produce a single-parent commit for card2, got: {parents:?}"
+    );
+    let merges = git_ok(&env.main_dir, &["log", "--merges", "--format=%s"]);
+    assert!(
+        !merges.contains("land ticket"),
+        "saved squash setting must not create a merge commit for card2, merges: {merges:?}"
+    );
+
+    let bodies2 = coordinator_comment_bodies(&list_comments_ok(s, &card2).await);
+    assert!(
+        !bodies2.contains("import-local-landing"),
+        "one-time legacy import must not run again on card2, got:\n{bodies2}"
+    );
+    assert!(
+        bodies2.contains("project landing settings"),
+        "card2 outcome comment should name the canonical saved project landing settings source, got:\n{bodies2}"
+    );
+
+    for feature in ["feature1.txt", "feature2.txt"] {
+        assert!(
+            env.main_dir.join(feature).exists(),
+            "main checkout should contain {feature} after both landings"
+        );
+    }
+
+    let (status, _h, after) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings after card2: {after}");
+    assert_eq!(
+        after["landing"]["strategy"],
+        json!("squash"),
+        "saved imported strategy should remain canonical: {after}"
+    );
+    assert_eq!(
+        after["landing"]["test_commands"],
+        json!(["true"]),
+        "saved imported test_commands should remain canonical: {after}"
+    );
+    assert_eq!(
+        after["landing"]["conflict_policy"],
+        json!("legacy-union"),
+        "saved imported conflict_policy should remain canonical: {after}"
+    );
+    assert_landing_dir_removed(&env.main_dir, &card1);
+    assert_landing_dir_removed(&env.main_dir, &card2);
+}
+
+#[tokio::test]
+async fn persist_local_landing_via_host_api_creates_missing_opencode_directory() {
+    let env = setup_git_inferred().await;
+    let s = &env.s;
+    let main_dir_str = env.main_dir.display().to_string();
+    let worktree_str = env.worktree.display().to_string();
+    assert!(
+        !env.main_dir.join(".opencode").exists(),
+        "fixture must start without a main-checkout .opencode directory at {}",
+        env.main_dir.display()
+    );
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.host_file_reads.clear();
+        st.host_file_writes.clear();
+    }
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Host write creates missing .opencode",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+    let _landed = poll_landing_status(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "inferred plan landing should reach Done"
+    );
+
+    // The host write API created the missing `.opencode` directory and the
+    // inferred local landing file inside it.
+    let local = local_landing_path(&env.main_dir);
+    let content = std::fs::read_to_string(&local)
+        .unwrap_or_else(|err| panic!("host write should create {}: {err}", local.display()));
+    assert!(
+        content.contains("strategy: squash") && content.contains("make test"),
+        "host-written local landing file should record the inferred strategy and test command, got: {content:?}"
+    );
+
+    let writes = s
+        .fake
+        .lock()
+        .expect("fake state lock")
+        .host_file_writes
+        .clone();
+    let main_writes: Vec<&HostFileWrite> = writes
+        .iter()
+        .filter(|w| {
+            w.location_dir == main_dir_str
+                && w.path.trim_start_matches('/') == ".opencode/landing.md"
+        })
+        .collect();
+    assert!(
+        !main_writes.is_empty(),
+        "inferred plan should be persisted through POST /api/experimental/fs/write to main's .opencode/landing.md (location {main_dir_str}); recorded host writes: {writes:?}"
+    );
+    assert!(
+        !main_writes[0].parent_existed_before,
+        "host write handler must observe that main's .opencode directory did not exist before the write (board must not pre-create it container-side); recorded write: {:?}",
+        main_writes[0]
+    );
+    assert!(
+        writes.iter().all(|w| w.location_dir != worktree_str),
+        "no host file write may target the ticket worktree {worktree_str}, got: {writes:?}"
     );
 }

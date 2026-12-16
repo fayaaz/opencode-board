@@ -18555,10 +18555,16 @@ async fn run_landing(state: AppState, card_id: String) {
                 _ => {}
             }
         }
-        if let Err(err) = save_project_settings(&state.pool, &project_id, &imported).await {
-            tracing::error!(
-                "landing: failed to import local landing config into project settings for project {project_id}: {err}"
-            );
+        match save_project_settings(&state.pool, &project_id, &imported).await {
+            Ok(()) => steps.push(format!(
+                "import-local-landing: imported legacy local landing config from {} into project landing settings (canonical for future approvals)",
+                instructions.source_path
+            )),
+            Err(err) => {
+                tracing::error!(
+                    "landing: failed to import local landing config into project settings for project {project_id}: {err}"
+                );
+            }
         }
     }
 
