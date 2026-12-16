@@ -126,7 +126,7 @@ GitHub install work from a Rust-first repository.
 Server part only, loaded into OpenCode. It is a thin integration over the
 existing board API:
 
-1. **Native `board_*` tools.** The plugin registers thirteen tools with the
+1. **Native `board_*` tools.** The plugin registers nineteen tools with the
    stable `board_` prefix (they are not namespaced dynamically):
    - `board_list_cards` — list cards in the token's project, optional
      `list_kind`.
@@ -139,6 +139,16 @@ existing board API:
    - `board_comment_card` — post a comment.
    - `board_assign_card` — pin a custom agent by slug (falls back to the
      server's slug materialisation).
+   - `board_list_links` — every relation link involving a card (`card_id`)
+     in both directions (`GET /api/cards/{id}/links`), including `direction`
+     (`outgoing`/`incoming`) and the linked card's ticket key, title and
+     status.
+   - `board_create_link` — link a card to another card with an arbitrary
+     non-empty `relation` label (`card_id`, `target` as a card id or
+     case-insensitive ticket key, `relation`; `POST /api/cards/{id}/links`).
+   - `board_delete_link` — remove a link by `card_id` and `link_id`
+     (`DELETE /api/cards/{id}/links/{link_id}`, either direction). It removes
+     only the link, never a card.
    - `board_list_attachments` — a card's image attachment metadata.
    - `board_upload_attachment` — upload a local PNG/JPEG/GIF/WebP image
      (`POST /api/cards/{id}/attachments`, same JSON payload as the CLI).
@@ -414,7 +424,9 @@ Behavioral contract for the implementation:
 - `board_wait` returns `{ outcome, exit_code, timed_out, last_list_kind, card }`
   so callers can branch exactly like the CLI exit codes, and throws for the
   error cases that map to exit code 1.
-- No delete operations (the API token surface has none).
+- No card delete operations. The API token surface's only delete route is
+  `DELETE /api/cards/{id}/links/{link_id}` (removing a card link, never a
+  card).
 
 ## 5. Versioning
 
@@ -444,7 +456,7 @@ Behavioral contract for the implementation:
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
 | **Identity mounts** | Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
 | **Embedded static/migrations** | Board changes for host workflow commands and the deterministic host-operation bridge are the additive `migrations/0030_workflow_command_runs.sql` and `migrations/0032_host_operation_runs.sql` migrations and the per-run `/api/workflow-commands/{run_id}/complete` callback; card tools still only call existing card-token routes. |
-| **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. Host operations execute only the fixed operation/args recorded by the board and require the one-time per-run callback token. |
+| **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no token logging/storage. The only route-allowlist addition is card links (`GET`/`POST /api/cards/{id}/links` and `DELETE /api/cards/{id}/links/{link_id}`); removing a link is the only token-allowed delete and never deletes a card, and there is no other delete surface. Host operations execute only the fixed operation/args recorded by the board and require the one-time per-run callback token. |
 | **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands and landing host operations now require the plugin's host workflow/host-operation tools and fail closed with an actionable error without them. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 
 The prompt contract is pinned by tests (`tests/board_cli.rs`,

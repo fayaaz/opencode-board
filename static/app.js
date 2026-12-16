@@ -7720,6 +7720,15 @@ function renderCard(card, options) {
     badge.setAttribute("data-attachment-count", String(attachmentCount));
     meta.appendChild(badge);
   }
+  const linksBadgeText = cardLinkBadgeText(card);
+  if (linksBadgeText) {
+    const linksCount = cardLinksOf(card).length;
+    const badge = document.createElement("span");
+    badge.className = "badge card-links-badge";
+    badge.textContent = linksBadgeText;
+    badge.title = linksCount + (linksCount === 1 ? " link" : " links");
+    meta.appendChild(badge);
+  }
   if (card.permission_pending) {
     const badge = document.createElement("span");
     badge.className = "badge permission-badge";
@@ -8150,6 +8159,8 @@ async function openDrawer(card) {
   if (commentsSectionEl) commentsSectionEl.hidden = false;
   const attachmentsSectionEl = $("drawer-attachments");
   if (attachmentsSectionEl) attachmentsSectionEl.hidden = false;
+  const linksSectionEl = $("drawer-links");
+  if (linksSectionEl) linksSectionEl.hidden = false;
   const viewSessionBtnEl = $("drawer-view-session-btn");
   if (viewSessionBtnEl) viewSessionBtnEl.hidden = false;
   const viewDiffBtnEl = $("drawer-view-diff-btn");
@@ -8330,6 +8341,7 @@ async function openDrawer(card) {
   }
   await loadComments(card);
   await loadAttachments(card);
+  await loadCardLinks(card);
 }
 
 // ---------------------------------------------------------------------------
@@ -8614,6 +8626,131 @@ async function loadComments(card) {
   }
   fadeInNewChatMessages(listEl, ".comment-bubble");
 }
+
+// BEGIN card-links
+// Typed links between cards: pure helpers plus drawer rendering. All link
+// text is assigned via textContent (never raw innerHTML) so a hostile relation
+// or title cannot inject markup into the drawer.
+function cardLinksOf(card) {
+  if (!card || !Array.isArray(card.links)) return [];
+  return card.links;
+}
+
+function cardLinkBadgeText(card) {
+  const links = cardLinksOf(card);
+  if (links.length === 0) return "";
+  return "🔗 " + links.length;
+}
+
+function cardLinkStatusText(link) {
+  if (!link) return "";
+  if (link.missing) return "missing";
+  return link.status || link.list_kind || "";
+}
+
+function renderCardLinks(card, links) {
+  const listEl = $("drawer-links-list");
+  if (!listEl) return;
+  const entries = Array.isArray(links) ? links : cardLinksOf(card);
+  listEl.innerHTML = "";
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No links yet.";
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const link of entries) {
+    const safeLink = link || {};
+    const item = document.createElement("div");
+    item.className = "drawer-link-item";
+    const relation = document.createElement("span");
+    relation.className = "drawer-link-relation";
+    relation.textContent = String(safeLink.relation || "");
+    item.appendChild(relation);
+    const direction = document.createElement("span");
+    direction.className = "drawer-link-direction muted";
+    direction.textContent = String(safeLink.direction || "");
+    item.appendChild(direction);
+    if (safeLink.missing) {
+      const missing = document.createElement("span");
+      missing.className = "drawer-link-missing";
+      missing.textContent = "missing";
+      item.appendChild(missing);
+    } else {
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "drawer-link-open";
+      const keyText = safeLink.ticket_key ? String(safeLink.ticket_key) : "";
+      const titleText = safeLink.title ? String(safeLink.title) : "";
+      openBtn.textContent =
+        [keyText, titleText].filter(Boolean).join(" ") ||
+        String(safeLink.card_id || "") ||
+        "Open";
+      openBtn.addEventListener("click", (event) => {
+        if (event && event.stopPropagation) event.stopPropagation();
+        const targetCard = findCardById(safeLink.card_id);
+        if (targetCard) openDrawer(targetCard);
+      });
+      item.appendChild(openBtn);
+      const status = document.createElement("span");
+      status.className = "drawer-link-status muted";
+      status.textContent = cardLinkStatusText(safeLink);
+      item.appendChild(status);
+    }
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "drawer-link-remove";
+    removeBtn.textContent = "Remove";
+    removeBtn.addEventListener("click", async (event) => {
+      if (event && event.stopPropagation) event.stopPropagation();
+      const ownerCard = card && card.id ? card : currentCard;
+      if (!ownerCard || !ownerCard.id) return;
+      try {
+        await fetchJson(
+          `/api/cards/${ownerCard.id}/links/${encodeURIComponent(safeLink.id)}`,
+          { method: "DELETE" }
+        );
+        await loadCardLinks(ownerCard);
+        await loadBoard(currentProjectId);
+      } catch (e) {
+        const errorEl = $("drawer-link-error");
+        if (errorEl) {
+          errorEl.textContent = "Failed to remove link: " + e.message;
+          errorEl.hidden = false;
+        }
+        setMessage("Failed to remove link: " + e.message);
+      }
+    });
+    item.appendChild(removeBtn);
+    listEl.appendChild(item);
+  }
+}
+
+async function loadCardLinks(card) {
+  const listEl = $("drawer-links-list");
+  if (!listEl || !card) return;
+  const errorEl = $("drawer-link-error");
+  if (errorEl) {
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
+  let links = [];
+  try {
+    const data = await fetchJson(`/api/cards/${card.id}/links`);
+    links = asArray(data, ["links"]);
+  } catch (e) {
+    if (errorEl) {
+      errorEl.textContent = "Failed to load links: " + e.message;
+      errorEl.hidden = false;
+    }
+    setMessage("Failed to load links: " + e.message);
+    renderCardLinks(card, []);
+    return;
+  }
+  renderCardLinks(card, links);
+}
+// END card-links
 
 function closeDrawer() {
   stopLandingPoll();
@@ -12136,6 +12273,15 @@ function openNewCardForm(prefill) {
   if (attachmentsListEl) attachmentsListEl.innerHTML = "";
   const attachmentFileEl = $("drawer-attachment-file");
   if (attachmentFileEl) attachmentFileEl.value = "";
+  const linksSectionEl = $("drawer-links");
+  if (linksSectionEl) linksSectionEl.hidden = true;
+  const linksListEl = $("drawer-links-list");
+  if (linksListEl) linksListEl.innerHTML = "";
+  const linkErrorEl = $("drawer-link-error");
+  if (linkErrorEl) {
+    linkErrorEl.textContent = "";
+    linkErrorEl.hidden = true;
+  }
 
   $("drawer-title").value = opts.title || "";
   $("drawer-description").value = opts.description || "";
@@ -13863,6 +14009,43 @@ function wireEvents() {
         await loadComments(currentCard);
       } catch (e) {
         setMessage("Failed to add comment: " + e.message);
+      }
+    });
+  }
+
+  const linkForm = $("drawer-link-form");
+  if (linkForm) {
+    linkForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!currentCard) return;
+      const targetEl = $("drawer-link-target");
+      const relationEl = $("drawer-link-relation");
+      const errorEl = $("drawer-link-error");
+      const target = targetEl ? targetEl.value.trim() : "";
+      const relation = relationEl ? relationEl.value.trim() : "";
+      const showLinkError = (msg) => {
+        if (errorEl) {
+          errorEl.textContent = msg;
+          errorEl.hidden = !msg;
+        }
+        if (msg) setMessage(msg);
+      };
+      if (!target || !relation) {
+        showLinkError("Enter a target ticket key or card id and a relation.");
+        return;
+      }
+      showLinkError("");
+      try {
+        await fetchJson(
+          `/api/cards/${currentCard.id}/links`,
+          jsonOptions("POST", { relation: relation, target: target })
+        );
+        if (targetEl) targetEl.value = "";
+        if (relationEl) relationEl.value = "";
+        await loadCardLinks(currentCard);
+        await loadBoard(currentProjectId);
+      } catch (e) {
+        showLinkError("Failed to add link: " + e.message);
       }
     });
   }

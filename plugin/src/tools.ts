@@ -2,8 +2,9 @@
 //
 // Thin client only: every tool resolves the session's cached per-card
 // credentials, calls the same REST routes as the `board` CLI, and returns
-// the JSON response as tool content. There is deliberately no delete
-// tool.
+// the JSON response as tool content. There is deliberately no card delete
+// tool; `board_delete_link` only unlinks a card relation the token's
+// allowlist permits.
 import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
@@ -197,6 +198,37 @@ export function createBoardTools(
       input: objectSchema({ card_id: { type: "string" }, agent_slug: { type: "string" } }, ["card_id", "agent_slug"]),
       execute: run((client, input) =>
         client.assignCard(requireString(input, "card_id"), requireString(input, "agent_slug")),
+      ),
+    },
+    {
+      name: "board_list_links",
+      description:
+        "List every relation link involving a card (outgoing and incoming) as JSON, including each link's direction and the other card's ticket key and list.",
+      input: objectSchema({ card_id: { type: "string" } }, ["card_id"]),
+      execute: run((client, input) => client.listLinks(requireString(input, "card_id"))),
+    },
+    {
+      name: "board_create_link",
+      description:
+        "Create a relation link from a card to another card (target is a card id or case-insensitive ticket key) and return the created link plus the card's links as JSON.",
+      input: objectSchema(
+        { card_id: { type: "string" }, target: { type: "string" }, relation: { type: "string" } },
+        ["card_id", "target", "relation"],
+      ),
+      execute: run((client, input) =>
+        client.createLink(requireString(input, "card_id"), {
+          target: requireString(input, "target"),
+          relation: requireString(input, "relation"),
+        }),
+      ),
+    },
+    {
+      name: "board_delete_link",
+      description:
+        "Unlink a relation involving a card (either direction) by link id and return {deleted, links} as JSON. This removes only the link, never a card.",
+      input: objectSchema({ card_id: { type: "string" }, link_id: { type: "string" } }, ["card_id", "link_id"]),
+      execute: run((client, input) =>
+        client.deleteLink(requireString(input, "card_id"), requireString(input, "link_id")),
       ),
     },
     {
