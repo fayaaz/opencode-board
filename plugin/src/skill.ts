@@ -29,6 +29,7 @@ plus \`blocked\`.
 - **in_progress**: do the work, then report. Tools: \`board_list_cards\`,
   \`board_get_card\`, \`board_create_card\`, \`board_update_card\`,
   \`board_move_card\`, \`board_comment_card\`, \`board_assign_card\`,
+  \`board_list_links\`, \`board_create_link\`, \`board_delete_link\`,
   \`board_list_attachments\`, \`board_upload_attachment\`,
   \`board_download_attachment\`, \`board_wait\`, \`board_review_verdict\`,
   \`board_status\`.
@@ -69,9 +70,21 @@ so a comment written afterwards is impossible. Use
   also happens at done/blocked for the token's own card). The plugin
   clears its cache and reports this; fall back to telling the user rather
   than retrying. \`board_status\` shows health + token validity.
-- The token is scoped to one project and allows no delete operations.
-  Project resolution uses \`GET /api/projects\` and errors when zero or
-  more than one project is visible.
+- The token is scoped to one project and allows no card delete
+  operations; the only delete route is removing a card link with
+  \`board_delete_link\` (unlink), never deleting a card. Project resolution
+  uses \`GET /api/projects\` and errors when zero or more than one project
+  is visible.
+
+## Card links
+
+- \`board_list_links\` returns every link involving a card in both
+  directions, including the other card's details.
+- \`board_create_link\` links a card to another card (a card id or
+  case-insensitive ticket key) with a relation label such as \`blocks\` or
+  \`depends on\`.
+- \`board_delete_link\` removes a link by id from either the source or
+  target card; it deletes only the link, never a card.
 
 ## Attachments and waiting
 
@@ -117,6 +130,9 @@ When a tool is unavailable, use:
     BOARD_TOKEN=... BOARD_URL=... board upload <card-id> screenshot.png
     BOARD_TOKEN=... BOARD_URL=... board attachments <card-id>
     BOARD_TOKEN=... BOARD_URL=... board download <card-id> <attachment-id> screenshot.png
+    BOARD_TOKEN=... BOARD_URL=... board links <card-id>
+    BOARD_TOKEN=... BOARD_URL=... board link <card-id> <target> --relation blocks
+    BOARD_TOKEN=... BOARD_URL=... board unlink <card-id> <link-id>
     BOARD_TOKEN=... BOARD_URL=... board review-verdict <card-id> --verdict approve --feedback "..."
     BOARD_TOKEN=... BOARD_URL=... board wait <other-card-id> --timeout 600
 

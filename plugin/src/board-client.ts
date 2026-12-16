@@ -365,6 +365,24 @@ export class BoardClient {
     });
   }
 
+  /** List every link involving a card, from that card's perspective. */
+  async listLinks(cardId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.#request("GET", `/api/cards/${encodeURIComponent(cardId)}/links`, undefined, true, signal);
+  }
+
+  /** Create a relation link from a card to another card id or ticket key. */
+  async createLink(cardId: string, input: { relation: string; target: string }): Promise<unknown> {
+    return this.#request("POST", `/api/cards/${encodeURIComponent(cardId)}/links`, {
+      relation: input.relation,
+      target: input.target,
+    });
+  }
+
+  /** Remove a link the card is involved in (either direction). */
+  async deleteLink(cardId: string, linkId: string): Promise<unknown> {
+    return this.#request("DELETE", `/api/cards/${encodeURIComponent(cardId)}/links/${encodeURIComponent(linkId)}`);
+  }
+
   async assignCard(cardId: string, agentSlug: string): Promise<unknown> {
     if (!agentSlug?.trim()) throw new BoardError("agent slug is required");
     const card = (await this.getCard(cardId)) as { project_id?: string } | null;

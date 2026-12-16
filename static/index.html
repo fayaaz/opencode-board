@@ -607,6 +607,21 @@
       </form>
     </section>
 
+    <section id="drawer-links" class="drawer-links">
+      <h3>Links</h3>
+      <div id="drawer-links-list" class="drawer-links-list"></div>
+      <form id="drawer-link-form" class="drawer-link-form">
+        <label>Target
+          <input id="drawer-link-target" type="text" placeholder="Ticket key or card id" autocomplete="off">
+        </label>
+        <label>Relation
+          <input id="drawer-link-relation" type="text" placeholder="e.g. blocks, depends on, related to" autocomplete="off">
+        </label>
+        <button id="drawer-link-add-btn" type="submit">Add link</button>
+      </form>
+      <p id="drawer-link-error" class="drawer-link-error muted" role="alert" hidden></p>
+    </section>
+
     <h3>Session diff</h3>
     <pre id="session-diff" class="output"></pre>
     <pre id="drawer-output" class="output"></pre>

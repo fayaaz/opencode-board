@@ -1351,6 +1351,45 @@ a raw image body with `?filename=`), `GET
 Card JSON additionally carries `attachments` (metadata, no bytes) and
 `attachment_count`.
 
+### Card links
+
+Cards can be linked to other cards in the same project with an arbitrary
+non-empty **relation label** — for example `ABC-123 blocks ABC-345` or
+`ABC-345 superseded-by ABC-123` (free-form labels such as `blocks`,
+`depends on`, `superseded-by` or `related to` are not a fixed enum). A link
+is directed from the source card to the target, but it is viewable from
+**either side**: opening either card shows the link with its `direction`
+(`outgoing` or `incoming`), the linked card's status (title, ticket key,
+list kind) and a clickable jump to that card. Self-links and cross-project
+targets are rejected (self-link `400`, unknown or cross-project target
+`404`), an exact duplicate `(source, target, relation)` is rejected (`409`),
+and a link whose other card row is missing is still returned with
+`missing: true`.
+
+- **UI:** the card drawer's links section lists a card's links and lets you
+  add one (target ticket key or card id + relation) or remove it. Cards with
+  links show a links badge (`.card-links-badge`) on the board face.
+- **CLI:** `board links <card-id>`,
+  `board link <card-id> <target> --relation <relation>`, and
+  `board unlink <card-id> <link-id>`.
+- **API:** `GET /api/cards/{id}/links` lists a card's links,
+  `POST /api/cards/{id}/links` creates one from `{relation, target}` (where
+  `target` is a card id or case-insensitive ticket key), and
+  `DELETE /api/cards/{id}/links/{link_id}` removes one from either involved
+  card. Card JSON and board JSON carry an additive `links` array whose
+  entries include `id`, `project_id`, `source_card_id`, `target_card_id`,
+  `relation`, `created_by`, `created_at`, `direction`, `card_id` (the other
+  card), `ticket_key`, `title`, `list_kind`, `list_name`, `status` and
+  `missing`.
+- **Agents/coordinator:** dispatch prompts append a `Card links:` section
+  with each link's relation, direction and linked card status when the card
+  has links; coordinator snapshot cards carry a compact `links` array (so
+  linked-card context survives into chats, including Done and missing
+  targets); coordinator chat `link_cards` / `unlink_cards` board-actions
+  create and remove links; and the optional plugin exposes
+  `board_list_links`, `board_create_link` and `board_delete_link` tools
+  (with the CLI as fallback).
+
 ## Agents
 
 Agents are defined **only** by OpenCode agent files — the board is never
@@ -1489,12 +1528,14 @@ Properties of these tokens:
   ever appears in the prompt sent to the owning session.
 - **Scoped to the card's project + session**: a token can only touch its
   own project (cross-project use is `403`), and only on the card/board/
-  comment endpoints the CLI needs (plus the agent list used for slug
-  resolution). There is no `delete` command in v1, and
-  tokens cannot delete cards/comments/agents or use privileged surfaces
-  (user management, coordinator tick, session transcripts, …). Agent
-  creation/import is reserved for the project-scoped coordinator-session
-  token (`card_id NULL`) and is `403` for card-scoped dispatch tokens.
+  comment/link endpoints the CLI needs (plus the agent list used for slug
+  resolution). The only delete route a token may use is unlinking a card
+  link (`DELETE /api/cards/{id}/links/{link_id}`, `board unlink`); tokens
+  cannot delete cards/comments/agents or link other projects' cards, and
+  cannot use privileged surfaces (user management, coordinator tick,
+  session transcripts, …). Agent creation/import is reserved for the
+  project-scoped coordinator-session token (`card_id NULL`) and is `403`
+  for card-scoped dispatch tokens.
 - **Ephemeral**: expires after 24 hours, is **revoked as soon as its card
   reaches Done or Blocked** (and when its session is interrupted), and is
   **reused by non-manual follow-ups** — request-changes and a sent card
@@ -1538,6 +1579,9 @@ board comment <card-id> "Outcome: ..."
 board upload <card-id> screenshot.png   # image attachments (alias: attach)
 board attachments <card-id>             # list a card's attachments
 board download <card-id> <attachment-id> screenshot.png
+board links <card-id>                   # card links (both directions)
+board link <card-id> <target> --relation blocks
+board unlink <card-id> <link-id>
 board wait <other-card-id> --timeout 600
 ```
 
@@ -1563,7 +1607,8 @@ can branch on it:
 An OpenCode V2 plugin exposes native `board_*` tools
 (`board_list_cards`, `board_get_card`, `board_create_card`,
 `board_update_card`, `board_move_card`, `board_comment_card`,
-`board_assign_card`, `board_list_attachments`, `board_upload_attachment`,
+`board_assign_card`, `board_list_links`, `board_create_link`,
+`board_delete_link`, `board_list_attachments`, `board_upload_attachment`,
 `board_download_attachment`, `board_wait`, `board_review_verdict`,
 `board_status`), the host workflow tools `board_run_workflow_command` /
 `board_report_workflow_command`, the host-operation tool
@@ -1686,10 +1731,11 @@ maintainer release process, and scope are specified in
   are reused by follow-ups while still valid (re-minted only when expired,
   revoked, or an attachment needs a `board download` command), are revoked
   on Done/Blocked/interrupt, and are hard-scoped to one project (`403`
-  cross-project, `401` expired/revoked). They appear in plaintext only in
-  the dispatch/follow-up prompt to their own session — treat session
-  transcripts accordingly, and do not hand a token to a less-trusted agent
-  than you would the board. **AI reviewer sessions receive a separate
+  cross-project, `401` expired/revoked). The only delete route these tokens
+  may call is removing a card link (never a card, comment or agent). They
+  appear in plaintext only in the dispatch/follow-up prompt to their own
+  session — treat session transcripts accordingly, and do not hand a token
+  to a less-trusted agent than you would the board. **AI reviewer sessions receive a separate
   short-lived review-scoped token** (not the implementer token), bound to
   one card/review round/session, accepted only by
   `POST /api/cards/{id}/review-verdict` (via `board_review_verdict` or

@@ -127,7 +127,7 @@ GitHub install work from a Rust-first repository.
 Server part only, loaded into OpenCode. It is a thin integration over the
 existing board API:
 
-1. **Native `board_*` tools.** The plugin registers its tools with the
+1. **Native `board_*` tools.** The plugin registers nineteen tools with the
    stable `board_` prefix (they are not namespaced dynamically):
    - `board_list_cards` — list cards in the token's project, optional
      `list_kind`.
@@ -140,6 +140,16 @@ existing board API:
    - `board_comment_card` — post a comment.
    - `board_assign_card` — pin a custom agent by slug (falls back to the
      server's slug materialisation).
+   - `board_list_links` — every relation link involving a card (`card_id`)
+     in both directions (`GET /api/cards/{id}/links`), including `direction`
+     (`outgoing`/`incoming`) and the linked card's ticket key, title and
+     status.
+   - `board_create_link` — link a card to another card with an arbitrary
+     non-empty `relation` label (`card_id`, `target` as a card id or
+     case-insensitive ticket key, `relation`; `POST /api/cards/{id}/links`).
+   - `board_delete_link` — remove a link by `card_id` and `link_id`
+     (`DELETE /api/cards/{id}/links/{link_id}`, either direction). It removes
+     only the link, never a card.
    - `board_list_attachments` — a card's image attachment metadata.
    - `board_upload_attachment` — upload a local PNG/JPEG/GIF/WebP image
      (`POST /api/cards/{id}/attachments`, same JSON payload as the CLI).
@@ -163,7 +173,7 @@ existing board API:
      through OpenCode's session shell API, `POST /api/session/{sessionID}/shell`,
      see “Host workflow shell commands and deterministic host operations”
      below).
-2. **`/board` command (read-only).** Shows a read-only snapshot of
+2. **`/board` command (read-only).** Shows a read-only snapshot of the
    token's project as JSON (all cards, or one list kind with
    `/board in-progress`). It never mutates the board; mutations are tools.
 3. **Embedded `opencode-board` skill.** Short agent instructions covering the
@@ -487,7 +497,9 @@ Behavioral contract for the implementation:
 - `board_wait` returns `{ outcome, exit_code, timed_out, last_list_kind, card }`
   so callers can branch exactly like the CLI exit codes, and throws for the
   error cases that map to exit code 1.
-- No delete operations (the API token surface has none).
+- No card delete operations. The API token surface's only delete route is
+  `DELETE /api/cards/{id}/links/{link_id}` (removing a card link, never a
+  card).
 
 ## 5. Versioning
 
@@ -516,10 +528,9 @@ Behavioral contract for the implementation:
 | **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
 | **Identity mounts** | The legacy identity-mount deployment (host project/worktree directories at the same path inside the container) is no longer required: the board runs as a mountless control plane and host paths are opaque handles. Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
-| **Embedded static/migrations** | Board changes for host workflow commands and host operations are the additive `migrations/0030_workflow_command_runs.sql`, `migrations/0032_host_operation_runs.sql` and `migrations/0034_host_operation_runs.sql` migrations plus the per-run `/api/workflow-commands/{run_id}/complete` and `/api/host-operations/{run_id}/complete` callbacks; workflow shell commands use the OpenCode session shell API (`POST /api/session/{sessionID}/shell`) directly, and card tools still only call existing card-token routes. |
-| **Security invariants** | Reuses the existing per-card token from the prompt; the per-run host-operation callback token is one-time, stored only as a SHA-256 hash and scoped to its run/card/project; host operations execute only the fixed operation/args recorded by the board; no new board API token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
-| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands use OpenCode's V2 session shell API and fail closed with an actionable shell-API/version error if unavailable or returning a non-2xx response, never container `sh -c`. Host git/filesystem access (`BOARD_HOST_BRIDGE=opencode`) requires `board_run_host_operation` and fails closed with an actionable error without it. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
-
+| **Embedded static/migrations** | Board changes for host workflow commands and host operations are the additive `migrations/0030_workflow_command_runs.sql`, `migrations/0032_host_operation_runs.sql`, `migrations/0034_card_links.sql` and `migrations/0035_host_operation_runs.sql` migrations plus the per-run `/api/workflow-commands/{run_id}/complete` and `/api/host-operations/{run_id}/complete` callbacks; workflow shell commands use the OpenCode session shell API (`POST /api/session/{sessionID}/shell`) directly, and card tools still only call existing card-token routes. |
+| **Security invariants** | Reuses the existing per-card token from the prompt; the per-run host-operation callback token is one-time, stored only as a SHA-256 hash and scoped to its run/card/project; host operations execute only the fixed operation/args recorded by the board; no new board API token minting, no cookie/admin login, no token logging/storage; the only route-allowlist addition is card links (`GET`/`POST /api/cards/{id}/links` and `DELETE /api/cards/{id}/links/{link_id}`); removing a link is the only token-allowed delete and never deletes a card, and there is no other delete surface. |
+| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands use OpenCode's V2 session shell API and fail closed with an actionable shell-API/version error if unavailable or returning a non-2xx response, never container `sh -c`. Landing host operations and host git/filesystem access (`BOARD_HOST_BRIDGE=opencode`) require `board_run_host_operation` and fail closed with an actionable error without it. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 The prompt contract is pinned by tests (`tests/board_cli.rs`,
 `tests/coordinator_cli.rs`) — they parse the fenced `board-context` JSON
 block and extract the token after `BOARD_TOKEN=` — and by the plugin

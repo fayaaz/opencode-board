@@ -30,6 +30,9 @@ Commands:
     board agent list [--project P]
     board agent sync   (re-read .opencode/agents/*.md into the board)
     board comment <id> <text...>
+    board links <card-id>
+    board link <card-id> <target> --relation RELATION
+    board unlink <card-id> <link-id>
     board upload <id> <image-path> [--filename NAME] [--content-type TYPE]
     board attachments <id>
     board download <id> <attachment-id> <output-path>
@@ -554,6 +557,42 @@ def cmd_comment(args):
     return 0
 
 
+def cmd_links(args):
+    code, listing = call("GET", f"/api/cards/{args.id}/links")
+    if code is not None:
+        return code
+    print_json(listing)
+    return 0
+
+
+def cmd_link(args):
+    relation = args.relation.strip()
+    if not relation:
+        print("error: --relation is required and must be non-empty", file=sys.stderr)
+        return 2
+    target = args.target.strip()
+    if not target:
+        print("error: target card id or ticket key is required", file=sys.stderr)
+        return 2
+    code, created = call(
+        "POST",
+        f"/api/cards/{args.id}/links",
+        {"relation": relation, "target": target},
+    )
+    if code is not None:
+        return code
+    print_json(created)
+    return 0
+
+
+def cmd_unlink(args):
+    code, deleted = call("DELETE", f"/api/cards/{args.id}/links/{args.link_id}")
+    if code is not None:
+        return code
+    print_json(deleted)
+    return 0
+
+
 IMAGE_CONTENT_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -863,6 +902,22 @@ def build_parser():
     p_comment.add_argument("id")
     p_comment.add_argument("text", nargs="+")
     p_comment.set_defaults(func=cmd_comment)
+
+    p_links = sub.add_parser("links", help="list a card's links (both directions)")
+    p_links.add_argument("id")
+    p_links.set_defaults(func=cmd_links)
+
+    p_link = sub.add_parser("link", help="create a relation link from a card to another card")
+    p_link.add_argument("id")
+    p_link.add_argument("target", help="target card id or ticket key")
+    p_link.add_argument("--relation", required=True,
+                        help="relation label (e.g. blocks)")
+    p_link.set_defaults(func=cmd_link)
+
+    p_unlink = sub.add_parser("unlink", help="remove a link involving a card")
+    p_unlink.add_argument("id")
+    p_unlink.add_argument("link_id")
+    p_unlink.set_defaults(func=cmd_unlink)
 
     p_upload = sub.add_parser(
         "upload",

@@ -105,6 +105,12 @@ describe("embedded skill", () => {
     expect(content).toContain("session's working");
   });
 
+  test("content mentions the card link tools", () => {
+    expect(BOARD_SKILL_CONTENT).toContain("board_list_links");
+    expect(BOARD_SKILL_CONTENT).toContain("board_create_link");
+    expect(BOARD_SKILL_CONTENT).toContain("board_delete_link");
+  });
+
   test("content mentions the reviewer verdict tool and CLI", () => {
     expect(BOARD_SKILL_CONTENT).toContain("board_review_verdict");
     expect(BOARD_SKILL_CONTENT).toContain("review-verdict");

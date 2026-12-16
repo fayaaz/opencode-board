@@ -312,6 +312,22 @@ input[type="checkbox"] { width: auto; }
 .attachment-empty { color: var(--faint); font-size: 13px; margin: 0; }
 .drawer-attachment-form { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
 .attachment-hint { font-size: 12px; margin: 0; }
+/* Card links (drawer section + board-face badge). */
+.drawer-links { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 10px; }
+.drawer-links-list { display: flex; flex-direction: column; gap: 6px; }
+.drawer-link-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+.drawer-link-open { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
+.drawer-link-open:hover { text-decoration: underline; }
+.drawer-link-remove { margin-left: auto; font-size: 12px; }
+.drawer-link-missing { color: var(--faint); font-style: italic; font-size: 12px; }
+.drawer-link-form { display: flex; flex-direction: column; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+.drawer-link-form label { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); }
+.drawer-link-form input { background: transparent; border: none; padding: 2px 4px; }
+.drawer-link-form input:focus { outline: none; box-shadow: none; }
+.drawer-link-form:focus-within { border-color: var(--border-strong); }
+#drawer-link-error { margin: 0; }
+#drawer-link-error:not([hidden]) { color: var(--danger); }
+.card-links-badge { color: var(--muted); }
 .permission-request, .user-item { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 8px; }
 .permission-request .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 #coordinator-status, #default-model { color: var(--muted); font-family: var(--font-mono); font-size: 12px; line-height: 1.6; margin: 0 0 8px; }

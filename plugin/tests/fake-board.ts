@@ -21,6 +21,13 @@ export interface FakeAttachment {
   data: Uint8Array;
 }
 
+export interface StoredLink {
+  id: string;
+  source_card_id: string;
+  target_card_id: string;
+  relation: string;
+}
+
 export interface FakeBoard {
   url: string;
   requests: RecordedRequest[];
@@ -52,6 +59,69 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
   const cardGetCounts = new Map<string, number>();
   let onCardGet: ((cardId: string, count: number) => void) | undefined;
   let nextAttachmentId = 1;
+
+  // Card links (migration 0034): stored source -> target + relation, and
+  // rendered from the perspective of whichever card the route names, like
+  // the real board (direction/card_id/ticket_key/title/... describe the
+  // OTHER card). Seeded with card-1 --blocks--> card-2 as link-1.
+  const storedLinks: StoredLink[] = [
+    { id: "link-1", source_card_id: "card-1", target_card_id: "card-2", relation: "blocks" },
+  ];
+  let nextLinkId = 2;
+  const ticketKeyFor = (cardId: string): string => {
+    const suffix = cardId.replace(/^card-/, "");
+    return `PROJ-${suffix}`;
+  };
+  const listNameFor = (kind: unknown): string | null => {
+    switch (kind) {
+      case "backlog":
+        return "Backlog";
+      case "ready":
+        return "Ready";
+      case "in_progress":
+        return "In Progress";
+      case "review":
+        return "Review";
+      case "done":
+        return "Done";
+      case "blocked":
+        return "Blocked";
+      default:
+        return null;
+    }
+  };
+  const linkView = (link: StoredLink, perspectiveCardId: string) => {
+    const outgoing = link.source_card_id === perspectiveCardId;
+    const otherId = outgoing ? link.target_card_id : link.source_card_id;
+    const other = cards[otherId];
+    const listKind = (other?.list_kind as string | undefined) ?? null;
+    return {
+      id: link.id,
+      project_id: "proj-1",
+      source_card_id: link.source_card_id,
+      target_card_id: link.target_card_id,
+      relation: link.relation,
+      direction: outgoing ? "outgoing" : "incoming",
+      card_id: otherId,
+      ticket_key: other ? ticketKeyFor(otherId) : null,
+      title: (other?.title as string | undefined) ?? null,
+      list_kind: listKind,
+      list_name: other ? listNameFor(listKind) : null,
+      status: listKind,
+      missing: !other,
+      created_by: "user-1",
+      created_at: "2026-12-13T00:00:00Z",
+    };
+  };
+  const linksFor = (cardId: string) =>
+    storedLinks
+      .filter((l) => l.source_card_id === cardId || l.target_card_id === cardId)
+      .map((l) => linkView(l, cardId));
+  const resolveLinkTarget = (target: string): string | undefined => {
+    const trimmed = target.trim();
+    if (cards[trimmed]) return trimmed;
+    return Object.keys(cards).find((id) => ticketKeyFor(id).toLowerCase() === trimmed.toLowerCase());
+  };
 
   const server = Bun.serve({
     port: 0,
@@ -205,6 +275,61 @@ export function startFakeBoard(opts?: { validToken?: string; projects?: { id: st
           },
           201,
         );
+      }
+
+      const linksMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/links$/);
+      if (linksMatch) {
+        const cardId = decodeURIComponent(linksMatch[1]);
+        if (cardId === "leaky-card") {
+          // Same token-echo trap as card/attachment routes: the client
+          // must redact the token from any error it surfaces.
+          return json({ error: `boom ${validToken}` }, 500);
+        }
+        if (!cards[cardId]) return json({ error: "not found" }, 404);
+        if (req.method === "GET") {
+          return json({ card_id: cardId, links: linksFor(cardId) });
+        }
+        if (req.method === "POST") {
+          const payload = (typeof body === "object" && body ? body : {}) as {
+            relation?: unknown;
+            target?: unknown;
+          };
+          const relation = typeof payload.relation === "string" ? payload.relation.trim() : "";
+          const target = typeof payload.target === "string" ? payload.target.trim() : "";
+          if (!relation) return json({ error: "relation is required" }, 400);
+          if (!target) return json({ error: "target is required" }, 400);
+          const targetCardId = resolveLinkTarget(target);
+          if (!targetCardId) return json({ error: "target not found" }, 404);
+          if (targetCardId === cardId) return json({ error: "cannot link a card to itself" }, 400);
+          if (
+            storedLinks.some(
+              (l) => l.source_card_id === cardId && l.target_card_id === targetCardId && l.relation === relation,
+            )
+          ) {
+            return json({ error: "duplicate link" }, 409);
+          }
+          const link: StoredLink = {
+            id: `link-${nextLinkId++}`,
+            source_card_id: cardId,
+            target_card_id: targetCardId,
+            relation,
+          };
+          storedLinks.push(link);
+          return json({ link: linkView(link, cardId), links: linksFor(cardId) }, 201);
+        }
+      }
+
+      const linkDeleteMatch = url.pathname.match(/^\/api\/cards\/([^/]+)\/links\/([^/]+)$/);
+      if (linkDeleteMatch && req.method === "DELETE") {
+        const cardId = decodeURIComponent(linkDeleteMatch[1]);
+        const linkId = decodeURIComponent(linkDeleteMatch[2]);
+        const index = storedLinks.findIndex(
+          (l) =>
+            l.id === linkId && (l.source_card_id === cardId || l.target_card_id === cardId),
+        );
+        if (index < 0) return json({ error: "link not found" }, 404);
+        storedLinks.splice(index, 1);
+        return json({ deleted: true, links: linksFor(cardId) });
       }
 
       return json({ error: "unhandled fake route" }, 404);

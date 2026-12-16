@@ -1241,7 +1241,8 @@ fn bearer_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> 
 /// with 403 for a *valid* token (authenticated, but not authorised for
 /// that surface): tokens are limited to the card/board/comment (+ agent
 /// list, for slug resolution) endpoints the `board` CLI needs. In
-/// particular there is no delete surface for tokens in v1.
+/// particular there is no delete surface for tokens beyond removing a
+/// card link the card is involved in.
 ///
 /// Agent definitions are file-defined (.opencode/agents/*.md): tokens
 /// may list agents and trigger the read-only ingestion sync, but the
@@ -1274,6 +1275,9 @@ fn api_token_route_allowed(method: &axum::http::Method, path: &str, token_kind: 
             | ("GET", ["api", "cards", _, "attachments"])
             | ("POST", ["api", "cards", _, "attachments"])
             | ("GET", ["api", "cards", _, "attachments", _])
+            | ("GET", ["api", "cards", _, "links"])
+            | ("POST", ["api", "cards", _, "links"])
+            | ("DELETE", ["api", "cards", _, "links", _])
     )
 }
 
@@ -5099,6 +5103,7 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         },
         "attachments": json!([]),
         "attachment_count": 0,
+        "links": json!([]),
         "priority": row.get::<String, _>("priority"),
         "labels": labels,
         "position": row.get::<f64, _>("position"),
@@ -5450,8 +5455,8 @@ async fn card_json_with_agent(
     }
     // Attachment metadata (no bytes) so the board face can badge counts and
     // the drawer can render thumbnails without a second fetch.
-    let card_id_for_attachments: String = row.get("id");
-    let attachments = list_card_attachments_in_db(pool, &card_id_for_attachments).await?;
+    let card_id: String = row.get("id");
+    let attachments = list_card_attachments_in_db(pool, &card_id).await?;
     let attachment_count = attachments.len();
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -5459,6 +5464,13 @@ async fn card_json_with_agent(
             Value::Array(attachments.iter().map(|a| a.to_json()).collect()),
         );
         obj.insert("attachment_count".to_owned(), json!(attachment_count));
+    }
+    // Links involving this card, from its own perspective (outgoing for
+    // links it created, incoming for links pointing at it).
+    let project_id: String = row.get("project_id");
+    let links = card_links_json(pool, &project_id, &card_id).await?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("links".to_owned(), Value::Array(links));
     }
     let agent_id: Option<String> = row.get::<Option<String>, _>("agent_id");
     let pinned_agent_id: Option<String> = row.get::<Option<String>, _>("pinned_agent_id");
@@ -15908,6 +15920,7 @@ async fn coordinator_tick_inner(
         );
         prompt.push_str(&checklist_prompt_section(card_id, &description));
         prompt.push_str(&landing_prompt_section(card_id, &ticket_start));
+        prompt.push_str(&card_links_prompt_section(&state.pool, &project_id, card_id).await?);
 
         let unsent = unsent_comments(&state.pool, card_id).await?;
         let unsent_ids: Vec<String> = unsent.iter().map(|c| c.id.clone()).collect();
@@ -23835,6 +23848,212 @@ async fn landing_choice_card(
         .into_response())
 }
 
+/// Serialize every card link involving `card_id` in `project_id`, from that
+/// card's perspective: `outgoing` when it is the source, `incoming` when it
+/// is the target. The other card's fields are read live; if that card row is
+/// missing the entry is still returned with `missing: true` and null fields.
+async fn card_links_json(
+    pool: &SqlitePool,
+    project_id: &str,
+    card_id: &str,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query(
+        "SELECT l.id AS id, l.project_id AS project_id, \
+         l.source_card_id AS source_card_id, l.target_card_id AS target_card_id, \
+         l.relation AS relation, l.created_by AS created_by, l.created_at AS created_at, \
+         CASE WHEN l.source_card_id = ? THEN 'outgoing' ELSE 'incoming' END AS direction, \
+         CASE WHEN l.source_card_id = ? THEN l.target_card_id ELSE l.source_card_id END AS other_card_id, \
+         c.id AS other_present, c.ticket_key AS other_ticket_key, c.title AS other_title, \
+         li.kind AS other_list_kind, li.name AS other_list_name \
+         FROM card_links l \
+         LEFT JOIN cards c ON c.id = CASE WHEN l.source_card_id = ? THEN l.target_card_id ELSE l.source_card_id END \
+         LEFT JOIN lists li ON li.id = c.list_id \
+         WHERE l.project_id = ? AND (l.source_card_id = ? OR l.target_card_id = ?) \
+         ORDER BY l.created_at ASC, l.rowid ASC",
+    )
+    .bind(card_id)
+    .bind(card_id)
+    .bind(card_id)
+    .bind(project_id)
+    .bind(card_id)
+    .bind(card_id)
+    .fetch_all(pool)
+    .await
+    .map_err(internal_error)?;
+
+    let links = rows
+        .iter()
+        .map(|row| {
+            let other_present: Option<String> = row.try_get("other_present").ok().flatten();
+            let ticket_key: Option<String> = row.try_get("other_ticket_key").ok().flatten();
+            let title: Option<String> = row.try_get("other_title").ok().flatten();
+            let list_kind: Option<String> = row.try_get("other_list_kind").ok().flatten();
+            let list_name: Option<String> = row.try_get("other_list_name").ok().flatten();
+            json!({
+                "id": row.get::<String, _>("id"),
+                "project_id": row.get::<String, _>("project_id"),
+                "source_card_id": row.get::<String, _>("source_card_id"),
+                "target_card_id": row.get::<String, _>("target_card_id"),
+                "relation": row.get::<String, _>("relation"),
+                "created_by": row.get::<String, _>("created_by"),
+                "created_at": row.get::<String, _>("created_at"),
+                "direction": row.get::<String, _>("direction"),
+                "card_id": row.get::<String, _>("other_card_id"),
+                "ticket_key": ticket_key,
+                "title": title,
+                "list_kind": list_kind,
+                "list_name": list_name,
+                "status": list_kind,
+                "missing": other_present.is_none(),
+            })
+        })
+        .collect();
+    Ok(links)
+}
+
+/// List every link involving the path card, from that card's perspective.
+async fn list_card_links(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let card_row = scoped_card_row(&state, &user, &card_id).await?;
+    let card_id: String = card_row.get("id");
+    let project_id: String = card_row.get("project_id");
+    let links = card_links_json(&state.pool, &project_id, &card_id).await?;
+    Ok(Json(json!({ "card_id": card_id, "links": links })))
+}
+
+/// One compact line describing a link value from a card's perspective.
+fn card_link_value_line(link: &Value) -> String {
+    CoordinatorCardLinkSnap::from_value(link).line()
+}
+
+/// Dispatch-prompt section listing the card's links from its own
+/// perspective. Empty (no section) when the card has no links.
+async fn card_links_prompt_section(
+    pool: &SqlitePool,
+    project_id: &str,
+    card_id: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let links = card_links_json(pool, project_id, card_id).await?;
+    if links.is_empty() {
+        return Ok(String::new());
+    }
+    let mut section = String::from("\nCard links:\n");
+    for link in &links {
+        section.push_str(&format!("- {}\n", card_link_value_line(link)));
+    }
+    Ok(section)
+}
+
+/// Link the path card to another card of the same project. `target` is a
+/// card id or a case-insensitive ticket key; an exact duplicate
+/// (source, target, relation) is a 409.
+async fn create_card_link(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let card_row = scoped_card_row(&state, &user, &card_id).await?;
+    let source_card_id: String = card_row.get("id");
+    let project_id: String = card_row.get("project_id");
+
+    let relation = payload_string_field(&payload, &["relation"])
+        .ok_or_else(|| bad_request("relation is required"))?;
+    let target = payload_string_field(&payload, &["target"])
+        .ok_or_else(|| bad_request("target is required"))?;
+
+    let target_row = fetch_card_in_project(&state.pool, &project_id, &target)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    let target_card_id: String = target_row.get("id");
+    if target_card_id == source_card_id {
+        return Err(bad_request("card cannot link to itself"));
+    }
+
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM card_links \
+         WHERE project_id = ? AND source_card_id = ? AND target_card_id = ? AND relation = ?",
+    )
+    .bind(&project_id)
+    .bind(&source_card_id)
+    .bind(&target_card_id)
+    .bind(&relation)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if existing > 0 {
+        return Err(conflict("link already exists"));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO card_links \
+         (id, project_id, source_card_id, target_card_id, relation, created_by, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&project_id)
+    .bind(&source_card_id)
+    .bind(&target_card_id)
+    .bind(&relation)
+    .bind(&user.id)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = inserted {
+        if err.to_string().contains("UNIQUE") {
+            return Err(conflict("link already exists"));
+        }
+        return Err(internal_error(err));
+    }
+
+    publish_board_changed(&state, &project_id, Some(&source_card_id));
+    let links = card_links_json(&state.pool, &project_id, &source_card_id).await?;
+    let link = links
+        .iter()
+        .find(|link| link.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        .cloned()
+        .ok_or_else(|| internal_error("link disappeared after insert"))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "link": link, "links": links })),
+    ))
+}
+
+/// Remove a link the path card is involved in (either direction). An
+/// unknown link, an uninvolved card or another project's link is a 404.
+async fn delete_card_link(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath((card_id, link_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let card_row = scoped_card_row(&state, &user, &card_id).await?;
+    let card_id: String = card_row.get("id");
+    let project_id: String = card_row.get("project_id");
+    let result = sqlx::query(
+        "DELETE FROM card_links \
+         WHERE id = ? AND project_id = ? AND (source_card_id = ? OR target_card_id = ?)",
+    )
+    .bind(&link_id)
+    .bind(&project_id)
+    .bind(&card_id)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if result.rows_affected() == 0 {
+        return Err(not_found());
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    let links = card_links_json(&state.pool, &project_id, &card_id).await?;
+    Ok(Json(json!({ "deleted": true, "links": links })))
+}
+
 async fn create_card_comment(
     State(state): State<AppState>,
     user: AuthUser,
@@ -23985,7 +24204,7 @@ fn attachment_content_disposition(filename: &str) -> String {
 }
 
 /// Load a card (404) and enforce API-token project scope (403).
-async fn attachment_card_row(
+async fn scoped_card_row(
     state: &AppState,
     user: &AuthUser,
     card_id: &str,
@@ -24016,7 +24235,7 @@ async fn upload_attachment(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    let card_row = attachment_card_row(&state, &user, &card_id).await?;
+    let card_row = scoped_card_row(&state, &user, &card_id).await?;
 
     let header_content_type = headers
         .get(header::CONTENT_TYPE)
@@ -24187,7 +24406,7 @@ async fn list_card_attachments(
     user: AuthUser,
     AxumPath(card_id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    attachment_card_row(&state, &user, &card_id).await?;
+    scoped_card_row(&state, &user, &card_id).await?;
     let attachments = list_card_attachments_in_db(&state.pool, &card_id).await?;
     Ok(Json(Value::Array(
         attachments.iter().map(|a| a.to_json()).collect(),
@@ -24203,7 +24422,7 @@ async fn get_card_attachment(
     user: AuthUser,
     AxumPath((card_id, attachment_id)): AxumPath<(String, String)>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    attachment_card_row(&state, &user, &card_id).await?;
+    scoped_card_row(&state, &user, &card_id).await?;
     let row = sqlx::query(
         &format!(
             "SELECT {ATTACHMENT_METADATA_COLUMNS}, data FROM card_attachments \
@@ -24252,7 +24471,7 @@ async fn delete_card_attachment(
     user: AuthUser,
     AxumPath((card_id, attachment_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let card_row = attachment_card_row(&state, &user, &card_id).await?;
+    let card_row = scoped_card_row(&state, &user, &card_id).await?;
     if user.is_api_token() {
         return Err(forbidden());
     }
@@ -26692,6 +26911,129 @@ async fn apply_delete_card_action(
     }))
 }
 
+/// `link_cards{card_id|source|source_card_id, target, relation}`: create a
+/// directed link between two cards of the coordinator's project. Source and
+/// target accept a card id or a case-insensitive ticket key; duplicates and
+/// invalid/unknown inputs are per-action errors and persist nothing.
+async fn apply_link_cards_action(
+    state: &AppState,
+    project_id: &str,
+    user_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let source_ident = action_str_first(action, &["card_id", "source", "source_card_id"])
+        .ok_or_else(|| "card_id or source is required".to_owned())?
+        .trim()
+        .to_owned();
+    let target_ident = action_str_first(action, &["target", "target_card_id"])
+        .ok_or_else(|| "target is required".to_owned())?
+        .trim()
+        .to_owned();
+    let relation = action_str_first(action, &["relation"])
+        .ok_or_else(|| "relation is required".to_owned())?
+        .trim()
+        .to_owned();
+    let source_row = fetch_card_in_project(&state.pool, project_id, &source_ident)
+        .await?
+        .ok_or_else(|| "source card not found".to_owned())?;
+    let target_row = fetch_card_in_project(&state.pool, project_id, &target_ident)
+        .await?
+        .ok_or_else(|| "target card not found".to_owned())?;
+    let source_card_id: String = source_row.get("id");
+    let target_card_id: String = target_row.get("id");
+    if source_card_id == target_card_id {
+        return Err("card cannot link to itself".to_owned());
+    }
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM card_links \
+         WHERE project_id = ? AND source_card_id = ? AND target_card_id = ? AND relation = ?",
+    )
+    .bind(project_id)
+    .bind(&source_card_id)
+    .bind(&target_card_id)
+    .bind(&relation)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    if existing > 0 {
+        return Err("link already exists".to_owned());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO card_links \
+         (id, project_id, source_card_id, target_card_id, relation, created_by, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(&source_card_id)
+    .bind(&target_card_id)
+    .bind(&relation)
+    .bind(user_id)
+    .bind(&now)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = inserted {
+        if err.to_string().contains("UNIQUE") {
+            return Err("link already exists".to_owned());
+        }
+        return Err(err.to_string());
+    }
+    publish_board_changed(state, project_id, Some(&source_card_id));
+    Ok(json!({
+        "op": "link_cards",
+        "status": "ok",
+        "link_id": id,
+        "card_id": source_card_id,
+        "source_card_id": source_card_id,
+        "target_card_id": target_card_id,
+        "relation": relation,
+    }))
+}
+
+/// `unlink_cards{card_id, link_id}`: delete a link the named card is involved
+/// in (either direction). Unknown links are an error result.
+async fn apply_unlink_cards_action(
+    state: &AppState,
+    project_id: &str,
+    action: &Value,
+) -> Result<Value, String> {
+    let card_ident = action_str_first(action, &["card_id", "source", "source_card_id"])
+        .ok_or_else(|| "card_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let link_id = action_str_first(action, &["link_id", "id"])
+        .ok_or_else(|| "link_id is required".to_owned())?
+        .trim()
+        .to_owned();
+    let card_row = fetch_card_in_project(&state.pool, project_id, &card_ident)
+        .await?
+        .ok_or_else(|| "card not found".to_owned())?;
+    let card_id: String = card_row.get("id");
+    let result = sqlx::query(
+        "DELETE FROM card_links \
+         WHERE id = ? AND project_id = ? AND (source_card_id = ? OR target_card_id = ?)",
+    )
+    .bind(&link_id)
+    .bind(project_id)
+    .bind(&card_id)
+    .bind(&card_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    if result.rows_affected() == 0 {
+        return Err("link not found".to_owned());
+    }
+    publish_board_changed(state, project_id, Some(&card_id));
+    Ok(json!({
+        "op": "unlink_cards",
+        "status": "ok",
+        "card_id": card_id,
+        "link_id": link_id,
+    }))
+}
+
 /// Landing text field (`landing_commit`/`branch`) from a chat action
 /// for `mark_landed`: the first present alias wins, and absent/null/
 /// empty values keep the stored value (a bare mark-landed must not
@@ -26921,6 +27263,16 @@ async fn apply_chat_action(
         "delete_card" => apply_delete_card_action(state, project_id, action)
             .await
             .unwrap_or_else(|err| action_error("delete_card", err)),
+        "link_cards" | "link_card" | "create_card_link" => {
+            apply_link_cards_action(state, project_id, &user.id, action)
+                .await
+                .unwrap_or_else(|err| action_error(&op, err))
+        }
+        "unlink_cards" | "unlink_card" | "delete_card_link" => {
+            apply_unlink_cards_action(state, project_id, action)
+                .await
+                .unwrap_or_else(|err| action_error(&op, err))
+        }
         "create_agent" => apply_create_agent_action(state, project_id, action)
             .await
             .unwrap_or_else(|err| action_error("create_agent", err)),
@@ -29832,6 +30184,103 @@ fn stored_chat_file_parts(files: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// One linked card from a card's perspective, as carried in the
+/// coordinator snapshot: compact enough for every card line while keeping
+/// dependencies (including done/missing targets) visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoordinatorCardLinkSnap {
+    relation: String,
+    direction: String,
+    card_id: String,
+    ticket_key: Option<String>,
+    title: Option<String>,
+    list_kind: Option<String>,
+    status: Option<String>,
+    missing: bool,
+}
+
+impl CoordinatorCardLinkSnap {
+    fn from_values(links: &[Value]) -> Vec<Self> {
+        links.iter().map(Self::from_value).collect()
+    }
+
+    fn from_value(link: &Value) -> Self {
+        let str_field = |key: &str| link.get(key).and_then(Value::as_str);
+        let text = |key: &str| {
+            str_field(key)
+                .map(str::to_owned)
+                .filter(|s| !s.trim().is_empty())
+        };
+        Self {
+            relation: str_field("relation").unwrap_or_default().to_owned(),
+            direction: str_field("direction").unwrap_or("outgoing").to_owned(),
+            card_id: str_field("card_id").unwrap_or_default().to_owned(),
+            ticket_key: text("ticket_key"),
+            title: text("title"),
+            list_kind: text("list_kind"),
+            status: text("status"),
+            missing: link
+                .get("missing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "relation": self.relation,
+            "direction": self.direction,
+            "card_id": self.card_id,
+            "ticket_key": self.ticket_key,
+            "title": self.title,
+            "list_kind": self.list_kind,
+            "status": self.status,
+            "missing": self.missing,
+        })
+    }
+
+    /// One compact line: relation, direction, the linked card's ticket_key
+    /// (or id when unavailable), title, current status/list kind, and a
+    /// `missing` marker when the other card row no longer exists.
+    fn line(&self) -> String {
+        let mut line = format!("{} ({})", self.relation, self.direction);
+        if self.missing {
+            line.push_str(&format!(" {} missing", self.card_id));
+            return line;
+        }
+        let label = self
+            .ticket_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .unwrap_or(self.card_id.as_str());
+        line.push_str(&format!(" {label}"));
+        if label != self.card_id {
+            line.push_str(&format!(" {}", self.card_id));
+        }
+        line.push_str(&format!(
+            " \"{}\"",
+            self.title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or("(untitled)")
+        ));
+        let status = self.status.as_deref().filter(|s| !s.trim().is_empty());
+        let list_kind = self.list_kind.as_deref().filter(|k| !k.trim().is_empty());
+        match (status, list_kind) {
+            (Some(status), Some(kind)) if status == kind => {
+                line.push_str(&format!(" {status}"));
+            }
+            (Some(status), Some(kind)) => {
+                line.push_str(&format!(" status={status} list_kind={kind}"));
+            }
+            (Some(status), None) => line.push_str(&format!(" {status}")),
+            (None, Some(kind)) => line.push_str(&format!(" {kind}")),
+            (None, None) => {}
+        }
+        line
+    }
+}
+
 /// One card's worth of the board snapshot last sent to a coordinator
 /// upstream session. Follow-up turns diff the live board against the
 /// stored snapshot and send only the changed cards (a compact delta),
@@ -29854,6 +30303,9 @@ struct CoordinatorCardSnap {
     attempts: i64,
     agent_slug: Option<String>,
     last_error: Option<String>,
+    /// Linked cards from this card's perspective (compact context so the
+    /// coordinator sees dependencies, including done/missing targets).
+    links: Vec<CoordinatorCardLinkSnap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29886,6 +30338,11 @@ impl CoordinatorBoardSnapshot {
             .iter()
             .filter(|card| card.kind != "done")
             .map(|card| {
+                let links: Vec<Value> = card
+                    .links
+                    .iter()
+                    .map(CoordinatorCardLinkSnap::to_json)
+                    .collect();
                 json!({
                     "id": card.id,
                     "title": card.title,
@@ -29901,6 +30358,7 @@ impl CoordinatorBoardSnapshot {
                     "attempts": card.attempts,
                     "agent_slug": card.agent_slug,
                     "last_error": card.last_error,
+                    "links": links,
                 })
             })
             .collect();
@@ -29969,6 +30427,11 @@ impl CoordinatorBoardSnapshot {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .filter(|s| !s.trim().is_empty()),
+                links: card
+                    .get("links")
+                    .and_then(Value::as_array)
+                    .map(|items| CoordinatorCardLinkSnap::from_values(items))
+                    .unwrap_or_default(),
             });
         }
         let agents = value
@@ -30058,6 +30521,9 @@ fn coordinator_card_line(card: &CoordinatorCardSnap, note: Option<&str>) -> Stri
     if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
         line.push_str(&format!(" ({note})"));
     }
+    for link in &card.links {
+        line.push_str(&format!("\n  link: {}", link.line()));
+    }
     line
 }
 
@@ -30127,6 +30593,9 @@ fn coordinator_card_changes(old: &CoordinatorCardSnap, card: &CoordinatorCardSna
         if let Some(err) = &card.last_error {
             changes.push(format!("last_error={err}"));
         }
+    }
+    if old.links != card.links {
+        changes.push("links changed".to_owned());
     }
     changes
 }
@@ -30224,10 +30693,13 @@ async fn fetch_coordinator_board_snapshot(
     .fetch_all(&state.pool)
     .await
     .map_err(internal_error)?;
-    let cards: Vec<CoordinatorCardSnap> = card_rows
-        .iter()
-        .map(|row| CoordinatorCardSnap {
-            id: row.get::<String, _>("id"),
+    let mut cards: Vec<CoordinatorCardSnap> = Vec::with_capacity(card_rows.len());
+    for row in card_rows.iter() {
+        let id: String = row.get("id");
+        let link_values = card_links_json(&state.pool, project_id, &id).await?;
+        let links = CoordinatorCardLinkSnap::from_values(&link_values);
+        cards.push(CoordinatorCardSnap {
+            id,
             title: row.get::<String, _>("title"),
             ticket_key: row
                 .try_get::<Option<String>, _>("ticket_key")
@@ -30276,8 +30748,9 @@ async fn fetch_coordinator_board_snapshot(
                 .flatten()
                 .filter(|s| !s.trim().is_empty()),
             kind: row.get::<String, _>("kind"),
-        })
-        .collect();
+            links,
+        });
+    }
     let agent_rows = sqlx::query(
         "SELECT slug FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
     )
@@ -31860,6 +32333,11 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             "/api/cards/{id}/attachments/{attachmentId}",
             get(get_card_attachment).delete(delete_card_attachment),
         )
+        .route(
+            "/api/cards/{id}/links",
+            get(list_card_links).post(create_card_link),
+        )
+        .route("/api/cards/{id}/links/{link_id}", delete(delete_card_link))
         .route(
             "/api/cards/{id}/request-changes",
             post(request_changes_card),
