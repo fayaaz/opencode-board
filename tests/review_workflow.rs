@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/host_ops.rs"]
+mod host_ops;
+
 const EMAIL: &str = "admin@example.com";
 const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
@@ -54,6 +57,11 @@ enum ReviewerScript {
     StreamingPartialStalled,
     LegacyTimestamplessStable,
     TerminalNoVerdict,
+    /// Keeps streaming progress items until the test flips
+    /// `FakeState::reviewer_terminal`, then returns a terminal approve
+    /// verdict. Used by restart tests where the reviewer was already running
+    /// before the restart (no prompt to anchor elapsed time to).
+    ProgressThenTerminalOnFlag,
 }
 
 #[derive(Default)]
@@ -77,6 +85,7 @@ struct FakeState {
     session_dirs: HashMap<String, String>,
     shells: HashMap<String, FakeShellRecord>,
     shell_order: Vec<String>,
+    reviewer_terminal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -582,7 +591,13 @@ async fn fake_session_prompt(
     }
     drop(st);
     if let Some(block) = workflow_block {
-        spawn_fake_host_workflow(block);
+        if block.get("kind").and_then(Value::as_str) == Some("host-operation") {
+            tokio::spawn(async move {
+                host_ops::spawn_fake_host_operation(block).await;
+            });
+        } else {
+            spawn_fake_host_workflow(block);
+        }
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -637,6 +652,13 @@ async fn fake_session_messages(
             | ReviewerScript::StreamingPartialStalled => reviewer_streaming_partial_item(),
             ReviewerScript::LegacyTimestamplessStable => reviewer_legacy_timestampless_item(),
             ReviewerScript::TerminalNoVerdict => reviewer_terminal_no_verdict_item(),
+            ReviewerScript::ProgressThenTerminalOnFlag => {
+                if st.reviewer_terminal {
+                    reviewer_terminal_item()
+                } else {
+                    reviewer_progress_item(counter)
+                }
+            }
             _ => reviewer_progress_item(counter),
         };
         return Ok(Json(json!({ "data": [item] })));
@@ -834,6 +856,7 @@ struct Setup {
     app: Router,
     cookie: String,
     fake: Arc<Mutex<FakeState>>,
+    fake_url: String,
     db_url: String,
     root: PathBuf,
 }
@@ -846,7 +869,7 @@ async fn bootstrap_with_config(root: PathBuf, config_edit: impl FnOnce(&mut Conf
         .expect("board test listener binds");
     let board_addr = listener.local_addr().expect("board test listener addr");
     let mut config = Config::for_test(&db_url);
-    config.opencode_url = fake_url;
+    config.opencode_url = fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
     config.review_timeout_secs = 5;
@@ -872,6 +895,7 @@ async fn bootstrap_with_config(root: PathBuf, config_edit: impl FnOnce(&mut Conf
         app,
         cookie,
         fake,
+        fake_url,
         db_url,
         root,
     }
@@ -3179,5 +3203,743 @@ fn review_timeout_docs_describe_idle_timeout() {
             || lower.contains("10 *")
             || lower.contains("10 times"),
         "REVIEW_TIMEOUT_SECS documentation must describe the overall cap of 10x; line: {line}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Restart recovery (OPENCO-154): a 'reviewing' marker persisted by a dead
+// board process is reconciled on startup / coordinator tick (re-attach the
+// existing reviewer session and process its verdict, re-queue, or finalize
+// with an actionable reason) instead of sticking forever. A "restart" is a
+// SECOND app/router over the same SQLite DB and fake OpenCode server: the old
+// in-memory reviewer task is gone and the cookie stays valid (sessions are in
+// the DB).
+// ---------------------------------------------------------------------------
+
+fn stale_review_timestamp() -> String {
+    (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
+}
+
+struct ReviewStateSeed<'a> {
+    review_status: &'a str,
+    review_rounds: i64,
+    review_session_id: Option<&'a str>,
+    review_updated_at: Option<&'a str>,
+    landing_status: Option<&'a str>,
+}
+
+async fn seed_card_review_state(s: &Setup, card_id: &str, seed: ReviewStateSeed<'_>) {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("db connects");
+    sqlx::query(
+        "UPDATE cards SET review_status = ?, review_rounds = ?, review_session_id = ?, \
+         review_updated_at = ?, landing_status = ? WHERE id = ?",
+    )
+    .bind(seed.review_status)
+    .bind(seed.review_rounds)
+    .bind(seed.review_session_id)
+    .bind(seed.review_updated_at)
+    .bind(seed.landing_status)
+    .bind(card_id)
+    .execute(&pool)
+    .await
+    .expect("card review seed update");
+    pool.close().await;
+}
+
+/// Seed the state a board process leaves behind when it dies mid-review:
+/// `review_status='reviewing'` with an old heartbeat and the reviewer
+/// session recorded.
+async fn seed_stale_reviewing(s: &Setup, card_id: &str, session_id: &str, round: i64) {
+    let old = stale_review_timestamp();
+    seed_card_review_state(
+        s,
+        card_id,
+        ReviewStateSeed {
+            review_status: "reviewing",
+            review_rounds: round,
+            review_session_id: Some(session_id),
+            review_updated_at: Some(&old),
+            landing_status: None,
+        },
+    )
+    .await;
+}
+
+async fn insert_review_verdict_submission(
+    s: &Setup,
+    project_id: &str,
+    card_id: &str,
+    review_round: i64,
+    session_id: &str,
+    verdict: &str,
+    feedback: &str,
+) {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("db connects");
+    sqlx::query(
+        "INSERT INTO review_verdict_submissions \
+         (id, card_id, project_id, review_round, session_id, verdict, feedback, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(card_id)
+    .bind(project_id)
+    .bind(review_round)
+    .bind(session_id)
+    .bind(verdict)
+    .bind(feedback)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .expect("inserting a review verdict submission");
+    pool.close().await;
+}
+
+/// Simulate a board restart: build a SECOND app over the same SQLite database
+/// and the same fake OpenCode server, reusing the original session cookie.
+async fn restart(s: &Setup, config_edit: impl FnOnce(&mut Config)) -> Setup {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("restart listener binds");
+    let board_addr = listener.local_addr().expect("restart listener addr");
+    let mut config = Config::for_test(&s.db_url);
+    config.opencode_url = s.fake_url.clone();
+    config.opencode_password = Some("testpw".to_owned());
+    config.project_roots = vec![s.root.clone()];
+    config.review_timeout_secs = 2;
+    config.review_poll_interval_ms = 10;
+    config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
+    config_edit(&mut config);
+    let app = build_app(config).await.expect("restart build_app succeeds");
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+    Setup {
+        app,
+        cookie: s.cookie.clone(),
+        fake: s.fake.clone(),
+        fake_url: s.fake_url.clone(),
+        db_url: s.db_url.clone(),
+        root: s.root.clone(),
+    }
+}
+
+/// Project with AI review configured (auto_approve off so recovered verdicts
+/// stay in Review for inspection) plus a card already in Review.
+async fn setup_restart_review_case(name: &str, dir_name: &str) -> (Setup, String, String) {
+    let s = bootstrap_with_config(temp_root(), |_| {}).await;
+    let project_id = create_project(&s, name, &s.root.join(dir_name)).await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": { "mode": "ai", "reviewer_agent": "reviewer", "auto_approve": false }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, name).await;
+    (s, project_id, card_id)
+}
+
+fn ai_review_comment_bodies(comments: &[Value]) -> Vec<String> {
+    comments
+        .iter()
+        .filter_map(|c| c["body"].as_str())
+        .filter(|body| body.contains("AI review verdict") || body.contains("AI review failed"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn ai_review_comment_posted(comments: &[Value]) -> bool {
+    comments.iter().any(|c| {
+        c["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AI review verdict")
+    })
+}
+
+/// Bounded wait with a compact failure message (unlike `wait_for_card_within`,
+/// which dumps the whole card JSON): on timeout it panics with just the review
+/// and landing state, which is what a RED test is asserting about.
+async fn wait_for_card_summary<F>(
+    s: &Setup,
+    card_id: &str,
+    mut pred: F,
+    what: &str,
+    timeout: std::time::Duration,
+) -> Value
+where
+    F: FnMut(&Value) -> bool,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let card = fetch_card(s, card_id).await;
+        if pred(&card) {
+            return card;
+        }
+        if std::time::Instant::now() >= deadline {
+            let summary = json!({
+                "list_kind": card["list_kind"],
+                "review_status": card["review_status"],
+                "review_verdict": card["review_verdict"],
+                "review_error": card["review_error"],
+                "landing_status": card["landing_status"],
+            });
+            panic!("timed out waiting for {what}; card state: {summary}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn restart_after_reviewer_finished_recovers_text_verdict() {
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Text Verdict", "restart-text-verdict").await;
+    seed_stale_reviewing(&s, &card_id, "rev_ses_1", 1).await;
+    // The reviewer finished before the board came back: its transcript has a
+    // terminal verdict and the session is no longer active.
+    configure_reviewer_script(&s, ReviewerScript::LegacyTimestamplessStable);
+    s.fake.lock().expect("fake lock").reviewer_active = false;
+
+    let restarted = restart(&s, |_| {}).await;
+    tick(&restarted).await;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| card["review_status"] != json!("reviewing"),
+        "restart clears the stale reviewing marker (reviewer already finished)",
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(
+        card["review_status"],
+        json!("approved"),
+        "the finished reviewer's terminal text verdict must be applied after a restart; card: {card}"
+    );
+    assert_eq!(
+        card["review_verdict"],
+        json!("approve"),
+        "recovered text verdict must be recorded; card: {card}"
+    );
+    let comments = list_comments(&restarted, &card_id).await;
+    assert!(
+        ai_review_comment_posted(&comments),
+        "restart recovery must post the AI review outcome comment, got: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn restart_recovers_structured_verdict_submission() {
+    let (s, project_id, card_id) =
+        setup_restart_review_case("Restart Submission", "restart-submission").await;
+    seed_stale_reviewing(&s, &card_id, "rev_ses_1", 1).await;
+    insert_review_verdict_submission(
+        &s,
+        &project_id,
+        &card_id,
+        1,
+        "rev_ses_1",
+        "approve",
+        "Submitted before the restart.",
+    )
+    .await;
+    // The reviewer session is gone and its transcript is empty: the
+    // persisted submission is the only surviving verdict.
+
+    let restarted = restart(&s, |_| {}).await;
+    tick(&restarted).await;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| card["review_status"] != json!("reviewing"),
+        "restart recovers the persisted structured verdict submission",
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(
+        card["review_status"],
+        json!("approved"),
+        "the recorded structured verdict must be applied after a restart; card: {card}"
+    );
+    assert_eq!(
+        card["review_verdict"],
+        json!("approve"),
+        "recovered structured verdict must be recorded; card: {card}"
+    );
+    assert_eq!(
+        card["review_feedback"],
+        json!("Submitted before the restart."),
+        "the submission's feedback must be carried onto the card; card: {card}"
+    );
+    let comments = list_comments(&restarted, &card_id).await;
+    assert!(
+        ai_review_comment_posted(&comments),
+        "restart recovery must post the AI review outcome comment, got: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn restart_while_reviewer_running_reattaches_and_processes_later_verdict() {
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Reattach", "restart-reattach").await;
+    seed_stale_reviewing(&s, &card_id, "rev_ses_1", 1).await;
+    // The reviewer session is still live and streaming progress at restart.
+    configure_reviewer_script(&s, ReviewerScript::ProgressThenTerminalOnFlag);
+
+    let restarted = restart(&s, |_| {}).await;
+    tick(&restarted).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let card = fetch_card(&restarted, &card_id).await;
+    assert!(
+        card["review_status"] != json!("failed") && card["review_status"] != json!("needs_human"),
+        "a restart must not fail a review whose reviewer session is still live; card: {card}"
+    );
+    assert!(
+        card["review_verdict"].is_null(),
+        "no verdict may be recorded while the reviewer is still running; card: {card}"
+    );
+
+    // The reviewer finishes later; the re-attached poller must process it
+    // without another coordinator tick.
+    s.fake.lock().expect("fake lock").reviewer_terminal = true;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| {
+            card["review_status"] == json!("approved") || card["review_status"] == json!("failed")
+        },
+        "re-attached poller processes the later terminal verdict without another tick",
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(
+        card["review_status"],
+        json!("approved"),
+        "the re-attached poller must process the reviewer's later terminal verdict; card: {card}"
+    );
+    assert_eq!(
+        card["review_verdict"],
+        json!("approve"),
+        "the later terminal verdict must be recorded; card: {card}"
+    );
+}
+
+#[tokio::test]
+async fn restart_with_missing_reviewer_session_clears_stuck_reviewing() {
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Missing Session", "restart-missing-session").await;
+    seed_stale_reviewing(&s, &card_id, "rev_missing", 1).await;
+    // The fake OpenCode knows no such session: no messages and not active.
+
+    let restarted = restart(&s, |_| {}).await;
+    tick(&restarted).await;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| {
+            card["review_status"] == json!("needs_human")
+                || card["review_status"] == json!("failed")
+        },
+        "restart clears an unrecoverable reviewing marker",
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    let error = card["review_error"].as_str().unwrap_or("");
+    assert!(
+        !error.trim().is_empty(),
+        "review_error must explain why the review could not be recovered; card: {card}"
+    );
+    let lower = error.to_ascii_lowercase();
+    assert!(
+        lower.contains("rev_missing")
+            || lower.contains("missing")
+            || lower.contains("not found")
+            || lower.contains("no longer")
+            || lower.contains("unavailable"),
+        "review_error must mention the missing reviewer session; card: {card}"
+    );
+    let comments = list_comments(&restarted, &card_id).await;
+    let bodies = ai_review_comment_bodies(&comments);
+    assert!(
+        !bodies.is_empty(),
+        "an AI review outcome comment must be posted, got: {comments:?}"
+    );
+    let combined = format!("{error}\n{}", bodies.join("\n")).to_ascii_lowercase();
+    assert!(
+        ["retry", "approve", "request", "human", "remedy", "re-run", "rerun", "configure"]
+            .iter()
+            .any(|hint| combined.contains(hint)),
+        "review_error/comment must include an actionable remedy; card: {card} comments: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn restart_reconcile_does_not_overwrite_human_action() {
+    // The human approved while AI review was still marked reviewing, so
+    // landing is in progress. The stale reviewer result must never overwrite
+    // that, and the stale reviewing marker must still be reconciled away.
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Landing Guard", "restart-landing-guard").await;
+    let old = stale_review_timestamp();
+    seed_card_review_state(
+        &s,
+        &card_id,
+        ReviewStateSeed {
+            review_status: "reviewing",
+            review_rounds: 1,
+            review_session_id: Some("rev_ses_1"),
+            review_updated_at: Some(&old),
+            landing_status: Some("landing"),
+        },
+    )
+    .await;
+    configure_reviewer_script(&s, ReviewerScript::LegacyTimestamplessStable);
+    s.fake.lock().expect("fake lock").reviewer_active = false;
+
+    let restarted = restart(&s, |_| {}).await;
+    tick(&restarted).await;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| card["review_status"] != json!("reviewing"),
+        "stale reviewing marker is reconciled while landing is in progress",
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(
+        card["landing_status"],
+        json!("landing"),
+        "a stale reviewer result must not start or finish landing over the human approval; card: {card}"
+    );
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "the card must stay in Review while its human-approved landing is in progress; card: {card}"
+    );
+    assert!(
+        card["review_verdict"].is_null(),
+        "the stale reviewer verdict must not be recorded over the human approval; card: {card}"
+    );
+    let comments = list_comments(&restarted, &card_id).await;
+    assert!(
+        ai_review_comment_bodies(&comments).is_empty(),
+        "no AI review outcome comment may be posted for the superseded review, got: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn restart_reconcile_clears_review_after_leaving_review() {
+    // The card was moved out of Review while still marked reviewing: the
+    // marker is cleared and no AI verdict is posted.
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Restart Left Review", "restart-left-review").await;
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &json!({ "list_kind": "in_progress" }),
+        &s.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "move to in_progress: {body}");
+    seed_stale_reviewing(&s, &card_id, "rev_ses_1", 1).await;
+    configure_reviewer_script(&s, ReviewerScript::LegacyTimestamplessStable);
+    s.fake.lock().expect("fake lock").reviewer_active = false;
+
+    let restarted = restart(&s, |_| {}).await;
+    tick(&restarted).await;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| card["review_status"] != json!("reviewing"),
+        "stale reviewing marker is cleared after the card left Review",
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(
+        card["list_kind"],
+        json!("in_progress"),
+        "reconciliation must not move a card that already left Review; card: {card}"
+    );
+    let comments = list_comments(&restarted, &card_id).await;
+    assert!(
+        ai_review_comment_bodies(&comments).is_empty(),
+        "no AI verdict may be posted for a card that left Review, got: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn human_approve_while_reviewing_clears_reviewing_marker() {
+    let s = setup().await;
+    let project_id = create_project(
+        &s,
+        "Human Approve Clears Review",
+        &s.root.join("human-approve-clears"),
+    )
+    .await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": { "mode": "ai", "reviewer_agent": "reviewer", "auto_approve": false }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, "Human approves mid AI review").await;
+    seed_stale_reviewing(&s, &card_id, "rev_ses_1", 1).await;
+    configure_reviewer_script(&s, ReviewerScript::LegacyTimestamplessStable);
+    s.fake.lock().expect("fake lock").reviewer_active = false;
+
+    let (status, _h, approved) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/approve"),
+        &json!({}),
+        &s.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "approve: {approved}");
+    let approved_summary = json!({
+        "list_kind": approved["list_kind"],
+        "review_status": approved["review_status"],
+        "review_verdict": approved["review_verdict"],
+    });
+    assert_eq!(
+        approved_summary["list_kind"],
+        json!("done"),
+        "approve in a non-git project moves the card to Done; approved card: {approved_summary}"
+    );
+    assert_ne!(
+        approved_summary["review_status"],
+        json!("reviewing"),
+        "human approve must clear/finalize the stale reviewing marker; approved card: {approved_summary}"
+    );
+
+    // A late terminal reviewer result must not overwrite the human action.
+    tick(&s).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let card = fetch_card(&s, &card_id).await;
+    let late_summary = json!({
+        "list_kind": card["list_kind"],
+        "review_status": card["review_status"],
+        "review_verdict": card["review_verdict"],
+    });
+    assert_eq!(
+        late_summary["list_kind"],
+        json!("done"),
+        "the human-approved card stays Done; card: {late_summary}"
+    );
+    assert!(
+        late_summary["review_verdict"].is_null(),
+        "a late reviewer verdict must not be recorded after human approval; card: {late_summary}"
+    );
+    let comments = list_comments(&s, &card_id).await;
+    assert!(
+        ai_review_comment_bodies(&comments).is_empty(),
+        "a late reviewer result must not post an AI review comment after human approval, got: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_review_not_double_started_by_reconcile() {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 5;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id = create_project(
+        &s,
+        "Live Review No Double",
+        &s.root.join("live-review-no-double"),
+    )
+    .await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": { "mode": "ai", "reviewer_agent": "reviewer", "auto_approve": false }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, "One live review only").await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    configure_reviewer_script(&s, ReviewerScript::StreamingPartialStalled);
+
+    tick(&s).await;
+    let _prompt = wait_for_reviewer_prompt(&s, "rev_ses_1").await;
+    // Tick again while the first reviewer is still running: reconciliation
+    // must not start a second reviewer for a row owned by this live process.
+    tick(&s).await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    {
+        let st = s.fake.lock().expect("fake lock");
+        assert_eq!(
+            st.session_counter, 1,
+            "only one reviewer session may be created for one live review, got sessions: {}",
+            st.session_counter
+        );
+        assert_eq!(
+            st.prompts
+                .iter()
+                .filter(|(id, _)| id == "rev_ses_1")
+                .count(),
+            1,
+            "the live reviewer session must be prompted exactly once, prompts: {:?}",
+            st.prompts
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+    let card = fetch_card(&s, &card_id).await;
+    assert_eq!(
+        card["review_status"],
+        json!("reviewing"),
+        "the live review keeps running (not failed or duplicated); card: {card}"
+    );
+}
+
+#[tokio::test]
+async fn startup_reconciles_stale_review_without_manual_tick() {
+    let (s, _project_id, card_id) =
+        setup_restart_review_case("Startup Reconcile", "startup-reconcile").await;
+    seed_stale_reviewing(&s, &card_id, "rev_ses_1", 1).await;
+    configure_reviewer_script(&s, ReviewerScript::LegacyTimestamplessStable);
+    s.fake.lock().expect("fake lock").reviewer_active = false;
+
+    // Coordinator enabled: the background loop must reconcile the stale row on
+    // its own. The test never calls /api/coordinator/tick.
+    let restarted = restart(&s, |config| {
+        config.coordinator_enabled = true;
+        config.coordinator_interval_secs = 1;
+    })
+    .await;
+    let card = wait_for_card_summary(
+        &restarted,
+        &card_id,
+        |card| {
+            card["review_status"] == json!("approved") && card["review_verdict"] == json!("approve")
+        },
+        "startup coordinator loop reconciles the stale review without a manual tick",
+        std::time::Duration::from_secs(4),
+    )
+    .await;
+    assert_ne!(
+        card["review_status"],
+        json!("reviewing"),
+        "the startup reconciliation must finalize the stale review; card: {card}"
+    );
+    let comments = list_comments(&restarted, &card_id).await;
+    assert!(
+        ai_review_comment_posted(&comments),
+        "startup recovery must post the AI review outcome comment, got: {comments:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Stuck-review surfacing (OPENCO-154, cycle 2): the additive nested `review`
+// object on card JSON always carries the run owner/lease/age plus a computed
+// `stale` flag, so the API and UI can tell an abandoned 'reviewing' run (dead
+// board process, expired lease) from a healthy one. Read-only surfacing: no
+// coordinator tick is involved.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn card_json_review_surfaces_run_owner_lease_age_and_stale() {
+    let s = setup().await;
+    let project_id = create_project(
+        &s,
+        "Stuck Review Surface",
+        &s.root.join("stuck-review-surface"),
+    )
+    .await;
+
+    // A card a dead board process left mid-review: its owner instance is
+    // gone, the lease expired an hour ago and the last heartbeat is an hour
+    // old.
+    let card_id = create_review_card(&s, &project_id, "Abandoned review run").await;
+    let stale_at = stale_review_timestamp();
+    let dead_owner = "dead-process-instance";
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("db connects");
+    sqlx::query(
+        "UPDATE cards SET review_status = 'reviewing', review_owner = ?, \
+         review_lease_expires_at = ?, review_updated_at = ? WHERE id = ?",
+    )
+    .bind(dead_owner)
+    .bind(&stale_at)
+    .bind(&stale_at)
+    .bind(&card_id)
+    .execute(&pool)
+    .await
+    .expect("seed abandoned review run");
+    pool.close().await;
+
+    let card = fetch_card(&s, &card_id).await;
+    let review = &card["review"];
+    assert_eq!(
+        review["stale"],
+        json!(true),
+        "an expired-lease 'reviewing' run owned by a dead process must be surfaced as stale; card: {card}"
+    );
+    assert_eq!(
+        review["owner"],
+        json!(dead_owner),
+        "the nested review object must expose the run owner; card: {card}"
+    );
+    assert_eq!(
+        review["lease_expires_at"],
+        json!(stale_at),
+        "the nested review object must expose the lease expiry; card: {card}"
+    );
+    assert!(
+        review["age_secs"]
+            .as_i64()
+            .map(|age| age >= 3600)
+            .unwrap_or(false),
+        "age_secs must count seconds since the last review heartbeat (>= 3600), got: {}; card: {card}",
+        review["age_secs"]
+    );
+
+    // The fields are additive and always present: a card with no review run
+    // reports a non-stale, owner-less, age-less review object.
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/cards",
+        &json!({
+            "project_id": project_id,
+            "title": "No review run",
+            "description": "Plain card.",
+        }),
+        &s.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create plain card: {body}");
+    let plain_id = body["id"].as_str().expect("plain card id").to_owned();
+    let plain = fetch_card(&s, &plain_id).await;
+    let plain_review = &plain["review"];
+    assert_eq!(
+        plain_review["stale"],
+        json!(false),
+        "a card with no review run is never stale; card: {plain}"
+    );
+    assert_eq!(
+        plain_review["owner"],
+        Value::Null,
+        "owner is always present and null without a review run; card: {plain}"
+    );
+    assert_eq!(
+        plain_review["age_secs"],
+        Value::Null,
+        "age_secs is always present and null without a review_status; card: {plain}"
+    );
+    assert_eq!(
+        plain_review["lease_expires_at"],
+        Value::Null,
+        "lease_expires_at is always present and null without a review run; card: {plain}"
     );
 }

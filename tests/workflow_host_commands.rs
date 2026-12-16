@@ -25,6 +25,9 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/host_ops.rs"]
+mod host_ops;
+
 const EMAIL: &str = "admin@example.com";
 const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
@@ -451,6 +454,18 @@ async fn fake_session_messages(
     })))
 }
 
+fn parse_workflow_block(text: &str) -> Option<Value> {
+    let marker = "```board-workflow";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .unwrap_or(rest);
+    let end = rest.find("```")?;
+    serde_json::from_str(rest[..end].trim()).ok()
+}
+
 async fn fake_session_prompt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -463,8 +478,23 @@ async fn fake_session_prompt(
         .ok()
         .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default();
-    let mut st = state.lock().expect("fake lock");
-    st.prompts.push((id, text));
+    let block = parse_workflow_block(&text);
+    let is_host_operation = block
+        .as_ref()
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+        == Some("host-operation");
+    {
+        let mut st = state.lock().expect("fake lock");
+        st.prompts.push((id, text));
+        if let Some(block) = block {
+            if is_host_operation {
+                tokio::spawn(async move {
+                    host_ops::spawn_fake_host_operation(block).await;
+                });
+            }
+        }
+    }
     Ok(Json(json!({ "data": {} })))
 }
 

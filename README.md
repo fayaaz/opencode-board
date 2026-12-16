@@ -47,8 +47,30 @@ left to right, project settings in the sidebar, filters above the board.*
 
 The board never talks to OpenCode models/providers itself — it proxies the
 host OpenCode service (`OPENCODE_URL`) for project sync, agent/model/provider
-lists, sessions, diffs and permission replies, and authenticates with the
-password from the host's `service.json`.
+lists, sessions, diffs, permission replies and the host OpenCode V2 **file
+API** routes (`GET /api/fs/read/{path}?location[directory]=...` and
+`POST /api/experimental/fs/write?location[directory]=...&path=...`) used for
+landing guidance, and authenticates with the password from the host's
+`service.json`. The host OpenCode V2 service must expose those file API
+routes for landing discovery, preview and persistence; landing guidance does
+not require a project-directory mount in the board container (project paths
+and git worktree/landing operations work as before).
+
+**Mounted deployment until the remaining host file/git bridge migration lands.**
+The container still relies on the identity project/worktree bind mounts and on
+`git` (plus the Rust/cargo toolchain) in the runtime image: project sync,
+worktree dispatch and agent-file copying still perform host-path
+filesystem/git work in the board process. The host `opencode-board` plugin now
+exposes the host workflow-command tools (`board_run_workflow_command` /
+`board_report_workflow_command`) and the deterministic host-operation bridge
+(`board_run_host_operation`) used for landing git plumbing and ticket-start
+branch preparation, and landing guidance files use the host OpenCode V2 file
+API; the remaining host file/git bridge work for dispatch/agent-file copying
+(OPENCO-150/152/153 follow-ups) is not yet landed. Do not remove the mounts or
+`git` from the image until that migration is complete. If project paths are
+invisible to the container, dispatch fails closed with an identity-mount
+remedy and approval refuses to mark a card Done without merging/testing
+instead of silently skipping the worktree and landing gate.
 
 The board container uses **host networking** (`network_mode: host` in
 `docker-compose.yml`) so it can reach the host OpenCode service, which binds
@@ -149,6 +171,27 @@ The same aggregation is available as `GET /api/board`, and the board
 endpoints accept optional `?q=`, `?label=`/`?labels=` and `?agent_id=`
 query filters mirroring the client-side semantics.
 
+## Quick view (the Now strip)
+
+The strip above the columns summarises what is Ready, In Progress and in
+Review right now. Each entry shows the card's ticket key/slug (e.g.
+`OPENCO-156`), its title, and an agent tree: the **Implementer** node
+(assigned agent + effective model), the **Reviewer** node when an AI review
+session exists (reviewer agent/model, review status and round), and any live
+**Subagent** child/grandchild sessions nested under the implementer with
+their own agent/model identity. A local provider/model logo registry renders
+a small mark per node (with initials fallback for unknown providers), and
+nodes that are running right now glow and pulse; the glow stops when the
+session goes idle and honours `prefers-reduced-motion` with a static ring.
+Clicking an entry opens the card drawer as before.
+
+The data is additive on card JSON: `quick_view` carries
+`ticket_key`, `running`, `implementer`, `reviewer` and a nested `tree`, while
+`live_session_tree` exposes the flat live-session nodes (the legacy
+`live_child_session_ids` string list is unchanged). It is derived from board
+storage only, so the board never makes an extra OpenCode call to render it,
+and it updates live over the existing WebSocket refresh.
+
 ## Configuration
 
 `docker-compose.yml` interpolates these variables; set them in your shell or
@@ -161,7 +204,7 @@ OpenCode on port 49374) — override them on any other host.
 | `BOARD_PORT` | `8787` | Host port the board listens on. With host networking there is no port mapping: compose passes it to the app as `PORT=${BOARD_PORT:-8787}` and the app binds that host port directly. |
 | `OPENCODE_URL` | `http://127.0.0.1:49374` | URL of the host OpenCode service. The port is dynamic: run `opencode service status` on the host (it prints e.g. `http://127.0.0.1:49374`), take that port, and set `OPENCODE_URL=http://127.0.0.1:<port>`. After an OpenCode restart changes the port, update this and recreate the container (`docker compose up -d`). Host networking is required here: OpenCode binds loopback only, so the board must share the host network namespace to reach `127.0.0.1`. |
 | `OPENCODE_SERVICE_JSON` | `/home/fayaaz/.config/opencode/service.json` | Host path of the OpenCode service password file (`{"password": "..."}`). Mounted read-only into the container at `/run/opencode/service.json`; the board reads it via `OPENCODE_PASSWORD_FILE` (fixed in compose) at startup for HTTP basic auth. Restart/recreate the container after rotating it. |
-| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host directories the board may sync/create projects under. Projects whose canonical directory is outside every root are skipped/rejected. |
+| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host directories the board may sync/create projects under. Paths are normalized lexically (no symlink or filesystem resolution) and OpenCode's canonical project metadata is authoritative, since the container cannot resolve host paths; projects whose normalized directory is outside every root are skipped/rejected. |
 | `PROJECTS_DIR` | `/home/fayaaz/Documents` | Host directory bind-mounted read-write into the container. **Identity-mount requirement:** the compose volume is `"${PROJECTS_DIR}:${PROJECTS_DIR}:rw"` — source and target must be the same absolute path, and `BOARD_PROJECT_ROOTS` must use that same host path. Project directories are stored and passed to OpenCode as host absolute paths, so a remapped container path would break sync, agent-file writes and worktree sessions. |
 | `OPENCODE_WORKTREE_DIR` | `/home/fayaaz/.local/share/opencode/worktree` | Host directory where OpenCode creates git worktrees, bind-mounted identity read-write (`"${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw"`) so the container can copy project agent files (`.opencode/agents/*.md`) into host-created worktrees at dispatch. |
 | `COORDINATOR_ENABLED` | `true` | Enables the background coordinator loop that dispatches Ready cards and reconciles In Progress ones. Set `false` to disable (cards can still be triggered manually with "Tick now"). |
@@ -173,7 +216,7 @@ OpenCode on port 49374) — override them on any other host.
 | `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — | Binary-only alternatives to the compose password mount: a JSON `{"password": …}` file path (wins) or a raw password value, used for HTTP Basic auth to OpenCode when running via `cargo run`. |
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (ticket/landing worktrees and the agent files copied into them) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved canonical project landing settings in `projects.settings_json`, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd)); landing guidance is read/written through the host OpenCode V2 file API, not container-side file reads. Optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
 | `PRE_WORKTREE_COMMAND_TIMEOUT_SECS` / `PRE_LANDING_COMMAND_TIMEOUT_SECS` / `POST_LANDING_COMMAND_TIMEOUT_SECS` / `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS` / `LANDING_TEST_COMMAND_TIMEOUT_SECS` | `300` / `120` / `120` / `300` / `1800` | Per-run shell timeouts (seconds) for workflow commands executed through the host OpenCode session shell API (`POST /api/session/{sessionID}/shell`) (`WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS` etc. are accepted aliases). A timeout cleans up short-lived sessions, interrupts a reused session and releases the landing lock; post-landing timeout is logged but non-fatal. |
 | `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session idle/no-progress timeout and poll interval: it resets whenever the reviewer transcript makes progress (assistant texts, message parts, tool call status or completion timestamps), up to an overall cap of 10× the idle timeout from prompt start (per-project review workflows; mode `human` never starts a reviewer). |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
@@ -203,7 +246,9 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
      toward seen-active, and a parent never seen active this residency
      still finishes when every known descendant is idle and the transcript
      has output. Live child session ids are surfaced on the card as
-     `live_child_session_ids` (and a badge in the UI). Only positive,
+     `live_child_session_ids`, alongside an additive `live_session_tree`
+     with each live child's parent link, role and agent/model identity when
+     the OpenCode session list exposes it. Only positive,
      corroborated running signals block finishing — absent/unknown status
      fields and failed discovery fetches never wedge a card on their own.
    - **No git-state gate at Review:** ending a session with assistant output
@@ -280,7 +325,7 @@ its pending form upstream) and redispatches fresh. **Review is a human gate:** n
 merged or marked done automatically — Approve starts landing, which
 discovers the plan from the local `.opencode/landing.md`, the project's
 AGENTS.md `## Landing` section, inference, or by asking you (see
-[Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd))
+[Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd))
 and moves the card to Done only when that landing succeeds,
 Request changes sends your feedback as a new prompt to the same session and
 returns the card to In Progress. Interrupt stops the session and returns the
@@ -790,14 +835,16 @@ host-side via OpenCode where host `gh`/SSH credentials are available). A
 step.
 
 **Landing plan preview (read-only):** `GET /api/cards/{id}/landing-preview`
-(alias `/api/cards/{id}/landing-plan`) and the additive `landing_preview`
-field on Review card JSON resolve the same plan Approve will execute —
-strategy, branch, worktree requirements/state, pre/post hooks, effective
-test command(s) and working directory, custom/PR command, dirty-main
-policy, and expected `steps` / `commands` — with no side effects (no
-hooks run, no worktree created, no landing file written, no card/DB
-mutation). The card drawer shows this preview for Review cards before
-Approve. Like the other landing settings these fields are trusted local
+(alias `/api/cards/{id}/landing-plan`) lazily resolves the same plan Approve
+will execute — strategy, branch, worktree requirements/state, pre/post hooks,
+effective test command(s) and working directory, custom/PR command,
+dirty-main policy, and expected `steps` / `commands` — with no side effects
+(no hooks run, no worktree created, no landing file written, no card/DB
+mutation) using a dedicated short-lived bounded host session (never the card's
+implementer session, cleaned up afterwards). Card/list JSON carries an
+additive `landing_preview` field that is always null and never computes the
+preview inline; the card drawer fetches the lazy preview endpoint for Review
+cards before Approve. Like the other landing settings these fields are trusted local
 content stored outside ticket worktrees and cannot be set by card-scoped
 API tokens. The same coordinator action accepts partial updates and common
 field aliases, for example:
@@ -879,6 +926,19 @@ verdict (neither tool submission nor text fallback) marks the review
 failed with `review_verdict: "needs_human"`, leaves the card in Review
 and posts an actionable failure comment naming `board_review_verdict` /
 `board review-verdict` so a human can take over.
+
+AI review runs persist an owner and lease on the card (`review_owner`,
+`review_lease_expires_at`): the nested `review` object exposes `owner`,
+`lease_expires_at`, `age_secs` and a computed `stale` flag marking an
+abandoned `reviewing` run. The board reconciles stale AI review rows left
+by a dead board process on startup and on every coordinator tick: it
+re-attaches a poller to a still-live reviewer session (`review_session_id`),
+applies a persisted verdict submission or terminal review transcript verdict
+after a board restart, or finalizes a missing/unavailable reviewer session as
+`needs_human`/failed with an actionable error explaining how to retry.
+Reconciliation never overwrites a human action (a review run on a card that
+left Review or is landing clears its orphaned marker), and a human Approve
+or any move out of Review clears the marker.
 
 The card drawer's **Jump into reviewer session** action is shown whenever
 a reviewer session id exists (reviewing, failed, `needs_human` and
@@ -962,20 +1022,26 @@ showing the prompt never auto-approves anything.
 ### Landing follows the project's settings and AGENTS.md
 
 Approving a card with a worktree does not run a hardcoded board recipe.
-The serialized landing job discovers the landing plan in this precedence
+The serialized landing job first resolves **per-project landing settings in
+the board** (`projects.settings_json`, edited via the API/UI or the
+coordinator action above) — these are canonical and take precedence over
+files, are stored outside the ticket worktree, and cannot be rewritten by a
+ticket branch. Otherwise it discovers the landing plan in this precedence
 order:
 
 1. **Per-project landing settings in the board** (`projects.settings_json`,
-   edited via the API/UI or the coordinator action above). These take
-   precedence over files, are stored outside the ticket worktree, and
-   cannot be rewritten by a ticket branch.
+   the canonical config; see above).
 2. **Local `.opencode/landing.md` in the main checkout** — landing is a
    local board workflow, so the board keeps it as local state in the
    project directory (same structured keys as below, no heading
-   required). It is read from the main checkout only, never from a
-   ticket worktree, and is not committed as part of a landed branch
-   (consider gitignoring it). You, the coordinator, or the board itself
-   (below) can create/update it.
+   required). It is read via the host OpenCode V2 file API from the main
+   checkout only, never from a ticket worktree, and is not committed as
+   part of a landed branch (consider gitignoring it). You, the
+   coordinator, or the board itself (below) can create/update it. On
+   first approval, a legacy main-checkout `.opencode/landing.md` is
+   imported one-time into `projects.settings_json` landing settings
+   (settings remain canonical; the importing run still executes the
+   discovered local plan).
 3. **Structured `## Landing` section in AGENTS.md** (behaviour unchanged
    when present and unambiguous).
 4. **Inferred plan** from the whole project guidance (authoritative
@@ -986,25 +1052,40 @@ order:
    merge commit" lands by `rebase-ff`, not a naive merge default. The
    inference is logged on the card with its evidence and commands —
    never silently — and after a successful landing the agreed plan is
-   written to the local `.opencode/landing.md` in main only, so the
-   next approval is deterministic.
+   written via the host write API to the local `.opencode/landing.md` in
+   main only, so the next approval is deterministic.
 5. **Ask you.** When none of the above is confident (conflicting
    strategies, no discernible test command, nothing to infer from),
    approval posts a "needs your decision" comment, sets
    `landing_status="needs-input"`, and offers merge / squash /
    rebase-ff / mark-done-only / custom / pr-only / cancel in the card
    drawer (or `POST /api/cards/{id}/landing-choice`, which also accepts
-   `custom_command` / `pr_command`). Your choice is persisted to
-   the local file and board project settings (main checkout only for the
-   file) and landing starts with it; cancel clears the pill. Genuinely
-   conflicting instructions are surfaced and asked, never silently
-   guessed.
+   `custom_command` / `pr_command`). Your choice is persisted via the
+   host write API to the local file and to board project settings (main
+   checkout only for the file) and landing starts with it; cancel clears
+   the pill. Genuinely conflicting instructions are surfaced and asked,
+   never silently guessed.
+
+**Host file API transport for landing guidance.** Landing guidance files
+are read and written through the host OpenCode V2 **file API** —
+`GET /api/fs/read/{path}?location[directory]=...` and
+`POST /api/experimental/fs/write?location[directory]=...&path=...` — never
+with container-side `std::fs`. That covers main-checkout `AGENTS.md`
+discovery (the ticket-worktree `AGENTS.md` is read only as a fallback when
+main has none), the local `.opencode/landing.md` read/write, and the
+main-only inference supplements (`docs/releasing.md` and
+`.opencode/memory.md`). The host OpenCode V2 service must expose these file
+API routes for landing discovery, preview and persistence (with the plugin's
+host-operation `fs_read_text`/`fs_write_text` bridge as a fallback);
+landing guidance does not depend on a project-directory mount in the board
+container.
 
 **First-run landing setup:** the first approval in a project that has no
-saved settings, no local `.opencode/landing.md`, no valid structured
-AGENTS.md `## Landing` section and no recorded acknowledgement posts a
-landing setup prompt once (not sent to the agent) showing the discovered
-defaults/options and proceeding with them so approval is not stuck. The
+saved settings, no local `.opencode/landing.md` (read via the host OpenCode
+V2 file API), no valid structured AGENTS.md `## Landing` section and no
+recorded acknowledgement posts a landing setup prompt once (not sent to the
+agent) showing the discovered defaults/options and proceeding with them so
+approval is not stuck. The
 board UI shows the same prompt before the first Approve and offers
 "Save settings & approve" or "Use discovered defaults & approve";
 `POST /api/projects/{id}/landing-setup` with `{"use_defaults":true}`
@@ -1478,13 +1559,15 @@ An OpenCode V2 plugin exposes native `board_*` tools
 `board_update_card`, `board_move_card`, `board_comment_card`,
 `board_assign_card`, `board_list_attachments`, `board_upload_attachment`,
 `board_download_attachment`, `board_wait`, `board_review_verdict`,
-`board_status`), a read-only `/board` command, and an embedded
-`opencode-board` skill for cards dispatched by the board. It is a thin
-client for the existing HTTP API (source in `plugin/`): it reuses the
-per-card token already in the dispatch prompt — there is deliberately no
-token/password config option — and it does **not** launch, stop, or manage
-the board server. The board and `board` CLI work unchanged without the
-plugin, and the CLI remains the fallback. **Project workflow shell commands**
+`board_status`), the host workflow tools `board_run_workflow_command` /
+`board_report_workflow_command`, the host-operation tool
+`board_run_host_operation`, a read-only `/board` command, and an embedded
+`opencode-board` skill for cards dispatched by the board. It is a thin client
+for the existing HTTP API (source in `plugin/`): it reuses the per-card token
+already in the dispatch prompt — there is deliberately no token/password
+config option — and it does **not** launch, stop, or manage the board server.
+The board and `board` CLI work unchanged without the plugin, and the CLI
+remains the fallback. **Project workflow shell commands**
 (`pre_worktree_command`, `pre_landing_command`, `post_landing_command`,
 landing `test_commands`, `custom_command` / `pr_command`) do **not** require
 the plugin: they execute through the host OpenCode session shell API
@@ -1501,8 +1584,23 @@ with an actionable shell API/version error if the endpoint is missing or
 returns a non-2xx response (including HTTP 403) — there is no container
 `sh -c` fallback and no subagent/Code Mode workaround. OpenCode v2.4.5's
 session shell API does not enforce agent-file permission entries for these
-commands. All other board and `board` CLI features work unchanged without
-the plugin.
+commands. Host-side landing plumbing (preflight git
+queries, isolated worktree add/remove, merge/squash/rebase-ff, conflict
+inspection/abort, commit, dirty-main stash/clean, fast-forward, and cleanup)
+and ticket-start branch preparation (`ensure_ticket_branch` / ticket-start
+branch checkout) run through host operations on the plugin's deterministic
+host-operation bridge (`board_run_host_operation`): the board uses
+host-returned path strings and fails closed with an actionable error if host
+OpenCode or the plugin/host-operation support is unavailable, with no
+container git/fs fallback. Landing setup/onboarding discovery and landing
+guidance file reads/writes use the host OpenCode V2 **file API** with the
+host-operation bridge (`fs_read_text` / `fs_write_text`) as fallback — never
+container-side `std::fs`. Landing preview is computed lazily only by
+`GET /api/cards/{id}/landing-preview` using a dedicated short-lived bounded
+host session (never the card's implementer session) and cleaned up
+afterwards; card/list JSON's additive `landing_preview` stays null (see
+[`docs/opencode-plugin.md`](docs/opencode-plugin.md)). All other board and
+`board` CLI features work unchanged without the plugin.
 
 Two modes: **plugin + a separately running board server** (required — the
 server stays a Docker Compose / `cargo run` task, and native tools work in
@@ -1552,7 +1650,9 @@ maintainer release process, and scope are specified in
   local artifacts out). Keep `OPENCODE_SERVICE_JSON` pointing at the real
   host file and file permissions tight on the host.
 - **Project roots allowlist.** Sync and manual project creation are limited
-  to canonical directories under `BOARD_PROJECT_ROOTS`; keep this as narrow
+  to lexically normalized directories under `BOARD_PROJECT_ROOTS` (the board
+  never resolves host paths against the container filesystem; OpenCode's
+  canonical project metadata is authoritative); keep this as narrow
   as practical. Note the trade-off: the container has **read-write** access
   to the whole `PROJECTS_DIR` tree, because worktrees (with copies of the
   project's agent files) are created there.

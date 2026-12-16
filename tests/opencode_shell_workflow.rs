@@ -47,6 +47,9 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/host_ops.rs"]
+mod host_ops;
+
 const EMAIL: &str = "admin@example.com";
 const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
@@ -672,6 +675,35 @@ async fn fake_session_messages(
     })))
 }
 
+fn parse_workflow_block(text: &str) -> Option<Value> {
+    let marker = "```board-workflow";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .unwrap_or(rest);
+    let end = rest.find("```")?;
+    serde_json::from_str(rest[..end].trim()).ok()
+}
+
+fn is_legacy_workflow_prompt(text: &str) -> bool {
+    if let Some(block) = parse_workflow_block(text) {
+        return block.get("kind").and_then(Value::as_str) != Some("host-operation");
+    }
+    text.contains("```board-workflow")
+        || text.contains("board_run_workflow_command")
+        || text.contains("board_report_workflow_command")
+}
+
+fn non_host_operation_prompts(prompts: &[(String, String)]) -> Vec<(String, String)> {
+    prompts
+        .iter()
+        .filter(|(_, text)| is_legacy_workflow_prompt(text))
+        .cloned()
+        .collect()
+}
+
 async fn fake_session_prompt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -686,10 +718,20 @@ async fn fake_session_prompt(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let mut st = state.lock().expect("fake lock");
-    st.calls
-        .push(format!("POST /api/session/{id}/prompt {raw}"));
-    st.prompts.push((id, text));
+    let block = parse_workflow_block(&text);
+    {
+        let mut st = state.lock().expect("fake lock");
+        st.calls
+            .push(format!("POST /api/session/{id}/prompt {raw}"));
+        st.prompts.push((id, text));
+        if let Some(block) = block {
+            if block.get("kind").and_then(Value::as_str) == Some("host-operation") {
+                tokio::spawn(async move {
+                    host_ops::spawn_fake_host_operation(block).await;
+                });
+            }
+        }
+    }
     Ok(Json(json!({ "data": {} })))
 }
 
@@ -1580,7 +1622,7 @@ async fn shell_api_http_403_fails_closed_as_generic_shell_api_error_without_perm
         "shell API 403 must not spawn a general subagent or second session to bypass the failure"
     );
     assert!(
-        st.prompts.is_empty(),
+        non_host_operation_prompts(&st.prompts).is_empty(),
         "no implementer prompt and no model-workaround/plugin workflow prompt may be sent on \
          shell API 403; got {:?}",
         st.prompts
@@ -1712,7 +1754,7 @@ async fn landing_commands_use_opencode_session_shell_api_reconciles_cwd_and_comm
     {
         let st = s.fake.lock().expect("fake lock");
         assert!(
-            st.prompts.is_empty(),
+            non_host_operation_prompts(&st.prompts).is_empty(),
             "no legacy board-workflow/LLM workflow prompts may be sent for landing commands: {:?}",
             st.prompts
         );
@@ -1829,7 +1871,7 @@ async fn landing_shell_failure_uses_short_lived_fallback_cleans_up_and_reports_s
         st.interrupted
     );
     assert!(
-        st.prompts.is_empty(),
+        non_host_operation_prompts(&st.prompts).is_empty(),
         "no legacy workflow prompt may be sent when using the shell API: {:?}",
         st.prompts
     );
@@ -1936,7 +1978,7 @@ async fn post_landing_command_failure_via_shell_api_is_non_fatal() {
     );
     let st = s.fake.lock().expect("fake lock");
     assert!(
-        st.prompts.is_empty(),
+        non_host_operation_prompts(&st.prompts).is_empty(),
         "no legacy workflow prompt may be sent for post_landing_command: {:?}",
         st.prompts
     );
@@ -2037,7 +2079,7 @@ async fn missing_opencode_shell_api_fails_closed_with_actionable_shell_api_versi
             "{missing_status}: no worktree may be created after shell API failure"
         );
         assert!(
-            st.prompts.is_empty(),
+            non_host_operation_prompts(&st.prompts).is_empty(),
             "{missing_status}: no model workaround prompt or legacy workflow prompt may be sent: {:?}",
             st.prompts
         );
@@ -2110,7 +2152,7 @@ async fn pre_worktree_shell_timeout_and_killed_statuses_block_cleanly() {
             "{status}: no worktree may be created after shell failure"
         );
         assert!(
-            st.prompts.is_empty(),
+            non_host_operation_prompts(&st.prompts).is_empty(),
             "{status}: no implementer prompt may be sent: {:?}",
             st.prompts
         );
@@ -2191,13 +2233,20 @@ fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_to
         "board_run_workflow_command",
         "board_report_workflow_command",
         "fn workflow_command_prompt",
-        "```board-workflow",
     ] {
         assert!(
             !source.contains(stale),
-            "board workflow path must not depend on legacy workflow prompt/plugin tool marker `{stale}`"
+            "board workflow shell path must not depend on legacy workflow prompt/plugin tool marker `{stale}`"
         );
     }
+    // Host-side landing/ticket-start plumbing still uses the deterministic
+    // host-operation bridge (`kind: "host-operation"` / board_run_host_operation)
+    // from main; that is separate from shell workflow command execution.
+    assert!(
+        source.contains("board_run_host_operation")
+            && source.contains("\"kind\": \"host-operation\""),
+        "board must retain the deterministic host-operation bridge for landing git plumbing"
+    );
     assert!(
         !source.contains("Command::new(\"sh\")"),
         "workflow commands must never be executed with sh -c in the board container"
@@ -2205,13 +2254,18 @@ fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_to
     // Real v2.4.5 session shell request body is `{id?, command}` only
     // (`additionalProperties: false`); never send the invented cwd/env/
     // timeout_seconds fields.
+    let shell_request_region = source
+        .split_once("async fn run_host_workflow_command")
+        .and_then(|(_, rest)| rest.split_once("async fn run_host_operation_command"))
+        .map(|(region, _)| region)
+        .expect("src/lib.rs must define the shell workflow executor");
     for stale_body_field in [
         "\"cwd\": req.cwd",
         "\"env\": Value::Object(env_obj)",
         "\"timeout_seconds\": timeout_secs",
     ] {
         assert!(
-            !source.contains(stale_body_field),
+            !shell_request_region.contains(stale_body_field),
             "session shell request must not send invented field `{stale_body_field}`"
         );
     }

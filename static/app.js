@@ -6968,6 +6968,237 @@ function renderBoard(data) {
   renderBoardSortControls();
 }
 
+// BEGIN quick-view-pure
+// Pure, DOM-free quick-view helpers. tests/quick_view_pure.rs extracts this
+// block and executes it with node/gjs, so keep it self-contained: no DOM and
+// no other app.js helpers.
+function qvString() {
+  for (let i = 0; i < arguments.length; i += 1) {
+    const value = arguments[i];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function quickViewTicketKey(card) {
+  if (!card || typeof card !== "object") return "";
+  return qvString(card.ticket_key, card.ticketKey, card.key, card.slug);
+}
+
+// Local, maintainable model-logo registry: provider id -> badge identity and
+// a tiny inline mark. Never an external image URL, so a missing network or a
+// renamed provider can never break the quick view; unknown providers fall
+// back to initials.
+const MODEL_LOGO_INFO = {
+  anthropic: { label: "Anthropic", initials: "A", color: "#d97757", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 14.5 14h-3.2L8 6.7 4.7 14H1.5Z" fill="currentColor"/></svg>' },
+  openai: { label: "OpenAI", initials: "O", color: "#10a37f", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2 14 4.6v6.8L8 14.8 2 11.4V4.6Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>' },
+  google: { label: "Google", initials: "G", color: "#4285f4", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h5" stroke="currentColor" stroke-width="1.6"/></svg>' },
+  openrouter: { label: "OpenRouter", initials: "OR", color: "#6467f2", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12M8 2v12" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2.4" fill="currentColor"/></svg>' },
+  deepseek: { label: "DeepSeek", initials: "DS", color: "#4d6bfe", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 10c2-5 8-7 12-4-2 0-3 1-4 2 1 1 2 2 2 4-3 1-7 0-10-2Z" fill="currentColor"/></svg>' },
+  meta: { label: "Meta", initials: "M", color: "#0866ff", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 9c1-4 3-5 5-4 1 0 2 2 3 4 1-2 2-4 3-4 2-1 3 0 3 4 0 3-2 4-3 3-1 0-2-2-3-4-1 2-2 4-3 4-2 1-3 0-3-3Z" fill="currentColor"/></svg>' },
+  mistral: { label: "Mistral", initials: "Mi", color: "#ff7000", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 13V5l2-2h2v3h4V3h2l2 2v8Z" fill="currentColor"/></svg>' },
+  qwen: { label: "Qwen", initials: "Q", color: "#615ced", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 9l3 3" stroke="currentColor" stroke-width="1.8"/></svg>' },
+  xai: { label: "xAI", initials: "X", color: "#cbd5e1", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13" stroke="currentColor" stroke-width="1.8"/></svg>' },
+  subq: { label: "SubQ", initials: "S", color: "#0ea5e9", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 5c-1-1-2.5-1.4-4-1-2 .6-3 2-2.4 4 .5 1.6 2 2.4 4 2.4 1.6 0 3-.6 3.6-1.8" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>' },
+};
+
+function modelLogoInfo(providerId, modelId) {
+  const provider = String(providerId || "").trim().toLowerCase();
+  const model = String(modelId || "").trim();
+  const known = MODEL_LOGO_INFO[provider];
+  if (known) {
+    return {
+      key: provider,
+      label: known.label,
+      initials: known.initials,
+      color: known.color,
+      svg: known.svg,
+      fallback: false,
+    };
+  }
+  const initials = ((provider ? provider[0] : "?") + (model ? model[0] : "")).toUpperCase();
+  return {
+    key: provider || "unknown",
+    label: provider ? provider + (model ? " · " + model : "") : (model || "unknown model"),
+    initials: initials || "?",
+    color: "#6b7280",
+    svg: "",
+    fallback: true,
+  };
+}
+
+function quickViewRoleLabel(role) {
+  if (role === "implementer") return "Implementer";
+  if (role === "reviewer") return "Reviewer";
+  if (role === "subagent") return "Subagent";
+  return "Agent";
+}
+
+const QUICK_VIEW_RUNNING_STATUSES = ["running", "active", "in_progress", "reviewing", "pending"];
+
+function quickViewNodeRunning(node) {
+  if (!node) return false;
+  if (node.running === true) return true;
+  if (node.running === false) return false;
+  const status = typeof node.status === "string" ? node.status.toLowerCase() : "";
+  return QUICK_VIEW_RUNNING_STATUSES.indexOf(status) !== -1;
+}
+
+function quickViewMotionClass(running, reducedMotion) {
+  if (!running) return "";
+  return reducedMotion ? "running reduced-motion" : "running";
+}
+
+function qvModelLabel(node) {
+  if (!node || !node.model_id) return "default model";
+  const base = node.provider_id ? node.provider_id + "/" + node.model_id : node.model_id;
+  return node.variant ? base + "#" + node.variant : base;
+}
+
+function qvNormalizeNode(raw, role, parentId) {
+  const node = raw && typeof raw === "object" ? raw : {};
+  const id = qvString(node.id, node.session_id, node.sessionId);
+  return {
+    id: id,
+    parent_id: qvString(node.parent_id, node.parentID, node.parentId) || parentId || "",
+    role: qvString(node.role) || role || "subagent",
+    agent: qvString(node.agent, node.agent_slug, node.agentSlug),
+    provider_id: qvString(node.provider_id, node.providerID, node.providerId),
+    model_id: qvString(node.model_id, node.modelID, node.modelId),
+    variant: qvString(node.variant),
+    status: qvString(node.status),
+    round: typeof node.round === "number" ? node.round : null,
+    running: quickViewNodeRunning(node),
+    children: [],
+  };
+}
+
+function qvDecorateNode(node) {
+  node.logo = modelLogoInfo(node.provider_id, node.model_id);
+  node.role_label = quickViewRoleLabel(node.role);
+  node.model_label = qvModelLabel(node);
+  return node;
+}
+
+// Implementer and reviewer roots plus the nested subagent tree. Prefers the
+// backend `quick_view` payload and degrades to flat card fields / live child
+// ids, so old cards and old board responses still render.
+function quickViewTree(card) {
+  if (!card || typeof card !== "object") return [];
+  const qv = card.quick_view && typeof card.quick_view === "object" ? card.quick_view : {};
+  const implementerRaw = qv.implementer || {
+    id: card.session_id,
+    role: "implementer",
+    agent: card.agent_slug,
+    provider_id: card.agent_provider_id,
+    model_id: card.agent_model_id,
+    variant: card.agent_variant,
+    running: card.session_running === true,
+  };
+  const implementer = qvDecorateNode(qvNormalizeNode(implementerRaw, "implementer", ""));
+  implementer.running = quickViewNodeRunning(implementerRaw);
+
+  let reviewerRaw = qv.reviewer || null;
+  if (!reviewerRaw) {
+    const reviewSession = card.review_session && typeof card.review_session === "object" ? card.review_session : {};
+    const sessionId = qvString(card.review_session_id, card.reviewer_session_id, reviewSession.id, reviewSession.session_id);
+    const agent = qvString(card.review_agent, card.reviewer_agent, reviewSession.agent);
+    const status = qvString(card.review_status, reviewSession.status);
+    if (sessionId || agent || status) {
+      reviewerRaw = {
+        id: sessionId,
+        role: "reviewer",
+        agent: agent,
+        provider_id: qvString(card.review_provider_id, card.reviewer_provider_id, reviewSession.provider_id),
+        model_id: qvString(card.review_model, card.reviewer_model, reviewSession.model),
+        variant: qvString(card.review_variant, card.reviewer_variant, reviewSession.variant),
+        status: status,
+        round: typeof card.review_round === "number" ? card.review_round : (reviewSession.round || null),
+        running: status === "reviewing",
+      };
+    }
+  }
+  let reviewer = null;
+  if (reviewerRaw) {
+    reviewer = qvDecorateNode(qvNormalizeNode(reviewerRaw, "reviewer", ""));
+    reviewer.running = quickViewNodeRunning(reviewerRaw);
+  }
+
+  // Flatten subagent nodes (backend nested tree, flat live tree, or ids).
+  const flat = [];
+  function collect(nodes, parentId) {
+    (Array.isArray(nodes) ? nodes : []).forEach((raw) => {
+      const role = qvString(raw && raw.role) || "subagent";
+      const id = qvString(raw && raw.id, raw && raw.session_id);
+      if (role === "implementer") {
+        collect(raw && raw.children, id || parentId);
+        return;
+      }
+      if (role === "reviewer") return;
+      flat.push(qvNormalizeNode(raw, "subagent", parentId || implementer.id));
+      collect(raw && raw.children, id || parentId);
+    });
+  }
+  collect(qv.tree, implementer.id);
+  if (flat.length === 0) collect(card.live_session_tree, implementer.id);
+  if (flat.length === 0 && Array.isArray(card.live_child_session_ids)) {
+    card.live_child_session_ids.forEach((id) => {
+      if (typeof id === "string" && id) {
+        flat.push(qvNormalizeNode({ id: id, running: true }, "subagent", implementer.id));
+      }
+    });
+  }
+  const byId = {};
+  flat.forEach((node) => { if (node.id) byId[node.id] = node; });
+  flat.forEach((node) => {
+    const parent = (node.parent_id && byId[node.parent_id]) || implementer;
+    parent.children.push(qvDecorateNode(node));
+  });
+  return reviewer ? [implementer, reviewer] : [implementer];
+}
+
+function quickViewTreeRunning(nodes) {
+  return (Array.isArray(nodes) ? nodes : []).some((node) => {
+    if (!node) return false;
+    return node.running === true || quickViewTreeRunning(node.children);
+  });
+}
+// END quick-view-pure
+
+function nowAgentNodeHtml(node, reducedMotion) {
+  if (!node) return "";
+  const logo = node.logo || modelLogoInfo(node.provider_id, node.model_id);
+  const classes = ["now-agent-node"];
+  const motion = quickViewMotionClass(node.running, reducedMotion);
+  if (motion) classes.push.apply(classes, motion.split(" "));
+  const label = (node.role_label || quickViewRoleLabel(node.role)) + ": " +
+    (node.agent || "agent") + " · " + (node.model_label || "default model") +
+    (node.running ? " · running" : " · idle");
+  let html = '<span class="' + classes.join(" ") + '" data-role="' + escapeHtml(node.role || "agent") +
+    '" data-session-id="' + escapeHtml(node.id || "") + '" title="' + escapeHtml(label) +
+    '" aria-label="' + escapeHtml(label) + '">' +
+    '<span class="now-agent-connector" aria-hidden="true"></span>' +
+    '<span class="model-logo' + (logo.fallback ? " model-logo-fallback" : "") +
+    '" style="--model-logo-color:' + escapeHtml(logo.color) + '" title="' + escapeHtml(logo.label) +
+    '" aria-label="' + escapeHtml(logo.label) + '">' +
+    (logo.svg || escapeHtml(logo.initials)) +
+    "</span>" +
+    '<span class="now-agent-meta">' +
+    '<span class="now-agent-role">' + escapeHtml(node.role_label || quickViewRoleLabel(node.role)) + "</span>" +
+    '<span class="now-agent-name">' + escapeHtml(node.agent || "agent") + "</span>" +
+    '<span class="now-agent-model">' + escapeHtml(node.model_label || "default model") + "</span>" +
+    (node.round ? '<span class="now-agent-round">round ' + escapeHtml(String(node.round)) + "</span>" : "") +
+    "</span>" +
+    (node.running ? '<span class="now-agent-running-dot" aria-label="running"></span>' : "") +
+    "</span>";
+  if (node.children && node.children.length) {
+    html += '<span class="now-agent-children">' +
+      node.children.map((child) => nowAgentNodeHtml(child, reducedMotion)).join("") +
+      "</span>";
+  }
+  return html;
+}
+
 function renderBoardNowStrip(board) {
   const strip = $("board-now-strip");
   if (!strip) return;
@@ -7001,25 +7232,27 @@ function renderBoardNowStrip(board) {
     if (groupCards.length === 0) {
       html += '<span class="board-now-strip-empty now-strip-empty muted">none</span>';
     } else {
+      const reducedMotion = typeof window !== "undefined" && window.matchMedia
+        ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        : false;
       for (const card of groupCards) {
         const title = String(card.title || "(untitled)").trim() || "(untitled)";
-        const slug = card.agent_slug || card.pinned_agent_slug || card.pinned_slug || "";
-        const hasAgent = !!(slug || card.agent_id || card.pinned_agent_id ||
-          card.agent_provider_id || card.agent_model_id || card.model_id || card.pinned_model_id);
-        let agentLabel;
-        if (!hasAgent) {
-          agentLabel = "unassigned";
-        } else {
-          const displaySlug = slug ||
-            (card.pinned_agent_id ? "pinned agent" : card.agent_id || "agent");
-          agentLabel = displaySlug + " · " + cardModelLabel(card);
-        }
-        if (group.kind === "ready" && card.session_id) {
-          agentLabel += " · starting…";
-        }
-        html += '<button type="button" class="now-chip" data-card-id="' + escapeHtml(card.id) + '">' +
+        const ticket = quickViewTicketKey(card);
+        const tree = quickViewTree(card);
+        const running = quickViewTreeRunning(tree);
+        const chipClasses = ["now-chip"];
+        if (running) chipClasses.push("running");
+        const starting = group.kind === "ready" && card.session_id ? " · starting…" : "";
+        html += '<button type="button" class="' + chipClasses.join(" ") +
+          '" data-card-id="' + escapeHtml(card.id) + '" data-running="' + (running ? "true" : "false") + '">' +
+          '<span class="now-chip-head">' +
+          (ticket ? '<span class="now-chip-ticket">' + escapeHtml(ticket) + "</span>" : "") +
           '<span class="now-chip-title">' + escapeHtml(title) + "</span>" +
-          '<span class="now-chip-agent">' + escapeHtml(agentLabel) + "</span>" +
+          (starting ? '<span class="now-chip-starting">' + escapeHtml(starting.trim()) + "</span>" : "") +
+          "</span>" +
+          '<span class="now-agent-tree">' +
+          tree.map((node) => nowAgentNodeHtml(node, reducedMotion)).join("") +
+          "</span>" +
           "</button>";
       }
     }
@@ -7044,7 +7277,11 @@ function reviewBadgeText(card) {
   const status = card && card.review_status;
   const verdict = card && card.review_verdict;
   if (!status && !verdict) return "";
-  if (status === "reviewing") return "AI reviewing…";
+  if (status === "reviewing") {
+    const stale = !!(card.review && card.review.stale);
+    if (stale) return "AI reviewing… (stale, recovering)";
+    return "AI reviewing…";
+  }
   if (status === "failed") return "AI review failed";
   if (status === "needs_human") {
     return verdict === "request_changes" ? "AI: changes — needs human" : "AI needs human";
