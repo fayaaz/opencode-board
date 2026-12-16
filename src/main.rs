@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let database_url = env_or("DATABASE_URL", "sqlite:/data/board.db?mode=rwc");
-    let opencode_url = env_or("OPENCODE_URL", "http://host.docker.internal:49374");
+    let opencode_url = env_or("OPENCODE_URL", "http://127.0.0.1:49374");
     let project_roots: Vec<PathBuf> = std::env::var("BOARD_PROJECT_ROOTS")
         .unwrap_or_default()
         .split(',')

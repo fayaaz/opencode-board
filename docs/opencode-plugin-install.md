@@ -51,6 +51,19 @@ OpenCode config, disk, or logs. In a session with no dispatch prompt,
 OpenCode Board and tools return an actionable error; the `board` CLI stays
 the fallback for shell calls.
 
+### Current capability boundary (no host file/git bridge yet)
+
+The plugin currently exposes the host workflow-command tools
+(`board_run_workflow_command` / `board_report_workflow_command`) only. It does
+**not** yet provide a host file/git bridge for project directory reads/writes,
+agent-file sync, worktree cleanup or landing git operations. The mounted board
+container therefore still requires its identity `PROJECTS_DIR` /
+`OPENCODE_WORKTREE_DIR` bind mounts and `git` (plus the Rust/cargo toolchain)
+in its runtime image until the bridge migration (OPENCO-150/151/152/153)
+lands; removing them early would make project paths invisible and is refused
+by the board (dispatch fails closed with an identity-mount remedy and
+approval never marks a card Done without merging/testing).
+
 ## Prerequisites
 
 1. **OpenCode V2** (2.x; this plugin targets V2 only). Check with

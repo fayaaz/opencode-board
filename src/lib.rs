@@ -899,7 +899,7 @@ impl AppState {
             format!(
                 "opencode request failed: {err}; remedy: check OPENCODE_URL points at the \
                  running host OpenCode service (`opencode service status`) and that the \
-                 opencode-board host plugin/version with workflow/bridge support is installed"
+                 opencode-board host plugin with workflow-command support is installed"
             )
         })?;
         let status = response.status();
@@ -912,8 +912,8 @@ impl AppState {
             let remedy = if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
             {
-                "check OPENCODE_PASSWORD / the opencode_password secret matches the host \
-                 OpenCode service and recreate the container after rotating it"
+                "check OPENCODE_PASSWORD / OPENCODE_PASSWORD_FILE (service.json mount) \
+                 matches the host OpenCode service and recreate the container after rotating it"
             } else {
                 "check the host OpenCode service is running at OPENCODE_URL, the board version \
                  matches the host opencode-board plugin capabilities, and the plugin is current"
@@ -928,8 +928,7 @@ impl AppState {
         serde_json::from_str::<Value>(&text).map_err(|err| {
             format!(
                 "opencode returned invalid JSON: {err}; remedy: verify OPENCODE_URL points at \
-                 the host OpenCode service and that its plugin/host bridge is not returning an \
-                 unexpected response"
+                 the host OpenCode service and that it is returning valid JSON"
             )
         })
     }
@@ -1620,6 +1619,29 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
 
 fn is_git_dir(directory: &str) -> bool {
     Path::new(directory).join(".git").exists()
+}
+
+/// Whether a host project path is actually present and a directory in the
+/// board process. The mounted deployment relies on identity bind mounts; a
+/// missing path therefore means the container cannot see host projects
+/// (deployment/mount breakage), not a non-git project, and callers must fail
+/// closed instead of silently skipping worktree dispatch or landing.
+fn directory_is_visible(directory: &str) -> bool {
+    let trimmed = directory.trim();
+    !trimmed.is_empty() && Path::new(trimmed).is_dir()
+}
+
+fn project_directory_unavailable_message(directory: &str) -> String {
+    let shown = directory.trim();
+    let shown = if shown.is_empty() { "(unknown)" } else { shown };
+    format!(
+        "project directory `{shown}` is not accessible in the board container \
+         (missing or not a directory); remedy: restore the identity project/worktree \
+         bind mounts (PROJECTS_DIR and OPENCODE_WORKTREE_DIR) so host paths are visible \
+         in the container, or land the host file/git bridge before removing them; \
+         the board will not silently skip worktree dispatch or mark a card Done without \
+         merging and running tests"
+    )
 }
 
 /// Per-project ticket start/dispatch behavior. Defaults are deliberately
@@ -10573,6 +10595,9 @@ async fn prepare_dispatch_directory(
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    if !directory_is_visible(project_directory) {
+        return Err(project_directory_unavailable_message(project_directory));
+    }
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
     let project_is_git = is_git_dir(project_directory);
@@ -10669,6 +10694,9 @@ async fn dispatch_to_opencode(
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    if !directory_is_visible(project_directory) {
+        return Err(project_directory_unavailable_message(project_directory));
+    }
     let pre_worktree_configured = ticket_start
         .pre_worktree_command
         .as_deref()
@@ -16657,7 +16685,7 @@ fn discover_landing(
 
     // 2. Structured AGENTS.md section (authoritative copy first).
     // An empty/unset worktree must never resolve to a path relative to the
-    // board process cwd (container-mode mountless safety).
+    // board process working directory.
     let mut agents_candidates = vec![Path::new(main_dir).join("AGENTS.md")];
     let worktree = worktree.trim();
     if !worktree.is_empty() {
@@ -20030,15 +20058,28 @@ async fn start_landing_for_review_card(
     .fetch_optional(&state.pool)
     .await
     .map_err(internal_error)?;
-    let project_is_git = project_directory
-        .as_deref()
-        .map(is_git_dir)
-        .unwrap_or(false);
+    let project_dir_text = project_directory.as_deref().unwrap_or("");
+    if !directory_is_visible(project_dir_text) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "Cannot land card: {}. Refusing to mark the card Done without merging or running tests.",
+                    project_directory_unavailable_message(project_dir_text)
+                )
+            })),
+        ));
+    }
+    let project_is_git = is_git_dir(project_dir_text);
     let has_worktree = worktree_dir
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
 
+    // A visible project with no worktree (or a non-git project) keeps the
+    // legacy immediate-Done shortcut. The visibility guard above already
+    // ensures an invisible/mountless project path can never reach this
+    // shortcut and mark a card Done without merging/testing.
     if !has_worktree || !project_is_git {
         let done_id = list_id_for_kind(&state.pool, &project_id, "done")
             .await?

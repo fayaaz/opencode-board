@@ -30,6 +30,11 @@ unchanged when it is absent.Research baseline: OpenCode **v2.4.5** (V2 API), `@o
   opencode plugin add 'github:fayaaz/opencode-board#plugin-v0.1.0::path:plugin'
   ```
 
+- The plugin currently exposes host workflow-command tools only; it does
+  **not** yet provide a host file/git bridge. Host project/worktree
+  filesystem and git operations stay in the board process with the identity
+  mounts + `git` runtime until that bridge migration (OPENCO-150/151/152/153)
+  lands.
 - The plugin is a **thin client/integration**, not a second board server:
   - it **connects** to the already-running board over HTTP;
   - it exposes native `board_*` tools, a read-only `/board` command, and an

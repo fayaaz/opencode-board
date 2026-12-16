@@ -50,6 +50,19 @@ host OpenCode service (`OPENCODE_URL`) for project sync, agent/model/provider
 lists, sessions, diffs and permission replies, and authenticates with the
 password from the host's `service.json`.
 
+**Mounted deployment until the host file/git bridge lands.** The container
+still relies on the identity project/worktree bind mounts and on `git` (plus
+the Rust/cargo toolchain) in the runtime image: worktree dispatch, agent-file
+copying and landing perform host-path filesystem/git work in the board
+process, and the host `opencode-board` plugin currently exposes only the
+host workflow-command tools (`board_run_workflow_command` /
+`board_report_workflow_command`) — it does **not** yet provide a host
+file/git bridge. Do not remove the mounts or `git` from the image until the
+host file/git bridge migration (OPENCO-150/151/152/153) lands. If project
+paths are invisible to the container, dispatch fails closed with an
+identity-mount remedy and approval refuses to mark a card Done without
+merging/testing instead of silently skipping the worktree and landing gate.
+
 The board container uses **host networking** (`network_mode: host` in
 `docker-compose.yml`) so it can reach the host OpenCode service, which binds
 to loopback (`127.0.0.1`) only and is therefore unreachable from a container
