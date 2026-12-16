@@ -5,7 +5,7 @@
 //! session, applies a persisted verdict, or finalizes a missing session as
 //! needs_human/failed with an actionable reason, never overwriting a human
 //! action. README.md (operators) and AGENTS.md (agents) must describe that
-//! lifecycle, including migration `0032`.
+//! lifecycle, including migration `0033`.
 //!
 //! The assertions are about substantive content (behaviour words on the same
 //! line), not prose style.
@@ -94,9 +94,9 @@ fn agents_md_lists_review_run_lease_migration_and_reconciliation() {
     let agents = read_repo_file("AGENTS.md");
     let what = "AGENTS.md";
 
-    // Migration 0032 (review run owner + lease) belongs in the migration
-    // summary alongside 0022-0031.
-    assert_contains_ci(&agents, "0032", what);
+    // Migration 0033 (review run owner + lease) belongs in the migration
+    // summary alongside 0022-0032.
+    assert_contains_ci(&agents, "0033", what);
     // The coordinator/review lifecycle must mention reconciling review runs.
     assert_contains_ci(&agents, "reconcil", what);
     assert_line_mentions_all_ci(&agents, &["reconcil", "review"], what);
