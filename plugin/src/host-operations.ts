@@ -340,6 +340,32 @@ async function gitCheckoutBranch(args: Args, timeoutMs: number): Promise<unknown
   return { ok: res.ok, output: res.output };
 }
 
+async function gitEnsureBranch(args: Args, timeoutMs: number): Promise<unknown> {
+  const dir = argStr(args, "dir") ?? "";
+  const branch = argStr(args, "branch") ?? "";
+  const current = await git(dir, ["rev-parse", "--abbrev-ref", "HEAD"], timeoutMs);
+  if (!current.ok) {
+    return { ok: false, branch, output: current.output };
+  }
+  if (current.stdout.trim() === branch) {
+    return { ok: true, branch, output: current.output };
+  }
+  const refName = `refs/heads/${branch}`;
+  const exists = await git(
+    dir,
+    ["show-ref", "--verify", "--quiet", refName],
+    timeoutMs,
+  );
+  const res = exists.ok
+    ? await git(dir, ["checkout", branch], timeoutMs)
+    : await git(dir, ["checkout", "-b", branch], timeoutMs);
+  return {
+    ok: res.ok,
+    branch,
+    output: combineOutputs([current.output, res.output]),
+  };
+}
+
 async function gitMergeBase(args: Args, timeoutMs: number): Promise<unknown> {
   const dir = argStr(args, "dir") ?? "";
   const a = argStr(args, "a") ?? "";
@@ -582,6 +608,8 @@ export async function runHostOperation(
       return gitStatus(args, timeoutMs);
     case "git_checkout_branch":
       return gitCheckoutBranch(args, timeoutMs);
+    case "git_ensure_branch":
+      return gitEnsureBranch(args, timeoutMs);
     case "git_merge_base":
       return gitMergeBase(args, timeoutMs);
     case "git_count_commits":

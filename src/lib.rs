@@ -4994,19 +4994,12 @@ async fn card_json_with_agent(
             opt_string(&pinned_agent_model.variant),
         );
     }
-    let landing_status_row: Option<String> = row
-        .try_get::<Option<String>, _>("landing_status")
-        .ok()
-        .flatten();
-    let landing_preview = if list_kind_row.as_deref() == Some("review")
-        && landing_status_row.as_deref() != Some("landing")
-    {
-        build_landing_preview(state, row).await
-    } else {
-        Value::Null
-    };
+    // The additive `landing_preview` field is always present but serialized
+    // as null: card/list serialization is a hot path and must never compute
+    // the preview or run host operations. The preview is computed lazily
+    // only by GET `/api/cards/{id}/landing-preview`.
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("landing_preview".to_owned(), landing_preview);
+        obj.insert("landing_preview".to_owned(), Value::Null);
     }
     Ok(value)
 }
@@ -9330,29 +9323,54 @@ fn copy_agent_files(
 
 /// Check out the ticket branch in a fresh worktree for opted-in
 /// projects. Idempotent when already on the branch; creates it when
-/// absent, otherwise checks out the existing branch.
-async fn ensure_ticket_branch(worktree: &str, branch: &str) -> Result<(), String> {
-    let (ok, out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    if !ok {
-        return Err(format!("could not determine worktree branch: {}", out.trim()));
+/// absent, otherwise checks out the existing branch. Runs through the
+/// host-operation bridge (never container-side git on project paths).
+/// Returns `true` when `worktree` is a git repository and the branch is
+/// ensured, `false` when it is not a git repository.
+async fn ensure_ticket_branch(
+    state: &AppState,
+    card_id: &str,
+    project_id: &str,
+    worktree: &str,
+    branch: &str,
+    session_directory: &str,
+    initial_session: Option<&str>,
+) -> Result<bool, String> {
+    let mut host = HostOperationBridge::new(
+        state,
+        Some(card_id),
+        project_id,
+        "ticket-start-branch",
+        initial_session.map(str::to_owned),
+        session_directory.to_owned(),
+    );
+    let result = ensure_ticket_branch_with_host(&mut host, worktree, branch).await;
+    host.cleanup().await;
+    result
+}
+
+async fn ensure_ticket_branch_with_host(
+    host: &mut HostOperationBridge,
+    worktree: &str,
+    branch: &str,
+) -> Result<bool, String> {
+    let repo = host.call("git_is_repo", json!({ "dir": worktree })).await?;
+    if !host_ok(&repo) {
+        return Ok(false);
     }
-    if out.trim() == branch {
-        return Ok(());
+    let result = host
+        .call(
+            "git_ensure_branch",
+            json!({ "dir": worktree, "branch": branch }),
+        )
+        .await?;
+    if !host_ok(&result) {
+        return Err(format!(
+            "could not determine worktree branch: {}",
+            host_error_text(&result)
+        ));
     }
-    let ref_name = format!("refs/heads/{branch}");
-    let branch_exists = run_git(worktree, &["show-ref", "--verify", "--quiet", &ref_name])
-        .await
-        .0;
-    let (ok, out) = if branch_exists {
-        run_git(worktree, &["checkout", branch]).await
-    } else {
-        run_git(worktree, &["checkout", "-b", branch]).await
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(out.trim().to_owned())
-    }
+    Ok(true)
 }
 
 /// Result of one host-side workflow command run reported through the
@@ -9590,6 +9608,11 @@ async fn cleanup_workflow_session(state: &AppState, session_id: &str) {
 /// How long to wait for a busy implementer card session before falling back
 /// to a fresh short-lived host session for a workflow command.
 const WORKFLOW_SESSION_BUSY_WAIT_MS: u64 = 500;
+/// Bounded per-operation timeout and overall budget for read-only landing
+/// previews (short-lived host work; card/list serialization never computes
+/// the preview).
+const LANDING_PREVIEW_OPERATION_TIMEOUT_SECS: u64 = 5;
+const LANDING_PREVIEW_BUDGET_SECS: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkflowSessionAvailability {
@@ -10225,13 +10248,14 @@ struct HostOperationBridge {
     session_directory: String,
     initial_session: Option<String>,
     timeout_secs: u64,
+    /// Optional overall deadline for a short-lived bridge (e.g. landing
+    /// preview): once exhausted, remaining operations are skipped and each
+    /// call's timeout is capped to the remaining budget.
+    deadline: Option<tokio::time::Instant>,
     cached_session: Option<String>,
     cached_ephemeral: bool,
     cached_session_kind: String,
     cached_fallback_reason: Option<String>,
-    /// Read-only previews reuse the card's named session directly (never
-    /// availability-check it or create a fallback session as a side effect).
-    prefer_existing_initial: bool,
 }
 
 impl HostOperationBridge {
@@ -10253,11 +10277,11 @@ impl HostOperationBridge {
                 .map(|session| session.trim().to_owned())
                 .filter(|session| !session.is_empty()),
             timeout_secs: 120,
+            deadline: None,
             cached_session: None,
             cached_ephemeral: false,
             cached_session_kind: String::new(),
             cached_fallback_reason: None,
-            prefer_existing_initial: false,
         }
     }
 
@@ -10273,12 +10297,20 @@ impl HostOperationBridge {
     }
 
     async fn call(&mut self, operation: &str, args: Value) -> Result<Value, String> {
+        let mut effective_timeout_secs = self.timeout_secs;
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "host operation `{operation}` skipped: preview timeout budget exhausted; \
+                     ensure the host OpenCode service and opencode-board plugin are responsive"
+                ));
+            }
+            let remaining_secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            effective_timeout_secs = self.timeout_secs.min(remaining_secs);
+        }
         let target = match &self.cached_session {
             Some(session_id) => WorkflowSessionTarget::Existing(session_id.clone()),
-            None if self.prefer_existing_initial => match self.initial_session.clone() {
-                Some(session_id) => WorkflowSessionTarget::Existing(session_id),
-                None => WorkflowSessionTarget::ReuseOrNew(None),
-            },
             None => WorkflowSessionTarget::ReuseOrNew(self.initial_session.clone()),
         };
         let request = WorkflowCommandRequest {
@@ -10288,7 +10320,7 @@ impl HostOperationBridge {
             command: operation.to_owned(),
             cwd: self.session_directory.clone(),
             env: Vec::new(),
-            timeout_secs: self.timeout_secs,
+            timeout_secs: effective_timeout_secs,
             session_directory: self.session_directory.clone(),
             session_target: target,
             retain_ephemeral_session: true,
@@ -10310,7 +10342,7 @@ impl HostOperationBridge {
                         "host operation `{operation}` timed out after {} second(s); ensure the \
                          host OpenCode service is reachable and the opencode-board plugin with \
                          host-operation support is installed and active",
-                        self.timeout_secs
+                        effective_timeout_secs
                     ));
                 }
                 Ok(outcome.result)
@@ -10871,9 +10903,11 @@ async fn move_workflow_session_to_directory(
 async fn prepare_dispatch_directory(
     state: &AppState,
     card_id: &str,
+    project_id: &str,
     candidate: &DispatchCandidate,
     opencode_project_id: &Option<String>,
     project_directory: &str,
+    initial_session: Option<&str>,
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
@@ -10929,13 +10963,20 @@ async fn prepare_dispatch_directory(
     if let Some(worktree) = worktree_dir.as_deref() {
         if ticket_start.branch_enabled() {
             let expected = ticket_start.resolve_branch(card_id);
-            let (is_real_repo, _) = run_git(worktree, &["rev-parse", "--git-dir"]).await;
-            if is_real_repo {
-                ensure_ticket_branch(worktree, &expected).await.map_err(|err| {
-                    format!(
-                        "could not prepare ticket branch {expected} in worktree {worktree}: {err}"
-                    )
-                })?;
+            let branch_ensured = ensure_ticket_branch(
+                state,
+                card_id,
+                project_id,
+                worktree,
+                &expected,
+                project_directory,
+                initial_session,
+            )
+            .await
+            .map_err(|err| {
+                format!("could not prepare ticket branch {expected} in worktree {worktree}: {err}")
+            })?;
+            if branch_ensured {
                 branch = Some(expected);
             }
         }
@@ -11011,9 +11052,11 @@ async fn dispatch_to_opencode(
     let (directory, worktree_dir, branch, warning) = match prepare_dispatch_directory(
         state,
         card_id,
+        project_id,
         candidate,
         opencode_project_id,
         project_directory,
+        card_start_session_id.as_deref(),
         attempts_before_increment,
         ticket_start,
     )
@@ -18507,9 +18550,9 @@ fn landing_preview_unavailable(card_id: &str, project_id: &str, reason: String) 
 /// Build the read-only landing-plan preview for a card through host
 /// operations: what Approve will resolve and execute, without creating a
 /// persistent session, running hooks/worktree/tests, writing the local
-/// landing file or mutating the card/DB. Used both by
-/// `GET /api/cards/{id}/landing-preview` and the embedded `landing_preview`
-/// field on Review card JSON.
+/// landing file or mutating the card/DB. Computed lazily only by
+/// `GET /api/cards/{id}/landing-preview`; card/list JSON carries an additive
+/// null `landing_preview` and never runs these operations.
 async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value {
     let card_id: String = row.try_get("id").unwrap_or_default();
     let project_id: String = row.try_get("project_id").unwrap_or_default();
@@ -18525,12 +18568,6 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
             "card has no ticket worktree".to_owned(),
         );
     }
-    let initial_session: Option<String> = row
-        .try_get::<Option<String>, _>("session_id")
-        .ok()
-        .flatten()
-        .map(|session| session.trim().to_owned())
-        .filter(|session| !session.is_empty());
     let main_dir: Option<String> =
         sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
             .bind(&project_id)
@@ -18548,15 +18585,21 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
             "reason": "project directory unavailable",
         });
     };
+    // Preview uses a dedicated short-lived host session in the main checkout
+    // (never the card's implementer session) with a short bounded per-operation
+    // timeout and overall budget; cleanup removes the ephemeral session.
     let mut host = HostOperationBridge::new(
         state,
         Some(&card_id),
         &project_id,
         "landing-preview",
-        initial_session,
+        None,
         main_dir.clone(),
     );
-    host.prefer_existing_initial = true;
+    host.timeout_secs = LANDING_PREVIEW_OPERATION_TIMEOUT_SECS;
+    host.deadline = Some(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(LANDING_PREVIEW_BUDGET_SECS),
+    );
     let preview = build_landing_preview_with_host(state, row, &main_dir, &mut host).await;
     host.cleanup().await;
     preview

@@ -321,6 +321,39 @@ fn git_checkout_branch(args: &Value) -> Value {
     json!({ "ok": res.ok, "output": res.output })
 }
 
+fn git_ensure_branch(args: &Value) -> Value {
+    let dir = arg_str(args, "dir").unwrap_or("");
+    let branch = arg_str(args, "branch").unwrap_or("");
+    let current = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if !current.ok {
+        return json!({
+            "ok": false,
+            "branch": branch,
+            "output": current.output,
+        });
+    }
+    if current.stdout.trim() == branch {
+        return json!({
+            "ok": true,
+            "branch": branch,
+            "output": current.output,
+        });
+    }
+    let ref_name = format!("refs/heads/{branch}");
+    let exists = git(dir, &["show-ref", "--verify", "--quiet", &ref_name]);
+    let res = if exists.ok {
+        git(dir, &["checkout", branch])
+    } else {
+        git(dir, &["checkout", "-b", branch])
+    };
+    let output = combine_outputs(&[current.output, res.output]);
+    json!({
+        "ok": res.ok,
+        "branch": branch,
+        "output": output,
+    })
+}
+
 fn git_merge_base(args: &Value) -> Value {
     let dir = arg_str(args, "dir").unwrap_or("");
     let a = arg_str(args, "a").unwrap_or("");
@@ -554,6 +587,7 @@ pub fn run_host_operation(operation: &str, args: &Value) -> Value {
         "git_branch" => git_branch(args),
         "git_status" => git_status(args),
         "git_checkout_branch" => git_checkout_branch(args),
+        "git_ensure_branch" => git_ensure_branch(args),
         "git_merge_base" => git_merge_base(args),
         "git_count_commits" => git_count_commits(args),
         "git_diff_name_only" => git_diff_name_only(args),

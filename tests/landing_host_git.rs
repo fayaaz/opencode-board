@@ -165,6 +165,7 @@ fn landing_source_has_no_container_side_git_or_fs_on_project_paths() {
         "needs_input_landing",
         "landing_choice_card",
         "start_landing_for_review_card",
+        "ensure_ticket_branch",
     ];
     let forbidden = [
         "run_git(",
@@ -212,6 +213,128 @@ fn landing_source_has_no_container_side_git_or_fs_on_project_paths() {
          container-side calls; violations:\n{}",
         violations.join("\n")
     );
+}
+
+fn normalize_doc(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+#[test]
+fn landing_setup_discovery_is_read_only_and_docs_are_scoped() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source =
+        std::fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("src/lib.rs readable");
+
+    // Landing setup/onboarding discovery deliberately stays container-side
+    // (read-only project files in the mounted project directory), unlike
+    // landing preview/execution and ticket-start branch checkout which run
+    // through host operations. Guard those functions against any git
+    // command or mutating filesystem call.
+    let discovery_functions = [
+        "discover_landing",
+        "explicit_landing_plan_present",
+        "inference_sources",
+        "landing_setup_discovered_json",
+        "landing_setup_info_json",
+        "workflow_setup_info_json",
+        "workflow_setup_configured",
+        "workflow_setup_prompt_body",
+        "landing_setup_prompt_body",
+        "local_landing_path",
+    ];
+    let forbidden = [
+        "run_git(",
+        "Command::new(",
+        "std::fs::write",
+        "std::fs::create_dir",
+        "std::fs::remove",
+        "std::fs::copy",
+        "std::fs::rename",
+        "std::fs::OpenOptions",
+    ];
+    let mut violations: Vec<String> = Vec::new();
+    for name in discovery_functions {
+        let body = extract_fn_body(&source, name).unwrap_or_else(|| {
+            panic!(
+                "required landing discovery/setup function `{name}` not found in src/lib.rs; \
+                 keep these function names so the read-only guard can inspect them"
+            )
+        });
+        for needle in forbidden {
+            if body.contains(needle) {
+                violations.push(format!(
+                    "landing setup/discovery function `{name}` contains forbidden `{needle}`; \
+                     setup discovery must stay read-only container-side (std::fs::read_to_string \
+                     + Path only)"
+                ));
+            }
+        }
+        let fs_refs = body.matches("std::fs::").count();
+        let read_refs = body.matches("std::fs::read_to_string").count();
+        if fs_refs != read_refs {
+            violations.push(format!(
+                "landing setup/discovery function `{name}` uses std::fs beyond read-only \
+                 std::fs::read_to_string (std::fs:: occurrences: {fs_refs}, \
+                 std::fs::read_to_string occurrences: {read_refs})"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "landing setup/onboarding discovery functions must remain read-only container-side \
+         (`std::fs::read_to_string` + Path only, no run_git/Command/mutating fs); \
+         violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Docs must not keep stale absolute claims that container-side git/fs is
+    // never used anywhere, and must scope the read-only setup/discovery
+    // exception plus host-side ticket-start branch preparation.
+    let stale_claims = [
+        "never runs container-side",
+        "never calls container-side",
+        "never runs git or filesystem operations on project paths",
+        "never calls std::fs/path",
+    ];
+    for (label, file) in [("AGENTS.md", "AGENTS.md"), ("README.md", "README.md")] {
+        let raw = std::fs::read_to_string(manifest_dir.join(file))
+            .unwrap_or_else(|err| panic!("{file} should be readable: {err}"));
+        let doc = normalize_doc(&raw);
+        for stale in stale_claims {
+            assert!(
+                !doc.contains(stale),
+                "{label} still contains the stale absolute claim {stale:?}; scope it to \
+                 landing execution/preview and ticket-start branch prep, and note that \
+                 landing setup/onboarding discovery reads the mounted project directory \
+                 read-only container-side"
+            );
+        }
+        assert!(
+            doc.contains("read-only")
+                && (doc.contains("setup") || doc.contains("onboarding"))
+                && doc.contains("discovery"),
+            "{label} should explicitly scope landing setup/onboarding discovery as read-only"
+        );
+        assert!(
+            doc.contains("project directory")
+                || doc.contains("project path")
+                || doc.contains("mounted project"),
+            "{label} should mention the mounted project directory/path used for read-only \
+             container-side landing setup discovery"
+        );
+        let branch_prep_mentioned = doc.contains("ensure_ticket_branch")
+            || doc.contains("ticket-start branch")
+            || doc.contains("branch preparation")
+            || doc.contains("branch checkout");
+        assert!(
+            branch_prep_mentioned && doc.contains("host operation"),
+            "{label} should state that ticket-start branch preparation (`ensure_ticket_branch`) \
+             runs through host operations"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

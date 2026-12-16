@@ -766,14 +766,16 @@ host-side via OpenCode where host `gh`/SSH credentials are available). A
 step.
 
 **Landing plan preview (read-only):** `GET /api/cards/{id}/landing-preview`
-(alias `/api/cards/{id}/landing-plan`) and the additive `landing_preview`
-field on Review card JSON resolve the same plan Approve will execute —
-strategy, branch, worktree requirements/state, pre/post hooks, effective
-test command(s) and working directory, custom/PR command, dirty-main
-policy, and expected `steps` / `commands` — with no side effects (no
-hooks run, no worktree created, no landing file written, no card/DB
-mutation). The card drawer shows this preview for Review cards before
-Approve. Like the other landing settings these fields are trusted local
+(alias `/api/cards/{id}/landing-plan`) lazily resolves the same plan Approve
+will execute — strategy, branch, worktree requirements/state, pre/post hooks,
+effective test command(s) and working directory, custom/PR command,
+dirty-main policy, and expected `steps` / `commands` — with no side effects
+(no hooks run, no worktree created, no landing file written, no card/DB
+mutation) using a dedicated short-lived bounded host session (never the card's
+implementer session, cleaned up afterwards). Card/list JSON carries an
+additive `landing_preview` field that is always null and never computes the
+preview inline; the card drawer fetches the lazy preview endpoint for Review
+cards before Approve. Like the other landing settings these fields are trusted local
 content stored outside ticket worktrees and cannot be set by card-scoped
 API tokens. The same coordinator action accepts partial updates and common
 field aliases, for example:
@@ -923,17 +925,23 @@ showing the prompt never auto-approves anything.
 ### Landing follows the project's settings and AGENTS.md
 
 Approving a card with a worktree does not run a hardcoded board recipe.
-Landing git/filesystem plumbing (discovery/preview reads, preflight
-status/branch/merge-base/commits, isolated worktree add/remove,
-merge/squash/rebase-ff, conflict inspection/abort, commit, dirty-main
-stash/clean, fast-forward, landing file reads/writes and cleanup) runs
-host-side via the `opencode-board` plugin's deterministic host-operation
-bridge (`board_run_host_operation`): the board uses host-returned path
-strings, never runs git or filesystem operations on project paths in its
-container, and fails closed with an actionable error if host OpenCode or the
-plugin with host-operation support is unavailable (see
-[`docs/opencode-plugin.md`](docs/opencode-plugin.md)). The serialized landing
-job discovers the landing plan in this precedence order:
+Landing execution/plumbing (preview reads, preflight status/branch/merge-base/
+commits, isolated worktree add/remove, merge/squash/rebase-ff, conflict
+inspection/abort, commit, dirty-main stash/clean, fast-forward, landing file
+writes and cleanup) and ticket-start branch preparation (`ensure_ticket_branch`)
+run through host operations via the `opencode-board` plugin's deterministic
+host-operation bridge (`board_run_host_operation`): the board uses
+host-returned path strings and fails closed with an actionable error if host
+OpenCode or the plugin with host-operation support is unavailable (no
+container fallback). Landing setup/onboarding discovery is the deliberate
+read-only exception: it reads project guidance/landing files from the mounted
+project directory container-side (`std::fs::read_to_string` + `Path` only, no
+git, no writes) for project settings/workflow-setup endpoints. Landing preview
+is computed lazily only by `GET /api/cards/{id}/landing-preview` using a
+dedicated short-lived bounded host session (never the card's implementer
+session), cleaned up afterwards; card/list JSON's additive `landing_preview`
+field is always null. The serialized landing job discovers the landing plan
+in this precedence order:
 
 1. **Per-project landing settings in the board** (`projects.settings_json`,
    edited via the API/UI or the coordinator action above). These take
@@ -1433,15 +1441,23 @@ support) installed and active in the host OpenCode service: the board
 dispatches each command to a host OpenCode session and waits for the
 plugin/agent's authenticated structured callback. Without the plugin/tool the
 command fails closed with an actionable error — there is no container `sh -c`
-fallback. Landing git/filesystem plumbing (preflight status/branch/merge-base
-and commit counts, isolated worktree add/remove, merge/squash/rebase-ff,
-conflict inspection/abort, commit, dirty-main stash/clean, fast-forward, and
-landing file reads/writes) also runs host-side through the plugin's
-deterministic host-operation bridge (`board_run_host_operation`): the board
-uses host-returned path strings, never runs git or filesystem operations on
-project paths in the container, and fails closed with an actionable error if
-host OpenCode or the plugin/host-operation support is unavailable (see
-[`docs/opencode-plugin.md`](docs/opencode-plugin.md)). All other board and
+fallback. Host-side landing plumbing (preview reads, preflight status/branch/
+merge-base and commit counts, isolated worktree add/remove, merge/squash/
+rebase-ff, conflict inspection/abort, commit, dirty-main stash/clean,
+fast-forward, landing file reads/writes/cleanup) and ticket-start branch
+preparation (`ensure_ticket_branch` / ticket-start branch checkout) run
+through host operations on the plugin's deterministic host-operation bridge
+(`board_run_host_operation`): the board uses host-returned path strings and
+fails closed with an actionable error if host OpenCode or the plugin/
+host-operation support is unavailable, with no container git/fs fallback.
+Landing setup/onboarding discovery is the deliberate read-only exception: it
+reads project guidance and landing files from the mounted project directory
+container-side with `std::fs::read_to_string` + `Path` only (no git, no
+writes) for project settings/workflow-setup endpoints. Landing preview is
+computed lazily only by `GET /api/cards/{id}/landing-preview` using a dedicated
+short-lived bounded host session (never the card's implementer session) and
+cleaned up afterwards; card/list JSON's additive `landing_preview` stays null
+(see [`docs/opencode-plugin.md`](docs/opencode-plugin.md)). All other board and
 `board` CLI features work unchanged without the
 plugin.
 

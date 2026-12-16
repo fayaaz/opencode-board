@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -319,6 +320,65 @@ describe("host operation bridge tool", () => {
       },
     });
     expect(callback.requests[1].auth).toBe(`Bearer ${RUN_TOKEN}`);
+  });
+
+  test("board_run_host_operation executes git_ensure_branch", async () => {
+    callback = startCallbackServer();
+    const dir = mkdtempSync(join(tmpdir(), "board-host-op-ensure-branch-"));
+    const git = (args: string[]): string =>
+      String(
+        execFileSync("git", ["-C", dir, ...args], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test User",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test User",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        }),
+      ).trim();
+    execFileSync("git", ["init", "-b", "master", dir], { encoding: "utf8" });
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test User"]);
+    writeFileSync(join(dir, "base.txt"), "base\n");
+    git(["add", "base.txt"]);
+    git(["commit", "-m", "base"]);
+
+    const workflowCache = new SessionWorkflowContextCache();
+    const hook = createPromptHook(new SessionCredentialCache(), undefined, workflowCache);
+    hook({
+      sessionID: "ses-host-ensure-branch",
+      prompt: {
+        text: hostOperationPrompt(callback.url, "run-ensure-branch", "git_ensure_branch", {
+          dir,
+          branch: "feature/x",
+        }),
+      },
+    });
+    const tool = hostOperationTool(workflowCache);
+    const result = await tool.execute(
+      { run_id: "run-ensure-branch" },
+      { sessionID: "ses-host-ensure-branch" },
+    );
+    const parsed = JSON.parse(result.content);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.branch).toBe("feature/x");
+
+    expect(callback.requests).toHaveLength(1);
+    const call = callback.requests[0];
+    expect(call.path).toBe("/api/workflow-commands/run-ensure-branch/complete");
+    expect(call.auth).toBe(`Bearer ${RUN_TOKEN}`);
+    expect(call.body).toMatchObject({
+      run_id: "run-ensure-branch",
+      card_id: "card-1",
+      project_id: "proj-1",
+      operation: "git_ensure_branch",
+      args: { dir, branch: "feature/x" },
+      exit_code: 0,
+      result: { ok: true, branch: "feature/x" },
+    });
+    expect(git(["rev-parse", "--abbrev-ref", "HEAD"])).toBe("feature/x");
   });
 
   test("board_run_host_operation rejects mismatched run_id, shell contexts and missing context without leaking tokens", async () => {

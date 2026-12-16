@@ -4492,12 +4492,15 @@ async fn landing_preview_describes_resolved_plan_without_side_effects() {
     );
     assert!(commands.contains(&json!(hook_post)), "preview commands: {commands:?}");
 
-    // Embedded preview in the card JSON as well (additive field).
+    // Embedded preview in the card JSON is additive but deliberately null:
+    // card/list serialization must not compute the preview inline (preview
+    // host operations are only allowed via the explicit landing-preview
+    // endpoint).
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert_eq!(
-        card["landing_preview"]["strategy"],
-        json!("squash"),
-        "card JSON should embed the landing preview: {card}"
+    assert!(
+        card["landing_preview"].is_null(),
+        "embedded card landing_preview must be null; card/list serialization must not \
+         compute the landing preview inline (explicit GET preview is the lazy endpoint): {card}"
     );
 
     // Read-only preview: no side effects, no hooks, no landing started,
@@ -4508,6 +4511,225 @@ async fn landing_preview_describes_resolved_plan_without_side_effects() {
     assert!(!env.main_dir.join("preview-pre-marker.txt").exists());
     assert!(!env.main_dir.join("preview-post-marker.txt").exists());
     assert!(!env.main_dir.join(".opencode").join("landing.md").exists());
+}
+
+/// Find one card's JSON object in a per-project board response
+/// (`lists[].cards[]`) or an all-projects board response (`cards[]`).
+fn serialized_card_in_board(board: &Value, card_id: &str) -> Value {
+    if let Some(cards) = board["cards"].as_array() {
+        if let Some(card) = cards
+            .iter()
+            .find(|card| card["id"].as_str() == Some(card_id))
+        {
+            return card.clone();
+        }
+    }
+    for list in board["lists"].as_array().into_iter().flatten() {
+        if let Some(cards) = list["cards"].as_array() {
+            if let Some(card) = cards
+                .iter()
+                .find(|card| card["id"].as_str() == Some(card_id))
+            {
+                return card.clone();
+            }
+        }
+    }
+    panic!("card {card_id} should be present in board response: {board}");
+}
+
+#[tokio::test]
+async fn card_serialization_does_not_run_landing_preview_and_preview_is_bounded_ephemeral() {
+    // Card/list serialization is a hot path and must never trigger landing
+    // preview host operations: `landing_preview` is additive but null there.
+    // The explicit GET landing-preview endpoint computes it lazily using a
+    // dedicated short-lived host session (never the card's implementer
+    // session), with a short bounded host-operation timeout and cleanup.
+    let env = setup_git(None).await;
+    let s = &env.s;
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Lazy bounded preview work",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+    let card_before = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let implementer_session = card_before["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("dispatched card should have a session_id, got: {card_before}"))
+        .to_owned();
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+    let main_head_before = git_head(&env.main_dir);
+
+    let prompts_before = prompt_targets(&s.fake).len();
+
+    // 1. GET /api/cards/{id} must serialize landing_preview as null without
+    // prompting any host session.
+    let card_serialized = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        card_serialized["landing_preview"].is_null(),
+        "GET card must serialize landing_preview as null (no inline preview host ops): \
+         {card_serialized}"
+    );
+    assert_eq!(
+        prompt_targets(&s.fake).len(),
+        prompts_before,
+        "GET card serialization must not prompt a host session for landing preview; new \
+         prompts: {:?}",
+        prompt_targets(&s.fake)
+            .into_iter()
+            .skip(prompts_before)
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Per-project board serialization must also leave landing_preview null.
+    let board = get_board_ok(s.app.clone(), &s.cookie, &env.project_id).await;
+    let board_card = serialized_card_in_board(&board, &card_id);
+    assert!(
+        board_card["landing_preview"].is_null(),
+        "project board card serialization must leave landing_preview null: {board_card}"
+    );
+    assert_eq!(
+        prompt_targets(&s.fake).len(),
+        prompts_before,
+        "GET project board must not prompt a host session for landing preview; new prompts: \
+         {:?}",
+        prompt_targets(&s.fake)
+            .into_iter()
+            .skip(prompts_before)
+            .collect::<Vec<_>>()
+    );
+
+    // 3. All-projects board serialization is lazy too.
+    let (status, _h, all_board) = get_json(s.app.clone(), "/api/board", Some(&s.cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET all-projects board should succeed, got: {all_board}"
+    );
+    let all_card = serialized_card_in_board(&all_board, &card_id);
+    assert!(
+        all_card["landing_preview"].is_null(),
+        "all-projects board card serialization must leave landing_preview null: {all_card}"
+    );
+    assert_eq!(
+        prompt_targets(&s.fake).len(),
+        prompts_before,
+        "GET all-projects board must not prompt a host session for landing preview; new \
+         prompts: {:?}",
+        prompt_targets(&s.fake)
+            .into_iter()
+            .skip(prompts_before)
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Explicit GET landing-preview computes lazily and uses a bounded,
+    // dedicated short-lived host session instead of the implementer session.
+    let sessions_before = fake_session_counter(&s.fake);
+    let prompts_before_preview = prompt_targets(&s.fake).len();
+    let (status, _h, preview) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/landing-preview"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET landing preview should succeed, got: {preview}"
+    );
+    assert_eq!(
+        preview["available"],
+        json!(true),
+        "preview should resolve the AGENTS.md landing plan, got: {preview}"
+    );
+    assert_eq!(
+        preview["strategy"],
+        json!("merge"),
+        "preview should resolve the DEFAULT_AGENTS_MD merge strategy, got: {preview}"
+    );
+
+    let new_prompts: Vec<(String, String)> = prompt_targets(&s.fake)
+        .into_iter()
+        .skip(prompts_before_preview)
+        .collect();
+    let mut host_operation_blocks = 0usize;
+    for (session_id, text) in &new_prompts {
+        let Some(block) = parse_workflow_block(text) else {
+            continue;
+        };
+        if block["kind"].as_str() != Some("host-operation") {
+            continue;
+        }
+        host_operation_blocks += 1;
+        assert_ne!(
+            session_id, &implementer_session,
+            "landing preview host operations must never prompt the card's implementer session \
+             ({implementer_session}); block: {block}"
+        );
+        let timeout_seconds = block["timeout_seconds"].as_u64().unwrap_or(u64::MAX);
+        assert!(
+            timeout_seconds <= 10,
+            "landing preview host-operation prompt timeout_seconds must be <= 10 (bounded \
+             short-lived preview), got {timeout_seconds}; block: {block}"
+        );
+    }
+    assert!(
+        host_operation_blocks >= 1,
+        "landing preview should execute its reads through host-operation prompts, got new \
+         prompts: {new_prompts:?}"
+    );
+
+    let sessions_after = fake_session_counter(&s.fake);
+    assert!(
+        sessions_after <= sessions_before + 1,
+        "landing preview should create at most one dedicated short-lived host session (before \
+         {sessions_before}, after {sessions_after})"
+    );
+    if sessions_after > sessions_before {
+        let active = s.fake.lock().expect("fake state lock").active.clone();
+        for n in (sessions_before + 1)..=sessions_after {
+            let created = format!("ses_{n}");
+            assert!(
+                !active.contains(&created),
+                "short-lived preview session {created} must be cleaned up after preview; active \
+                 sessions: {active:?}"
+            );
+        }
+    }
+    assert_eq!(
+        git_head(&env.main_dir),
+        main_head_before,
+        "landing preview must not mutate main HEAD"
+    );
+
+    // 5. Fetching the card after the lazy preview still serializes null and
+    // does not add host-operation prompts.
+    let prompts_before_refetch = prompt_targets(&s.fake).len();
+    let card_after = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    assert!(
+        card_after["landing_preview"].is_null(),
+        "card landing_preview must stay null even after the lazy preview endpoint ran: \
+         {card_after}"
+    );
+    assert_eq!(
+        prompt_targets(&s.fake).len(),
+        prompts_before_refetch,
+        "refetching the card must not recompute the preview or prompt a host session; new \
+         prompts: {:?}",
+        prompt_targets(&s.fake)
+            .into_iter()
+            .skip(prompts_before_refetch)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review",
+        "preview must not change the card list"
+    );
+    assert!(fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await["landing_status"].is_null());
 }
 
 #[tokio::test]
@@ -5656,9 +5878,15 @@ async fn post_landing_agent_preview_exposes_prompt_session_and_step() {
     )
     .await;
     drive_to_review(s, &env.project_id, &card_id).await;
+    let card_before = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
+    let implementer_session = card_before["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("dispatched card should have a session_id, got: {card_before}"))
+        .to_owned();
     write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
     let head_before = git_head(&env.main_dir);
     let sessions_before = fake_session_counter(&s.fake);
+    let prompts_before_preview = prompt_targets(&s.fake).len();
 
     let (status, _h, preview) = get_json(
         s.app.clone(),
@@ -5691,25 +5919,51 @@ async fn post_landing_agent_preview_exposes_prompt_session_and_step() {
         "preview steps should include a post-landing-agent step when configured, got: {steps:?}"
     );
 
-    // Embedded preview in the card JSON exposes the same fields.
+    // Embedded preview in the card JSON is additive but must remain null;
+    // card/list serialization never computes the preview inline.
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert_eq!(
-        card["landing_preview"]["post_landing_prompt"],
-        json!(POST_LANDING_FOLLOW_UP),
-        "embedded landing_preview should expose post_landing_prompt: {card}"
-    );
-    assert_eq!(
-        card["landing_preview"]["post_landing_session"],
-        json!("fresh"),
-        "embedded landing_preview should expose post_landing_session: {card}"
+    assert!(
+        card["landing_preview"].is_null(),
+        "embedded card landing_preview must be null (no inline preview host ops): {card}"
     );
 
-    // Read-only preview: no session created, no landing started, main untouched.
-    assert_eq!(
-        fake_session_counter(&s.fake),
-        sessions_before,
-        "preview must not create an OpenCode session"
+    // Read-only preview: no landing started, main untouched, and the card's
+    // implementer session is never targeted by preview host operations.
+    // A single dedicated short-lived session may be created and must be
+    // cleaned up afterwards.
+    let new_prompts: Vec<(String, String)> = prompt_targets(&s.fake)
+        .into_iter()
+        .skip(prompts_before_preview)
+        .collect();
+    for (session_id, text) in &new_prompts {
+        let Some(block) = parse_workflow_block(text) else {
+            continue;
+        };
+        if block["kind"].as_str() == Some("host-operation") {
+            assert_ne!(
+                session_id, &implementer_session,
+                "landing preview host-operation prompts must never target the card's \
+                 implementer session ({implementer_session}); block: {block}"
+            );
+        }
+    }
+    let sessions_after = fake_session_counter(&s.fake);
+    assert!(
+        sessions_after <= sessions_before + 1,
+        "preview may create at most one dedicated short-lived host session (before \
+         {sessions_before}, after {sessions_after})"
     );
+    if sessions_after > sessions_before {
+        let active = s.fake.lock().expect("fake state lock").active.clone();
+        for n in (sessions_before + 1)..=sessions_after {
+            let created = format!("ses_{n}");
+            assert!(
+                !active.contains(&created),
+                "short-lived preview session {created} must be cleaned up after preview; active \
+                 sessions: {active:?}"
+            );
+        }
+    }
     assert_eq!(git_head(&env.main_dir), head_before);
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,

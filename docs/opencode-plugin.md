@@ -217,20 +217,30 @@ available for token-prefixed shell calls.
 Project workflow shell commands (`ticket_start.pre_worktree_command`,
 `landing.pre_landing_command`, `landing.test_commands`,
 `landing.custom_command`/`pr_command`, `landing.post_landing_command`) and
-the landing git/filesystem plumbing (discovery reads, preview, preflight
+the host-side landing/ticket-start plumbing (preview reads, preflight
 status/branch/merge-base/commit counts, isolated worktree lifecycle,
 merge/squash/rebase, conflict inspection/abort, commits, dirty-main
-stash/clean, fast-forward, local landing file read/write and cleanup) are
-never executed by the board container. Landing uses the deterministic
-**host-operation bridge** (`kind: "host-operation"`): the board sends the
-fixed operation name and validated args in a fenced one-time context to a
-host OpenCode session and the agent calls `board_run_host_operation` (or,
+stash/clean, fast-forward, local landing file writes/cleanup, and ticket-start
+branch preparation via `ensure_ticket_branch`) run through host operations
+rather than container-side git/fs on project paths. Landing uses the
+deterministic **host-operation bridge** (`kind: "host-operation"`): the board
+sends the fixed operation name and validated args in a fenced one-time context
+to a host OpenCode session and the agent calls `board_run_host_operation` (or,
 for shell workflow commands, `board_run_workflow_command`), which posts the
-structured result to the same authenticated per-run callback. The board
-stores host-returned path strings and never falls back to container-side
-`run_git`/`std::fs` on project paths; if the host service or plugin is
-unavailable the step fails closed with an actionable error. Shell workflow
-commands use the same mechanism and prompt shape:
+structured result to the same authenticated per-run callback. The board stores
+host-returned path strings and fails closed rather than falling back to
+container-side `run_git`/`std::fs` on project paths; if the host service or
+plugin is unavailable the step fails closed with an actionable error. Landing
+setup/onboarding discovery is the deliberate read-only exception:
+`discover_landing`/`explicit_landing_plan_present`/`inference_sources` read
+project guidance and landing files from the mounted project directory
+container-side with `std::fs::read_to_string` + `Path` only (no git, no
+writes) for project settings/workflow-setup endpoints. Landing preview is
+computed lazily only by `GET /api/cards/{id}/landing-preview` (card/list JSON's
+additive `landing_preview` field is always null) with a dedicated short-lived
+bounded host session, never the card's implementer session, and the ephemeral
+session is cleaned up afterwards. Shell workflow commands use the same
+mechanism and prompt shape:
 
 ````text
 ```board-workflow
@@ -261,7 +271,8 @@ attempts, and every landing step logs the executing session id.
 The fixed deterministic host-operation set is:
 `landing_layout`, `fs_stat`, `fs_read_text`, `fs_write_text`,
 `git_is_repo`, `git_head`, `git_branch`, `git_status`,
-`git_checkout_branch`, `git_merge_base`, `git_count_commits`,
+`git_checkout_branch`, `git_ensure_branch`, `git_merge_base`,
+`git_count_commits`,
 `git_diff_name_only`, `git_merge_apply`, `git_rebase_branch`,
 `git_conflicted_files`, `git_abort`, `git_commit`, `git_stash_paths`,
 `git_clean_paths`, `git_merge_ff_only`, `git_worktree_add_detached` and
