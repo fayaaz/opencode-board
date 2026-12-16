@@ -23,27 +23,21 @@ RUN cargo build --release --locked
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
-FROM rust:1-bookworm
+FROM debian:bookworm-slim
 
 # curl: HEALTHCHECK (and debugging). ca-certificates: TLS roots.
 # gosu: entrypoint starts as root only to fix /data ownership, then drops
-# privileges to appuser before exec'ing the board.
-# git + cargo: the landing job merges ticket branches and runs the
-# test-command(s) from each project's AGENTS.md `## Landing` section
-# (`LANDING_TEST_COMMAND`, default `cargo test`, is only the fallback
-# when a project lists none) in an isolated landing worktree.
+# privileges to appuser before exec'ing the board. No git or cargo here:
+# the board is a mountless control plane, and host git/test commands run in
+# host OpenCode sessions through the host bridge.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git gosu \
+    && apt-get install -y --no-install-recommends ca-certificates curl gosu \
     && rm -rf /var/lib/apt/lists/*
 
-# Cargo cache on the persistent volume (writable by appuser via entrypoint chown).
-ENV CARGO_HOME=/data/cargo
-
-# The container user must match the host uid/gid that owns the bind-mounted
-# project directories: the board writes .opencode/agents/*.md (and worktrees
-# live under the project tree) there, and root-owned files on the host would
-# be a mess. Override with --build-arg APP_UID=... / APP_GID=... (docker
-# compose passes them through, defaulting to 1002).
+# The container user only needs to own the board-data volume at /data (the
+# SQLite database and WAL); the board never writes into host project trees.
+# Override with --build-arg APP_UID=... / APP_GID=... (docker compose passes
+# them through, defaulting to 1002) when the volume's owner differs.
 ARG APP_UID=1002
 ARG APP_GID=1002
 RUN groupadd --gid "${APP_GID}" appgroup \
@@ -51,9 +45,9 @@ RUN groupadd --gid "${APP_GID}" appgroup \
 
 COPY --from=builder /app/target/release/opencode-board /usr/local/bin/opencode-board
 
-# Entrypoint: ensure /data (the board-data volume mount) is writable by
-# appuser, then drop root via gosu. The image intentionally has no USER
-# directive: the process runs as root only inside this shell wrapper, and
+# Entrypoint: ensure /data (the board-data volume) is writable by appuser,
+# then drop root via gosu. The image intentionally has no USER directive: the
+# process runs as root only inside this shell wrapper, and
 # `exec gosu appuser "$@"` replaces it with the unprivileged user.
 RUN printf '%s\n' \
         '#!/bin/sh' \

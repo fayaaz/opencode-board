@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use opencode_board::{build_app, parse_opencode_password, Config};
+use opencode_board::{build_app, parse_opencode_password, Config, HostBridgeMode};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -126,6 +126,18 @@ async fn main() -> anyhow::Result<()> {
     let review_poll_interval_ms: u64 = env_or("REVIEW_POLL_INTERVAL_MS", "200")
         .parse()
         .unwrap_or(200);
+    // The containerised board is a pure control plane: host git/filesystem
+    // access goes through the host OpenCode bridge by default. Local mode
+    // remains available for development where the board shares the host
+    // filesystem (and is what `Config::for_test` uses).
+    let host_bridge = match std::env::var("BOARD_HOST_BRIDGE")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("local") => HostBridgeMode::Local,
+        _ => HostBridgeMode::Opencode,
+    };
 
     let config = Config {
         database_url,
@@ -147,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
         board_url: None,
         review_timeout_secs,
         review_poll_interval_ms,
+        host_bridge,
     };
 
     let app = build_app(config).await?;

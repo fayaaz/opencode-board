@@ -104,7 +104,7 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
-use opencode_board::{build_app, Config};
+use opencode_board::{build_app, Config, HostBridgeMode};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -278,6 +278,9 @@ struct FakeState {
     /// 500 (simulating an ended/unresumable implementation session for
     /// the post-landing agent follow-up failure case).
     fail_prompt_session: Option<String>,
+    /// Structured host operations dispatched through `board-host-operation`
+    /// prompt blocks (recorded as `{operation, params}`), in order.
+    host_operations: Vec<Value>,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -515,6 +518,386 @@ fn spawn_fake_host_workflow(block: Value) {
     });
 }
 
+/// Parse the `board-host-operation` fenced JSON block from a dispatch prompt.
+fn parse_host_operation_block(text: &str) -> Option<Value> {
+    let marker = "```board-host-operation";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .unwrap_or(rest);
+    let end = rest.find("```")?;
+    serde_json::from_str(rest[..end].trim()).ok()
+}
+
+fn host_op_param<'a>(params: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .find_map(|key| params.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+fn host_op_text(params: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| params.get(*key).and_then(Value::as_str).map(str::to_owned))
+}
+
+/// Execute one structured host operation the way the host-side
+/// `board_run_host_operation` plugin tool would: against the real host
+/// filesystem/git of this test process. Project/worktree paths are real temp
+/// paths here, so they double as the opaque host handles.
+fn execute_fake_host_operation(operation: &str, params: &Value) -> (bool, Value, Option<String>) {
+    match operation {
+        "git" => {
+            let dir = host_op_param(params, &["dir", "cwd"]);
+            let args: Vec<String> = params
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|args| {
+                    args.iter()
+                        .filter_map(|arg| arg.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut command = Command::new("git");
+            command.arg("-C").arg(dir).args(&args);
+            for (key, value) in [
+                ("GIT_AUTHOR_NAME", "opencode-board"),
+                ("GIT_COMMITTER_NAME", "opencode-board"),
+                ("GIT_AUTHOR_EMAIL", "board@local"),
+                ("GIT_COMMITTER_EMAIL", "board@local"),
+            ] {
+                if std::env::var_os(key).is_none() {
+                    command.env(key, value);
+                }
+            }
+            match command.output() {
+                Ok(output) => {
+                    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if !stderr.is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    (
+                        true,
+                        json!({ "success": output.status.success(), "output": combined }),
+                        None,
+                    )
+                }
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("failed to run git: {err}")),
+                ),
+            }
+        }
+        "project.probe" => {
+            let path = host_op_param(params, &["path", "directory", "project_dir"]);
+            let roots: Vec<String> = params
+                .get("roots")
+                .or_else(|| params.get("project_roots"))
+                .and_then(Value::as_array)
+                .map(|roots| {
+                    roots
+                        .iter()
+                        .filter_map(|root| root.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let local = Path::new(path);
+            let exists = local.exists();
+            let is_dir = local.is_dir();
+            let is_git = local.join(".git").exists();
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+            let under_root = roots.is_empty()
+                || roots.iter().any(|root| {
+                    let root = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+                    canonical.starts_with(&root)
+                });
+            (
+                true,
+                json!({
+                    "ok": exists && is_dir && is_git && under_root,
+                    "path": path,
+                    "exists": exists,
+                    "is_dir": is_dir,
+                    "is_git": is_git,
+                    "canonical": canonical.display().to_string(),
+                    "under_root": under_root,
+                }),
+                None,
+            )
+        }
+        "agents.list" => {
+            let project_dir = host_op_param(params, &["project_dir", "directory", "path"]);
+            let agents_dir = Path::new(project_dir).join(".opencode").join("agents");
+            let mut agents = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&agents_dir) {
+                let mut paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().map(|ext| ext == "md").unwrap_or(false))
+                    .collect();
+                paths.sort();
+                for path in paths {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        let slug = path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        agents.push(json!({
+                            "name": slug,
+                            "slug": slug,
+                            "file": path.display().to_string(),
+                            "content": content,
+                            "size": content.len(),
+                        }));
+                    }
+                }
+            }
+            (
+                true,
+                json!({ "ok": true, "project_dir": project_dir, "agents": agents }),
+                None,
+            )
+        }
+        "agents.copy" => {
+            let from_dir = host_op_param(params, &["from_dir", "source_dir"]);
+            let to_dir = host_op_param(params, &["to_dir", "dest_dir", "destination_dir"]);
+            let project_dir = host_op_param(params, &["project_dir"]);
+            let worktree_dir = host_op_param(params, &["worktree_dir"]);
+            let assigned_source = host_op_param(params, &["assigned_source"]);
+            let source = if !from_dir.is_empty() {
+                PathBuf::from(from_dir)
+            } else if !project_dir.is_empty() {
+                Path::new(project_dir).join(".opencode").join("agents")
+            } else {
+                PathBuf::new()
+            };
+            let dest = if !to_dir.is_empty() {
+                PathBuf::from(to_dir)
+            } else if !worktree_dir.is_empty() {
+                Path::new(worktree_dir).join(".opencode").join("agents")
+            } else {
+                PathBuf::new()
+            };
+            let mut copied: Vec<String> = Vec::new();
+            if !assigned_source.is_empty() {
+                let source_file = Path::new(assigned_source);
+                if source_file.is_file() {
+                    let _ = std::fs::create_dir_all(&dest);
+                    let target = dest.join(
+                        source_file
+                            .file_name()
+                            .unwrap_or_else(|| std::ffi::OsStr::new("agent.md")),
+                    );
+                    if std::fs::copy(source_file, &target).is_ok() {
+                        copied.push(target.display().to_string());
+                    }
+                }
+            } else if source.is_dir() {
+                let _ = std::fs::create_dir_all(&dest);
+                if let Ok(entries) = std::fs::read_dir(&source) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().map(|ext| ext == "md").unwrap_or(false) {
+                            let target = dest.join(
+                                path.file_name()
+                                    .unwrap_or_else(|| std::ffi::OsStr::new("agent.md")),
+                            );
+                            if std::fs::copy(&path, &target).is_ok() {
+                                copied.push(target.display().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                true,
+                json!({ "ok": true, "copied": copied, "to_dir": dest.display().to_string() }),
+                None,
+            )
+        }
+        "fs.read_file" => {
+            let path = host_op_param(params, &["path", "file"]);
+            match std::fs::read_to_string(path) {
+                Ok(content) => (
+                    true,
+                    json!({ "ok": true, "path": path, "content": content, "text": content }),
+                    None,
+                ),
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("could not read {path}: {err}")),
+                ),
+            }
+        }
+        "fs.exists" | "fs.is_file" | "fs.is_dir" => {
+            let path = host_op_param(params, &["path"]);
+            let local = Path::new(path);
+            (
+                true,
+                json!({
+                    "ok": true,
+                    "path": path,
+                    "exists": local.exists(),
+                    "is_file": local.is_file(),
+                    "is_dir": local.is_dir(),
+                }),
+                None,
+            )
+        }
+        "fs.canonicalize" => {
+            let path = host_op_param(params, &["path"]);
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+            (
+                true,
+                json!({
+                    "ok": true,
+                    "path": path,
+                    "canonical": canonical.display().to_string(),
+                }),
+                None,
+            )
+        }
+        "fs.list_dir" => {
+            let path = host_op_param(params, &["path"]);
+            match std::fs::read_dir(path) {
+                Ok(entries) => {
+                    let items: Vec<Value> = entries
+                        .flatten()
+                        .map(|entry| {
+                            let path = entry.path();
+                            json!({
+                                "name": entry.file_name().to_string_lossy(),
+                                "path": path.display().to_string(),
+                                "is_file": path.is_file(),
+                                "is_dir": path.is_dir(),
+                            })
+                        })
+                        .collect();
+                    let names: Vec<Value> = items
+                        .iter()
+                        .filter_map(|item| item.get("name").cloned())
+                        .collect();
+                    (
+                        true,
+                        json!({ "ok": true, "path": path, "entries": items, "names": names }),
+                        None,
+                    )
+                }
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("could not list {path}: {err}")),
+                ),
+            }
+        }
+        "fs.write_file" => {
+            let path = host_op_param(params, &["path", "file"]);
+            let Some(content) = host_op_text(params, &["content", "text", "contents", "data"])
+            else {
+                return (
+                    false,
+                    Value::Null,
+                    Some("fs.write_file needs content".to_owned()),
+                );
+            };
+            let create_parent = params
+                .get("create_dirs")
+                .or_else(|| params.get("create_parent"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if create_parent {
+                if let Some(parent) = Path::new(path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            match std::fs::write(path, &content) {
+                Ok(()) => (
+                    true,
+                    json!({ "ok": true, "path": path, "bytes": content.len() }),
+                    None,
+                ),
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("could not write {path}: {err}")),
+                ),
+            }
+        }
+        "fs.create_dir_all" => {
+            let path = host_op_param(params, &["path"]);
+            match std::fs::create_dir_all(path) {
+                Ok(()) => (true, json!({ "ok": true, "path": path }), None),
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("could not create {path}: {err}")),
+                ),
+            }
+        }
+        "fs.remove_path" => {
+            let path = host_op_param(params, &["path", "target"]);
+            let local = Path::new(path);
+            let removed = if local.is_dir() {
+                std::fs::remove_dir_all(path).is_ok()
+            } else if local.exists() {
+                std::fs::remove_file(path).is_ok()
+            } else {
+                true
+            };
+            (
+                true,
+                json!({ "ok": true, "path": path, "removed": removed }),
+                None,
+            )
+        }
+        other => (
+            false,
+            Value::Null,
+            Some(format!("unsupported host operation: {other}")),
+        ),
+    }
+}
+
+/// Simulate the host agent executing a `board-host-operation` prompt: run the
+/// operation host-side and report the structured result to the authenticated
+/// callback URL from the block (the board test server is really listening).
+fn spawn_fake_host_operation(block: Value) {
+    tokio::spawn(async move {
+        let run_id = block["run_id"].as_str().unwrap_or("").to_owned();
+        let token = block["token"].as_str().unwrap_or("").to_owned();
+        let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
+        let operation = block["operation"].as_str().unwrap_or("").to_owned();
+        let params = block.get("params").cloned().unwrap_or(Value::Null);
+        let started = Instant::now();
+        let (ok, result, error) = execute_fake_host_operation(&operation, &params);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let client = reqwest::Client::new();
+        let _ = client
+            .post(&callback_url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "run_id": run_id,
+                "card_id": block.get("card_id").cloned().unwrap_or(Value::Null),
+                "project_id": block.get("project_id").cloned().unwrap_or(Value::Null),
+                "operation": operation,
+                "ok": ok,
+                "result": result,
+                "error": error,
+                "duration_ms": duration_ms,
+                "timed_out": false,
+            }))
+            .send()
+            .await;
+    });
+}
+
 async fn fake_session_prompt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -546,6 +929,16 @@ async fn fake_session_prompt(
     };
     if let Some(block) = parse_workflow_block(&text) {
         spawn_fake_host_workflow(block);
+    }
+    if let Some(block) = parse_host_operation_block(&text) {
+        {
+            let mut st = state.lock().expect("fake state lock");
+            st.host_operations.push(json!({
+                "operation": block["operation"].clone(),
+                "params": block.get("params").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        spawn_fake_host_operation(block);
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -679,6 +1072,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         assistant_texts: vec![SUMMARY.to_owned()],
         fail_messages: false,
         fail_prompt_session: None,
+        host_operations: Vec::new(),
     }));
     let app = Router::new()
         .route("/api/worktree", post(fake_worktree))
@@ -825,11 +1219,30 @@ struct Setup {
 }
 
 /// Spawn the fake, build the app (optionally overriding the landing
-/// test command), and bootstrap the admin user.
+/// test command), and bootstrap the admin user. Uses the default local
+/// host bridge, preserving the existing suite's behavior.
 async fn bootstrap(
     root: PathBuf,
     worktree_dir: String,
     landing_test_command: Option<&str>,
+) -> Setup {
+    bootstrap_with_bridge(
+        root,
+        worktree_dir,
+        landing_test_command,
+        HostBridgeMode::Local,
+    )
+    .await
+}
+
+/// Like [`bootstrap`], but the board runs with `host_bridge`: in
+/// `HostBridgeMode::Opencode` every host git/filesystem access must round-trip
+/// through `board-host-operation` prompts served by the fake.
+async fn bootstrap_with_bridge(
+    root: PathBuf,
+    worktree_dir: String,
+    landing_test_command: Option<&str>,
+    host_bridge: HostBridgeMode,
 ) -> Setup {
     let (fake_url, fake) = spawn_fake_opencode(&worktree_dir).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -839,6 +1252,7 @@ async fn bootstrap(
 
     let db_url = temp_database_url();
     let mut config = Config::for_test(&db_url);
+    config.host_bridge = host_bridge;
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     config.project_roots = vec![root.clone()];
@@ -1369,6 +1783,32 @@ async fn setup_git_with_agents(
     }
 }
 
+/// Like [`setup_git`], but the board runs in `HostBridgeMode::Opencode`: all
+/// host git/filesystem access must go through structured host operations.
+async fn setup_git_remote(landing_test_command: Option<&str>) -> GitEnv {
+    let root = temp_project_root();
+    let main_dir = init_main_repo_with_agents(&root.join("repo"), Some(DEFAULT_AGENTS_MD));
+    let worktree = root.join("wt").join("task-work");
+    create_worktree(&main_dir, &worktree);
+    let worktree_dir = worktree.display().to_string();
+
+    let s = bootstrap_with_bridge(
+        root,
+        worktree_dir,
+        landing_test_command,
+        HostBridgeMode::Opencode,
+    )
+    .await;
+    let project_id = setup_synced_project(&s, &main_dir, "oc-repo").await;
+
+    GitEnv {
+        s,
+        main_dir,
+        worktree,
+        project_id,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Landing succeeds on a clean main
 // ---------------------------------------------------------------------------
@@ -1462,6 +1902,104 @@ async fn landing_succeeds_clean_main() {
         ));
 
     assert_landing_dir_removed(&env.main_dir, &card_id);
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Remote host bridge: landing must route host filesystem access through
+// structured host operations (never the container filesystem).
+// ---------------------------------------------------------------------------
+
+/// Like [`poll_landing_status`], but with a longer deadline: in Opencode mode
+/// every host operation adds a round trip through the fake host.
+async fn poll_landing_status_slow(s: &Setup, card_id: &str, want: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let card = fetch_card_ok(s.app.clone(), &s.cookie, card_id).await;
+        if card["landing_status"].as_str() == Some(want) {
+            return card;
+        }
+        if want == "landed" && card["landing_status"].as_str() == Some("failed") {
+            panic!(
+                "landing failed while polling for landing_status=\"landed\" on card {card_id}, card: {card}"
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after 60s polling for landing_status={want:?} on card {card_id}, last card: {card}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn remote_host_bridge_landing_uses_host_filesystem_ops() {
+    let env = setup_git_remote(None).await;
+    let s = &env.s;
+
+    let card_id = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &env.project_id,
+        "Remote landing",
+        "Adds feature.txt in the worktree",
+    )
+    .await;
+    drive_to_review(s, &env.project_id, &card_id).await;
+
+    write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
+
+    let recorded_before = {
+        let st = s.fake.lock().expect("fake state lock");
+        st.host_operations.len()
+    };
+    let (status, body) = approve_card(s, &card_id).await;
+    assert_landing_started(status, &body, &card_id);
+
+    let landed = poll_landing_status_slow(s, &card_id, "landed").await;
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done",
+        "landed card should be in Done"
+    );
+    assert_eq!(
+        landed["landing_status"],
+        json!("landed"),
+        "landed card: {landed}"
+    );
+    let content = std::fs::read_to_string(env.main_dir.join("feature.txt")).unwrap_or_else(|err| {
+        panic!("main repo should contain feature.txt after remote landing: {err}")
+    });
+    assert!(
+        content.contains("hello"),
+        "main feature.txt should contain the worktree content, got: {content:?}"
+    );
+    assert_landing_dir_removed(&env.main_dir, &card_id);
+
+    let recorded = {
+        let st = s.fake.lock().expect("fake state lock");
+        st.host_operations[recorded_before..].to_vec()
+    };
+    let filesystem_ops: Vec<&Value> = recorded
+        .iter()
+        .filter(|op| {
+            op["operation"].as_str().is_some_and(|operation| {
+                operation.starts_with("fs.") || operation.starts_with("agents.")
+            })
+        })
+        .collect();
+    assert!(
+        !filesystem_ops.is_empty(),
+        "landing in Opencode mode must route host filesystem access through host operations \
+         (fs.*/agents.*), recorded operations: {recorded:?}"
+    );
+    let main_dir = env.main_dir.display().to_string();
+    assert!(
+        filesystem_ops
+            .iter()
+            .any(|op| op.to_string().contains(&main_dir)),
+        "at least one host filesystem operation should touch the main checkout (landing \
+         discovery/reads), recorded filesystem ops: {filesystem_ops:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

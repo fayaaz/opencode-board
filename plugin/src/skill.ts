@@ -86,6 +86,12 @@ command with your host shell tool and report through
 duration_ms/timed_out). Never modify the command and do not rely on
 plain assistant text — only the authenticated structured callback counts.
 
+The board may also dispatch a fenced \`board-host-operation\` context block
+(host git or filesystem work the board container cannot do itself). Call
+\`board_run_host_operation\` with the \`run_id\`; it executes exactly that
+operation on the host without a shell and reports the structured result.
+Never modify the operation or its parameters.
+
 ## CLI fallback
 
 When a tool is unavailable, use:

@@ -14,7 +14,8 @@ import {
   type BoardClient,
   type BoardClientResolver,
 } from "./board-client.ts";
-import type { WorkflowContext } from "./prompt.ts";
+import type { HostOperationContext, WorkflowContext } from "./prompt.ts";
+import { executeHostOperation, type HostOperationOutcome } from "./host-operations.ts";
 
 /** The slice of the V2 tool-execution context the tools read. */
 export interface ToolContextLike {
@@ -32,6 +33,8 @@ export interface BoardToolRuntime {
   resolveSessionDirectory?: (sessionID: string) => Promise<string | undefined>;
   /** Resolve the latest per-run workflow command context for a session. */
   resolveWorkflowContext?: (sessionID: string) => Promise<WorkflowContext | undefined>;
+  /** Resolve the latest per-run host operation context for a session. */
+  resolveHostOperationContext?: (sessionID: string) => Promise<HostOperationContext | undefined>;
 }
 
 export interface BoardToolDefinition {
@@ -371,7 +374,79 @@ export function createBoardTools(
         }
       },
     },
+    {
+      name: "board_run_host_operation",
+      description:
+        "Execute the pending OpenCode Board host operation for this session (the exact operation and params from the prompt's board-host-operation context) on the host without a shell, then report the structured result to the authenticated board callback.",
+      input: objectSchema({ run_id: { type: "string" } }, ["run_id"]),
+      execute: async (input, context) => {
+        const runId = requireString(input ?? {}, "run_id");
+        const hostOperation = await resolveHostOperation(runtime, context);
+        if (hostOperation.run_id !== runId) {
+          throw new BoardError("run_id does not match this session's host operation");
+        }
+        const outcome = await executeHostOperation(hostOperation);
+        await postHostOperationResult(hostOperation, outcome);
+        return jsonResult(outcome.public_result);
+      },
+    },
   ];
+}
+
+async function resolveHostOperation(
+  runtime: BoardToolRuntime,
+  context: ToolContextLike,
+): Promise<HostOperationContext> {
+  const hostOperation = await runtime.resolveHostOperationContext?.(String(context.sessionID));
+  if (!hostOperation) {
+    throw new BoardError(
+      "no host operation context for this session (no board-host-operation prompt block seen)",
+    );
+  }
+  return hostOperation;
+}
+
+async function postHostOperationResult(
+  hostOperation: HostOperationContext,
+  outcome: HostOperationOutcome,
+): Promise<void> {
+  const payload: Record<string, unknown> = {
+    run_id: hostOperation.run_id,
+    card_id: hostOperation.card_id,
+    project_id: hostOperation.project_id,
+    operation: hostOperation.operation,
+    ok: outcome.ok,
+    result: outcome.result,
+    error: outcome.error,
+    duration_ms: outcome.duration_ms,
+    timed_out: outcome.timed_out,
+  };
+  let response: Response;
+  try {
+    response = await fetch(hostOperation.callback_url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${hostOperation.token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new BoardError(
+      redactToken(`could not reach board host operation callback: ${reason}`, hostOperation.token),
+    );
+  }
+  if (!response.ok) {
+    const raw = await response.text().catch(() => "");
+    throw new BoardError(
+      redactToken(
+        `host operation callback failed (HTTP ${response.status}): ${raw || "request failed"}`,
+        hostOperation.token,
+      ),
+      response.status,
+    );
+  }
 }
 
 async function resolveWorkflow(runtime: BoardToolRuntime, context: ToolContextLike): Promise<WorkflowContext> {

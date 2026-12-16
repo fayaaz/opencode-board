@@ -7,16 +7,20 @@ It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_comment_card`, `board_assign_card`, `board_list_attachments`,
 `board_upload_attachment`, `board_download_attachment`, `board_wait`,
 `board_status`), host workflow tools (`board_run_workflow_command`,
-`board_report_workflow_command`), a read-only `/board` command, and an
+`board_report_workflow_command`), the host bridge tool
+`board_run_host_operation`, a read-only `/board` command, and an
 embedded `opencode-board` skill — over the same HTTP API and per-card token
 the `board` CLI already uses. The host workflow tools are required for
 project workflow shell commands (`pre_worktree_command`,
 `pre_landing_command`, `post_landing_command`, landing `test_commands`,
 `custom_command`/`pr_command`): the board dispatches those commands to a host
 OpenCode session and waits for the authenticated structured callback instead
-of running `sh -c` in its container. Without the plugin (or with an older
-plugin lacking these tools) those commands fail closed with an actionable
-error. Packaging, versioning,
+of running `sh -c` in its container. The host bridge tool executes the board's
+pending host git/filesystem/project/agent operation (from a
+`board-host-operation` prompt block) without a shell. Without the plugin (or
+with an older/**outdated** plugin lacking these tools) those operations
+**fail closed** with an actionable error: update the plugin and restart
+OpenCode. Packaging, versioning,
 and scope are designed in [`docs/opencode-plugin.md`](opencode-plugin.md);
 this page is the install/verify/update/troubleshoot procedure. An agent or
 human following only this page should succeed on the first try.
@@ -184,6 +188,8 @@ Work through these in order; each step has an expected result.
 
 
 **Workflow command fails with "host workflow command ... plugin ..."**: update/reinstall the `opencode-board` plugin so it includes `board_run_workflow_command` and `board_report_workflow_command`, restart OpenCode, confirm `BOARD_URL` is reachable from the host (host networking), and check that the agent's host shell can see your SSH agent/toolchain environment. There is no container `sh -c` fallback; the board fails closed rather than running with the wrong environment.
+
+**Host operation fails with "host operation ... plugin ..." / "host bridge unavailable"**: the board is running with `BOARD_HOST_BRIDGE=opencode` and needs the plugin's `board_run_host_operation` tool. An **outdated** plugin without it makes the operation fail closed (no container-side host filesystem/git fallback). Update the plugin (`opencode plugin update`, or re-add the `#main` spec), restart OpenCode, and retry the card action. The operation runs host-side with the OpenCode process's permissions, so a git/filesystem error also means checking that host user's access to the project path.
 
 ### Plugin not loading
 

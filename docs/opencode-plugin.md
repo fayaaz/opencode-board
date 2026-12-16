@@ -117,7 +117,7 @@ GitHub install work from a Rust-first repository.
 Server part only, loaded into OpenCode. It is a thin integration over the
 existing board API:
 
-1. **Native `board_*` tools.** The plugin registers twelve tools with the
+1. **Native `board_*` tools.** The plugin registers its tools with the
    stable `board_` prefix (they are not namespaced dynamically):
    - `board_list_cards` — list cards in the token's project, optional
      `list_kind`.
@@ -147,6 +147,12 @@ existing board API:
      pending host workflow command after the agent runs it with its host
      shell tool (`run_id`, `exit_code`, `stdout`, `stderr`, `duration_ms`,
      `timed_out`).
+   - `board_run_host_operation` — execute the pending host operation (git,
+     filesystem, project probe or agent file) from the prompt's
+     ```board-host-operation``` context without a shell (strict git
+     subcommand allowlist, absolute-path filesystem operations) and report
+     the structured JSON result to the board's authenticated one-shot
+     callback.
 2. **`/board` command (read-only).** Shows a read-only snapshot of the
    token's project as JSON (all cards, or one list kind with
    `/board in-progress`). It never mutates the board; mutations are tools.
@@ -159,7 +165,8 @@ existing board API:
    board's dispatch context block (with the dispatch prefix as fallback) and
    remembers the per-card token for that session. It also records the
    one-time per-run context from the board's fenced ```board-workflow``` block
-   used for host workflow commands.
+   used for host workflow commands, and the ```board-host-operation``` block
+   used by `board_run_host_operation`.
 
 ### Authentication: borrow the dispatch token, add no new auth
 
@@ -254,13 +261,51 @@ releases the landing lock; post-landing failures are logged non-fatally.
 Without the plugin/workflow tool the command fails closed with an actionable
 error (no container `sh -c` fallback).
 
+### Host operations (`board-host-operation` context)
+
+**OpenCode API first.** Every host capability the OpenCode API exposes is
+used through the API, never duplicated by a host operation: projects
+(`/api/project`), agents (`/api/agent`, directory-scoped), sessions,
+worktrees, models, diffs, messages, permissions and questions. Host
+operations exist only for capabilities the API lacks: host git, filesystem
+checks/writes, project probing and agent-file reads.
+
+For those, the board (`BOARD_HOST_BRIDGE=opencode`, production default) sends
+a prompt with a fenced one-time context block instead of touching the host
+path itself:
+
+````text
+```board-host-operation
+{"kind":"board-host-operation","run_id":"<uuid>","token":"<64-hex>","url":"http://127.0.0.1:8787","callback_url":"http://127.0.0.1:8787/api/host-operations/<uuid>/complete","card_id":"<id>","project_id":"<id>","operation":"git","params":{"dir":"<absolute path>","args":["status","--porcelain"]},"timeout_seconds":300}
+```
+````
+
+The plugin's `board_run_host_operation` native tool executes the operation
+with `shell: false` (a strict `SAFE_GIT_SUBCOMMANDS` git allowlist, or
+deterministic filesystem/agent/project operations on absolute paths) and
+reports **structured JSON** to the authenticated callback
+`POST /api/host-operations/{run_id}/complete`. The callback validates the
+one-time token hash, run id, card/project scope, operation and TTL, and
+rejects duplicates/expired/abandoned runs; on **timeout** the board
+invalidates the run, interrupts and removes the host session and releases the
+landing lock, so landing is safely retryable. A missing or **outdated** plugin
+(no host-operation tool) makes the board fail closed with an actionable
+remedy: install/update the plugin and restart OpenCode. There is no
+container-side fallback.
+
+Project, main-checkout and worktree paths in the board database/JSON are
+**opaque** host-local handles produced by OpenCode or the host probe: the
+container never interprets, canonicalizes or accesses them, and hands them
+back verbatim. That is what keeps per-node path mapping (OPENCO-16)
+possible for future multi-machine deployments.
+
 ### Non-goals (explicit)
 
 - It does **not launch**, stop, restart, or configure the board server. Board
   server lifecycle remains Docker Compose / `cargo run`, where host networking,
-  loopback OpenCode access, and identity mounts are operator concerns. A
-  plugin that spawned Docker would duplicate those invariants and risk
-  breaking them.
+  loopback OpenCode access and the `OPENCODE_PASSWORD` credential are operator
+  concerns. A plugin that spawned Docker would duplicate those invariants and
+  risk breaking them.
 - It does not change the coordinator, landing job, worktrees, agent
   definitions, board schema, or web UI.
 - It does not replace the `board` CLI. The CLI remains the fallback for every
@@ -382,10 +427,10 @@ Behavioral contract for the implementation:
 | --- | --- |
 | **Cargo binary** | `plugin/` is not a Cargo workspace member and does not affect `Cargo.toml`, `src/`, or `cargo build`/`cargo test`. The board binary is unchanged. |
 | **Docker / host networking** | The plugin runs in the host OpenCode process, not in the board container. It opens no ports and changes no Compose settings. It talks to the same `BOARD_URL` the dispatch prompt already advertises; host networking remains required exactly as today. |
-| **Identity mounts** | Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
-| **Embedded static/migrations** | Board changes for host workflow commands are the additive `migrations/0030_workflow_command_runs.sql` migration and the per-run `/api/workflow-commands/{run_id}/complete` callback; card tools still only call existing card-token routes. |
-| **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
-| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands now require the plugin's host workflow tools and fail closed with an actionable error without them. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
+| **Identity mounts** | The legacy identity-mount deployment (host project/worktree directories at the same path inside the container) is no longer required: the board runs as a mountless control plane and host paths are opaque handles. Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
+| **Embedded static/migrations** | Board changes for host workflow commands and host operations are the additive `migrations/0030_workflow_command_runs.sql` and `migrations/0031_host_operation_runs.sql` migrations plus the per-run `/api/workflow-commands/{run_id}/complete` and `/api/host-operations/{run_id}/complete` callbacks; card tools still only call existing card-token routes. |
+| **Security invariants** | Reuses the existing per-card token from the prompt; the per-run host-operation callback token is one-time, stored only as a SHA-256 hash and scoped to its run/card/project; no new board API token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
+| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands require the plugin's host workflow tools and host git/filesystem access (`BOARD_HOST_BRIDGE=opencode`) requires `board_run_host_operation`, failing closed with an actionable error without them. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 
 The prompt contract is pinned by tests (`tests/board_cli.rs`,
 `tests/coordinator_cli.rs`) — they parse the fenced `board-context` JSON
