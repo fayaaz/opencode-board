@@ -130,18 +130,13 @@ const SUMMARY: &str = "Refactored the parser; tests pass";
 // ---------------------------------------------------------------------------
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-landing-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("opencode-board-landing-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-landing-root-{}",
-        Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("opencode-board-landing-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -314,11 +309,80 @@ struct FakeState {
     /// 500 (simulating an ended/unresumable implementation session for
     /// the post-landing agent follow-up failure case).
     fail_prompt_session: Option<String>,
+    shell_counter: usize,
+    session_dirs: HashMap<String, String>,
+    shells: HashMap<String, FakeShellRecord>,
+    shell_order: Vec<String>,
     /// Test-only host file API state: overrides keyed by
     /// (location directory, relative path); host reads and writes.
     host_file_overrides: HashMap<(String, String), String>,
     host_file_reads: Vec<HostFileRead>,
     host_file_writes: Vec<HostFileWrite>,
+}
+
+#[derive(Clone, Debug)]
+struct FakeShellRecord {
+    id: String,
+    message_id: String,
+    session_id: String,
+    command: String,
+    cwd: String,
+    status: String,
+    exit: Option<i64>,
+    output: String,
+    started_ms: i64,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn shell_message_json(record: &FakeShellRecord) -> Value {
+    let size = record.output.len();
+    json!({
+        "id": record.message_id,
+        "time": { "created": record.started_ms as f64 },
+        "type": "shell",
+        "shellID": record.id,
+        "command": record.command,
+        "status": record.status,
+        "exit": record.exit,
+        "output": {
+            "output": record.output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    })
+}
+
+fn shell_info_json(record: &FakeShellRecord) -> Value {
+    let mut info = json!({
+        "id": record.id,
+        "status": record.status,
+        "command": record.command,
+        "cwd": record.cwd,
+        "shell": "bash",
+        "file": format!("/tmp/{}.out", record.id),
+        "metadata": {},
+        "time": { "started": record.started_ms as f64 },
+    });
+    if let Some(exit) = record.exit {
+        info["exit"] = json!(exit);
+    }
+    info
+}
+
+fn session_directory(st: &mut FakeState, id: &str) -> String {
+    if let Some(directory) = st.session_dirs.get(id) {
+        return directory.clone();
+    }
+    let directory = st.worktree_dir.clone();
+    st.session_dirs.insert(id.to_owned(), directory.clone());
+    directory
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -437,9 +501,11 @@ async fn fake_create_session(
     let id = {
         let mut st = state.lock().expect("fake state lock");
         st.calls.push(format!("POST /api/session {raw}"));
-        st.session_directories.push(session_directory_from_body(&raw));
+        let directory = session_directory_from_body(&raw);
+        st.session_directories.push(directory.clone());
         st.session_counter += 1;
         let id = format!("ses_{}", st.session_counter);
+        st.session_dirs.insert(id.clone(), directory);
         if st.activate_on_create {
             st.active.insert(id.clone());
         }
@@ -459,8 +525,7 @@ async fn fake_session_agent(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
         st.agent_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -479,8 +544,7 @@ async fn fake_session_model(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/model {raw}"));
         st.model_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -493,7 +557,10 @@ fn parse_workflow_block(text: &str) -> Option<Value> {
     let marker = "```board-workflow";
     let start = text.find(marker)? + marker.len();
     let rest = &text[start..];
-    let rest = rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n")).unwrap_or(rest);
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .unwrap_or(rest);
     let end = rest.find("```")?;
     serde_json::from_str(rest[..end].trim()).ok()
 }
@@ -510,7 +577,10 @@ fn spawn_fake_host_workflow(block: Value) {
         let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
         let timeout_secs = block["timeout_seconds"].as_u64().unwrap_or(300).max(1);
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(&command).current_dir(&cwd).kill_on_drop(true);
+        cmd.arg("-c")
+            .arg(&command)
+            .current_dir(&cwd)
+            .kill_on_drop(true);
         if let Some(env) = block.get("env").and_then(Value::as_object) {
             for (key, value) in env {
                 if let Some(value) = value.as_str() {
@@ -519,21 +589,19 @@ fn spawn_fake_host_workflow(block: Value) {
             }
         }
         let started = std::time::Instant::now();
-        let (exit_code, stdout, stderr, timed_out) = match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            cmd.output(),
-        )
-        .await
-        {
-            Ok(Ok(output)) => (
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-                false,
-            ),
-            Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
-            Err(_) => (None, String::new(), String::new(), true),
-        };
+        let (exit_code, stdout, stderr, timed_out) =
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+                .await
+            {
+                Ok(Ok(output)) => (
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                    false,
+                ),
+                Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
+                Err(_) => (None, String::new(), String::new(), true),
+            };
         let duration_ms = started.elapsed().as_millis() as u64;
         let client = reqwest::Client::new();
         let _ = client
@@ -554,6 +622,170 @@ fn spawn_fake_host_workflow(block: Value) {
             .send()
             .await;
     });
+}
+
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut body_error = None;
+    match value.as_object() {
+        None => body_error = Some("request body must be a JSON object".to_owned()),
+        Some(obj) => {
+            if let Some(extra) = obj
+                .keys()
+                .find(|key| !matches!(key.as_str(), "id" | "command"))
+            {
+                body_error = Some(format!(
+                    "InvalidRequestError: unexpected property `{extra}` (additionalProperties: false)"
+                ));
+            } else if obj
+                .get("command")
+                .and_then(Value::as_str)
+                .map_or(true, str::is_empty)
+            {
+                body_error =
+                    Some("InvalidRequestError: required property `command` is missing".to_owned());
+            }
+        }
+    }
+    let session_cwd = {
+        let mut st = state.lock().expect("fake state lock");
+        let cwd = session_directory(&mut st, &id);
+        st.calls.push(format!("POST /api/session/{id}/shell {raw}"));
+        st.shell_counter += 1;
+        if let Some(message) = body_error {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "_tag": "InvalidRequestError", "message": message })),
+            ));
+        }
+        cwd
+    };
+    let started_ms = now_ms();
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(&command)
+        .current_dir(&session_cwd)
+        .kill_on_drop(true);
+    let (status, exit, output) =
+        match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                (
+                    "exited".to_owned(),
+                    Some(out.status.code().unwrap_or(1) as i64),
+                    combined,
+                )
+            }
+            Ok(Err(err)) => ("exited".to_owned(), Some(1), err.to_string()),
+            Err(_) => ("timeout".to_owned(), None, String::new()),
+        };
+    let mut st = state.lock().expect("fake state lock");
+    let shell_counter = st.shell_counter;
+    let shell_id = format!("sh_{shell_counter}");
+    let record = FakeShellRecord {
+        id: shell_id.clone(),
+        message_id: format!("msg_shell_{shell_counter}"),
+        session_id: id,
+        command,
+        cwd: session_cwd,
+        status,
+        exit,
+        output,
+        started_ms,
+    };
+    st.shell_order.push(shell_id.clone());
+    st.shells.insert(shell_id, record);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fake_shell_get(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({ "_tag": "ShellNotFoundError", "id": shell_id, "message": "shell not found" }),
+            ),
+        ));
+    };
+    Ok(Json(json!({
+        "location": { "directory": record.cwd },
+        "data": shell_info_json(record),
+    })))
+}
+
+async fn fake_shell_output(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(shell_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let st = state.lock().expect("fake state lock");
+    let Some(record) = st.shells.get(&shell_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(
+                json!({ "_tag": "ShellNotFoundError", "id": shell_id, "message": "shell not found" }),
+            ),
+        ));
+    };
+    let size = record.output.len();
+    Ok(Json(json!({
+        "location": { "directory": record.cwd },
+        "data": {
+            "output": record.output,
+            "cursor": size,
+            "size": size,
+            "truncated": false,
+        }
+    })))
+}
+
+async fn fake_session_move(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let directory = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("directory")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut st = state.lock().expect("fake state lock");
+    st.calls.push(format!("POST /api/session/{id}/move {raw}"));
+    st.session_dirs.insert(id, directory);
+    Ok(Json(json!({ "data": {} })))
 }
 
 async fn fake_session_prompt(
@@ -640,20 +872,37 @@ async fn fake_session_active(
 async fn fake_session_messages(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let (fail, texts) = {
+    let (fail, texts, shell_messages) = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/message "));
-        (st.fail_messages, st.assistant_texts.clone())
+        st.calls.push(format!("GET /api/session/{id}/message "));
+        let shells: Vec<Value> = st
+            .shell_order
+            .iter()
+            .filter_map(|shell_id| st.shells.get(shell_id))
+            .filter(|record| record.session_id == id)
+            .map(shell_message_json)
+            .collect();
+        (st.fail_messages, st.assistant_texts.clone(), shells)
     };
     if fail {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "boom" })),
         ));
+    }
+    if params.get("type").map(String::as_str) == Some("shell") {
+        let mut shell_messages = shell_messages;
+        if params.get("order").map(String::as_str) == Some("desc") {
+            shell_messages.reverse();
+        }
+        return Ok(Json(json!({ "data": shell_messages })));
+    }
+    if params.get("type").is_some() {
+        return Ok(Json(json!({ "data": [] })));
     }
     let mut data = vec![json!({
         "role": "user",
@@ -664,6 +913,10 @@ async fn fake_session_messages(
             "role": "assistant",
             "content": [{ "type": "text", "text": text }]
         }));
+    }
+    data.extend(shell_messages);
+    if params.get("order").map(String::as_str) == Some("desc") {
+        data.reverse();
     }
     Ok(Json(json!({ "data": data })))
 }
@@ -829,6 +1082,10 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         session_directories: Vec::new(),
         active: HashSet::new(),
         session_counter: 0,
+        shell_counter: 0,
+        session_dirs: HashMap::new(),
+        shells: HashMap::new(),
+        shell_order: Vec::new(),
         activate_on_create: true,
         worktree_calls: 0,
         worktree_dir: worktree_dir.to_owned(),
@@ -846,9 +1103,13 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
         .route("/api/session/active", get(fake_session_active))
         .route("/api/session/{id}/agent", post(fake_session_agent))
         .route("/api/session/{id}/model", post(fake_session_model))
+        .route("/api/session/{id}/move", post(fake_session_move))
         .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
         .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
         .route("/api/session/{id}/message", get(fake_session_messages))
+        .route("/api/shell/{id}", get(fake_shell_get))
+        .route("/api/shell/{id}/output", get(fake_shell_output))
         .route("/api/info", get(fake_info))
         .route("/api/project", get(fake_project))
         .route("/api/model/default", get(fake_default_model))
@@ -873,10 +1134,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -937,11 +1195,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -1600,9 +1854,7 @@ async fn landing_succeeds_clean_main() {
 
     let feature = env.main_dir.join("feature.txt");
     let content = std::fs::read_to_string(&feature).unwrap_or_else(|err| {
-        panic!(
-            "main repo should contain feature.txt after landing, got error: {err}"
-        )
+        panic!("main repo should contain feature.txt after landing, got error: {err}")
     });
     assert!(
         content.contains("hello"),
@@ -1680,10 +1932,9 @@ async fn dirty_overlapping_main_aborts() {
     );
 
     let comments = list_comments_ok(s, &card_id).await;
-    let _comment = find_coordinator_comment(&comments, &["dirty"])
-        .unwrap_or_else(|| panic!(
-            "expected a Coordinator comment containing \"dirty\", got: {comments:?}"
-        ));
+    let _comment = find_coordinator_comment(&comments, &["dirty"]).unwrap_or_else(|| {
+        panic!("expected a Coordinator comment containing \"dirty\", got: {comments:?}")
+    });
 
     assert_eq!(
         git_head(&env.main_dir),
@@ -1744,8 +1995,11 @@ async fn dirty_unrelated_main_still_lands() {
     write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
 
     // Dirty main with an unrelated tracked file, uncommitted.
-    std::fs::write(env.main_dir.join("unrelated.txt"), "unrelated dirty change\n")
-        .expect("dirtying main unrelated.txt should succeed");
+    std::fs::write(
+        env.main_dir.join("unrelated.txt"),
+        "unrelated dirty change\n",
+    )
+    .expect("dirtying main unrelated.txt should succeed");
     let head_before = git_head(&env.main_dir);
 
     let (status, body) = approve_card(s, &card_id).await;
@@ -1855,10 +2109,9 @@ async fn conflict_aborts_cleanly() {
     );
 
     let comments = list_comments_ok(s, &card_id).await;
-    let _comment = find_coordinator_comment(&comments, &["conflict"])
-        .unwrap_or_else(|| panic!(
-            "expected a Coordinator comment containing \"conflict\", got: {comments:?}"
-        ));
+    let _comment = find_coordinator_comment(&comments, &["conflict"]).unwrap_or_else(|| {
+        panic!("expected a Coordinator comment containing \"conflict\", got: {comments:?}")
+    });
 
     assert_eq!(
         git_head(&env.main_dir),
@@ -1916,10 +2169,9 @@ async fn test_failure_aborts() {
     );
 
     let comments = list_comments_ok(s, &card_id).await;
-    let _comment = find_coordinator_comment(&comments, &["test"])
-        .unwrap_or_else(|| panic!(
-            "expected a Coordinator comment containing \"test\", got: {comments:?}"
-        ));
+    let _comment = find_coordinator_comment(&comments, &["test"]).unwrap_or_else(|| {
+        panic!("expected a Coordinator comment containing \"test\", got: {comments:?}")
+    });
 
     assert_eq!(
         git_head(&env.main_dir),
@@ -2216,7 +2468,10 @@ async fn landing_works_without_configured_git_identity() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut landed_card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
     loop {
-        let status = landed_card["landing_status"].as_str().unwrap_or("").to_owned();
+        let status = landed_card["landing_status"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
         if status == "landed" || status == "failed" || Instant::now() >= deadline {
             break;
         }
@@ -2731,11 +2986,7 @@ async fn main_agents_md_is_authoritative_over_ticket_worktree_copy() {
 // committed as part of the landed branch.
 // ---------------------------------------------------------------------------
 
-async fn landing_choice(
-    s: &Setup,
-    card_id: &str,
-    payload: &Value,
-) -> (StatusCode, Value) {
+async fn landing_choice(s: &Setup, card_id: &str, payload: &Value) -> (StatusCode, Value) {
     let (status, _h, body) = post_json(
         s.app.clone(),
         &format!("/api/cards/{card_id}/landing-choice"),
@@ -2828,8 +3079,12 @@ async fn modv_style_agents_without_landing_heading_infers_rebase_ff_and_persists
 
     // Persisted locally in main only, not committed, not in the ticket.
     let local = local_landing_path(&env.main_dir);
-    let content = std::fs::read_to_string(&local)
-        .unwrap_or_else(|err| panic!("main local landing file should exist at {}: {err}", local.display()));
+    let content = std::fs::read_to_string(&local).unwrap_or_else(|err| {
+        panic!(
+            "main local landing file should exist at {}: {err}",
+            local.display()
+        )
+    });
     assert!(
         content.contains("strategy: rebase-ff") && content.contains("make engine-test"),
         "persisted local landing should record the inferred plan, got: {content:?}"
@@ -2851,7 +3106,9 @@ async fn modv_style_agents_without_landing_heading_infers_rebase_ff_and_persists
 
     let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
     assert!(
-        bodies.contains("inferr") && bodies.contains("make engine-test") && bodies.contains("rebase"),
+        bodies.contains("inferr")
+            && bodies.contains("make engine-test")
+            && bodies.contains("rebase"),
         "outcome comment should log the inference, its evidence and commands, got: {bodies}"
     );
     assert_landing_dir_removed(&env.main_dir, &card_id);
@@ -2878,7 +3135,12 @@ async fn prose_only_landing_section_infers_merge_plan_and_persists_local() {
     .await;
     drive_to_review(s, &env.project_id, &card_id).await;
     write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
-    write_and_commit(&env.worktree, "Makefile", "test:\n\t@true\n", "add Makefile");
+    write_and_commit(
+        &env.worktree,
+        "Makefile",
+        "test:\n\t@true\n",
+        "add Makefile",
+    );
 
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
@@ -3116,9 +3378,12 @@ async fn project_landing_settings_override_file_guidance_and_persist() {
         bodies.contains("project landing settings"),
         "outcome comment should name the project landing settings source, got: {bodies}"
     );
-    let (status, _h, persisted) =
-        get_json(s.app.clone(), &format!("/api/projects/{}/settings", env.project_id), Some(&s.cookie))
-            .await;
+    let (status, _h, persisted) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", env.project_id),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(persisted["landing"]["strategy"], json!("squash"));
 }
@@ -3256,8 +3521,14 @@ async fn pre_landing_command_pulls_main_before_landing_uses_updated_head() {
         .expect("main dir should have a parent")
         .to_path_buf();
     let bare = root.join("remote.git");
-    git_ok(&env.main_dir, &["init", "--bare", &bare.display().to_string()]);
-    git_ok(&env.main_dir, &["remote", "add", "origin", &bare.display().to_string()]);
+    git_ok(
+        &env.main_dir,
+        &["init", "--bare", &bare.display().to_string()],
+    );
+    git_ok(
+        &env.main_dir,
+        &["remote", "add", "origin", &bare.display().to_string()],
+    );
     git_ok(&env.main_dir, &["push", "origin", "master"]);
     git_ok(
         &env.main_dir,
@@ -3266,10 +3537,22 @@ async fn pre_landing_command_pulls_main_before_landing_uses_updated_head() {
 
     // A second clone advances upstream master beyond the main checkout.
     let publisher = root.join("publisher");
-    git_ok(&env.main_dir, &["clone", &bare.display().to_string(), &publisher.display().to_string()]);
+    git_ok(
+        &env.main_dir,
+        &[
+            "clone",
+            &bare.display().to_string(),
+            &publisher.display().to_string(),
+        ],
+    );
     git_ok(&publisher, &["config", "user.email", "test@example.com"]);
     git_ok(&publisher, &["config", "user.name", "Test User"]);
-    write_and_commit(&publisher, "upstream.txt", "from upstream\n", "upstream work");
+    write_and_commit(
+        &publisher,
+        "upstream.txt",
+        "from upstream\n",
+        "upstream work",
+    );
     git_ok(&publisher, &["push", "origin", "master"]);
     let upstream_head = git_head(&publisher);
     assert_ne!(
@@ -3284,7 +3567,10 @@ async fn pre_landing_command_pulls_main_before_landing_uses_updated_head() {
         &json!({"landing": {"pre_landing_command": "git pull --ff-only"}}),
     )
     .await;
-    assert_eq!(saved["landing"]["pre_landing_command"], json!("git pull --ff-only"));
+    assert_eq!(
+        saved["landing"]["pre_landing_command"],
+        json!("git pull --ff-only")
+    );
 
     let card_id = create_ready_card(
         s.app.clone(),
@@ -3462,7 +3748,11 @@ async fn pre_landing_command_is_skipped_without_worktree() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create manual project: {project}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create manual project: {project}"
+    );
     let project_id = project_id_of(&project);
     let _ = put_project_settings(
         &s,
@@ -3545,7 +3835,12 @@ async fn conflicting_inferred_strategies_ask_user_and_choice_persists_locally() 
     .await;
     drive_to_review(s, &env.project_id, &card_id).await;
     write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
-    write_and_commit(&env.worktree, "Makefile", "test:\n\t@true\n", "add Makefile");
+    write_and_commit(
+        &env.worktree,
+        "Makefile",
+        "test:\n\t@true\n",
+        "add Makefile",
+    );
     let main_head_before = git_head(&env.main_dir);
 
     let (status, body) = approve_card(s, &card_id).await;
@@ -3670,7 +3965,12 @@ async fn repeated_approve_with_unchanged_needs_input_posts_once_and_is_not_sent_
         1,
         "identical needs-input evidence must post the outcome comment once, got: {second:?}"
     );
-    assert_eq!(second[0]["sent_to_agent"], json!(false), "comment: {}", second[0]);
+    assert_eq!(
+        second[0]["sent_to_agent"],
+        json!(false),
+        "comment: {}",
+        second[0]
+    );
 }
 
 #[tokio::test]
@@ -3690,15 +3990,28 @@ async fn landing_choice_cancel_clears_needs_input_and_choice_requires_needs_inpu
     write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
 
     // A choice with nothing pending is a conflict.
-    let (status, body) = landing_choice(s, &card_id, &json!({ "strategy": "merge", "test_commands": ["true"] })).await;
-    assert_eq!(status, StatusCode::CONFLICT, "choice before needs-input should 409, got {status} body: {body}");
+    let (status, body) = landing_choice(
+        s,
+        &card_id,
+        &json!({ "strategy": "merge", "test_commands": ["true"] }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "choice before needs-input should 409, got {status} body: {body}"
+    );
 
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
     let _needs = poll_landing_status(s, &card_id, "needs-input").await;
 
     let (status, body) = landing_choice(s, &card_id, &json!({ "cancel": true })).await;
-    assert_eq!(status, StatusCode::OK, "cancel should succeed, got {status} body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "cancel should succeed, got {status} body: {body}"
+    );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
     assert!(
         card["landing_status"].is_null(),
@@ -3727,8 +4040,7 @@ Run `make test` before landing. Land with a squash merge.\n";
 /// settings/local landing file), with a real passing `make test` gate.
 async fn setup_git_inferred() -> GitEnv {
     let env = setup_git_with_agents(None, Some(INFERRED_AGENTS_MD)).await;
-    std::fs::write(env.main_dir.join("Makefile"), "test:\n\t@true\n")
-        .expect("write Makefile");
+    std::fs::write(env.main_dir.join("Makefile"), "test:\n\t@true\n").expect("write Makefile");
     git_commit_with_identity(&env.main_dir, &["add", "Makefile"]);
     git_commit_with_identity(&env.main_dir, &["commit", "-m", "add test target"]);
     env
@@ -3931,8 +4243,16 @@ async fn configured_project_is_not_prompted_and_uses_saved_settings() {
     );
     assert_eq!(saved["landing"]["strategy"], json!("squash"), "{saved}");
     assert_eq!(saved["landing"]["configured"], json!(true), "{saved}");
-    assert_eq!(saved["landing_setup"]["acknowledged"], json!(true), "{saved}");
-    assert_eq!(saved["landing_setup"]["prompt_required"], json!(false), "{saved}");
+    assert_eq!(
+        saved["landing_setup"]["acknowledged"],
+        json!(true),
+        "{saved}"
+    );
+    assert_eq!(
+        saved["landing_setup"]["prompt_required"],
+        json!(false),
+        "{saved}"
+    );
 
     let after = get_landing_setup(s, &env.project_id).await;
     assert_eq!(
@@ -3961,7 +4281,9 @@ async fn configured_project_is_not_prompted_and_uses_saved_settings() {
     let landed = poll_landing_status(s, &card_id, "landed").await;
     assert_eq!(landed["landing_status"], json!("landed"), "card: {landed}");
     assert!(
-        landed["landing_commit"].as_str().is_some_and(|c| c.len() >= 40),
+        landed["landing_commit"]
+            .as_str()
+            .is_some_and(|c| c.len() >= 40),
         "landed card should record landing_commit: {landed}"
     );
 
@@ -4345,7 +4667,11 @@ async fn workflow_setup_includes_review_mode_and_defaults_record_human_review() 
     .await;
     let ready_comments = list_comments_ok(s, &card_id).await;
     let prompts = workflow_setup_prompt_comments(&ready_comments);
-    assert_eq!(prompts.len(), 1, "one workflow prompt expected: {prompts:?}");
+    assert_eq!(
+        prompts.len(),
+        1,
+        "one workflow prompt expected: {prompts:?}"
+    );
     let body = prompts[0]["body"].as_str().unwrap_or("");
     for needle in [
         "review",
@@ -4369,7 +4695,11 @@ async fn workflow_setup_includes_review_mode_and_defaults_record_human_review() 
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "use_defaults should succeed: {acked}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "use_defaults should succeed: {acked}"
+    );
     assert_eq!(
         acked["workflow_setup"]["review"]["mode"],
         json!("human"),
@@ -4410,8 +4740,16 @@ async fn workflow_setup_includes_review_mode_and_defaults_record_human_review() 
         Some(&ai_env.s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "AI review setup should succeed: {saved}");
-    assert_eq!(saved["review"]["mode"], json!("ai"), "AI review mode: {saved}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "AI review setup should succeed: {saved}"
+    );
+    assert_eq!(
+        saved["review"]["mode"],
+        json!("ai"),
+        "AI review mode: {saved}"
+    );
     assert_eq!(
         saved["review"]["reviewer_agent_slug"],
         json!("reviewer"),
@@ -4517,7 +4855,11 @@ async fn first_review_surfaces_review_setup_prompt_once() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "review defaults should succeed: {acked}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "review defaults should succeed: {acked}"
+    );
     assert_eq!(
         acked["review_setup"]["acknowledged"],
         json!(true),
@@ -4593,7 +4935,11 @@ async fn configured_ai_review_projects_not_prompted_at_first_review() {
         }),
     )
     .await;
-    assert_eq!(saved["review"]["mode"], json!("hybrid"), "hybrid review: {saved}");
+    assert_eq!(
+        saved["review"]["mode"],
+        json!("hybrid"),
+        "hybrid review: {saved}"
+    );
     assert_eq!(
         saved["review_setup"]["configured"],
         json!(true),
@@ -4686,8 +5032,14 @@ async fn landing_preview_describes_resolved_plan_without_side_effects() {
     assert_eq!(preview["require_commits_ahead"], json!(true));
     assert_eq!(preview["pre_landing_command"], json!(hook_pre));
     assert_eq!(preview["post_landing_command"], json!(hook_post));
-    assert_eq!(preview["test_commands"], json!(["echo preview-test-command"]));
-    assert_eq!(preview["effective_test_commands"], json!(["echo preview-test-command"]));
+    assert_eq!(
+        preview["test_commands"],
+        json!(["echo preview-test-command"])
+    );
+    assert_eq!(
+        preview["effective_test_commands"],
+        json!(["echo preview-test-command"])
+    );
     assert_eq!(preview["test_working_directory"], json!("checks"));
     assert!(
         preview["test_working_directory_resolved"]
@@ -4696,27 +5048,44 @@ async fn landing_preview_describes_resolved_plan_without_side_effects() {
         "preview should resolve relative test working directory against main, got: {preview}"
     );
     assert_eq!(preview["dirty_main_policy"], json!("stash"));
-    assert_eq!(preview["conflict_policy"], json!("union for additive changes"));
+    assert_eq!(
+        preview["conflict_policy"],
+        json!("union for additive changes")
+    );
     let steps = preview["steps"].as_array().expect("preview.steps array");
     assert!(
-        steps.iter().any(|step| step.as_str().is_some_and(|s| s.contains("pre-landing-command"))),
+        steps.iter().any(|step| step
+            .as_str()
+            .is_some_and(|s| s.contains("pre-landing-command"))),
         "preview steps should include the pre-landing hook, got: {steps:?}"
     );
     assert!(
-        steps.iter().any(|step| step.as_str().is_some_and(|s| s.contains("test:"))),
+        steps
+            .iter()
+            .any(|step| step.as_str().is_some_and(|s| s.contains("test:"))),
         "preview steps should include the test gate, got: {steps:?}"
     );
     assert!(
-        steps.iter().any(|step| step.as_str().is_some_and(|s| s.contains("post-landing-command"))),
+        steps.iter().any(|step| step
+            .as_str()
+            .is_some_and(|s| s.contains("post-landing-command"))),
         "preview steps should include the post-landing hook, got: {steps:?}"
     );
-    let commands = preview["commands"].as_array().expect("preview.commands array");
-    assert!(commands.contains(&json!(hook_pre)), "preview commands: {commands:?}");
+    let commands = preview["commands"]
+        .as_array()
+        .expect("preview.commands array");
+    assert!(
+        commands.contains(&json!(hook_pre)),
+        "preview commands: {commands:?}"
+    );
     assert!(
         commands.contains(&json!("echo preview-test-command")),
         "preview commands: {commands:?}"
     );
-    assert!(commands.contains(&json!(hook_post)), "preview commands: {commands:?}");
+    assert!(
+        commands.contains(&json!(hook_post)),
+        "preview commands: {commands:?}"
+    );
 
     // Embedded preview in the card JSON is additive but deliberately null:
     // card/list serialization must not compute the preview inline (preview
@@ -4732,7 +5101,10 @@ async fn landing_preview_describes_resolved_plan_without_side_effects() {
     // Read-only preview: no side effects, no hooks, no landing started,
     // no local landing file written, main HEAD unchanged.
     assert_eq!(git_head(&env.main_dir), head_before);
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "review");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review"
+    );
     assert!(fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await["landing_status"].is_null());
     assert!(!env.main_dir.join("preview-pre-marker.txt").exists());
     assert!(!env.main_dir.join("preview-post-marker.txt").exists());
@@ -5042,7 +5414,8 @@ async fn post_landing_command_settings_validation_and_landing_success() {
     assert_eq!(defaults["landing"]["auto_stash_dirty_main"], json!(false));
     assert_eq!(defaults["landing"]["auto_clean_dirty_main"], json!(false));
 
-    let hook = "echo post-stdout-marker\necho post-stderr-marker >&2\nprintf post > post-marker.txt";
+    let hook =
+        "echo post-stdout-marker\necho post-stderr-marker >&2\nprintf post > post-marker.txt";
     let saved = put_project_settings(
         s,
         &env.project_id,
@@ -5084,7 +5457,10 @@ async fn post_landing_command_settings_validation_and_landing_success() {
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
     let _landed = poll_landing_status(s, &card_id, "landed").await;
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
     assert!(
         env.main_dir.join("feature.txt").exists(),
         "ticket work should land in main"
@@ -5156,7 +5532,10 @@ async fn post_landing_command_failure_is_logged_but_landing_stays_landed() {
     assert_landing_started(status, &body, &card_id);
     let landed = poll_landing_status(s, &card_id, "landed").await;
     assert_eq!(landed["landing_status"], json!("landed"));
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
     assert!(env.main_dir.join("feature.txt").exists());
     let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
     assert!(
@@ -5224,7 +5603,12 @@ async fn test_working_directory_runs_checks_outside_landing_worktree() {
 async fn dirty_main_policy_stash_lands_and_preserves_overlapping_work_in_stash() {
     let env = setup_git(None).await;
     let s = &env.s;
-    write_and_commit(&env.main_dir, "unrelated.txt", "original unrelated\n", "add unrelated");
+    write_and_commit(
+        &env.main_dir,
+        "unrelated.txt",
+        "original unrelated\n",
+        "add unrelated",
+    );
     let _ = put_project_settings(
         s,
         &env.project_id,
@@ -5247,7 +5631,12 @@ async fn dirty_main_policy_stash_lands_and_preserves_overlapping_work_in_stash()
     )
     .await;
     drive_to_review(s, &env.project_id, &card_id).await;
-    write_and_commit(&env.worktree, "base.txt", "ticket version\n", "ticket change");
+    write_and_commit(
+        &env.worktree,
+        "base.txt",
+        "ticket version\n",
+        "ticket change",
+    );
     std::fs::write(env.main_dir.join("base.txt"), "main dirty overlap\n").expect("dirty base");
     std::fs::write(env.main_dir.join("unrelated.txt"), "main dirty unrelated\n")
         .expect("dirty unrelated");
@@ -5255,7 +5644,10 @@ async fn dirty_main_policy_stash_lands_and_preserves_overlapping_work_in_stash()
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
     let _landed = poll_landing_status(s, &card_id, "landed").await;
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
     assert_eq!(
         std::fs::read_to_string(env.main_dir.join("base.txt")).expect("base.txt"),
         "ticket version\n",
@@ -5271,8 +5663,14 @@ async fn dirty_main_policy_stash_lands_and_preserves_overlapping_work_in_stash()
         stashes.contains("board landing auto-stash") && stashes.contains(&card_id8(&card_id)),
         "overlapping dirty work should be preserved in an auto-stash, got: {stashes:?}"
     );
-    let stashed_files = git_ok(&env.main_dir, &["stash", "show", "--name-only", "stash@{0}"]);
-    assert!(stashed_files.contains("base.txt"), "stash should contain base.txt: {stashed_files:?}");
+    let stashed_files = git_ok(
+        &env.main_dir,
+        &["stash", "show", "--name-only", "stash@{0}"],
+    );
+    assert!(
+        stashed_files.contains("base.txt"),
+        "stash should contain base.txt: {stashed_files:?}"
+    );
     assert!(
         !stashed_files.contains("unrelated.txt"),
         "unrelated dirty file should not be stashed: {stashed_files:?}"
@@ -5288,7 +5686,12 @@ async fn dirty_main_policy_stash_lands_and_preserves_overlapping_work_in_stash()
 async fn dirty_main_policy_clean_discards_only_overlapping_dirty_files() {
     let env = setup_git(None).await;
     let s = &env.s;
-    write_and_commit(&env.main_dir, "unrelated.txt", "original unrelated\n", "add unrelated");
+    write_and_commit(
+        &env.main_dir,
+        "unrelated.txt",
+        "original unrelated\n",
+        "add unrelated",
+    );
     let _ = put_project_settings(
         s,
         &env.project_id,
@@ -5311,16 +5714,30 @@ async fn dirty_main_policy_clean_discards_only_overlapping_dirty_files() {
     )
     .await;
     drive_to_review(s, &env.project_id, &card_id).await;
-    write_and_commit(&env.worktree, "base.txt", "ticket base\n", "ticket base change");
-    write_and_commit(&env.worktree, "feature.txt", "ticket feature\n", "add feature");
+    write_and_commit(
+        &env.worktree,
+        "base.txt",
+        "ticket base\n",
+        "ticket base change",
+    );
+    write_and_commit(
+        &env.worktree,
+        "feature.txt",
+        "ticket feature\n",
+        "add feature",
+    );
     std::fs::write(env.main_dir.join("base.txt"), "discard me\n").expect("dirty base");
-    std::fs::write(env.main_dir.join("feature.txt"), "discard me too\n").expect("untracked feature");
+    std::fs::write(env.main_dir.join("feature.txt"), "discard me too\n")
+        .expect("untracked feature");
     std::fs::write(env.main_dir.join("unrelated.txt"), "keep me\n").expect("dirty unrelated");
 
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
     let _landed = poll_landing_status(s, &card_id, "landed").await;
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
     assert_eq!(
         std::fs::read_to_string(env.main_dir.join("base.txt")).expect("base.txt"),
         "ticket base\n"
@@ -5374,8 +5791,14 @@ async fn custom_strategy_runs_command_sequence_without_merging_and_supports_post
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
     let landed = poll_landing_status(s, &card_id, "landed").await;
-    assert_eq!(landed["landing_branch"], json!(format!("board/{}", card_id8(&card_id))));
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        landed["landing_branch"],
+        json!(format!("board/{}", card_id8(&card_id)))
+    );
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
     assert_eq!(
         git_head(&env.main_dir),
         head_before,
@@ -5432,7 +5855,10 @@ async fn custom_strategy_failure_is_reported_and_safely_retryable() {
     assert_landing_started(status, &body, &card_id);
     let failed = poll_landing_status(s, &card_id, "failed").await;
     assert_eq!(failed["landing_status"], json!("failed"));
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "review");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "review"
+    );
     assert_eq!(git_head(&env.main_dir), head_before);
     let bodies = coordinator_comment_bodies(&list_comments_ok(s, &card_id).await);
     assert!(
@@ -5449,7 +5875,10 @@ async fn custom_strategy_failure_is_reported_and_safely_retryable() {
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
     let _landed = poll_landing_status(s, &card_id, "landed").await;
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
     assert_eq!(
         std::fs::read_to_string(env.main_dir.join("custom-log.txt")).unwrap_or_default(),
         "custom-ran\n"
@@ -5487,8 +5916,15 @@ async fn pr_only_strategy_runs_configured_pr_command() {
     let (status, body) = approve_card(s, &card_id).await;
     assert_landing_started(status, &body, &card_id);
     let _landed = poll_landing_status(s, &card_id, "landed").await;
-    assert_eq!(card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await, "done");
-    assert_eq!(git_head(&env.main_dir), head_before, "pr-only must not merge main");
+    assert_eq!(
+        card_kind(s.app.clone(), &s.cookie, &env.project_id, &card_id).await,
+        "done"
+    );
+    assert_eq!(
+        git_head(&env.main_dir),
+        head_before,
+        "pr-only must not merge main"
+    );
     assert_eq!(
         std::fs::read_to_string(env.main_dir.join("pr-marker.txt")).unwrap_or_default(),
         format!("pr:board/{}\n", card_id8(&card_id))
@@ -5545,7 +5981,11 @@ async fn dirty_main_policy_settings_aliases_and_validation() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown policy should be rejected: {bad}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "unknown policy should be rejected: {bad}"
+    );
 
     let (status, _h, cleared) = patch_json(
         s.app.clone(),

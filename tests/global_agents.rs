@@ -2267,4 +2267,3 @@ async fn sync_does_not_orphan_file_agents_when_unscoped_catalog_unavailable() {
         "file-only should not be orphaned, got: {after}"
     );
 }
-

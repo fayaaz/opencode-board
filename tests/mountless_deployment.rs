@@ -177,6 +177,9 @@ struct FakeState {
     messages: HashMap<String, Vec<String>>,
     worktree_calls: usize,
     worktree_dir: String,
+    sessions: HashMap<String, String>,
+    shell_counter: usize,
+    shell_messages: Vec<(String, Value)>,
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -395,8 +398,9 @@ async fn fake_create_session(
         .entry(id.clone())
         .or_default()
         .push(SUMMARY.to_owned());
-    st.prompts
-        .push((id.clone(), session_directory_from_body(&raw)));
+    let directory = session_directory_from_body(&raw);
+    st.sessions.insert(id.clone(), directory.clone());
+    st.prompts.push((id.clone(), directory));
     Ok(Json(json!({ "data": { "id": id } })))
 }
 
@@ -445,10 +449,23 @@ async fn fake_prompt(
 async fn fake_messages(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     let st = state.lock().expect("fake lock");
+    if params.get("type").map(String::as_str) == Some("shell") {
+        let mut messages: Vec<Value> = st
+            .shell_messages
+            .iter()
+            .filter(|(session_id, _)| session_id == &id)
+            .map(|(_, message)| message.clone())
+            .collect();
+        if params.get("order").map(String::as_str) == Some("desc") {
+            messages.reverse();
+        }
+        return Ok(Json(json!({ "data": messages })));
+    }
     let entries: Vec<Value> = st
         .messages
         .get(&id)
@@ -481,6 +498,90 @@ async fn fake_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn fake_session_move(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let directory = session_directory_from_body(&body_text(&body));
+    state
+        .lock()
+        .expect("fake lock")
+        .sessions
+        .insert(id, directory);
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_shell(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let cwd = state
+        .lock()
+        .expect("fake lock")
+        .sessions
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    let output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .current_dir(&cwd)
+        .kill_on_drop(true)
+        .output()
+        .await;
+    let (status, exit, combined) = match output {
+        Ok(out) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            (
+                "exited".to_owned(),
+                Some(out.status.code().unwrap_or(1) as i64),
+                combined,
+            )
+        }
+        Err(err) => ("exited".to_owned(), Some(1), err.to_string()),
+    };
+    let mut st = state.lock().expect("fake lock");
+    st.shell_counter += 1;
+    let shell_id = format!("sh_{}", st.shell_counter);
+    let message = json!({
+        "id": format!("msg_shell_{}", st.shell_counter),
+        "time": { "created": 1.0 },
+        "type": "shell",
+        "shellID": shell_id,
+        "command": command,
+        "status": status,
+        "exit": exit,
+        "output": {
+            "output": combined,
+            "cursor": combined.len(),
+            "size": combined.len(),
+            "truncated": false,
+        }
+    });
+    st.shell_messages.push((id, message));
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn fake_interrupt(
     State(state): State<Arc<Mutex<FakeState>>>,
     AxumPath(id): AxumPath<String>,
@@ -509,7 +610,8 @@ async fn spawn_fake_opencode(project_list: Value, worktree_dir: &str) -> (String
         .route("/api/session/{id}", delete(fake_delete))
         .route("/api/session/{id}/agent", post(fake_ok))
         .route("/api/session/{id}/model", post(fake_ok))
-        .route("/api/session/{id}/move", post(fake_ok))
+        .route("/api/session/{id}/move", post(fake_session_move))
+        .route("/api/session/{id}/shell", post(fake_session_shell))
         .route("/api/session/{id}/prompt", post(fake_prompt))
         .route("/api/session/{id}/interrupt", post(fake_interrupt))
         .route("/api/session/{id}/message", get(fake_messages))
