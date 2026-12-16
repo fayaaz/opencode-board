@@ -142,9 +142,9 @@ existing board API:
    - `board_status` — board URL, reachability (`GET /healthz`), token validity
      (`GET /api/projects`).
    - Workflow shell commands are **not** plugin tools: the board executes
-     them through OpenCode's own session shell API (`POST
-     /api/session/{sessionID}/shell`) under the session agent's shell
-     permissions (see “Host workflow shell commands” below).
+     them directly through OpenCode's own session shell API (`POST
+     /api/session/{sessionID}/shell`) (see “Host workflow shell commands”
+     below).
 2. **`/board` command (read-only).** Shows a read-only snapshot of the
    token's project as JSON (all cards, or one list kind with
    `/board in-progress`). It never mutates the board; mutations are tools.
@@ -211,7 +211,7 @@ Project workflow shell commands (`ticket_start.pre_worktree_command`,
 `landing.custom_command`/`pr_command`, `landing.post_landing_command`) are
 never executed by the board container. The board executes each command
 through the real OpenCode **v2.4.5** session shell API, inside a host
-session and under that session agent's shell permissions:
+session:
 
 ```text
 POST /api/session/{sessionID}/shell
@@ -245,41 +245,26 @@ shared 15s request client: landing test commands can be long-running (up to
 1800s by default), and timeout/killed statuses fail cleanly.
 
 The call is made with the board's configured OpenCode Basic-auth
-credentials, inside the target session, so the command runs under that
-session agent's shell permissions and inherits the host OpenCode process
-environment (`$HOME`, `SSH_AUTH_SOCK`, git credentials, `PATH`). The board
-container never falls back to `sh -c`, never bypasses agent permissions via
-subagents/Code Mode/plugin host shells, and does not require plugin workflow
-tools or per-run callback tokens. This requires a host OpenCode **V2**
-version (v2.4.5+) that exposes the session `/shell` API; if the endpoint is
-missing (e.g. an older OpenCode version) the board fails closed with an
-actionable shell-API/version error. Post-landing failures are logged
-non-fatally.
-
-The selected session agent's file permissions must allow the configured
-workflow commands, for example:
-
-```yaml
-permissions:
-  - action: shell
-    resource: "git pull --ff-only"
-    effect: allow
-  - action: shell
-    resource: "cargo test *"
-    effect: allow
-```
-
-If a command is denied by the agent's shell permission setting, the board
-fails closed with an actionable permission error naming the command, the
-agent and the permission rule to update (leaving the card safely
+credentials, inside the target session, so the command inherits the host
+OpenCode process environment (`$HOME`, `SSH_AUTH_SOCK`, git credentials,
+`PATH`). The board container never falls back to `sh -c`, never bypasses the
+session shell API via subagents/Code Mode/plugin host shells, and does not
+require plugin workflow tools or per-run callback tokens. This requires a
+host OpenCode **V2** version (v2.4.5+) that exposes the session `/shell`
+API; if the endpoint is missing (e.g. an older OpenCode version) the board
+fails closed with an actionable shell-API/version error, and any other
+non-2xx response (including HTTP 403) fails closed with an actionable shell
+API error naming the command and HTTP status (leaving the card safely
 retryable); it never asks the model to invent a workaround or submit a
-callback manually. `pre_worktree_command` runs in ONE new card-start host
-session created with the card's selected implementer agent/model in the
-main checkout; on success the board keeps that same session id, creates the
-ticket worktree, moves/repoints the session to the worktree and sends the
-implementer task prompt to it (no second implementer session). On
-failure/timeout/permission denial the session is cleaned up and no worktree
-or implementer prompt is created. Approval/landing commands
+callback manually. OpenCode v2.4.5's session shell API executes the command
+directly and does not enforce agent-file permission entries, so no
+additional agent configuration is needed. `pre_worktree_command` runs in ONE
+new card-start host session created with the card's selected implementer
+agent/model in the main checkout; on success the board keeps that same
+session id, creates the ticket worktree, moves/repoints the session to the
+worktree and sends the implementer task prompt to it (no second implementer
+session). On failure, timeout or shell API error the session is cleaned up
+and no worktree or implementer prompt is created. Approval/landing commands
 (`pre_landing_command`, `test_commands`, `custom_command`/
 `pr_command`, `post_landing_command`) reuse the implementer's existing card
 session when it still exists and is usable (waiting briefly if busy/running
@@ -425,7 +410,7 @@ Behavioral contract for the implementation:
 | **Identity mounts** | Card tools still operate on metadata only. The attachment tools read/write local files only when an agent explicitly calls them, resolving relative paths against the session's own worktree (§3) and never inventing a project path. |
 | **Embedded static/migrations** | The legacy additive `migrations/0030_workflow_command_runs.sql` table remains from the retired per-run callback; workflow shell commands now use the host OpenCode session shell API (`POST /api/session/{sessionID}/shell`) directly, and card tools still only call existing card-token routes. |
 | **Security invariants** | Reuses the existing per-card token from the prompt; no new token minting, no cookie/admin login, no route-allowlist expansion, no delete surface, no token logging/storage. |
-| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands use OpenCode's V2 session shell API under the session agent's shell permissions and fail closed with an actionable shell-API/version or permission error if unavailable, never container `sh -c`. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
+| **Backward compatibility** | Card tools and the `board` CLI work exactly as before when the plugin is absent; project workflow shell commands use OpenCode's V2 session shell API and fail closed with an actionable shell-API/version error if unavailable or returning a non-2xx response, never container `sh -c`. Installing the plugin is additive. If the board is down, tools return a clear connection error. |
 
 The prompt contract is pinned by tests (`tests/board_cli.rs`,
 `tests/coordinator_cli.rs`) — they parse the fenced `board-context` JSON

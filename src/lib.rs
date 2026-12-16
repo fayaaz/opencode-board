@@ -9478,9 +9478,6 @@ struct WorkflowCommandRequest {
     /// session shell runs in the session's own working directory.
     session_directory: String,
     session_target: WorkflowSessionTarget,
-    /// Agent slug expected to own the target session, used for actionable
-    /// permission-denial errors when the shell API response does not name it.
-    agent_hint: Option<String>,
 }
 
 /// Keep the last ~2000 characters of workflow command output, stripping
@@ -9520,38 +9517,6 @@ fn shell_json_error_text(body: &str) -> String {
         })
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| body.trim().chars().take(500).collect())
-}
-
-fn shell_agent_from_body(body: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    let data = value.get("data").unwrap_or(&value);
-    ["agent", "agent_slug", "agentSlug"]
-        .iter()
-        .find_map(|key| data.get(*key).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|agent| !agent.is_empty())
-        .map(str::to_owned)
-}
-
-fn shell_permission_denied_error(
-    command: &str,
-    session_id: &str,
-    agent_hint: Option<&str>,
-    status: u16,
-    body: &str,
-) -> String {
-    let detail = shell_json_error_text(body);
-    let agent = shell_agent_from_body(body)
-        .or_else(|| agent_hint.map(str::to_owned))
-        .unwrap_or_else(|| "the session's configured agent".to_owned());
-    format!(
-        "OpenCode session shell permission denied for command `{command}` on session \
-         {session_id} (HTTP {status}): {detail}. Agent `{agent}` denied the shell \
-         permission for this command; update that agent's shell permission setting to allow \
-         it (for example add a permission entry with action: shell, resource: \"{command}\", \
-         effect: allow) or configure an agent permitted to run workflow shell commands, then \
-         retry. The command was not run; the action is safely retryable."
-    )
 }
 
 fn shell_api_unavailable_error(command: &str, session_id: &str, status: u16, body: &str) -> String {
@@ -10150,10 +10115,6 @@ async fn run_host_workflow_command(
     let ephemeral_session = resolved.ephemeral;
     let session_kind = resolved.session_kind.to_owned();
     let fallback_reason = resolved.fallback_reason;
-    let agent_hint = req
-        .agent_hint
-        .clone()
-        .or_else(|| ephemeral_session.then(|| "build".to_owned()));
     let should_reconcile_cwd = match &req.session_target {
         // A reused implementer session may live in the ticket worktree or any
         // previous command directory; move it to the command cwd.
@@ -10234,23 +10195,6 @@ async fn run_host_workflow_command(
         }
         Some(Ok((status, body))) => (status.as_u16(), body),
     };
-    let lower_body = body.to_ascii_lowercase();
-    let permission_denied = status == 403
-        || (!(200..300).contains(&status)
-            && (lower_body.contains("permission denied")
-                || (lower_body.contains("\"permission\"") && lower_body.contains("denied"))));
-    if permission_denied {
-        if ephemeral_session {
-            cleanup_workflow_session(state, &session_id).await;
-        }
-        return Err(shell_permission_denied_error(
-            &req.command,
-            &session_id,
-            agent_hint.as_deref(),
-            status,
-            &body,
-        ));
-    }
     if status == 404 || status == 405 {
         if ephemeral_session {
             cleanup_workflow_session(state, &session_id).await;
@@ -10343,7 +10287,6 @@ async fn run_pre_worktree_command(
     project_directory: &str,
     ticket_start: &TicketStartSettings,
     session_id: &str,
-    agent_slug: Option<&str>,
 ) -> Result<(), String> {
     let Some(command) = ticket_start
         .pre_worktree_command
@@ -10365,7 +10308,6 @@ async fn run_pre_worktree_command(
             timeout_secs,
             session_directory: project_directory.to_owned(),
             session_target: WorkflowSessionTarget::Existing(session_id.to_owned()),
-            agent_hint: agent_slug.map(str::to_owned),
         },
     )
     .await;
@@ -10655,7 +10597,6 @@ async fn dispatch_to_opencode(
             project_directory,
             ticket_start,
             &session_id,
-            Some(candidate.slug.as_str()),
         )
         .await
         {
@@ -17374,7 +17315,6 @@ async fn run_pre_landing_command(
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
-            agent_hint: None,
         },
     )
     .await
@@ -17449,7 +17389,6 @@ async fn append_post_landing_command_step(
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
-            agent_hint: None,
         },
     )
     .await;
@@ -17489,7 +17428,7 @@ async fn append_post_landing_command_step(
                 "post-landing-command: `landing.post_landing_command` `{command}` could not \
                  run in the main checkout: {err}; the landing itself already completed and \
                  stays landed (remedy: make the command runnable by the host OpenCode \
-                 session shell API and ensure the agent's shell permissions allow it)"
+                 session shell API)"
             ));
         }
     }
@@ -18678,8 +18617,8 @@ async fn run_landing(state: AppState, card_id: String) {
                     ),
                     "check the command configured as `landing.pre_landing_command` in the \
                      project settings is runnable via the host OpenCode session shell API \
-                     and permitted by the agent's shell permission setting (or clear it), \
-                     then approve again; landing is safely retryable and nothing was merged",
+                     (or clear it), then approve again; landing is safely retryable and \
+                     nothing was merged",
                     &steps,
                     Some(&instructions),
                 )
@@ -19192,7 +19131,6 @@ async fn run_landing(state: AppState, card_id: String) {
                 session_target: WorkflowSessionTarget::ReuseOrNew(
                     card_session_id.clone(),
                 ),
-                agent_hint: None,
             },
         )
         .await
@@ -19246,8 +19184,8 @@ async fn run_landing(state: AppState, card_id: String) {
                          checkout: {err}"
                     ),
                     "check the configured custom/pr landing command is runnable via the \
-                     host OpenCode session shell API and permitted by the agent's shell \
-                     permission setting, then approve again; landing is safely retryable",
+                     host OpenCode session shell API, then approve again; landing is \
+                     safely retryable",
                     &steps,
                     Some(&instructions),
                 )
@@ -19576,7 +19514,6 @@ async fn run_landing(state: AppState, card_id: String) {
                 session_target: WorkflowSessionTarget::ReuseOrNew(
                     card_session_id.clone(),
                 ),
-                agent_hint: None,
             },
         )
         .await;
@@ -19634,8 +19571,7 @@ async fn run_landing(state: AppState, card_id: String) {
                     ),
                     "check the AGENTS.md test-command and configured landing test \
                      working directory are runnable via the host OpenCode session shell \
-                     API and permitted by the agent's shell permission setting, then \
-                     approve again; main was not touched",
+                     API, then approve again; main was not touched",
                     &steps,
                     Some(&instructions),
                 )

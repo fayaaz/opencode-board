@@ -92,13 +92,13 @@ so a comment written afterwards is impossible. Use
 
 OpenCode Board executes project workflow shell commands (pre-worktree,
 landing hooks/tests/custom/PR, post-landing) directly through OpenCode's
-own session shell API inside host sessions, under that session agent's
-shell permissions. There is no workflow prompt block, callback, or board
-tool for you to call or report: just continue the card task normally. The
-selected agent's file permissions must allow configured workflow shell
-commands (for example \`git pull --ff-only\` and \`cargo test *\` with
-effect allow); a denied permission fails closed with an actionable board
-error naming the command and agent setting to update.
+own session shell API inside host sessions. There is no workflow prompt
+block, callback, or board tool for you to call or report: just continue the
+card task normally. OpenCode v2.4.5's session shell API executes the command
+directly and does not enforce agent-file permission entries, so workflow
+commands need no additional agent configuration; any non-2xx shell API
+response fails closed with an actionable board error naming the command and
+status.
 
 ## CLI fallback
 

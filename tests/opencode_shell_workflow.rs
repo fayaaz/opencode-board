@@ -18,14 +18,18 @@
 //! working directory, and `BOARD_*` environment variables are propagated via
 //! the command text rather than a forbidden request-body field.
 //!
-//! The shell call is made inside the selected OpenCode session and therefore
-//! runs under that session agent's shell permissions: a 403 permission denial
-//! from the shell endpoint must be honored and surfaced as an actionable
-//! permission error naming the command and the agent/permission setting to
-//! update (never bypassed via a subagent, Code Mode, plugin host shell, or
-//! model-workaround prompt). The board container must never run `sh -c` for
-//! workflow commands, and the normal path must not depend on the legacy
-//! `board-workflow` LLM prompt or plugin workflow tools/callback tokens.
+//! The shell call is made with the board's OpenCode Basic-auth credentials
+//! inside the selected OpenCode session. OpenCode v2.4.5's session shell API
+//! does not enforce the session agent's shell-permission rules, so board
+//! workflow execution must not require agent file permission allow rules or
+//! emit agent shell-permission guidance. Any non-2xx response from the shell
+//! endpoint (including HTTP 403) fails closed as a generic shell API error
+//! naming the command and HTTP status, without telling the user to change
+//! agent shell permissions (never bypassed via a subagent, Code Mode, plugin
+//! host shell, or model-workaround prompt). The board container must never
+//! run `sh -c` for workflow commands, and the normal path must not depend on
+//! the legacy `board-workflow` LLM prompt or plugin workflow tools/callback
+//! tokens.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -147,9 +151,10 @@ struct FakeState {
     deleted: Vec<String>,
     /// Simulate an older host OpenCode that lacks the session shell endpoint.
     shell_route_missing: bool,
-    /// Simulate the OpenCode session agent's shell permissions denying the
-    /// command for this agent slug (HTTP 403 permission denial).
-    permission_denied_agent: Option<String>,
+    /// Inject a generic shell endpoint HTTP error response: `(status, message)`.
+    /// Used to verify non-2xx shell API failures (including HTTP 403) fail
+    /// closed as generic shell API errors rather than agent-permission denials.
+    shell_http_error: Option<(u16, String)>,
     /// `(command substring, exit_code, stdout, stderr)` overrides.
     exit_overrides: Vec<(String, i64, String, String)>,
     /// `(command substring, status, exit, output)` overrides for real shell
@@ -387,9 +392,8 @@ async fn fake_session_shell(
 
     let (
         route_missing,
-        denied_agent,
+        shell_http_error,
         session_cwd,
-        agent,
         long_running,
         status_override,
         exit_override,
@@ -412,7 +416,7 @@ async fn fake_session_shell(
             accepted_body: body_error.is_none(),
         });
         let route_missing = st.shell_route_missing;
-        let denied_agent = st.permission_denied_agent.clone();
+        let shell_http_error = st.shell_http_error.clone();
         let long_running = st
             .long_running_command
             .as_ref()
@@ -431,9 +435,8 @@ async fn fake_session_shell(
         let execute_shell_commands = st.execute_shell_commands;
         (
             route_missing,
-            denied_agent,
+            shell_http_error,
             session_cwd,
-            agent,
             long_running,
             status_override,
             exit_override,
@@ -453,18 +456,9 @@ async fn fake_session_shell(
             Json(json!({ "_tag": "InvalidRequestError", "message": message })),
         ));
     }
-    if denied_agent.as_deref() == Some(agent.as_str()) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "_tag": "PermissionDeniedError",
-                "message": "permission denied: shell",
-                "permission": "shell",
-                "command": command,
-                "agent": agent,
-                "resource": command,
-            })),
-        ));
+    if let Some((status, message)) = shell_http_error {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err((status, Json(json!({ "_tag": "Error", "message": message }))));
     }
 
     let started_ms = now_ms();
@@ -1035,7 +1029,6 @@ async fn create_project_agent(
     project_dir: &Path,
     project_id: &str,
     slug: &str,
-    permissions_yaml: &str,
 ) -> String {
     let agents_dir = project_dir.join(".opencode").join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir");
@@ -1044,7 +1037,6 @@ async fn create_project_agent(
          description: {slug} workflow shell test agent\n\
          mode: primary\n\
          model: opencode-go/deepseek-v4.1-flash\n\
-         {permissions_yaml}\n\
          ---\n\n\
          Workflow shell test agent for {slug}.\n"
     );
@@ -1332,14 +1324,7 @@ async fn pre_worktree_command_uses_opencode_session_shell_api_and_reuses_same_se
 
     let s = bootstrap(root.clone(), worktree_str.clone(), |_| {}).await;
     let project_id = create_synced_project(&s, &main).await;
-    let agent_id = create_project_agent(
-        &s,
-        &main,
-        &project_id,
-        "workflow-shell-ok",
-        "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n  - action: shell\n    resource: \"git pull --ff-only\"\n    effect: allow",
-    )
-    .await;
+    let agent_id = create_project_agent(&s, &main, &project_id, "workflow-shell-ok").await;
     let card_id = create_card(&s, &project_id, "Pre worktree shell API").await;
     pin_card(&s, &card_id, &agent_id).await;
     move_card_ready(&s, &card_id).await;
@@ -1491,7 +1476,7 @@ async fn pre_worktree_command_uses_opencode_session_shell_api_and_reuses_same_se
 }
 
 #[tokio::test]
-async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable_error() {
+async fn shell_api_http_403_fails_closed_as_generic_shell_api_error_without_permission_guidance() {
     let root = temp_root();
     let main = root.join("repo");
     std::fs::create_dir_all(&main).expect("repo dir");
@@ -1500,22 +1485,17 @@ async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable
     git_ok(&main, &["config", "user.name", "Test User"]);
     write_commit(&main, "base.txt", "base\n", "base");
     let main = std::fs::canonicalize(&main).expect("canonicalize");
-    let worktree = root.join("wt").join("task-restricted");
+    let worktree = root.join("wt").join("task-http-403");
     let worktree_str = worktree.display().to_string();
 
     let s = bootstrap(root.clone(), worktree_str.clone(), |_| {}).await;
-    s.fake.lock().expect("fake lock").permission_denied_agent =
-        Some("tdd-go-orchestrator".to_owned());
+    s.fake.lock().expect("fake lock").shell_http_error = Some((
+        403,
+        "Forbidden: shell endpoint rejected the request".to_owned(),
+    ));
     let project_id = create_synced_project(&s, &main).await;
-    let agent_id = create_project_agent(
-        &s,
-        &main,
-        &project_id,
-        "tdd-go-orchestrator",
-        "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n  - action: edit\n    resource: \"*\"\n    effect: deny\n  - action: shell\n    resource: \"*\"\n    effect: deny\n  - action: shell\n    resource: \"git status *\"\n    effect: allow",
-    )
-    .await;
-    let card_id = create_card(&s, &project_id, "Restricted agent permission denial").await;
+    let agent_id = create_project_agent(&s, &main, &project_id, "workflow-shell-403").await;
+    let card_id = create_card(&s, &project_id, "Shell API HTTP 403 failure").await;
     pin_card(&s, &card_id, &agent_id).await;
     move_card_ready(&s, &card_id).await;
     put_project_settings(
@@ -1535,15 +1515,14 @@ async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable
     assert_eq!(
         calls.len(),
         1,
-        "pre_worktree_command must be attempted via the OpenCode session shell API so the \
-         session agent's shell permissions are honored (never bypassed through subagents, \
-         Code Mode, plugin host shells or a model workaround prompt); tick={tick_body} \
-         prompts={:?}",
+        "pre_worktree_command must be attempted via the OpenCode session shell API and fail \
+         closed on a generic HTTP 403 response (never bypassed through subagents, Code Mode, \
+         plugin host shells or a model workaround prompt); tick={tick_body} prompts={:?}",
         prompts(&s.fake)
     );
     assert_real_session_shell_body(&calls[0]);
     assert_command_carries_env(&calls[0], "BOARD_CARD_ID", &card_id, "git pull --ff-only");
-    assert_eq!(calls[0].agent, "tdd-go-orchestrator");
+    assert_eq!(calls[0].agent, "workflow-shell-403");
     assert_eq!(calls[0].cwd, main.display().to_string());
     assert_eq!(tick_body["failed"], json!(1), "tick: {tick_body}");
     assert_eq!(tick_body["dispatched"], json!(0), "tick: {tick_body}");
@@ -1553,7 +1532,7 @@ async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable
     assert_eq!(
         card["attempts"],
         json!(0),
-        "permission-denied card-start setup failure must not count an attempt: {card}"
+        "HTTP 403 shell API setup failure must not count an attempt: {card}"
     );
     assert!(
         card["session_id"].is_null(),
@@ -1563,45 +1542,57 @@ async fn restricted_agent_shell_permission_denial_blocks_cleanly_with_actionable
     let err_lower = err.to_lowercase();
     assert!(
         err.contains("git pull --ff-only"),
-        "permission error must name the denied command: {err}"
+        "shell API error must name the command: {err}"
     );
     assert!(
-        err_lower.contains("permission"),
-        "permission error must explain the shell permission denial: {err}"
+        err_lower.contains("shell api")
+            || err_lower.contains("/shell")
+            || (err_lower.contains("opencode") && err_lower.contains("shell")),
+        "HTTP 403 shell endpoint failure must be reported as a shell API error: {err}"
     );
     assert!(
-        err.contains("tdd-go-orchestrator"),
-        "permission error must name the agent whose permissions denied the command: {err}"
+        err_lower.contains("403"),
+        "generic shell API error must include the HTTP status: {err}"
     );
-    assert!(
-        err_lower.contains("permission")
-            && (err_lower.contains("setting") || err_lower.contains("allow")),
-        "permission error must be actionable about the agent/permission setting to update: {err}"
-    );
+    for forbidden in [
+        "permission",
+        "action: shell",
+        "effect: allow",
+        "allow rule",
+        "permission setting",
+    ] {
+        assert!(
+            !err_lower.contains(forbidden),
+            "HTTP 403 shell API failure must NOT be reported as an agent shell-permission denial \
+             or instruct adding agent permission allow rules (`{forbidden}`): {err}"
+        );
+    }
     assert!(
         !err_lower.contains("board_run_workflow_command")
             && !err_lower.contains("board_report_workflow_command")
             && !err_lower.contains("opencode-board plugin"),
-        "permission error must not blame or ask for plugin workflow tools: {err}"
+        "HTTP 403 shell API error must not blame or ask for plugin workflow tools: {err}"
     );
 
     let st = s.fake.lock().expect("fake lock");
     assert_eq!(
         st.session_counter, 1,
-        "permission denial must not spawn a general subagent or second session to bypass permissions"
+        "shell API 403 must not spawn a general subagent or second session to bypass the failure"
     );
     assert!(
         st.prompts.is_empty(),
-        "no implementer prompt and no model-workaround/plugin workflow prompt may be sent on permission denial; got {:?}",
+        "no implementer prompt and no model-workaround/plugin workflow prompt may be sent on \
+         shell API 403; got {:?}",
         st.prompts
     );
     assert_eq!(
         st.worktree_calls, 0,
-        "worktree must not be created after a pre-worktree permission denial"
+        "worktree must not be created after a pre-worktree shell API 403"
     );
     assert!(
         st.deleted.contains(&calls[0].session_id) || st.interrupted.contains(&calls[0].session_id),
-        "the card-start session must be cleaned up/abandoned on permission denial: deleted={:?} interrupted={:?}",
+        "the card-start session must be cleaned up/abandoned on shell API 403: deleted={:?} \
+         interrupted={:?}",
         st.deleted,
         st.interrupted
     );
@@ -1953,81 +1944,104 @@ async fn post_landing_command_failure_via_shell_api_is_non_fatal() {
 
 #[tokio::test]
 async fn missing_opencode_shell_api_fails_closed_with_actionable_shell_api_version_error() {
-    let root = temp_root();
-    let main = root.join("repo");
-    std::fs::create_dir_all(&main).expect("repo dir");
-    git_ok(&main, &["init", "-b", "master"]);
-    git_ok(&main, &["config", "user.email", "test@example.com"]);
-    git_ok(&main, &["config", "user.name", "Test User"]);
-    write_commit(&main, "base.txt", "base\n", "base");
-    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    for missing_status in [404u16, 405u16] {
+        let root = temp_root();
+        let main = root.join("repo");
+        std::fs::create_dir_all(&main).expect("repo dir");
+        git_ok(&main, &["init", "-b", "master"]);
+        git_ok(&main, &["config", "user.email", "test@example.com"]);
+        git_ok(&main, &["config", "user.name", "Test User"]);
+        write_commit(&main, "base.txt", "base\n", "base");
+        let main = std::fs::canonicalize(&main).expect("canonicalize");
 
-    let s = bootstrap(root.clone(), main.display().to_string(), |_| {}).await;
-    s.fake.lock().expect("fake lock").shell_route_missing = true;
-    let project_id = create_synced_project(&s, &main).await;
-    let card_id = create_card(&s, &project_id, "Missing shell API").await;
-    move_card_ready(&s, &card_id).await;
-    put_project_settings(
-        &s,
-        &project_id,
-        &json!({
-            "ticket_start": {
-                "worktree": "none",
-                "pre_worktree_command": "git pull --ff-only"
+        let s = bootstrap(root.clone(), main.display().to_string(), |_| {}).await;
+        {
+            let mut st = s.fake.lock().expect("fake lock");
+            if missing_status == 404 {
+                st.shell_route_missing = true;
+            } else {
+                st.shell_http_error = Some((missing_status, "Method Not Allowed".to_owned()));
             }
-        }),
-    )
-    .await;
+        }
+        let project_id = create_synced_project(&s, &main).await;
+        let card_id = create_card(&s, &project_id, "Missing shell API").await;
+        move_card_ready(&s, &card_id).await;
+        put_project_settings(
+            &s,
+            &project_id,
+            &json!({
+                "ticket_start": {
+                    "worktree": "none",
+                    "pre_worktree_command": "git pull --ff-only"
+                }
+            }),
+        )
+        .await;
 
-    let tick_body = tick(&s).await;
-    let calls = shell_calls(&s.fake);
-    assert_eq!(
-        calls.len(),
-        1,
-        "the board must call the OpenCode session shell API even when it is missing, and \
-         fail closed if the endpoint is unavailable; tick={tick_body} prompts={:?}",
-        prompts(&s.fake)
-    );
-    assert_real_session_shell_body(&calls[0]);
-    assert_eq!(tick_body["failed"], json!(1), "tick: {tick_body}");
-    let card = fetch_card(&s, &card_id).await;
-    assert_eq!(card["list_kind"], json!("blocked"), "card: {card}");
-    assert_eq!(
-        card["attempts"],
-        json!(0),
-        "missing-API setup failure must not count an attempt: {card}"
-    );
-    let err = card["last_error"].as_str().unwrap_or("").to_owned();
-    let err_lower = err.to_lowercase();
-    assert!(
-        err.contains("git pull --ff-only"),
-        "error must name the command: {err}"
-    );
-    assert!(
-        err_lower.contains("shell api")
-            || err_lower.contains("/shell")
-            || (err_lower.contains("opencode") && err_lower.contains("shell")),
-        "missing-API error must name the OpenCode shell API: {err}"
-    );
-    assert!(
-        err_lower.contains("version") || err_lower.contains("opencode"),
-        "missing-API error must be actionable about the OpenCode version/shell API capability: {err}"
-    );
-    assert!(
-        !err_lower.contains("board_run_workflow_command")
-            && !err_lower.contains("board_report_workflow_command"),
-        "missing shell API error must not ask for plugin workflow tools: {err}"
-    );
-    let st = s.fake.lock().expect("fake lock");
-    assert_eq!(
-        st.worktree_calls, 0,
-        "no worktree may be created after shell API failure"
-    );
-    assert!(
-        st.prompts.is_empty(),
-        "no model workaround prompt or legacy workflow prompt may be sent: {:?}",
-        st.prompts
-    );
+        let tick_body = tick(&s).await;
+        let calls = shell_calls(&s.fake);
+        assert_eq!(
+            calls.len(),
+            1,
+            "{missing_status}: the board must call the OpenCode session shell API even when it \
+             is missing, and fail closed if the endpoint is unavailable; tick={tick_body} \
+             prompts={:?}",
+            prompts(&s.fake)
+        );
+        assert_real_session_shell_body(&calls[0]);
+        assert_eq!(
+            tick_body["failed"],
+            json!(1),
+            "{missing_status}: tick: {tick_body}"
+        );
+        let card = fetch_card(&s, &card_id).await;
+        assert_eq!(
+            card["list_kind"],
+            json!("blocked"),
+            "{missing_status}: card: {card}"
+        );
+        assert_eq!(
+            card["attempts"],
+            json!(0),
+            "{missing_status}: missing-API setup failure must not count an attempt: {card}"
+        );
+        let err = card["last_error"].as_str().unwrap_or("").to_owned();
+        let err_lower = err.to_lowercase();
+        assert!(
+            err.contains("git pull --ff-only"),
+            "{missing_status}: error must name the command: {err}"
+        );
+        assert!(
+            err_lower.contains("shell api")
+                || err_lower.contains("/shell")
+                || (err_lower.contains("opencode") && err_lower.contains("shell")),
+            "{missing_status}: missing-API error must name the OpenCode shell API: {err}"
+        );
+        assert!(
+            err_lower.contains(&missing_status.to_string()),
+            "{missing_status}: missing-API error must include the HTTP status: {err}"
+        );
+        assert!(
+            err_lower.contains("version") || err_lower.contains("opencode"),
+            "{missing_status}: missing-API error must be actionable about the OpenCode \
+             version/shell API capability: {err}"
+        );
+        assert!(
+            !err_lower.contains("board_run_workflow_command")
+                && !err_lower.contains("board_report_workflow_command"),
+            "{missing_status}: missing shell API error must not ask for plugin workflow tools: {err}"
+        );
+        let st = s.fake.lock().expect("fake lock");
+        assert_eq!(
+            st.worktree_calls, 0,
+            "{missing_status}: no worktree may be created after shell API failure"
+        );
+        assert!(
+            st.prompts.is_empty(),
+            "{missing_status}: no model workaround prompt or legacy workflow prompt may be sent: {:?}",
+            st.prompts
+        );
+    }
 }
 
 #[tokio::test]
@@ -2052,14 +2066,8 @@ async fn pre_worktree_shell_timeout_and_killed_statuses_block_cleanly() {
             format!("{status}-output-marker"),
         ));
         let project_id = create_synced_project(&s, &main).await;
-        let agent_id = create_project_agent(
-            &s,
-            &main,
-            &project_id,
-            &format!("workflow-shell-{status}"),
-            "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n  - action: shell\n    resource: \"git pull --ff-only\"\n    effect: allow",
-        )
-        .await;
+        let agent_id =
+            create_project_agent(&s, &main, &project_id, &format!("workflow-shell-{status}")).await;
         let card_id = create_card(&s, &project_id, &format!("Pre worktree shell {status}")).await;
         pin_card(&s, &card_id, &agent_id).await;
         move_card_ready(&s, &card_id).await;
@@ -2214,6 +2222,32 @@ fn board_source_uses_opencode_shell_api_not_legacy_workflow_prompts_or_plugin_to
         "board must read the shell result via the session shell message (shellID) or \
          GET /api/shell/{{id}} + /output rather than a synchronous POST JSON body"
     );
+    // OpenCode v2.4.5's session shell API does not enforce the session agent's
+    // file permissions: no dedicated agent shell-permission denial path/message
+    // or agent permission allow-rule guidance may remain in the workflow path.
+    for stale_permission in [
+        "shell_permission_denied_error",
+        "session shell permission denied",
+        "permission setting to allow",
+        "agent's shell permissions allow it",
+        "agent's shell permission setting",
+        "permitted to run workflow shell commands",
+        "action: shell",
+        "effect: allow",
+    ] {
+        assert!(
+            !source.contains(stale_permission),
+            "board workflow path must not contain agent shell-permission denial/requirement marker \
+             `{stale_permission}` (the v2.4.5 session shell API does not enforce agent permissions)"
+        );
+    }
+    // Generic shell API failure handling (including the missing-API version
+    // guidance) must still exist; 403 is just a non-2xx shell API failure.
+    assert!(
+        source.contains("shell_api_unavailable_error")
+            && source.contains("OpenCode session shell API"),
+        "board must retain generic session shell API failure handling/version guidance"
+    );
 }
 
 #[test]
@@ -2288,7 +2322,7 @@ fn normalized_lower(content: &str) -> String {
 }
 
 #[test]
-fn docs_document_agent_shell_permissions_and_opencode_shell_api_requirement() {
+fn docs_document_opencode_shell_api_requirement() {
     for doc in [
         "README.md",
         "AGENTS.md",
@@ -2297,14 +2331,6 @@ fn docs_document_agent_shell_permissions_and_opencode_shell_api_requirement() {
     ] {
         let content = read_repo_file(doc);
         let lower = normalized_lower(&content);
-        assert!(
-            lower.contains("permission"),
-            "{doc} must document workflow agent shell-permission requirements"
-        );
-        assert!(
-            lower.contains("git pull --ff-only"),
-            "{doc} must include the `git pull --ff-only` permission/example"
-        );
         assert!(
             lower.contains("/shell")
                 || lower.contains("shell api")
@@ -2352,6 +2378,48 @@ fn docs_document_agent_shell_permissions_and_opencode_shell_api_requirement() {
 }
 
 #[test]
+fn docs_and_plugin_skill_do_not_require_agent_shell_permissions_for_workflow_commands() {
+    for file in [
+        "README.md",
+        "AGENTS.md",
+        "docs/opencode-plugin.md",
+        "docs/opencode-plugin-install.md",
+        "plugin/src/skill.ts",
+    ] {
+        let content = read_repo_file(file);
+        let lower = normalized_lower(&content);
+        for stale in [
+            "shell permission",
+            "permission denied",
+            "permission denial",
+            "permission-denied",
+            "permission error",
+            "permission setting",
+            "agent permission setting",
+            "agent's file permissions",
+            "action: shell",
+            "resource: \"git pull --ff-only\"",
+            "effect: allow",
+            "effect allow",
+            "permission rule",
+            "allow rule",
+            "must allow the configured workflow commands",
+            "must allow configured workflow shell commands",
+            "allow configured workflow shell commands",
+            "allow the configured workflow commands",
+            "commands in their file permissions",
+        ] {
+            assert!(
+                !lower.contains(stale),
+                "{file} must not claim workflow commands are subject to/enforced by the session \
+                 agent's shell permissions or require agent permission allow rules (`{stale}`): \
+                 the OpenCode v2.4.5 session shell API does not enforce agent file permissions"
+            );
+        }
+    }
+}
+
+#[test]
 fn docs_document_real_v2_4_5_session_shell_contract() {
     for doc in [
         "README.md",
@@ -2392,10 +2460,6 @@ fn docs_document_real_v2_4_5_session_shell_contract() {
              text, since the session shell accepts no env field)"
         );
         assert!(
-            lower.contains("cargo test *"),
-            "{doc} must include the `cargo test *` workflow shell permission example"
-        );
-        assert!(
             lower.contains("id") && (lower.contains("command")),
             "{doc} must document the session shell request body contract"
         );
@@ -2425,48 +2489,4 @@ fn docs_document_real_v2_4_5_session_shell_contract() {
             "{doc} must document workflow command timeout behavior"
         );
     }
-}
-
-#[test]
-fn orchestrator_agent_definition_allows_workflow_shell_commands() {
-    // `.opencode/` is gitignored/local-only (see tests/gitignore.rs), so the
-    // local orchestrator definition is absent on a clean checkout, in CI and
-    // in an isolated landing worktree. The tracked docs are the authoritative
-    // guard; the local definition is validated too whenever it is present.
-    let docs = read_repo_file("docs/opencode-plugin.md");
-    for command in ["git pull --ff-only", "cargo test"] {
-        assert!(
-            docs.contains(command),
-            "docs/opencode-plugin.md must document the workflow shell permission `{command}`"
-        );
-    }
-
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(".opencode/agents/tdd-go-orchestrator.md");
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    assert!(
-        !content.trim().is_empty(),
-        "{} must not be empty",
-        path.display()
-    );
-    for command in ["git pull --ff-only", "cargo test"] {
-        assert!(
-            content.contains(command),
-            ".opencode/agents/tdd-go-orchestrator.md must allow workflow shell command `{command}`"
-        );
-    }
-    let pull_pos = content.find("git pull --ff-only").expect("git pull entry");
-    let window = &content[pull_pos.saturating_sub(120)..(pull_pos + 160).min(content.len())];
-    assert!(
-        window.contains("effect: allow"),
-        "git pull --ff-only permission entry must be an allow rule, context: {window}"
-    );
-    let test_pos = content.find("cargo test").expect("cargo test entry");
-    let window = &content[test_pos.saturating_sub(120)..(test_pos + 160).min(content.len())];
-    assert!(
-        window.contains("effect: allow"),
-        "cargo test permission entry must be an allow rule, context: {window}"
-    );
 }

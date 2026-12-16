@@ -46,7 +46,7 @@ LAN browser ──HTTP──▶ opencode-board container (Axum, :8787, host netw
 | Web UI | `static/index.html`, `static/app.js`, `static/style.css` | Vanilla HTML/CSS/JS single-page app, **embedded at compile time** via `rust-embed` (`Assets` in `src/lib.rs`) and served at `/`, `/app.js`, `/style.css` with `Cache-Control: no-cache`. Talks to the JSON API and subscribes to live updates over WebSocket (`/api/ws`). |
 | Database | `migrations/*.sql` + SQLite via `sqlx` | Schema applied automatically on startup by `sqlx::migrate!("./migrations")` inside `build_app` (WAL, foreign keys on). One resource file per schema step, numbered `0001_…` … `0031_…` (`0022` adds `chat_messages.parts_json`; `0024` retires board-managed agents: drops `agents.source`/`permission_preset` so the table is a pure file-sync cache; `0025` adds `cards.live_child_sessions` for transitive subagent liveness; `0027` adds `projects.settings_json` for per-project ticket-start/landing/review settings; `0028` adds per-card AI review status/verdict/audit columns; `0029` adds `coordinator_chat_sessions.archived_at` so coordinator chat sessions are soft-archived instead of deleted; `0030` adds the legacy `workflow_command_runs` table for the retired per-run workflow callback (workflow shell commands now execute via the OpenCode session shell API and no longer use that table); `0031` adds `api_tokens.token_kind`/`review_round` and the one-shot `review_verdict_submissions` table for review-scoped verdict tokens). |
 | Coordinator | `coordinator_tick_inner` / `coordinator_tick` in `src/lib.rs` | Background loop (spawned in `build_app` when `COORDINATOR_ENABLED`) and on-demand via `POST /api/coordinator/tick`. Detects pending agent questions, reconciles sessions, accepts dispatched cards, dispatches Ready cards (`dispatch_to_opencode`), and claims cards entering Review for the project's configured review workflow (`review.mode`: `human` default unchanged, `ai` and `hybrid` run an AI reviewer via a fresh reviewer session that receives a short-lived review-scoped token and submits its structured `approve`/`request_changes`/`needs_human` verdict via the `board_review_verdict` plugin tool / `board review-verdict` CLI (`POST /api/cards/{id}/review-verdict`), with streamed-text fallback retained, and the coordinator posts a verdict comment with audit fields on the card; AI approve uses the same serialized landing job and test gate as human Approve). The reviewer session id is recorded on the card and exposed as an additive `review_session` object; the drawer can jump into that transcript read-only, and a missing/expired session answers 404 `{expired:true}` instead of 502. |
-| Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **discovers the plan in precedence order** (§11 is this repo's canonical example — per-project landing settings live in board storage and take precedence over the files): (0) per-project landing settings stored in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable via the project settings UI or coordinator `update_project_settings` action; stored outside ticket worktrees so a ticket cannot rewrite its own gate), (1) local `.opencode/landing.md` in the **main checkout only** (local board state, never ticket-worktree, not committed), (2) the structured AGENTS.md `## Landing` section (main checkout authoritative, ticket-worktree copy only a fallback when main has none, so a ticket cannot rewrite its own landing gate), (3) a plan inferred from the whole project guidance when confident — logged with evidence and persisted to the local file after a successful landing — or (4) ask the user (`landing_status="needs-input"` + card comment + drawer/`POST /api/cards/{id}/landing-choice`, whose answer is persisted locally; conflicting instructions are surfaced, never guessed). It resolves any per-project landing configuration saved in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable by the coordinator via `update_project_settings`, plus the project settings UI) first, then falls back to the file-based discovery below; it parses strategy (merge, squash, rebase-ff, mark-done-only, custom or pr-only), test-command(s), conflict-policy and optional worktree requirement toggles, then preflights step by step (ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges/squashes --no-commit or rebases detached in an isolated landing worktree (or runs the explicit custom/pr-only command sequence in main without merging), dispatches the plan's test-command(s) to host OpenCode sessions in the isolated worktree or `test_working_directory`, commits (except rebase-ff), fast-forwards main (only if main has not moved; dirty overlapping files block by default or are handled by `dirty_main_policy=stash|clean`; unrelated dirty files in main never block), moves the card to Done and revokes its old card-scoped tokens, then dispatches optional `post_landing_command` to a host session (non-fatal, output logged) and, when `landing.post_landing_prompt` is configured, sends the post-landing agent follow-up via the host OpenCode service as a non-fatal `post-landing-agent` step using a freshly minted card-scoped token — `landing.post_landing_session=existing` (default) continues the card's implementation session, `fresh` explicitly opens a new session. All workflow shell commands (`pre_worktree_command`, `pre_landing_command`, `post_landing_command`, landing `test_commands`, `custom_command`, `pr_command`) are executed through the real OpenCode v2.4.5 session shell API (`POST /api/session/{id}/shell` with a body containing only optional `id` and required `command`, `additionalProperties: false`; runs in the session's working directory; returns `204 No Content` with no body), inside the OpenCode session and under that session agent's shell permissions. Explicit command cwd is reconciled by creating or moving the target session into it, `BOARD_*` env vars (`BOARD_CARD_ID`, etc.) are propagated in the shell command text via shell-safe `export` assignments, and the structured outcome (shell id, `status` running/exited/timeout/killed, `exit`, merged output) is polled from the session shell message and/or `GET /api/shell/{id}` + `/api/shell/{id}/output` until terminal within the configured timeout using a dedicated client (long-running landing tests up to 1800s are not cut off at 15s); the board container never runs `sh -c` for them and fails closed with an actionable permission or shell-API/OpenCode-version error if denied/unavailable. A read-only landing plan preview is available at `GET /api/cards/{id}/landing-preview` and embedded as `landing_preview` on Review card JSON (and shown in the card drawer). Every outcome comment lists the landing steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A plan listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
+| Landing job | `run_landing` / `approve_card` in `src/lib.rs` | Serialized by a global `landing_lock` mutex. On approval of a card that has a worktree, landing **discovers the plan in precedence order** (§11 is this repo's canonical example — per-project landing settings live in board storage and take precedence over the files): (0) per-project landing settings stored in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable via the project settings UI or coordinator `update_project_settings` action; stored outside ticket worktrees so a ticket cannot rewrite its own gate), (1) local `.opencode/landing.md` in the **main checkout only** (local board state, never ticket-worktree, not committed), (2) the structured AGENTS.md `## Landing` section (main checkout authoritative, ticket-worktree copy only a fallback when main has none, so a ticket cannot rewrite its own landing gate), (3) a plan inferred from the whole project guidance when confident — logged with evidence and persisted to the local file after a successful landing — or (4) ask the user (`landing_status="needs-input"` + card comment + drawer/`POST /api/cards/{id}/landing-choice`, whose answer is persisted locally; conflicting instructions are surfaced, never guessed). It resolves any per-project landing configuration saved in `projects.settings_json` (`GET/PUT/PATCH /api/projects/{id}/settings`, editable by the coordinator via `update_project_settings`, plus the project settings UI) first, then falls back to the file-based discovery below; it parses strategy (merge, squash, rebase-ff, mark-done-only, custom or pr-only), test-command(s), conflict-policy and optional worktree requirement toggles, then preflights step by step (ticket worktree clean → ticket branch ahead of its merge-base → main checkout on a branch), merges/squashes --no-commit or rebases detached in an isolated landing worktree (or runs the explicit custom/pr-only command sequence in main without merging), dispatches the plan's test-command(s) to host OpenCode sessions in the isolated worktree or `test_working_directory`, commits (except rebase-ff), fast-forwards main (only if main has not moved; dirty overlapping files block by default or are handled by `dirty_main_policy=stash|clean`; unrelated dirty files in main never block), moves the card to Done and revokes its old card-scoped tokens, then dispatches optional `post_landing_command` to a host session (non-fatal, output logged) and, when `landing.post_landing_prompt` is configured, sends the post-landing agent follow-up via the host OpenCode service as a non-fatal `post-landing-agent` step using a freshly minted card-scoped token — `landing.post_landing_session=existing` (default) continues the card's implementation session, `fresh` explicitly opens a new session. All workflow shell commands (`pre_worktree_command`, `pre_landing_command`, `post_landing_command`, landing `test_commands`, `custom_command`, `pr_command`) are executed through the real OpenCode v2.4.5 session shell API (`POST /api/session/{id}/shell` with a body containing only optional `id` and required `command`, `additionalProperties: false`; runs in the session's working directory; returns `204 No Content` with no body), inside the OpenCode session. Explicit command cwd is reconciled by creating or moving the target session into it, `BOARD_*` env vars (`BOARD_CARD_ID`, etc.) are propagated in the shell command text via shell-safe `export` assignments, and the structured outcome (shell id, `status` running/exited/timeout/killed, `exit`, merged output) is polled from the session shell message and/or `GET /api/shell/{id}` + `/api/shell/{id}/output` until terminal within the configured timeout using a dedicated client (long-running landing tests up to 1800s are not cut off at 15s); the board container never runs `sh -c` for them and fails closed with an actionable shell-API/OpenCode-version error if the endpoint is unavailable or returns a non-2xx response (OpenCode v2.4.5's session shell API does not enforce agent-file permission entries). A read-only landing plan preview is available at `GET /api/cards/{id}/landing-preview` and embedded as `landing_preview` on Review card JSON (and shown in the card drawer). Every outcome comment lists the landing steps followed, the commands run, and the result; any failure names the failing step and remedy, leaves the card in Review with `landing_status="failed"`, and is safely retryable. A plan listing no test-command falls back to `LANDING_TEST_COMMAND`. If the work then lands in another commit by hand, the coordinator chat can correct the pill (`mark_landed` / `update_landing_status` actions, also via `PATCH` landing fields and `board mark-landed`): it records the commit, posts a "Marked landed" comment, moves the card to Done and revokes its tokens; manual landing updates are refused while a landing job is in flight and for card-scoped dispatch tokens. |
 | OpenCode proxy | `AppState::oc_get` / `oc_get_value` / `oc_post` / `oc_patch` / `oc_delete_value` (shared `oc_request`) in `src/lib.rs` | The board never calls models/providers itself; it proxies the host OpenCode service (`OPENCODE_URL`, Basic auth from `OPENCODE_PASSWORD_FILE`) for projects, agents, models, providers, sessions, diffs, messages, session rename/archive, message fork/revert, permission replies and question replies. Upstream failures surface as `502` (`bad_gateway`). |
 | Agent CLI | `tools/board` | Zero-dependency Python (stdlib only) CLI agents use to manage cards (`list/get/create/update/move/assign/comment/wait`), submit a reviewer verdict (`review-verdict`) and, for coordinator-session tokens, agents (`agent list/create/sync`). Installed to `~/.local/bin/board` on the host where OpenCode runs agents. Agents authenticate with a short-lived, project-scoped API token minted at dispatch; reviewer sessions use a review-scoped token accepted only by `POST /api/cards/{id}/review-verdict` (see §8). |
 | OpenCode plugin (host) | `plugin/` | Optional V2 server plugin (`@fayaaz/opencode-board`, id `opencode-board`) loaded into the **host OpenCode process**, not the board container: native `board_*` tools, read-only `/board`, embedded skill; a thin client reusing the per-card dispatch token (no token/password config option, never launches the board server). Agent-facing install/verify/update/troubleshooting instructions: [`docs/opencode-plugin-install.md`](docs/opencode-plugin-install.md) (design: `docs/opencode-plugin.md`). |
@@ -247,7 +247,7 @@ Parsed in `src/main.rs` into `Config` (plus `RUST_LOG` for `tracing`):
 | `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. |
 | `COORDINATOR_ENABLED` / `COORDINATOR_INTERVAL_SECS` | `true` / `30` | Background coordinator loop. |
 | `ACCEPTANCE_TIMEOUT_SECS` / `CHAT_REPLY_TIMEOUT_SECS` | `900` / `60` | Coordinator acceptance probe / coordinator-chat reply capture *idle* timeout (resets on upstream progress — new steps/tool completions/streamed parts — with an overall cap of 10×; `capture_timeout` only when no progress arrives within the window or the cap is hit). |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only (dispatched through the host OpenCode session shell API `POST /api/session/{id}/shell` in the isolated landing worktree; requires a V2 OpenCode version with session shell support and an agent permission setting allowing the command), used when the discovered landing plan (local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no test-command. The plan's test-command(s) take precedence; per-project landing settings live in board storage (§11). Timeouts are configurable via `PRE_WORKTREE_COMMAND_TIMEOUT_SECS`, `PRE_LANDING_COMMAND_TIMEOUT_SECS`, `POST_LANDING_COMMAND_TIMEOUT_SECS`, `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS`, `LANDING_TEST_COMMAND_TIMEOUT_SECS`. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only (dispatched through the host OpenCode session shell API `POST /api/session/{id}/shell` in the isolated landing worktree; requires a V2 OpenCode version with session shell support), used when the discovered landing plan (local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no test-command. The plan's test-command(s) take precedence; per-project landing settings live in board storage (§11). Timeouts are configurable via `PRE_WORKTREE_COMMAND_TIMEOUT_SECS`, `PRE_LANDING_COMMAND_TIMEOUT_SECS`, `POST_LANDING_COMMAND_TIMEOUT_SECS`, `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS`, `LANDING_TEST_COMMAND_TIMEOUT_SECS`. |
 
 ## 6. Commands
 
@@ -538,25 +538,24 @@ the board creates ONE new session using the card's selected implementer
 agent/model, runs the command in that session in the project main checkout
 through the OpenCode session shell API (`POST /api/session/{id}/shell` with
 body `{id?, command}` only, `additionalProperties: false`, returning `204 No
-Content` and running in the session's working directory, under that session
-agent's shell permissions; `BOARD_*` env vars propagated in the command text;
-never with `sh -c` in the board container), then on success creates the
-ticket worktree, moves/repoints the same session to the worktree and sends
-the implementer prompt to it (storing its id as `card.session_id`; no second
-implementer session). The structured result is polled from the session shell
-message (`shellID`, `status`, `exit`, merged output) and/or `GET
-/api/shell/{id}` + `/api/shell/{id}/output`, bounded by the configured
-timeout (up to 1800s for long-running landing tests) via a dedicated client. On a
-non-zero/timeout/missing-shell-API/permission-denied result the session is
-cleaned up, no worktree or implementer prompt is created, and the card is
-Blocked retryably without counting an attempt. Agents used for card-start,
-implementation and landing workflows must allow the configured workflow
-commands in their file permissions, for example `git pull --ff-only` and
-`cargo test *` with `effect: allow` (a denied shell command fails closed
-with an actionable error naming the command, agent and permission setting to
-update; never bypass via subagents, Code Mode, plugin host shell, or container
-`sh -c`). The host OpenCode version must expose the V2 session shell API or
-workflow commands fail closed with an actionable shell API/version error;
+Content` and running in the session's working directory; `BOARD_*` env vars
+propagated in the command text; never with `sh -c` in the board container),
+then on success creates the ticket worktree, moves/repoints the same session
+to the worktree and sends the implementer prompt to it (storing its id as
+`card.session_id`; no second implementer session). The structured result is
+polled from the session shell message (`shellID`, `status`, `exit`, merged
+output) and/or `GET /api/shell/{id}` + `/api/shell/{id}/output`, bounded by
+the configured timeout (up to 1800s for long-running landing tests) via a
+dedicated client. On a non-zero, timeout, missing-shell-API or other non-2xx
+shell API failure the session is cleaned up, no worktree or implementer
+prompt is created, and the card is Blocked retryably without counting an
+attempt. OpenCode v2.4.5's session shell API executes the command directly
+and does not enforce agent-file permission entries, so no extra agent
+configuration is needed; any non-2xx response fails closed with an actionable
+error naming the command and HTTP status (never bypassed via subagents, Code
+Mode, plugin host shell, or container `sh -c`). The host OpenCode version
+must expose the V2 session shell API or workflow commands fail closed with an
+actionable shell API/version error;
 `ticket_start.default_agent` (also accepted as the flat `default_agent`
 alias) names the slug or id of the agent applied to newly created cards
 without an explicit agent and preferred at dispatch for unpinned cards;
@@ -600,7 +599,7 @@ completed (for rebase-ff, after the rebase), with a bounded timeout
 (default 1800s; long-running landing tests are bounded by this per-command
 timeout via a dedicated client, not the shared 15s request client) and the
 same `BOARD_*` env vars propagated in the command text via shell-safe
-`export` assignments, under that session agent's shell permissions. Because
+`export` assignments. Because
 the session shell takes no `cwd` field, the board creates the short-lived
 session in the required working directory or moves/repoints the reused
 session there; the structured result is polled from the session shell
@@ -674,8 +673,8 @@ How landing runs, step by step (each step named in the outcome comment):
    discovery asks (`needs-input`) instead of failing blindly.
 2. **Run the pre-landing hook** (`landing.pre_landing_command`, when
    configured) through the OpenCode session shell API in the main
-   checkout; a non-zero exit, timeout or missing shell API (or denied
-   shell permission) fails the landing before preflight (step named
+   checkout; a non-zero exit, timeout, missing shell API or other non-2xx
+   shell API failure fails the landing before preflight (step named
    `pre-landing-command`, main not merged, safely retryable).
 3. **Preflight the ticket worktree**: it must be clean (no staged or
    uncommitted changes — commit before review, per above), and the
@@ -694,8 +693,8 @@ How landing runs, step by step (each step named in the outcome comment):
    comment names the conflicted files and quotes the conflict-policy
    above.
 6. **Run the test-command(s)** through the OpenCode session shell API in the
-   landing worktree (or `landing.test_working_directory`) under the session
-   agent's shell permissions; any failure or timeout aborts before main moves.
+   landing worktree (or `landing.test_working_directory`); any failure or
+   timeout aborts before main moves.
 7. **Commit** the merge/squash in the landing worktree (rebase-ff
    needs no new commit), **fast-forward** main (after the configured
    dirty-main handling) but only if main HEAD has not moved since
@@ -721,21 +720,19 @@ trusted project/local content that agents follow, and workflow commands
 are executed in host OpenCode sessions through the OpenCode session shell
 API (`POST /api/session/{id}/shell` with body `{id?, command}` only,
 `additionalProperties: false`, returning `204 No Content` and running in the
-session's working directory) under the session agent's shell permissions in
-the isolated landing worktree or configured working directory — treat them
-as trusted code. The board container never runs them with `sh -c`; the board
-calls the OpenCode API directly with its configured auth, reconciles the
-session working directory, and polls the session shell message (`shellID`,
-`status`, `exit`, merged output) and/or `GET /api/shell/{id}` +
-`/api/shell/{id}/output` for the structured result (shell id, exit code,
-timeout/killed status, output) within the configured timeout (long-running
-landing tests can take up to 1800s), not free-form assistant prose; no
-plugin workflow tools or per-run callbacks are required. The selected
-agent's file permissions must allow configured workflow commands, e.g.
-`git pull --ff-only` and `cargo test *` (`action: shell`, `effect: allow`);
-a denied command fails closed with an actionable permission error naming the
-command, agent and permission setting to update, and a missing shell API
-fails closed naming the OpenCode V2 (v2.4.5+) version/shell API requirement.
+session's working directory) in the isolated landing worktree or configured
+working directory — treat them as trusted code. The board container never
+runs them with `sh -c`; the board calls the OpenCode API directly with its
+configured auth, reconciles the session working directory, and polls the
+session shell message (`shellID`, `status`, `exit`, merged output) and/or
+`GET /api/shell/{id}` + `/api/shell/{id}/output` for the structured result
+(shell id, exit code, timeout/killed status, output) within the configured
+timeout (long-running landing tests can take up to 1800s), not free-form
+assistant prose; no plugin workflow tools or per-run callbacks are required.
+Any non-2xx shell API response fails closed naming the command and HTTP
+status, and a missing shell API fails closed naming the OpenCode V2 (v2.4.5+)
+version/shell API requirement. OpenCode v2.4.5's session shell API does not
+enforce agent-file permission entries for workflow commands.
 `BOARD_CARD_ID`, `BOARD_CARD_ID8`, `BOARD_LANDING_BRANCH`,
 `BOARD_TICKET_BRANCH`, `BOARD_MAIN_DIR` and `BOARD_TICKET_WORKTREE` are
 propagated in the shell command text via shell-safe `export` assignments
