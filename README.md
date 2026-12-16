@@ -480,8 +480,11 @@ that session, without re-sending the full coordinator instructions.
 If the primed board-CLI token has expired (24h) it is rotated and the
 coordinator is told; if the upstream transcript has lost its priming
 turn (compaction/reset or the sliding message window) or disagrees
-with the stored board messages, the session is re-primed with a fresh
-snapshot and a note saying what was retained vs lost.
+with the stored board messages, the session is re-primed upstream with
+the full coordinator instructions, a fresh snapshot and a note saying
+what was retained vs lost. The re-prime instructions are internal
+priming and are not shown again as a visible system-context note; the
+visible note keeps the snapshot and the retained/lost context note.
 
 ### Picking a model for a ticket
 

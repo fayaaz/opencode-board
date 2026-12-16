@@ -25371,6 +25371,7 @@ async fn post_coordinator_chat(
 
     // Build prompt with board context.
     let mut prompt = String::new();
+    let mut coordinator_instructions_end: Option<usize> = None;
     if full_prime {
         prompt.push_str(
             "You are the board coordinator. Help the user manage this board and respond naturally. \
@@ -25393,6 +25394,7 @@ async fn post_coordinator_chat(
              update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs after a completed landing (failure logged, never rolls back), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
+        coordinator_instructions_end = Some(prompt.len());
         prompt.push_str(&format!("Project: {project_name} ({directory})\n"));
         prompt.push_str(&format_coordinator_snapshot_lines(&board_snapshot));
         prompt.push_str(&format!(
@@ -25529,8 +25531,15 @@ async fn post_coordinator_chat(
     }
     // Board-added context is returned separately so the UI can attach it to
     // the optimistic user turn as a system note (it is never part of the
-    // user's own message bubble).
-    let system_context = prompt.trim().to_owned();
+    // user's own message bubble). On a re-prime turn after compaction/reset
+    // the upstream prompt still carries the full coordinator instructions,
+    // but they are internal priming: hide the instructions block from the
+    // visible system context, keeping the board snapshot and context note.
+    let is_reprime = full_prime && !stored_messages.is_empty();
+    let system_context = match (is_reprime, coordinator_instructions_end) {
+        (true, Some(end)) => prompt[end..].trim().to_owned(),
+        _ => prompt.trim().to_owned(),
+    };
     prompt.push_str(&format!("\nUser message: {message}"));
 
     let delivery = validated_delivery(&payload)?;
