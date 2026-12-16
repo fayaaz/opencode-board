@@ -390,8 +390,12 @@ Edge cases:
   overall cap and is revoked with the review, and never grants
   card-edit, comment, landing or human-only access. Only the SHA-256 hash
   is stored; plaintext appears only in the reviewer prompt.
-- Project sync/creation is limited to canonical directories under
-  `BOARD_PROJECT_ROOTS`; agent slugs are validated and unique per project,
+- Project sync/creation validates paths **lexically** against the
+  `BOARD_PROJECT_ROOTS` host-path allowlist (folding `.`/`..`/trailing
+  slashes without resolving symlinks or touching the container
+  filesystem) and treats OpenCode's canonical project metadata as
+  authoritative, because the container cannot resolve host paths;
+  agent slugs are validated and unique per project,
   and agent definitions live **only** in
   `<project>/.opencode/agents/<slug>.md` files (single source of truth;
   there is no `agents.source`/`permission_preset` duality since migration
