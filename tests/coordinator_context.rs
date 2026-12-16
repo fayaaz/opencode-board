@@ -989,3 +989,198 @@ async fn changed_settings_followup_surfaces_project_settings_delta() {
          once, not as repeated full Project settings blocks, got:\n{turn2}"
     );
 }
+
+#[tokio::test]
+async fn upstream_compaction_without_stored_messages_hides_instructions() {
+    // Recurrence of OPENCO-143: a coordinator session can point at an
+    // upstream session with history while the board stores no chat messages
+    // for it (session switch/import, archived transcript, recovered turn).
+    // After upstream compaction this is still a re-prime: upstream must
+    // receive the full instructions for continuity, but they are internal
+    // priming and must never be rendered as visible board context.
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, first_body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
+
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool connects");
+    sqlx::query("DELETE FROM chat_messages")
+        .execute(&pool)
+        .await
+        .expect("clearing stored messages succeeds");
+    pool.close().await;
+
+    // Upstream compaction/reset: the transcript loses the priming turn.
+    s.fake.lock().expect("fake lock").messages.clear();
+
+    let (status, body) = post_chat(&s, "second turn").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts: {prompts:?}");
+    let turn2 = &prompts[1];
+    assert!(
+        turn2.contains("You are the board coordinator"),
+        "the coordinator contract must still be sent upstream after compaction, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("Context note: this coordinator session was re-primed"),
+        "a re-prime without stored messages must carry the re-prime context note \
+         (the visible-transcript anchor), got:\n{turn2}"
+    );
+
+    let context = body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("second response should include string system_context: {body}"));
+    assert!(
+        !context.contains("You are the board coordinator"),
+        "re-prime system_context must NOT contain the coordinator instructions, got:\n{context}"
+    );
+    assert!(
+        !context.contains("Valid list_kind values"),
+        "re-prime system_context must NOT contain the instructions tail (Valid list_kind values), got:\n{context}"
+    );
+    assert!(
+        context.contains("Project:"),
+        "re-prime system_context should start at the Project: line with visible board context, got:\n{context}"
+    );
+    assert!(
+        context.contains("Context note: this coordinator session was re-primed"),
+        "re-prime system_context must keep the visible re-prime context note, got:\n{context}"
+    );
+}
+
+#[tokio::test]
+async fn first_prime_of_a_new_local_session_keeps_instructions_visible() {
+    // Guard for the re-prime rule above: a brand-new local coordinator
+    // session (new upstream session) is a first prime, not a re-prime.
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, first_body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
+
+    let (status, _h, created) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat/sessions", s.project_id),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "new coordinator session: {created}"
+    );
+    let new_local_id = created["id"]
+        .as_str()
+        .or_else(|| created["session"]["id"].as_str())
+        .unwrap_or_else(|| panic!("new session response should name its id: {created}"))
+        .to_owned();
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat", s.project_id),
+        &json!({ "message": "hello new session", "coordinator_session_id": new_local_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "new-session turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn = prompts.last().expect("a prompt was sent");
+    assert!(
+        turn.contains("You are the board coordinator"),
+        "a new upstream session still receives the full priming prompt, got:\n{turn}"
+    );
+    assert!(
+        !turn.contains("Context note: this coordinator session was re-primed"),
+        "a genuinely new session is a first prime, not a re-prime, got:\n{turn}"
+    );
+    let context = body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("response should include string system_context: {body}"));
+    assert!(
+        context.contains("You are the board coordinator"),
+        "first-prime system_context keeps the instructions visible (unchanged behaviour), got:\n{context}"
+    );
+}
+
+#[tokio::test]
+async fn session_switch_reprime_hides_instructions_from_visible_system_context() {
+    // A session switch activates a local coordinator session that points at
+    // an existing upstream session but stores no messages of its own. After
+    // compaction, the full instructions still go upstream (continuity) but
+    // must not become visible board context (OPENCO-143 recurrence).
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, first_body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
+    let upstream_id = first_body["session_id"]
+        .as_str()
+        .expect("first response should name the upstream session")
+        .to_owned();
+
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool connects");
+    sqlx::query(
+        "INSERT INTO coordinator_chat_sessions \
+         (id, project_id, session_id, title, is_active, created_at, updated_at) \
+         VALUES ('switched-session', ?, ?, NULL, 0, ?, ?)",
+    )
+    .bind(&s.project_id)
+    .bind(&upstream_id)
+    .bind("2026-01-01T00:00:00+00:00")
+    .bind("2026-01-01T00:00:00+00:00")
+    .execute(&pool)
+    .await
+    .expect("seeding a switched coordinator session succeeds");
+    pool.close().await;
+
+    // Upstream compaction/reset after the switch.
+    s.fake.lock().expect("fake lock").messages.clear();
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat", s.project_id),
+        &json!({ "message": "after switch", "coordinator_session_id": "switched-session" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "switched turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts: {prompts:?}");
+    let turn2 = &prompts[1];
+    assert!(
+        turn2.contains("You are the board coordinator"),
+        "the switched session must still be re-primed upstream, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("Context note: this coordinator session was re-primed"),
+        "the switched re-prime must carry the visible-transcript anchor note, got:\n{turn2}"
+    );
+
+    let context = body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("switched response should include string system_context: {body}"));
+    assert!(
+        !context.contains("You are the board coordinator"),
+        "switched re-prime system_context must NOT contain the coordinator instructions, got:\n{context}"
+    );
+    assert!(
+        context.contains("Project:"),
+        "switched re-prime system_context should keep the board snapshot, got:\n{context}"
+    );
+}

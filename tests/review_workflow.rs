@@ -51,6 +51,12 @@ enum ReviewerScript {
         progress_ms: u64,
     },
     ContinuousProgress,
+    StreamingPartialThenTerminal {
+        terminal_after_ms: u64,
+    },
+    StreamingPartialStalled,
+    LegacyTimestamplessStable,
+    TerminalNoVerdict,
 }
 
 #[derive(Default)]
@@ -115,6 +121,64 @@ fn reviewer_terminal_item() -> Value {
         "content": [{
             "type": "text",
             "text": "REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Progressed past the idle window and finished correctly."
+        }],
+    })
+}
+
+/// A real-shaped in-flight streaming assistant item: `time.created` is
+/// present, but there is no `time.completed` and no `finish` yet, and it
+/// carries only plain text (no tool part). The text is deliberately
+/// identical on every fetch, modelling a pause between stream chunks.
+fn reviewer_streaming_partial_item() -> Value {
+    json!({
+        "id": "msg_rev_streaming",
+        "role": "assistant",
+        "time": { "created": 3000.0 },
+        "content": [{
+            "type": "text",
+            "text": "Review complete. I"
+        }],
+    })
+}
+
+fn reviewer_streaming_terminal_item() -> Value {
+    json!({
+        "id": "msg_rev_streaming",
+        "role": "assistant",
+        "finish": "stop",
+        "time": { "created": 3000.0, "completed": 3001.0 },
+        "content": [{
+            "type": "text",
+            "text": "Review complete. I verified the work.\nREVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Looks good."
+        }],
+    })
+}
+
+/// A genuinely terminal assistant item (`finish: "stop"` +
+/// `time.completed`) whose text carries no verdict at all.
+fn reviewer_terminal_no_verdict_item() -> Value {
+    json!({
+        "id": "msg_rev_terminal_no_verdict",
+        "role": "assistant",
+        "finish": "stop",
+        "time": { "created": 4000.0, "completed": 4001.0 },
+        "content": [{
+            "type": "text",
+            "text": "Review complete. No verdict here."
+        }],
+    })
+}
+
+/// A legacy timestamp-less assistant item: no `finish`, no `time` at all,
+/// plain text only. These fakes have no in-flight signals, so the
+/// stable-text fallback is expected to keep finalizing them.
+fn reviewer_legacy_timestampless_item() -> Value {
+    json!({
+        "id": "msg_rev_legacy",
+        "role": "assistant",
+        "content": [{
+            "type": "text",
+            "text": "REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Legacy stable text."
         }],
     })
 }
@@ -309,6 +373,15 @@ async fn fake_session_messages(
             ReviewerScript::ProgressThenFrozen { progress_ms } if elapsed_ms >= *progress_ms => {
                 reviewer_frozen_item()
             }
+            ReviewerScript::StreamingPartialThenTerminal { terminal_after_ms }
+                if elapsed_ms >= *terminal_after_ms =>
+            {
+                reviewer_streaming_terminal_item()
+            }
+            ReviewerScript::StreamingPartialThenTerminal { .. }
+            | ReviewerScript::StreamingPartialStalled => reviewer_streaming_partial_item(),
+            ReviewerScript::LegacyTimestamplessStable => reviewer_legacy_timestampless_item(),
+            ReviewerScript::TerminalNoVerdict => reviewer_terminal_no_verdict_item(),
             _ => reviewer_progress_item(counter),
         };
         return Ok(Json(json!({ "data": [item] })));
@@ -684,6 +757,385 @@ fn prompts_to(s: &Setup, session_id: &str) -> Vec<String> {
         .filter(|(id, _)| id == session_id)
         .map(|(_, text)| text.clone())
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer tool-verdict helpers: scoped review token prompt parsing, Bearer
+// requests without a session cookie, and direct DB state/token seeding for
+// deterministic rejection tests.
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn is_64_hex(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Parse the fenced ```board-context JSON block from a prompt (mirrors
+/// tests/board_cli.rs).
+fn extract_board_context(prompt: &str) -> Value {
+    let fence = "```board-context";
+    let start = prompt
+        .find(fence)
+        .unwrap_or_else(|| panic!("prompt should contain a board-context block, got:\n{prompt}"));
+    let rest = &prompt[start + fence.len()..];
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let end = rest
+        .find("```")
+        .unwrap_or_else(|| panic!("board-context block should be fenced closed, got:\n{prompt}"));
+    serde_json::from_str(rest[..end].trim()).unwrap_or_else(|err| {
+        panic!("board-context block should be valid JSON ({err}), got:\n{prompt}")
+    })
+}
+
+fn board_token_from_prompt(prompt: &str) -> String {
+    let marker = "BOARD_TOKEN=";
+    let start = prompt
+        .find(marker)
+        .unwrap_or_else(|| panic!("prompt should contain BOARD_TOKEN=, got:\n{prompt}"));
+    let rest = &prompt[start + marker.len()..];
+    rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .next()
+        .expect("BOARD_TOKEN= should be followed by a token")
+        .to_owned()
+}
+
+async fn wait_for_reviewer_prompt(s: &Setup, session_id: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let prompts = prompts_to(s, session_id);
+        if let Some(prompt) = prompts.into_iter().next() {
+            return prompt;
+        }
+        if std::time::Instant::now() >= deadline {
+            let all = s
+                .fake
+                .lock()
+                .expect("fake lock")
+                .prompts
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            panic!(
+                "timed out waiting for reviewer prompt to {session_id}; prompt session ids so far: {all:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Assert the reviewer prompt carries the scoped tool-submission instructions
+/// and return the review token (board-context token == BOARD_TOKEN prefix).
+fn scoped_review_token_from_prompt(prompt: &str, card_id: &str, project_id: &str) -> String {
+    assert!(
+        prompt.contains("board_review_verdict"),
+        "reviewer prompt must instruct submitting via board_review_verdict, got:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("review-verdict"),
+        "reviewer prompt must mention the review-verdict CLI/endpoint, got:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("```board-context"),
+        "reviewer prompt must carry a fenced board-context block, got:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("BOARD_TOKEN="),
+        "reviewer prompt must carry a BOARD_TOKEN= prefix, got:\n{prompt}"
+    );
+    let inline_token = board_token_from_prompt(prompt);
+    assert!(
+        is_64_hex(&inline_token),
+        "BOARD_TOKEN= should be a 64-hex token, got: {inline_token:?} in:\n{prompt}"
+    );
+    let context = extract_board_context(prompt);
+    assert_eq!(
+        context["card_id"],
+        json!(card_id),
+        "board-context card_id should match the card; context: {context} prompt:\n{prompt}"
+    );
+    assert_eq!(
+        context["project_id"],
+        json!(project_id),
+        "board-context project_id should match the project; context: {context} prompt:\n{prompt}"
+    );
+    let context_token = context["token"]
+        .as_str()
+        .or_else(|| context["board_token"].as_str())
+        .unwrap_or_else(|| {
+            panic!("board-context block should contain a token, got: {context} in:\n{prompt}")
+        });
+    assert!(
+        is_64_hex(context_token),
+        "board-context token should be 64-hex, got: {context_token:?} in:\n{prompt}"
+    );
+    assert_eq!(
+        context_token, inline_token,
+        "board-context token must match the BOARD_TOKEN= prefix token; context: {context} prompt:\n{prompt}"
+    );
+    context_token.to_owned()
+}
+
+/// Bearer-token request without any session cookie (mirrors tests/board_cli.rs).
+async fn bearer_request_json(
+    app: Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    payload: Option<&Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if payload.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(token) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = match payload {
+        Some(payload) => Body::from(serde_json::to_string(payload).expect("serialize")),
+        None => Body::empty(),
+    };
+    let request = builder.body(body).expect("request builds");
+    let (status, _headers, bytes) = send(app, request).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn get_with_bearer(app: Router, uri: &str, token: &str) -> (StatusCode, Value) {
+    bearer_request_json(app, "GET", uri, Some(token), None).await
+}
+
+async fn patch_with_bearer(
+    app: Router,
+    uri: &str,
+    token: &str,
+    payload: &Value,
+) -> (StatusCode, Value) {
+    bearer_request_json(app, "PATCH", uri, Some(token), Some(payload)).await
+}
+
+async fn post_with_bearer(
+    app: Router,
+    uri: &str,
+    token: &str,
+    payload: &Value,
+) -> (StatusCode, Value) {
+    bearer_request_json(app, "POST", uri, Some(token), Some(payload)).await
+}
+
+async fn post_review_verdict(
+    s: &Setup,
+    card_id: &str,
+    token: &str,
+    verdict: &str,
+    feedback: &str,
+) -> (StatusCode, Value) {
+    post_with_bearer(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/review-verdict"),
+        token,
+        &json!({ "verdict": verdict, "feedback": feedback }),
+    )
+    .await
+}
+
+/// Set a card's AI-review state directly (deterministic rejection tests).
+async fn set_card_review_state(
+    s: &Setup,
+    card_id: &str,
+    review_status: &str,
+    review_rounds: i64,
+    review_session_id: &str,
+) {
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("db connects");
+    sqlx::query(
+        "UPDATE cards SET review_status = ?, review_rounds = ?, review_session_id = ? WHERE id = ?",
+    )
+    .bind(review_status)
+    .bind(review_rounds)
+    .bind(review_session_id)
+    .bind(card_id)
+    .execute(&pool)
+    .await
+    .expect("card review state update");
+    pool.close().await;
+}
+
+fn future_expiry() -> String {
+    (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+}
+
+/// Column values of a token row seeded directly into `api_tokens`.
+struct ApiTokenSeed<'a> {
+    session_id: &'a str,
+    token_kind: &'a str,
+    review_round: Option<i64>,
+    token: &'a str,
+    expires_at: &'a str,
+}
+
+/// Insert a token row directly into `api_tokens`. When the review-token
+/// columns (`token_kind`/`review_round`) exist (post-migration) they are set;
+/// on a pre-migration DB the plain insert keeps the first RED failure at the
+/// HTTP/prompt assertion rather than a missing-column SQL error.
+async fn insert_api_token_row(s: &Setup, project_id: &str, card_id: &str, seed: ApiTokenSeed<'_>) {
+    let ApiTokenSeed {
+        session_id,
+        token_kind,
+        review_round,
+        token,
+        expires_at,
+    } = seed;
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool should connect to the board db");
+    let columns: Vec<String> =
+        sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('api_tokens')")
+            .fetch_all(&pool)
+            .await
+            .expect("pragma_table_info should succeed");
+    let has_review_columns =
+        columns.iter().any(|c| c == "token_kind") && columns.iter().any(|c| c == "review_round");
+    let now = chrono::Utc::now().to_rfc3339();
+    if has_review_columns {
+        sqlx::query(
+            "INSERT INTO api_tokens \
+             (id, token_hash, project_id, card_id, session_id, agent_slug, token_kind, review_round, created_at, expires_at, revoked_at) \
+             VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(sha256_hex(token))
+        .bind(project_id)
+        .bind(card_id)
+        .bind(session_id)
+        .bind(token_kind)
+        .bind(review_round)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&pool)
+        .await
+        .expect("inserting a review-scoped api token should succeed");
+    } else {
+        sqlx::query(
+            "INSERT INTO api_tokens \
+             (id, token_hash, project_id, card_id, session_id, agent_slug, created_at, expires_at, revoked_at) \
+             VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(sha256_hex(token))
+        .bind(project_id)
+        .bind(card_id)
+        .bind(session_id)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&pool)
+        .await
+        .expect("inserting an api token should succeed");
+    }
+    pool.close().await;
+}
+
+async fn insert_review_token(
+    s: &Setup,
+    project_id: &str,
+    card_id: &str,
+    session_id: &str,
+    review_round: i64,
+    token: &str,
+    expires_at: &str,
+) {
+    insert_api_token_row(
+        s,
+        project_id,
+        card_id,
+        ApiTokenSeed {
+            session_id,
+            token_kind: "review",
+            review_round: Some(review_round),
+            token,
+            expires_at,
+        },
+    )
+    .await
+}
+
+async fn insert_agent_token(
+    s: &Setup,
+    project_id: &str,
+    card_id: &str,
+    session_id: &str,
+    token: &str,
+    expires_at: &str,
+) {
+    insert_api_token_row(
+        s,
+        project_id,
+        card_id,
+        ApiTokenSeed {
+            session_id,
+            token_kind: "agent",
+            review_round: None,
+            token,
+            expires_at,
+        },
+    )
+    .await
+}
+
+/// Fetch the stored api_tokens row for a plaintext token as JSON (asserts the
+/// agreed review-token columns after the migration lands).
+async fn fetch_token_row(s: &Setup, token: &str) -> Value {
+    use sqlx::Row as _;
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool should connect to the board db");
+    let row = sqlx::query(
+        "SELECT token_kind, review_round, session_id, card_id, project_id \
+         FROM api_tokens WHERE token_hash = ?",
+    )
+    .bind(sha256_hex(token))
+    .fetch_optional(&pool)
+    .await
+    .expect("token row query should succeed")
+    .unwrap_or_else(|| panic!("api_tokens row for the review token should exist"));
+    let value = json!({
+        "token_kind": row.get::<String, _>("token_kind"),
+        "review_round": row.get::<i64, _>("review_round"),
+        "session_id": row.get::<String, _>("session_id"),
+        "card_id": row.get::<String, _>("card_id"),
+        "project_id": row.get::<String, _>("project_id"),
+    });
+    pool.close().await;
+    value
+}
+
+/// Fresh AI-review setup for the tool-verdict tests: 2s reviewer (idle)
+/// timeout, 10ms polls, card in Review with a card session, reviewer scripted
+/// to stream identical partial prose with no verdict.
+async fn setup_review_tool_case(
+    name: &str,
+    dir_name: &str,
+    review_settings: Value,
+) -> (Setup, String, String) {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 2;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id = create_project(&s, name, &s.root.join(dir_name)).await;
+    let _ = put_settings(&s, &project_id, &json!({ "review": review_settings })).await;
+    let card_id = create_review_card(&s, &project_id, name).await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    configure_reviewer_script(&s, ReviewerScript::StreamingPartialStalled);
+    (s, project_id, card_id)
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> String {
@@ -1621,6 +2073,785 @@ async fn reviewer_overall_cap_bounds_continuous_progress() {
     assert!(
         elapsed < std::time::Duration::from_secs(20),
         "overall cap (10x the 1s idle timeout) must bound total wait near 10s; elapsed {elapsed:?} card: {card}"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_streaming_partial_text_waits_for_terminal_verdict() {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 5;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id = create_project(
+        &s,
+        "Streaming Partial Verdict",
+        &s.root.join("streaming-partial-verdict"),
+    )
+    .await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(
+        &s,
+        &project_id,
+        "Reviewer streams partial text then verdict",
+    )
+    .await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    // Session stays active and returns the identical partial streaming
+    // item (time.created, no time.completed, no finish, verdict missing)
+    // for ~500ms, then completes with a terminal approve verdict. The
+    // identical polls must not be mistaken for a finished reply.
+    configure_reviewer_script(
+        &s,
+        ReviewerScript::StreamingPartialThenTerminal {
+            terminal_after_ms: 500,
+        },
+    );
+
+    let started = std::time::Instant::now();
+    tick(&s).await;
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| {
+            card["review_status"] == json!("approved") || card["review_status"] == json!("failed")
+        },
+        "streaming partial reviewer outcome",
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        card["review_status"],
+        json!("approved"),
+        "reviewer must wait for the terminal verdict instead of finalizing the repeated partial streaming text; elapsed {elapsed:?} card: {card}"
+    );
+    assert_eq!(card["review_verdict"], json!("approve"), "card: {card}");
+    assert!(
+        card["review_error"].is_null() || card["review_error"].as_str().unwrap_or("").is_empty(),
+        "approved review must not record an error: {card}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(400),
+        "review must actually wait for the terminal message (~500ms), not finalize from partial text after a couple of polls; elapsed {elapsed:?} card: {card}"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_streaming_partial_text_stalled_times_out_not_verdict_failure() {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 1;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id = create_project(
+        &s,
+        "Streaming Partial Stalled",
+        &s.root.join("streaming-partial-stalled"),
+    )
+    .await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }
+        }),
+    )
+    .await;
+    let card_id =
+        create_review_card(&s, &project_id, "Reviewer stalls on partial streaming text").await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    // Session stays active forever returning the identical partial
+    // streaming item. That is a stalled stream, so the idle timeout must
+    // fire — not an early stable-snapshot "no recognised verdict" failure.
+    configure_reviewer_script(&s, ReviewerScript::StreamingPartialStalled);
+
+    let started = std::time::Instant::now();
+    tick(&s).await;
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| card["review_status"] == json!("failed"),
+        "stalled streaming reviewer timeout",
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(card["review_status"], json!("failed"), "card: {card}");
+    let review_error = card["review_error"].as_str().unwrap_or("");
+    assert!(
+        review_error.contains("timed out"),
+        "stalled streaming reviewer must fail with an idle timeout, not a verdict-parse failure; elapsed {elapsed:?} card: {card}"
+    );
+    assert!(
+        !review_error.contains("no recognised verdict"),
+        "stalled streaming reviewer must not be finalized from partial text as a missing verdict; elapsed {elapsed:?} card: {card}"
+    );
+    assert_eq!(card["review_verdict"], json!("needs_human"), "card: {card}");
+    assert!(
+        s.fake
+            .lock()
+            .expect("fake lock")
+            .interrupts
+            .iter()
+            .any(|id| id == "rev_ses_1"),
+        "timed-out streaming reviewer session is interrupted"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "timeout must not fire early on stable partial text; elapsed {elapsed:?} card: {card}"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_legacy_timestampless_stable_text_still_finalizes() {
+    let s = setup().await;
+    let project_id = create_project(
+        &s,
+        "Legacy Timestampless Stable",
+        &s.root.join("legacy-timestampless-stable"),
+    )
+    .await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, "Legacy timestampless reviewer reply").await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    // Identical legacy items with no finish and no time at all on every
+    // fetch: no in-flight signals, so the stable-text fallback must keep
+    // finalizing these (guard against over-blocking the fallback).
+    configure_reviewer_script(&s, ReviewerScript::LegacyTimestamplessStable);
+
+    tick(&s).await;
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| {
+            card["review_status"] == json!("approved") || card["review_status"] == json!("failed")
+        },
+        "legacy timestampless reviewer outcome",
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    assert_eq!(
+        card["review_status"],
+        json!("approved"),
+        "legacy timestampless stable text must still finalize via the stability fallback; card: {card}"
+    );
+    assert_eq!(card["review_verdict"], json!("approve"), "card: {card}");
+    assert!(
+        card["review_error"].is_null() || card["review_error"].as_str().unwrap_or("").is_empty(),
+        "approved review must not record an error: {card}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer submits its verdict via the authenticated board tool (scoped
+// review token), not fragile streamed-text parsing
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn review_tool_verdict_approve_drives_outcome_and_scoped_prompt() {
+    let (s, project_id, card_id) = setup_review_tool_case(
+        "Tool Approve Scoped Prompt",
+        "tool-approve-scoped",
+        json!({
+            "mode": "ai",
+            "reviewer_agent": "reviewer",
+            "auto_approve": false
+        }),
+    )
+    .await;
+
+    tick(&s).await;
+    let prompt = wait_for_reviewer_prompt(&s, "rev_ses_1").await;
+    let token = scoped_review_token_from_prompt(&prompt, &card_id, &project_id);
+    let token_row = fetch_token_row(&s, &token).await;
+    assert_eq!(
+        token_row["token_kind"],
+        json!("review"),
+        "token row: {token_row}"
+    );
+    assert_eq!(
+        token_row["review_round"],
+        json!(1),
+        "token row: {token_row}"
+    );
+    assert_eq!(
+        token_row["session_id"],
+        json!("rev_ses_1"),
+        "token row: {token_row}"
+    );
+    assert_eq!(
+        token_row["card_id"],
+        json!(card_id),
+        "token row: {token_row}"
+    );
+    assert_eq!(
+        token_row["project_id"],
+        json!(project_id),
+        "token row: {token_row}"
+    );
+
+    let (status, body) =
+        post_review_verdict(&s, &card_id, &token, "approve", "Tool approval feedback.").await;
+    assert_eq!(status, StatusCode::CREATED, "tool verdict POST: {body}");
+
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| card["review_status"] == json!("approved"),
+        "tool-submitted approve outcome",
+        std::time::Duration::from_secs(4),
+    )
+    .await;
+    assert_eq!(card["review_verdict"], json!("approve"), "card: {card}");
+    assert_eq!(
+        card["review_feedback"],
+        json!("Tool approval feedback."),
+        "card: {card}"
+    );
+    assert!(
+        card["review_error"].is_null() || card["review_error"].as_str().unwrap_or("").is_empty(),
+        "tool-approved review must not record an error: {card}"
+    );
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "auto_approve=false keeps card in review: {card}"
+    );
+    let comments = list_comments(&s, &card_id).await;
+    assert!(
+        comments.iter().any(|c| {
+            let body = c["body"].as_str().unwrap_or("");
+            body.contains("AI review verdict: approve") && body.contains("Tool approval feedback.")
+        }),
+        "expected structured tool verdict comment, got: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_tool_verdict_request_changes_and_needs_human_drive_same_outcomes() {
+    // (a) request_changes with on_request_changes=auto returns the card to the
+    // implementer session with the submitted feedback.
+    {
+        let (s, project_id, card_id) = setup_review_tool_case(
+            "Tool Request Changes",
+            "tool-request-changes",
+            json!({
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "on_request_changes": "auto",
+                "max_rounds": 1,
+                "auto_approve": false
+            }),
+        )
+        .await;
+        tick(&s).await;
+        let prompt = wait_for_reviewer_prompt(&s, "rev_ses_1").await;
+        let token = scoped_review_token_from_prompt(&prompt, &card_id, &project_id);
+        let (status, body) = post_review_verdict(
+            &s,
+            &card_id,
+            &token,
+            "request_changes",
+            "Tool-requested changes: add a regression test.",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "tool verdict POST: {body}");
+
+        let card = wait_for_card_within(
+            &s,
+            &card_id,
+            |card| card["list_kind"] == json!("in_progress"),
+            "tool-submitted request_changes returns card to in_progress",
+            std::time::Duration::from_secs(4),
+        )
+        .await;
+        assert_eq!(
+            card["review_status"],
+            json!("request_changes"),
+            "card: {card}"
+        );
+        assert_eq!(
+            card["review_verdict"],
+            json!("request_changes"),
+            "card: {card}"
+        );
+        assert_eq!(
+            card["review_feedback"],
+            json!("Tool-requested changes: add a regression test."),
+            "card: {card}"
+        );
+        let card_prompts = prompts_to(&s, "card_ses_1");
+        assert!(
+            card_prompts
+                .iter()
+                .any(|p| p.contains("Tool-requested changes: add a regression test.")),
+            "card session should be prompted with the tool feedback: {card_prompts:?}"
+        );
+    }
+
+    // (b) needs_human stays in Review with the verdict/feedback visible.
+    {
+        let (s, project_id, card_id) = setup_review_tool_case(
+            "Tool Needs Human",
+            "tool-needs-human",
+            json!({
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }),
+        )
+        .await;
+        tick(&s).await;
+        let prompt = wait_for_reviewer_prompt(&s, "rev_ses_1").await;
+        let token = scoped_review_token_from_prompt(&prompt, &card_id, &project_id);
+        let (status, body) = post_review_verdict(
+            &s,
+            &card_id,
+            &token,
+            "needs_human",
+            "Tool needs a product decision.",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "tool verdict POST: {body}");
+
+        let card = wait_for_card_within(
+            &s,
+            &card_id,
+            |card| card["review_status"] == json!("needs_human"),
+            "tool-submitted needs_human outcome",
+            std::time::Duration::from_secs(4),
+        )
+        .await;
+        assert_eq!(card["list_kind"], json!("review"), "card: {card}");
+        assert_eq!(card["review_verdict"], json!("needs_human"), "card: {card}");
+        assert_eq!(
+            card["review_feedback"],
+            json!("Tool needs a product decision."),
+            "card: {card}"
+        );
+        let comments = list_comments(&s, &card_id).await;
+        assert!(
+            comments.iter().any(|c| c["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Tool needs a product decision.")),
+            "feedback should be visible in a comment: {comments:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_tool_verdict_works_while_partial_streamed_text_has_no_verdict() {
+    let (s, project_id, card_id) = setup_review_tool_case(
+        "Tool Verdict Over Partial Stream",
+        "tool-verdict-partial-stream",
+        json!({
+            "mode": "ai",
+            "reviewer_agent": "reviewer",
+            "auto_approve": false
+        }),
+    )
+    .await;
+
+    tick(&s).await;
+    let prompt = wait_for_reviewer_prompt(&s, "rev_ses_1").await;
+    let token = scoped_review_token_from_prompt(&prompt, &card_id, &project_id);
+    // Let many polls stream the identical partial prose ("Review complete. I")
+    // with no verdict and no terminal/completed signal before submitting.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let (status, body) = post_review_verdict(
+        &s,
+        &card_id,
+        &token,
+        "approve",
+        "Tool approval over a partial stream.",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "tool verdict POST: {body}");
+
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| card["review_status"] == json!("approved"),
+        "tool approve over partial streamed text",
+        std::time::Duration::from_secs(4),
+    )
+    .await;
+    assert_eq!(card["review_verdict"], json!("approve"), "card: {card}");
+    assert_eq!(
+        card["review_feedback"],
+        json!("Tool approval over a partial stream."),
+        "card: {card}"
+    );
+    assert!(
+        card["review_error"].is_null() || card["review_error"].as_str().unwrap_or("").is_empty(),
+        "tool verdict over partial text must not record a failure: {card}"
+    );
+    let comments = list_comments(&s, &card_id).await;
+    assert!(
+        !comments.iter().any(|c| c["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("did not contain a recognised verdict")),
+        "partial streamed text must not produce a no-recognised-verdict failure comment: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_token_is_scoped_to_verdict_endpoint_only() {
+    let s = setup().await;
+    let project_id =
+        create_project(&s, "Review Token Scope", &s.root.join("review-token-scope")).await;
+    let card_id = create_review_card(&s, &project_id, "Scoped review token card").await;
+    let other_card_id = create_review_card(&s, &project_id, "Other review card").await;
+    set_card_review_state(&s, &card_id, "reviewing", 1, "rev_ses_scope").await;
+    let token = "a".repeat(64);
+    insert_review_token(
+        &s,
+        &project_id,
+        &card_id,
+        "rev_ses_scope",
+        1,
+        &token,
+        &future_expiry(),
+    )
+    .await;
+
+    let (status, body) =
+        get_with_bearer(s.app.clone(), &format!("/api/cards/{card_id}"), &token).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "GET card with review token: {body}"
+    );
+    let (status, body) = patch_with_bearer(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        &token,
+        &json!({ "title": "hijacked by review token" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "PATCH card with review token: {body}"
+    );
+    let (status, body) = post_with_bearer(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/approve"),
+        &token,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "approve with review token: {body}"
+    );
+    let (status, body) = post_with_bearer(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/comments"),
+        &token,
+        &json!({ "body": "hijacked by review token" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "comment with review token: {body}"
+    );
+    let (status, body) = get_with_bearer(s.app.clone(), "/api/projects", &token).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "list projects with review token: {body}"
+    );
+    let (status, body) =
+        post_review_verdict(&s, &other_card_id, &token, "approve", "wrong card").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "verdict for wrong card with review token: {body}"
+    );
+
+    // A normal card/agent token and cookie auth must not submit a verdict.
+    let agent_token = "b".repeat(64);
+    insert_agent_token(
+        &s,
+        &project_id,
+        &card_id,
+        "card_ses_1",
+        &agent_token,
+        &future_expiry(),
+    )
+    .await;
+    let (status, body) =
+        post_review_verdict(&s, &card_id, &agent_token, "approve", "agent token verdict").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "verdict with normal agent token: {body}"
+    );
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/review-verdict"),
+        &json!({ "verdict": "approve", "feedback": "cookie verdict" }),
+        &s.cookie,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "verdict with cookie auth: {body}"
+    );
+
+    // The one allowed route succeeds and only records the submission: with no
+    // poll loop running the card verdict state is untouched, no landing.
+    let (status, body) =
+        post_review_verdict(&s, &card_id, &token, "approve", "Scoped tool approval.").await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "verdict with review token: {body}"
+    );
+    let card = fetch_card(&s, &card_id).await;
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card after recorded verdict: {card}"
+    );
+    assert_eq!(
+        card["review_status"],
+        json!("reviewing"),
+        "endpoint alone must not apply the verdict: {card}"
+    );
+    assert_eq!(
+        card["review_verdict"],
+        Value::Null,
+        "card after recorded verdict: {card}"
+    );
+    assert_eq!(
+        card["landing_status"],
+        Value::Null,
+        "review token must not approve landing: {card}"
+    );
+}
+
+#[tokio::test]
+async fn review_verdict_rejects_stale_wrong_round_wrong_session_expired_and_duplicate() {
+    let s = setup().await;
+    let project_id = create_project(
+        &s,
+        "Review Verdict Rejections",
+        &s.root.join("review-verdict-rejections"),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, "Verdict rejection card").await;
+    set_card_review_state(&s, &card_id, "reviewing", 2, "rev_ses_a").await;
+
+    let valid_token = "a".repeat(64);
+    insert_review_token(
+        &s,
+        &project_id,
+        &card_id,
+        "rev_ses_a",
+        2,
+        &valid_token,
+        &future_expiry(),
+    )
+    .await;
+    let (status, body) =
+        post_review_verdict(&s, &card_id, &valid_token, "approve", "first verdict").await;
+    assert_eq!(status, StatusCode::CREATED, "first verdict POST: {body}");
+    let (status, body) =
+        post_review_verdict(&s, &card_id, &valid_token, "approve", "duplicate verdict").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "duplicate verdict POST: {body}"
+    );
+
+    let wrong_round_token = "b".repeat(64);
+    insert_review_token(
+        &s,
+        &project_id,
+        &card_id,
+        "rev_ses_a",
+        1,
+        &wrong_round_token,
+        &future_expiry(),
+    )
+    .await;
+    let (status, body) = post_review_verdict(
+        &s,
+        &card_id,
+        &wrong_round_token,
+        "approve",
+        "stale round verdict",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "wrong-round verdict POST: {body}"
+    );
+
+    let wrong_session_token = "c".repeat(64);
+    insert_review_token(
+        &s,
+        &project_id,
+        &card_id,
+        "rev_ses_other",
+        2,
+        &wrong_session_token,
+        &future_expiry(),
+    )
+    .await;
+    let (status, body) = post_review_verdict(
+        &s,
+        &card_id,
+        &wrong_session_token,
+        "approve",
+        "wrong session verdict",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "wrong-session verdict POST: {body}"
+    );
+
+    // Card no longer reviewing: a fresh matching token still conflicts.
+    set_card_review_state(&s, &card_id, "approved", 2, "rev_ses_a").await;
+    let not_reviewing_token = "d".repeat(64);
+    insert_review_token(
+        &s,
+        &project_id,
+        &card_id,
+        "rev_ses_a",
+        2,
+        &not_reviewing_token,
+        &future_expiry(),
+    )
+    .await;
+    let (status, body) = post_review_verdict(
+        &s,
+        &card_id,
+        &not_reviewing_token,
+        "approve",
+        "not reviewing verdict",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "not-reviewing verdict POST: {body}"
+    );
+
+    // Expired token (card back in reviewing so only expiry can reject it).
+    set_card_review_state(&s, &card_id, "reviewing", 2, "rev_ses_a").await;
+    let expired_token = "e".repeat(64);
+    insert_review_token(
+        &s,
+        &project_id,
+        &card_id,
+        "rev_ses_a",
+        2,
+        &expired_token,
+        "2000-01-01T00:00:00+00:00",
+    )
+    .await;
+    let (status, body) =
+        post_review_verdict(&s, &card_id, &expired_token, "approve", "expired verdict").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "expired verdict POST: {body}"
+    );
+}
+
+#[tokio::test]
+async fn terminal_text_without_verdict_fails_with_actionable_tool_message() {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 2;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id = create_project(
+        &s,
+        "Terminal No Verdict",
+        &s.root.join("terminal-no-verdict"),
+    )
+    .await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }
+        }),
+    )
+    .await;
+    let card_id =
+        create_review_card(&s, &project_id, "Terminal reviewer text has no verdict").await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    // Genuinely terminal reviewer item (finish stop + time.completed) with
+    // text but no verdict and no tool submission.
+    configure_reviewer_script(&s, ReviewerScript::TerminalNoVerdict);
+
+    tick(&s).await;
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| card["review_status"] == json!("failed"),
+        "terminal text without verdict failure",
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    assert_eq!(card["list_kind"], json!("review"), "card: {card}");
+    assert_eq!(card["review_verdict"], json!("needs_human"), "card: {card}");
+    let review_error = card["review_error"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        review_error.contains("recognised verdict") || review_error.contains("recognized verdict"),
+        "review_error must keep naming the missing recognised verdict; card: {card}"
+    );
+    assert!(
+        review_error.contains("board_review_verdict") || review_error.contains("review-verdict"),
+        "review_error must tell the reviewer to submit via board_review_verdict / review-verdict; card: {card}"
     );
 }
 

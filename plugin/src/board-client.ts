@@ -354,6 +354,17 @@ export class BoardClient {
     return this.#request("POST", `/api/cards/${encodeURIComponent(cardId)}/comments`, { body: text });
   }
 
+  /** Submit an AI reviewer session's structured verdict (review-scoped token). */
+  async submitReviewVerdict(
+    cardId: string,
+    input: { verdict: string; feedback?: string },
+  ): Promise<unknown> {
+    return this.#request("POST", `/api/cards/${encodeURIComponent(cardId)}/review-verdict`, {
+      verdict: input.verdict,
+      feedback: input.feedback ?? "",
+    });
+  }
+
   async assignCard(cardId: string, agentSlug: string): Promise<unknown> {
     if (!agentSlug?.trim()) throw new BoardError("agent slug is required");
     const card = (await this.getCard(cardId)) as { project_id?: string } | null;

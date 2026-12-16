@@ -117,7 +117,7 @@ GitHub install work from a Rust-first repository.
 Server part only, loaded into OpenCode. It is a thin integration over the
 existing board API:
 
-1. **Native `board_*` tools.** The plugin registers twelve tools with the
+1. **Native `board_*` tools.** The plugin registers thirteen tools with the
    stable `board_` prefix (they are not namespaced dynamically):
    - `board_list_cards` — list cards in the token's project, optional
      `list_kind`.
@@ -137,6 +137,8 @@ existing board API:
      (`GET /api/cards/{id}/attachments/{attachmentId}`) to a local file.
    - `board_wait` — poll until review/done/blocked or a bounded timeout,
      returning the CLI exit-code semantics as structured data.
+   - `board_review_verdict` — submit a reviewer session's structured verdict
+     (`POST /api/cards/{id}/review-verdict`) with its review-scoped token.
    - `board_status` — board URL, reachability (`GET /healthz`), token validity
      (`GET /api/projects`).
    - `board_run_workflow_command` — execute the pending host workflow command
