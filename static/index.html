@@ -138,8 +138,8 @@
               <option value="clean">Auto-clean (discard) overlapping dirty files</option>
             </select>
           </label>
-          <label><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
-          <label><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
+          <label class="checkbox-label"><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
+          <label class="checkbox-label"><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
           <h3>Review workflow</h3>
           <p class="muted">Default is the human review gate. AI modes run a reviewer when a card reaches Review; human approval, Request changes and Interrupt always remain available.</p>
           <label>Review mode
@@ -179,9 +179,11 @@
           <label>Max review rounds
             <input id="project-review-max-rounds" type="number" min="0" max="100" step="1" value="3">
           </label>
-          <label><input id="project-review-auto-approve" type="checkbox" checked> AI approve starts landing automatically (AI mode; hybrid always waits for human)</label>
-          <button type="submit">Save project settings</button>
-          <button id="project-settings-defaults-btn" type="button">Use defaults</button>
+          <label class="checkbox-label"><input id="project-review-auto-approve" type="checkbox" checked> AI approve starts landing automatically (AI mode; hybrid always waits for human)</label>
+          <div class="settings-actions">
+            <button type="submit">Save project settings</button>
+            <button id="project-settings-defaults-btn" type="button">Use defaults</button>
+          </div>
         </form>
         <p id="project-settings-status" class="muted" role="status"></p>
       </section>
@@ -221,13 +223,15 @@
     <main id="board-area">
       <div class="board-toolbar">
         <h2 id="board-title">Board</h2>
-        <button id="project-landing-settings-btn" type="button">Landing settings</button>
-        <button id="toggle-agents-btn" type="button">Agents</button>
+        <div class="board-toolbar-actions">
+          <button id="project-landing-settings-btn" type="button">Landing settings</button>
+          <button id="toggle-agents-btn" type="button">Agents</button>
+        </div>
       </div>
       <div id="workflow-setup-banner" class="workflow-setup-banner" role="status" hidden>
         <p id="workflow-setup-banner-text">This project's ticket workflow isn't configured yet — choose how tickets should start (worktree/branch/commit behavior), how they should be reviewed (human review by default, or AI/hybrid review), and how they should land (strategy, test command(s), conflict policy).</p>
         <div class="workflow-setup-banner-actions">
-          <button id="workflow-setup-configure-btn" type="button">Configure workflow</button>
+          <button id="workflow-setup-configure-btn" class="primary" type="button">Configure workflow</button>
           <button id="workflow-setup-defaults-btn" type="button">Use defaults</button>
         </div>
       </div>
@@ -260,11 +264,11 @@
               <option value="clean">Auto-clean overlapping dirty files</option>
             </select>
           </label>
-          <label><input id="landing-setup-require-clean" type="checkbox" checked> Require a clean ticket worktree before landing</label>
-          <label><input id="landing-setup-require-commits" type="checkbox" checked> Require at least one commit ahead of main</label>
+          <label class="checkbox-label"><input id="landing-setup-require-clean" type="checkbox" checked> Require a clean ticket worktree before landing</label>
+          <label class="checkbox-label"><input id="landing-setup-require-commits" type="checkbox" checked> Require at least one commit ahead of main</label>
           <p id="landing-setup-discovered" class="muted"></p>
           <div class="landing-setup-actions">
-            <button id="landing-setup-save-btn" type="button">Save settings</button>
+            <button id="landing-setup-save-btn" class="primary" type="button">Save settings</button>
             <button id="landing-setup-defaults-btn" type="button">Use discovered defaults</button>
             <button id="landing-setup-cancel-btn" type="button">Cancel</button>
           </div>
@@ -272,23 +276,23 @@
       </div>
       <section id="coordinator-chat-section" class="chat-shell">
         <div class="chat-shell-header coordinator-chat-header">
-          <h2>Coordinator Chat</h2>
+          <h2 class="chat-shell-title">Coordinator Chat</h2>
           <span id="coordinator-chat-status" class="chat-shell-status" role="status" aria-live="polite"></span>
           <div id="coordinator-chat-controls" class="chat-shell-controls">
-            <label>Provider
-              <select id="chat-provider-select"></select>
+            <label class="chat-shell-control">Provider
+              <select id="chat-provider-select" class="chat-shell-select"></select>
             </label>
-            <label>Model
-              <select id="chat-model-select"></select>
+            <label class="chat-shell-control">Model
+              <select id="chat-model-select" class="chat-shell-select"></select>
             </label>
-            <label>Variant <input id="chat-variant-input" type="text"></label>
-            <label>Agent
-              <select id="chat-agent-select"></select>
+            <label class="chat-shell-control">Variant <input id="chat-variant-input" class="chat-shell-text" type="text"></label>
+            <label class="chat-shell-control">Agent
+              <select id="chat-agent-select" class="chat-shell-select"></select>
             </label>
-            <button id="chat-model-save-btn" type="button">Save model</button>
+            <button id="chat-model-save-btn" class="chat-shell-action" type="button">Save model</button>
           </div>
-          <label>Session
-            <select id="coordinator-chat-session-select" class="coordinator-chat-session-select" aria-label="Coordinator chat session"></select>
+          <label class="chat-shell-control">Session
+            <select id="coordinator-chat-session-select" class="chat-shell-select coordinator-chat-session-select" aria-label="Coordinator chat session"></select>
           </label>
           <details class="chat-shell-open-menu" data-open-in-opencode data-surface="coordinator">
             <summary class="chat-shell-action" title="Open this OpenCode session elsewhere">Open in OpenCode</summary>
@@ -300,8 +304,8 @@
               <p class="chat-shell-open-menu-status" data-open-in-opencode-status role="status" hidden></p>
             </div>
           </details>
-          <button id="coordinator-chat-clear-btn" type="button" title="Start a new coordinator session — the current conversation is kept and can be reopened from the Session selector">New session</button>
-          <button id="coordinator-chat-toggle-btn" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
+          <button id="coordinator-chat-clear-btn" class="chat-shell-action" type="button" title="Start a new coordinator session — the current conversation is kept and can be reopened from the Session selector">New session</button>
+          <button id="coordinator-chat-toggle-btn" class="chat-shell-action" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
         </div>
         <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
           <div class="chat-transcript-wrap">
@@ -548,19 +552,21 @@
       </label>
       <label>Test command <input id="drawer-landing-test-command" type="text" placeholder="e.g. cargo test (blank = board fallback)"></label>
       <label>Custom / PR command <textarea id="drawer-landing-custom-command" rows="2" placeholder="optional; required for custom, default PR command for pr-only"></textarea></label>
-      <button id="drawer-landing-choice-btn" type="button">Land with this choice</button>
+      <button id="drawer-landing-choice-btn" class="primary" type="button">Land with this choice</button>
       <button id="drawer-landing-cancel-btn" type="button">Cancel landing</button>
       <p class="muted">The board could not confidently infer how to land this card (see the landing comment). Your choice is saved to <code>.opencode/landing.md</code> in the main checkout — local board state, not committed — so future approvals are deterministic.</p>
     </div>
 
-    <div class="drawer-actions">
-      <button id="drawer-save-btn" type="button">Save</button>
-      <button id="drawer-delete-btn" type="button">Delete</button>
-      <button id="drawer-approve-btn" type="button" hidden>Approve</button>
+    <div class="drawer-actions drawer-actions-status">
+      <button id="drawer-approve-btn" class="primary" type="button" hidden>Approve</button>
+      <button id="drawer-request-changes-btn" type="button" hidden>Request changes</button>
       <button id="drawer-retry-btn" type="button" hidden>Retry</button>
       <button id="drawer-interrupt-btn" type="button" hidden>Interrupt</button>
-      <button id="drawer-request-changes-btn" type="button" hidden>Request changes</button>
-      <label><input id="drawer-include-comments" type="checkbox" checked> Include unsent comments</label>
+      <label class="drawer-actions-note" hidden><input id="drawer-include-comments" type="checkbox" checked> Include unsent comments</label>
+    </div>
+    <div class="drawer-actions drawer-actions-manage">
+      <button id="drawer-save-btn" type="button">Save</button>
+      <button id="drawer-delete-btn" class="danger" type="button">Delete</button>
       <button id="drawer-view-session-btn" type="button">Jump into session</button>
       <button id="drawer-view-diff-btn" type="button">View Diff</button>
     </div>
@@ -610,9 +616,9 @@
           <p class="chat-shell-open-menu-status" data-open-in-opencode-status role="status" hidden></p>
         </div>
       </details>
-      <button id="session-viewer-create-task-btn" class="session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
-      <button id="session-viewer-refresh-btn" type="button">Refresh</button>
-      <button id="session-viewer-close-btn" type="button">Close</button>
+      <button id="session-viewer-create-task-btn" class="chat-shell-action session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
+      <button id="session-viewer-refresh-btn" class="chat-shell-action" type="button">Refresh</button>
+      <button id="session-viewer-close-btn" class="chat-shell-action" type="button">Close</button>
     </div>
     <div class="chat-transcript-wrap sv-transcript-wrap">
       <div id="session-viewer-body" class="session-viewer-body chat-shell-transcript" role="log" aria-live="polite" aria-label="Session conversation" tabindex="0">

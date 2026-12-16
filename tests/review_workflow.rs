@@ -40,6 +40,19 @@ fn temp_root() -> PathBuf {
     std::fs::canonicalize(&root).expect("temp root canonicalizes")
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ReviewerScript {
+    #[default]
+    None,
+    ProgressThenTerminal {
+        terminal_after_ms: u64,
+    },
+    ProgressThenFrozen {
+        progress_ms: u64,
+    },
+    ContinuousProgress,
+}
+
 #[derive(Default)]
 struct FakeState {
     session_counter: usize,
@@ -53,6 +66,57 @@ struct FakeState {
     diff: Value,
     fail_prompt: bool,
     fail_create_session: bool,
+    reviewer_active: bool,
+    reviewer_script: ReviewerScript,
+    reviewer_prompt_at: Option<std::time::Instant>,
+    reviewer_fetch_counter: u64,
+}
+
+fn reviewer_progress_item(counter: u64) -> Value {
+    json!({
+        "id": "msg_rev_progress",
+        "role": "assistant",
+        "finish": "tool-calls",
+        "time": { "created": 1000.0 },
+        "content": [
+            { "type": "text", "text": format!("still reviewing progress {counter}") },
+            {
+                "type": "tool",
+                "name": "shell",
+                "state": { "status": "running", "input": { "command": format!("step {counter}") } }
+            }
+        ],
+    })
+}
+
+fn reviewer_frozen_item() -> Value {
+    json!({
+        "id": "msg_rev_progress",
+        "role": "assistant",
+        "finish": "tool-calls",
+        "time": { "created": 1000.0 },
+        "content": [
+            { "type": "text", "text": "still reviewing progress frozen" },
+            {
+                "type": "tool",
+                "name": "shell",
+                "state": { "status": "running", "input": { "command": "step frozen" } }
+            }
+        ],
+    })
+}
+
+fn reviewer_terminal_item() -> Value {
+    json!({
+        "id": "msg_rev_terminal",
+        "role": "assistant",
+        "finish": "stop",
+        "time": { "created": 2000.0, "completed": 2001.0 },
+        "content": [{
+            "type": "text",
+            "text": "REVIEW_VERDICT: approve\nREVIEW_FEEDBACK: Progressed past the idle window and finished correctly."
+        }],
+    })
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -139,6 +203,10 @@ async fn fake_session_prompt(
     }
     st.prompts.push((id.clone(), text.clone()));
     if id != "card_ses_1" {
+        if st.reviewer_script != ReviewerScript::None {
+            st.reviewer_prompt_at = Some(std::time::Instant::now());
+            st.reviewer_fetch_counter = 0;
+        }
         if let Some(reply) = st.replies.pop_front() {
             st.messages
                 .entry(id)
@@ -155,7 +223,27 @@ async fn fake_session_messages(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let st = state.lock().expect("fake state lock");
+    let mut st = state.lock().expect("fake state lock");
+    if id != "card_ses_1" && st.reviewer_script != ReviewerScript::None {
+        st.reviewer_fetch_counter += 1;
+        let counter = st.reviewer_fetch_counter;
+        let elapsed_ms = st
+            .reviewer_prompt_at
+            .map(|started| started.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let item = match &st.reviewer_script {
+            ReviewerScript::ProgressThenTerminal { terminal_after_ms }
+                if elapsed_ms >= *terminal_after_ms =>
+            {
+                reviewer_terminal_item()
+            }
+            ReviewerScript::ProgressThenFrozen { progress_ms } if elapsed_ms >= *progress_ms => {
+                reviewer_frozen_item()
+            }
+            _ => reviewer_progress_item(counter),
+        };
+        return Ok(Json(json!({ "data": [item] })));
+    }
     let entries: Vec<(String, String)> = if id == "card_ses_1" {
         st.card_messages
             .iter()
@@ -204,9 +292,20 @@ async fn fake_interrupt(
     Ok(Json(json!({ "data": {} })))
 }
 
-async fn fake_active(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+async fn fake_active(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    Ok(Json(json!({ "data": {} })))
+    let st = state.lock().expect("fake state lock");
+    if !st.reviewer_active {
+        return Ok(Json(json!({ "data": {} })));
+    }
+    let mut data = serde_json::Map::new();
+    for index in 1..=st.session_counter {
+        data.insert(format!("rev_ses_{index}"), json!({}));
+    }
+    Ok(Json(json!({ "data": data })))
 }
 
 async fn fake_session_list(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -445,6 +544,35 @@ where
     }
     let card = fetch_card(s, card_id).await;
     panic!("timed out waiting for {what}; last card: {card}");
+}
+
+async fn wait_for_card_within<F>(
+    s: &Setup,
+    card_id: &str,
+    mut pred: F,
+    what: &str,
+    timeout: std::time::Duration,
+) -> Value
+where
+    F: FnMut(&Value) -> bool,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let card = fetch_card(s, card_id).await;
+        if pred(&card) {
+            return card;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {what} within {timeout:?}; last card: {card}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn configure_reviewer_script(s: &Setup, script: ReviewerScript) {
+    let mut st = s.fake.lock().expect("fake lock");
+    st.reviewer_active = true;
+    st.reviewer_script = script;
 }
 
 async fn set_card_session(s: &Setup, card_id: &str, session_id: &str, worktree: Option<&str>) {
@@ -1197,5 +1325,246 @@ async fn reviewer_prompt_failure_marks_failed_needs_human() {
             .unwrap_or("")
             .contains("prompt"),
         "review_error names prompt failure: {card}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer timeout is an idle/no-progress timeout (reset by progress),
+// bounded by an overall 10x cap — not a fixed wall-clock deadline
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reviewer_progress_past_idle_timeout_is_not_interrupted() {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 1;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id =
+        create_project(&s, "Progress Past Idle", &s.root.join("progress-past-idle")).await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, "Reviewer progresses past idle window").await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    // Session stays active and its transcript keeps changing (new text +
+    // running tool part on every poll) for ~1.6s, then returns a terminal
+    // approve reply. With a 1s idle timeout this must not be interrupted.
+    configure_reviewer_script(
+        &s,
+        ReviewerScript::ProgressThenTerminal {
+            terminal_after_ms: 1600,
+        },
+    );
+
+    let started = std::time::Instant::now();
+    tick(&s).await;
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| {
+            card["review_status"] == json!("approved") || card["review_status"] == json!("failed")
+        },
+        "reviewer progress past idle outcome",
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        card["review_status"],
+        json!("approved"),
+        "actively progressing reviewer must not be interrupted at the fixed 1s deadline; elapsed {elapsed:?} card: {card}"
+    );
+    assert_eq!(card["review_verdict"], json!("approve"), "card: {card}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1400),
+        "reviewer should run past the 1s idle window while progressing; elapsed {elapsed:?} card: {card}"
+    );
+    let review_error = card["review_error"].as_str().unwrap_or("");
+    assert!(
+        !review_error.contains("timed out"),
+        "progressing reviewer must not record a timeout; card: {card}"
+    );
+    {
+        let st = s.fake.lock().expect("fake lock");
+        assert!(
+            !st.interrupts.iter().any(|id| id == "rev_ses_1"),
+            "progressing reviewer session must not be interrupted; interrupts: {:?}",
+            st.interrupts
+        );
+    }
+}
+
+#[tokio::test]
+async fn reviewer_idle_timeout_fires_after_progress_stops() {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 1;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id = create_project(
+        &s,
+        "Idle After Progress",
+        &s.root.join("idle-after-progress"),
+    )
+    .await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, "Reviewer goes idle after progress").await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    // Session stays active, progresses for ~600ms, then its transcript
+    // freezes (still active, running tool part, no terminal reply). The
+    // idle timeout should fire ~1s after that last progress (~1.6s after
+    // the prompt), not at the fixed 1s wall-clock mark from the start.
+    configure_reviewer_script(&s, ReviewerScript::ProgressThenFrozen { progress_ms: 600 });
+
+    let started = std::time::Instant::now();
+    tick(&s).await;
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| card["review_status"] == json!("failed"),
+        "reviewer idle timeout after progress stops",
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card stays in review: {card}"
+    );
+    assert_eq!(card["review_verdict"], json!("needs_human"), "card: {card}");
+    assert!(
+        card["review_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "review_error names timeout: {card}"
+    );
+    assert!(
+        s.fake
+            .lock()
+            .expect("fake lock")
+            .interrupts
+            .iter()
+            .any(|id| id == "rev_ses_1"),
+        "idle-timed-out reviewer session is interrupted"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1400),
+        "idle timeout must be measured from last progress (~600ms of progress + 1s idle), not the fixed wall-clock deadline from the start; elapsed {elapsed:?} card: {card}"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_overall_cap_bounds_continuous_progress() {
+    let s = bootstrap_with_config(temp_root(), |config| {
+        config.review_timeout_secs = 1;
+        config.review_poll_interval_ms = 10;
+    })
+    .await;
+    let project_id = create_project(&s, "Overall Cap", &s.root.join("overall-cap")).await;
+    let _ = put_settings(
+        &s,
+        &project_id,
+        &json!({
+            "review": {
+                "mode": "ai",
+                "reviewer_agent": "reviewer",
+                "auto_approve": false
+            }
+        }),
+    )
+    .await;
+    let card_id = create_review_card(&s, &project_id, "Reviewer never stops progressing").await;
+    set_card_session(&s, &card_id, "card_ses_1", None).await;
+    // Session stays active and keeps changing its transcript on every
+    // poll forever. The 1s idle timeout must keep resetting, but the
+    // overall cap (10x = 10s) must eventually interrupt it.
+    configure_reviewer_script(&s, ReviewerScript::ContinuousProgress);
+
+    let started = std::time::Instant::now();
+    tick(&s).await;
+    let card = wait_for_card_within(
+        &s,
+        &card_id,
+        |card| card["review_status"] == json!("failed"),
+        "reviewer overall cap bounds continuous progress",
+        std::time::Duration::from_secs(25),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card stays in review: {card}"
+    );
+    assert_eq!(card["review_verdict"], json!("needs_human"), "card: {card}");
+    assert!(
+        card["review_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "review_error names timeout at overall cap: {card}"
+    );
+    assert!(
+        s.fake
+            .lock()
+            .expect("fake lock")
+            .interrupts
+            .iter()
+            .any(|id| id == "rev_ses_1"),
+        "capped reviewer session is interrupted"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(5),
+        "continuously progressing reviewer must run past the 1s idle window up to the overall cap; elapsed {elapsed:?} card: {card}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "overall cap (10x the 1s idle timeout) must bound total wait near 10s; elapsed {elapsed:?} card: {card}"
+    );
+}
+
+#[test]
+fn review_timeout_docs_describe_idle_timeout() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+        .expect("README.md readable");
+    let line = readme
+        .lines()
+        .find(|line| line.contains("REVIEW_TIMEOUT_SECS"))
+        .expect("README documents REVIEW_TIMEOUT_SECS");
+    let lower = line.to_ascii_lowercase();
+    assert!(
+        lower.contains("idle"),
+        "REVIEW_TIMEOUT_SECS documentation must describe an idle/no-progress timeout reset by progress; line: {line}"
+    );
+    assert!(
+        lower.contains("10×")
+            || lower.contains("10x")
+            || lower.contains("10 ×")
+            || lower.contains("10 *")
+            || lower.contains("10 times"),
+        "REVIEW_TIMEOUT_SECS documentation must describe the overall cap of 10x; line: {line}"
     );
 }

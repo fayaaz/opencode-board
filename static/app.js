@@ -6232,6 +6232,26 @@ function setColumnCollapsed(listId, collapsed) {
   }
 }
 
+// BEGIN board-column-header-pure
+function normalizeColumnHeaderLabel(value) {
+  return String(value == null ? "" : value)
+    .toLowerCase()
+    .replace(/[\s_-]+/g, " ")
+    .trim();
+}
+
+function columnHeaderLabels(list) {
+  const name = list ? String(list.name == null ? "" : list.name).trim() : "";
+  const rawKind = list ? String(list.kind == null ? "" : list.kind).trim() : "";
+  const title = name || rawKind || "List";
+  const kindBadge =
+    rawKind && normalizeColumnHeaderLabel(rawKind) !== normalizeColumnHeaderLabel(title)
+      ? rawKind
+      : "";
+  return { title, kindBadge };
+}
+// END board-column-header-pure
+
 function renderBoard(data) {
   const columnsEl = $("board-columns");
   columnsEl.innerHTML = "";
@@ -6272,12 +6292,10 @@ function renderBoard(data) {
     visibleCount += cards.length;
 
     const heading = document.createElement("h3");
+    const headerLabels = columnHeaderLabels(list);
     const nameSpan = document.createElement("span");
     nameSpan.className = "column-name";
-    nameSpan.textContent = list.name || list.kind || "List";
-    const kindBadge = document.createElement("span");
-    kindBadge.className = "badge kind";
-    kindBadge.textContent = list.kind || "";
+    nameSpan.textContent = headerLabels.title;
     const countBadge = document.createElement("span");
     countBadge.className = "badge column-count";
     countBadge.textContent = String(allCards.length);
@@ -6298,7 +6316,15 @@ function renderBoard(data) {
       sortIndicator.textContent = "↕";
       sortIndicator.title = "Manual order";
     }
-    heading.append(nameSpan, kindBadge, countBadge, sortIndicator);
+    heading.append(nameSpan);
+    if (headerLabels.kindBadge) {
+      const kindBadge = document.createElement("span");
+      kindBadge.className = "badge kind";
+      kindBadge.textContent = headerLabels.kindBadge;
+      heading.append(kindBadge);
+    }
+    heading.append(countBadge);
+    heading.append(sortIndicator);
 
     // Column controls: collapse to a narrow rail, inline rename, and
     // display-reorder via list position (swap positions with the
@@ -7530,6 +7556,11 @@ async function openDrawer(card) {
   // Conditional action buttons based on the card's list kind.
   $("drawer-approve-btn").hidden = currentCardKind !== "review";
   $("drawer-request-changes-btn").hidden = currentCardKind !== "review";
+  // "Include unsent comments" only applies to Request changes.
+  const includeCommentsLabel = $("drawer-include-comments")
+    ? $("drawer-include-comments").closest("label")
+    : null;
+  if (includeCommentsLabel) includeCommentsLabel.hidden = currentCardKind !== "review";
   const retryBtnEl = $("drawer-retry-btn");
   retryBtnEl.hidden = !(
     currentCardKind === "blocked" || pendingAcceptance
@@ -10242,6 +10273,7 @@ function renderSessionPermissions(list, cardId) {
     for (const [label, reply] of replies) {
       const btn = document.createElement("button");
       btn.type = "button";
+      if (reply === "reject") btn.className = "danger";
       btn.textContent = label;
       btn.addEventListener("click", async () => {
         try {
@@ -11446,6 +11478,7 @@ function renderPermission(perm) {
   for (const [label, reply] of replies) {
     const btn = document.createElement("button");
     btn.type = "button";
+    if (reply === "reject") btn.className = "danger";
     btn.textContent = label;
     btn.addEventListener("click", async () => {
       try {

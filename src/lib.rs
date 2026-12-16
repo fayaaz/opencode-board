@@ -105,8 +105,12 @@ pub struct Config {
     /// of truth for landing; there is no per-project board-side
     /// landing configuration.
     pub landing_test_command: String,
-    /// Maximum time an AI review session may take before the review is
-    /// marked failed/needs-human (env `REVIEW_TIMEOUT_SECS`, default 300).
+    /// AI review reviewer-session *idle/no-progress* timeout (env
+    /// `REVIEW_TIMEOUT_SECS`, default 300): resets whenever the reviewer
+    /// transcript makes progress (assistant texts/parts/tool progress),
+    /// with an overall cap of 10x this value from prompt start. Expiry
+    /// (no progress, or past the cap) interrupts the session and marks
+    /// the review failed/needs-human.
     pub review_timeout_secs: u64,
     /// Poll interval while waiting for an AI reviewer reply (env
     /// `REVIEW_POLL_INTERVAL_MS`, default 200).
@@ -10477,11 +10481,16 @@ async fn run_reviewer_session(
     let timeout_secs = timeout_override_secs
         .unwrap_or(state.review_timeout_secs)
         .max(1);
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(timeout_secs);
+    // The reviewer timeout is an idle/no-progress window (reset by transcript
+    // progress), bounded by an overall hard cap of 10x from prompt start.
+    let idle_timeout = std::time::Duration::from_secs(timeout_secs);
+    let started = tokio::time::Instant::now();
+    let mut idle_deadline = started + idle_timeout;
+    let hard_deadline = started + idle_timeout.saturating_mul(10);
     let poll_interval =
         std::time::Duration::from_millis(state.review_poll_interval_ms.max(1));
     let mut previous_reply_snapshot: Option<String> = None;
+    let mut previous_transcript_snapshot: Option<String> = None;
     loop {
         match sqlx::query(
             "SELECT c.review_status AS review_status, c.landing_status AS landing_status, \
@@ -10522,28 +10531,24 @@ async fn run_reviewer_session(
             Err(_) => {}
         }
         let now_instant = tokio::time::Instant::now();
-        if now_instant >= deadline {
-            let _ = state
-                .oc_post(
-                    &format!("/api/session/{session_id}/interrupt"),
-                    &json!({}),
-                )
-                .await;
-            return Err((
-                Some(session_id),
-                ReviewerRunError::Failed(format!(
-                    "reviewer session timed out after {timeout_secs}s"
-                )),
-            ));
-        }
-        let remaining = deadline - now_instant;
-        tokio::time::sleep(poll_interval.min(remaining)).await;
+        let sleep_for = idle_deadline
+            .saturating_duration_since(now_instant)
+            .min(poll_interval);
+        tokio::time::sleep(sleep_for).await;
         match state
             .oc_get_value(&format!("/api/session/{session_id}/message"))
             .await
         {
             Ok(value) => {
                 let texts = extract_assistant_texts(&value);
+                let transcript_snapshot = chat_messages_snapshot(&value, &texts.join("\n"));
+                if !transcript_snapshot.is_empty()
+                    && previous_transcript_snapshot.as_deref() != Some(transcript_snapshot.as_str())
+                {
+                    idle_deadline =
+                        (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
+                }
+                previous_transcript_snapshot = Some(transcript_snapshot);
                 if !texts.is_empty() {
                     let active = match state.oc_get_value("/api/session/active").await {
                         Ok(active_value) => parse_active_sessions(&active_value),
@@ -10567,6 +10572,23 @@ async fn run_reviewer_session(
                 }
             }
             Err(_err) => {}
+        }
+        let now_after_fetch = tokio::time::Instant::now();
+        if now_after_fetch >= idle_deadline {
+            let _ = state
+                .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
+                .await;
+            let error = if now_after_fetch >= hard_deadline {
+                format!(
+                    "reviewer session timed out after {}s idle window \
+                     (overall cap of {}s reached)",
+                    timeout_secs,
+                    timeout_secs.saturating_mul(10)
+                )
+            } else {
+                format!("reviewer session timed out after {timeout_secs}s")
+            };
+            return Err((Some(session_id), ReviewerRunError::Failed(error)));
         }
     }
 }

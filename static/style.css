@@ -53,6 +53,8 @@ h1, h2, h3 { color: var(--text); }
 .health-dot.ok { background: var(--ok); }
 .health-dot.bad { background: var(--danger); }
 .message { margin: 8px 18px 0; color: var(--warn); font-family: var(--font-mono); font-size: 12px; min-height: 1em; }
+/* An empty status line must not reserve a gap under the header. */
+.message:empty { display: none; }
 
 /* Auth */
 #auth-view { max-width: 400px; margin: 64px auto; padding: 0 16px; }
@@ -87,8 +89,12 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 #projects-list button:hover { background: var(--panel-2); color: var(--text); }
 #projects-list button.active { background: var(--panel-2); color: var(--text); box-shadow: inset 2px 0 0 var(--text); }
 #board-area { flex: 1; min-width: 0; padding: 16px 20px; background: var(--bg); }
-.board-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.board-toolbar h2 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+/* Title left, actions grouped on the right (and wrapped as one block on
+   narrow screens) instead of one action floating in the middle. */
+.board-toolbar { display: flex; align-items: center; justify-content: flex-start; flex-wrap: wrap; gap: 8px; }
+.board-toolbar h2 { margin: 0; margin-right: auto; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+.board-toolbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.board-toolbar button { flex: none; }
 
 /* "Now" strip: flat lanes separated by hairlines. */
 #board-now-strip { display: flex; flex-direction: row; gap: 0; align-items: stretch; margin: 12px 0 4px; padding: 12px 0; background: transparent; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
@@ -115,7 +121,7 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 .column.drag-over { background: var(--panel-2); outline: 1px dashed var(--accent); outline-offset: -6px; }
 .column h3 { font-family: var(--font-mono); margin: 2px 0 10px; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .column-head-actions { display: inline-flex; gap: 4px; align-items: center; margin-left: auto; flex: none; }
-.column-head-actions button { padding: 1px 7px; font-size: 12px; line-height: 1.5; }
+.column-head-actions button { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; min-height: 20px; padding: 1px 6px; font-size: 12px; line-height: 1.5; }
 .column-rename-input { flex: 0 1 140px; min-width: 80px; padding: 2px 6px; font-size: 12px; text-transform: none; letter-spacing: normal; }
 /* Collapsed column: a narrow rail showing only the vertical column name,
    its card count, and the expand button. Cards/quick-add are hidden but
@@ -129,6 +135,9 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 .column-collapsed .column-rename-btn, .column-collapsed .column-move-left-btn, .column-collapsed .column-move-right-btn { display: none; }
 .cards { display: flex; flex-direction: column; gap: 8px; min-height: 40px; }
 .card-chat-btn { align-self: flex-start; margin-top: 6px; padding: 3px 9px; font-size: 11.5px; line-height: 1.3; }
+/* Inside the card meta row the button must share the badges' baseline
+   instead of being nudged down by the standalone margin. */
+.card-meta .card-chat-btn { align-self: center; margin-top: 0; }
 .card-chat-btn:hover { border-color: var(--accent); color: var(--accent); }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; cursor: grab; transition: background-color .15s ease, border-color .15s ease; }
 .card:hover { background: var(--panel-2); border-color: var(--border-strong); }
@@ -201,12 +210,19 @@ button.danger:hover:not(:disabled) { background: rgba(237, 90, 90, .1); border-c
 /* Card drawer (overlay pane). Opening it is a new chat surface, so it
    uses the same quick fade as new chat messages. */
 .drawer { position: fixed; top: 0; right: 0; height: 100vh; width: min(460px, 95vw); background: var(--panel); border-left: 1px solid var(--border); z-index: 50; padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; box-shadow: -12px 0 32px rgba(0, 0, 0, .5); animation: chat-fade-in var(--chat-fade-duration) cubic-bezier(.23, 1, .32, 1) both; }
-.drawer-header { display: flex; justify-content: space-between; align-items: center; }
-.drawer-header h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.drawer-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.drawer-header h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; font-size: 16px; font-weight: 600; }
+.drawer-header button { flex: none; }
 .drawer h3 { font-family: var(--font-mono); font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); margin: 8px 0 0; }
 .drawer-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .drawer-actions label { flex-direction: row; align-items: center; gap: 6px; }
+.drawer-actions button { flex: 0 0 auto; }
+.drawer-actions-note { flex: 1 1 100%; }
 input[type="checkbox"] { width: auto; }
+/* The global label rule stacks fields vertically; a checkbox label is one
+   inline row (otherwise the checkbox stretches and its text drops below). */
+.checkbox-label { flex-direction: row; align-items: center; gap: 6px; }
+.checkbox-label input[type="checkbox"] { flex: none; width: auto; margin: 0; }
 .drawer-meta { margin: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .drawer-meta dt { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); min-width: 84px; padding-top: 2px; }
 .drawer-meta dd { margin: 0; font-family: var(--font-mono); font-size: 12px; color: var(--text-body); word-break: break-all; }
@@ -263,18 +279,19 @@ input[type="checkbox"] { width: auto; }
    .coordinator-chat-* and .sv-* selectors below stay as compatibility
    aliases for the message classes the shared renderer emits. */
 .chat-shell-host { min-height: 0; }
-.chat-shell { display: flex; flex-direction: column; min-height: 0; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-.chat-shell-header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.chat-shell { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.chat-shell-header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.chat-shell-header-spacer { flex: 1; }
 .chat-shell-identity { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .chat-shell-title { margin: 0; font-family: var(--font-mono); font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
 .chat-shell-subtitle { font-family: var(--font-mono); font-size: 11px; color: var(--faint); word-break: break-all; }
 .chat-shell-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
-.chat-shell-control { display: flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); }
+.chat-shell-control { display: flex; flex-direction: row; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); }
 .chat-shell-select { max-width: 132px; padding: 2px 5px; font-size: 11px; background: var(--panel-2); color: var(--text-body); border: 1px solid var(--border); border-radius: 4px; }
 .chat-shell-text { width: 62px; padding: 2px 5px; font-size: 11px; background: var(--panel-2); color: var(--text-body); border: 1px solid var(--border); border-radius: 4px; }
 .chat-shell-status { font-family: var(--font-mono); font-size: 10.5px; color: var(--faint); }
 .chat-shell-header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.chat-shell-action { padding: 3px 8px; font-size: 11px; line-height: 1.25; }
+.chat-shell-action { display: inline-flex; align-items: center; padding: 3px 8px; font-size: 11px; line-height: 1.25; }
 /* "Open in OpenCode" header menu: native <details> so it stays keyboard
    reachable; the panel overlays the transcript instead of reflowing it. */
 .chat-shell-open-menu { position: relative; }
@@ -290,7 +307,7 @@ input[type="checkbox"] { width: auto; }
 /* The shared shell clips its rounded corners; let the header menu escape
    while it is open (the transcript is untouched). */
 .chat-shell:has(.chat-shell-open-menu[open]) { overflow: visible; }
-.chat-shell-transcript { display: flex; flex-direction: column; gap: 14px; padding: 14px; overflow-y: auto; flex: 1; min-height: 120px; max-height: 52vh; }
+.chat-shell-transcript { display: flex; flex-direction: column; gap: 14px; padding: 14px; overflow-y: auto; flex: 1; min-height: 0; max-height: 52vh; }
 .chat-modal .chat-shell-transcript { max-height: none; }
 .chat-shell-transcript-details { border-top: 1px solid var(--border); background: var(--panel); }
 .chat-shell-transcript-details > summary { padding: 8px 12px; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); cursor: pointer; }
@@ -299,10 +316,10 @@ input[type="checkbox"] { width: auto; }
 .chat-shell-permissions { padding: 0 14px; }
 .chat-shell-permissions:empty { display: none; }
 .chat-shell-composer { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-top: 1px solid var(--border); background: var(--panel); }
-.chat-shell-composer-row { display: flex; align-items: flex-end; gap: 8px; }
+.chat-shell-composer-row { display: flex; align-items: stretch; gap: 8px; }
 .chat-shell-input { flex: 1; background: transparent; border: none; padding: 2px 4px; resize: vertical; min-height: 44px; font-family: inherit; font-size: 14px; color: var(--text-body); }
 .chat-shell-input:focus { outline: none; box-shadow: none; }
-.chat-shell-composer-actions { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
+.chat-shell-composer-actions { display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; align-items: stretch; }
 .chat-shell-attach { font-family: var(--font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); cursor: pointer; }
 .chat-shell-file { display: none; }
 .chat-shell-send, .chat-shell-stop { align-self: stretch; }
@@ -339,7 +356,6 @@ input[type="checkbox"] { width: auto; }
 .chat-modal-panel { position: relative; display: flex; flex-direction: column; width: min(860px, 100vw); height: 100vh; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -12px 0 32px rgba(0, 0, 0, .5); }
 .chat-modal-panel .session-viewer { flex: 1; min-height: 0; max-height: none; border: none; border-radius: 0; }
 .chat-modal-panel .chat-shell { flex: 1; min-height: 0; border: none; border-radius: 0; }
-.chat-modal-panel .chat-shell-transcript { min-height: 0; }
 .chat-modal-close { position: absolute; top: 8px; right: 10px; z-index: 2; padding: 2px 8px; font-size: 18px; line-height: 1.2; background: transparent; border: 1px solid transparent; color: var(--muted); cursor: pointer; }
 .chat-modal-close:hover { color: var(--text); border-color: var(--border); }
 .chat-modal .chat-shell-header { padding-right: 44px; }
@@ -415,8 +431,8 @@ input[type="checkbox"] { width: auto; }
 .coordinator-chat-activity { border-top: 1px solid var(--border); }
 .chat-queued-label { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--warn); }
 .coordinator-chat-messages-wrap { position: relative; }
-.chat-jump-latest { position: absolute; left: 50%; transform: translateX(-50%); bottom: 12px; z-index: 5; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer; box-shadow: 0 4px 14px rgba(0, 0, 0, .35); }
-.chat-jump-latest:hover { border-color: var(--accent); }
+.chat-jump-latest { position: absolute; right: 12px; bottom: 12px; z-index: 5; width: auto; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--accent); background: var(--panel-3); color: var(--text); font-size: 12px; cursor: pointer; box-shadow: 0 6px 20px rgba(0, 0, 0, .45); }
+.chat-jump-latest:hover { border-color: var(--accent); color: var(--text); }
 .chat-jump-latest[hidden] { display: none; }
 .session-jump-latest { bottom: 58px; }
 .session-chat-composer { display: flex; gap: 8px; align-items: flex-end; padding: 10px; border-top: 1px solid var(--border); background: var(--panel); }
@@ -472,7 +488,6 @@ input[type="checkbox"] { width: auto; }
 .badge.source-session-badge { color: var(--ok); border-color: var(--ok); }
 .card.from-session, .card.source-session-linked { border-color: var(--accent-strong); outline: 1px solid var(--accent); }
 .card.highlighted-card, .card.highlight-source-session { outline: 2px solid var(--warn); outline-offset: 1px; border-color: var(--warn); }
-.sv-unknown { font-size: 11px; }
 
 /* Chat parity (OPENCO-18): one shared chat shell for coordinator chat and
    card-session modal, focused modal popup for "Jump into session", rich
@@ -482,17 +497,11 @@ body.chat-modal-open { overflow: hidden; }
 @keyframes chat-modal-in { from { opacity: 0; } to { opacity: 1; } }
 .session-chat-modal.session-viewer { position: fixed; z-index: 100; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(920px, 94vw); height: min(92dvh, 900px); max-height: 92dvh; border-radius: 12px; box-shadow: 0 24px 80px rgba(0, 0, 0, .6); animation: chat-modal-in 160ms ease-out both; }
 .session-chat-modal .chat-transcript-wrap, .session-chat-modal .sv-transcript-wrap { flex: 1; min-height: 0; }
-.chat-shell { display: flex; flex-direction: column; min-width: 0; }
-.chat-shell-header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
-.chat-shell-header-spacer { flex: 1; }
-.chat-shell-status { font-family: var(--font-mono); font-size: 11.5px; color: var(--faint); }
 .chat-shell-status.is-running { color: var(--accent); }
 .chat-shell-status.is-waiting { color: var(--warn); }
 .chat-shell-status.is-reconnecting { color: var(--warn); }
 .chat-shell-status.is-refreshing { color: var(--muted); }
-.chat-shell-transcript { min-height: 0; }
 .chat-transcript-wrap { position: relative; display: flex; flex-direction: column; min-width: 0; }
-.chat-jump-latest { position: absolute; right: 12px; bottom: 12px; z-index: 5; border-radius: 999px; border-color: var(--accent); color: var(--text); background: var(--panel-3); box-shadow: 0 6px 20px rgba(0, 0, 0, .45); }
 .chat-typing { font-family: var(--font-mono); font-size: 12px; color: var(--accent); padding: 6px 14px; border-top: 1px solid var(--border); background: var(--panel-2); }
 .chat-composer { display: flex; flex-direction: column; gap: 8px; }
 .chat-composer-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -880,7 +889,7 @@ summary:focus-visible, .chat-shell-transcript:focus-visible { outline: 1px solid
   color: inherit;
 }
 
-.landing-setup-dialog label {
+.landing-setup-dialog label:not(.checkbox-label) {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
@@ -889,6 +898,12 @@ summary:focus-visible, .chat-shell-transcript:focus-visible { outline: 1px solid
 .landing-setup-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: 0.5rem;
+  padding-top: 0.25rem;
 }
+.landing-setup-actions button { flex: 0 0 auto; }
+.settings-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.settings-actions button { flex: 1 1 auto; }
 .drawer-landing-preview { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; max-height: 220px; overflow: auto; }

@@ -174,7 +174,7 @@ OpenCode on port 49374) — override them on any other host.
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). Must match the host uid/gid that owns the project directories, so files the board writes on the host (ticket/landing worktrees and the agent files copied into them) are not root-owned. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
 | `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved project landing settings, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's AGENTS.md](#landing-follows-the-projects-agentsmd)); optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). |
-| `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session timeout and poll interval (per-project review workflows; mode `human` never starts a reviewer). |
+| `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session idle/no-progress timeout and poll interval: it resets whenever the reviewer transcript makes progress (assistant texts, message parts, tool call status or completion timestamps), up to an overall cap of 10× the idle timeout from prompt start (per-project review workflows; mode `human` never starts a reviewer). |
 | `DATABASE_URL` | `sqlite:/data/board.db?mode=rwc` | Fixed in compose; points at the `board-data` volume. Not normally overridden. |
 | `BOARD_URL` | `http://127.0.0.1:$PORT` | Public board URL advertised to dispatched agents in their prompt for the `board` CLI (see [Agent `board` CLI](#agent-board-cli)). The binary sets it from `PORT` when unset; set it explicitly (e.g. to the host's LAN URL) if agents cannot reach the board on loopback. `BOARD_PUBLIC_URL` is accepted as an alias. |
 
@@ -731,8 +731,9 @@ card (`review_status`, `review_verdict`, `review_feedback`, `review_agent`,
 plus a nested `review` object and `reviewer_*` aliases) and shown in the
 card UI. Reviewer sessions never receive board API tokens, and card-scoped
 API tokens still cannot call human-only approve/landing-choice endpoints
-or merge directly. Reviewer failure, timeout (`REVIEW_TIMEOUT_SECS`,
-default 300) or an unparseable verdict marks the review failed with
+or merge directly. Reviewer failure, timeout (`REVIEW_TIMEOUT_SECS`, an
+idle/no-progress timeout reset by reviewer progress with an overall cap
+of 10× the idle window, default 300) or an unparseable verdict marks the review failed with
 `review_verdict: "needs_human"`, leaves the card in Review and posts a
 failure comment so a human can take over.
 
