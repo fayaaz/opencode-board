@@ -9246,6 +9246,21 @@ struct WorkflowCommandResult {
     timed_out: bool,
     output_tail: String,
     session_id: Option<String>,
+    session_kind: String,
+    fallback_reason: Option<String>,
+}
+
+/// Human-readable audit suffix naming the host session that ran a workflow
+/// command and whether it was the implementer session, a card-start session,
+/// or a short-lived fallback (plus why a fallback was needed).
+fn workflow_session_label(outcome: &WorkflowCommandResult) -> String {
+    let sid = outcome.session_id.as_deref().unwrap_or("?");
+    match outcome.fallback_reason.as_deref() {
+        Some(reason) if !reason.is_empty() => {
+            format!("host session {sid} ({}; {reason})", outcome.session_kind)
+        }
+        _ => format!("host session {sid} ({})", outcome.session_kind),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -9268,6 +9283,9 @@ struct WorkflowCommandRequest {
     cwd: String,
     env: Vec<(String, String)>,
     timeout_secs: u64,
+    /// Directory for a newly created short-lived host session (the project
+    /// main checkout); the command's own cwd is passed explicitly in `cwd`.
+    session_directory: String,
     session_target: WorkflowSessionTarget,
 }
 
@@ -9445,6 +9463,30 @@ async fn check_workflow_session_availability(
             return WorkflowSessionAvailability::Busy;
         }
     }
+    // A session waiting on a permission prompt or an agent question/form is
+    // busy too: do not interleave a workflow prompt into that turn.
+    if let Ok(form_value) = state
+        .oc_get_value(&format!(
+            "/api/session/{}/form",
+            encode_path_segment(session_id)
+        ))
+        .await
+    {
+        if !parse_pending_questions(&form_value).is_empty() {
+            return WorkflowSessionAvailability::Busy;
+        }
+    }
+    if let Ok(permission_value) = state
+        .oc_get_value(&format!(
+            "/api/session/{}/permission",
+            encode_path_segment(session_id)
+        ))
+        .await
+    {
+        if !parse_permission_requests(&permission_value).is_empty() {
+            return WorkflowSessionAvailability::Busy;
+        }
+    }
     if let Ok(list_value) = state.oc_get_value("/api/session").await {
         if let Some(entries) = workflow_session_list_entries(&list_value) {
             let found = entries.into_iter().find(|(key_id, item)| {
@@ -9495,13 +9537,25 @@ async fn check_workflow_session_availability(
 /// archived/deleted), otherwise create a new short-lived host session. The
 /// boolean result is `true` for a newly created short-lived session that must
 /// be cleaned up afterwards.
+struct ResolvedWorkflowSession {
+    session_id: String,
+    ephemeral: bool,
+    session_kind: &'static str,
+    fallback_reason: Option<String>,
+}
+
 async fn resolve_workflow_target_session(
     state: &AppState,
     req: &WorkflowCommandRequest,
-) -> Result<(String, bool), String> {
+) -> Result<ResolvedWorkflowSession, String> {
     match &req.session_target {
         WorkflowSessionTarget::Existing(session_id) => {
-            return Ok((session_id.clone(), false));
+            return Ok(ResolvedWorkflowSession {
+                session_id: session_id.clone(),
+                ephemeral: false,
+                session_kind: "card-start/implementer session",
+                fallback_reason: None,
+            });
         }
         WorkflowSessionTarget::ReuseOrNew(reusable) => {
             if let Some(reusable) = reusable
@@ -9523,7 +9577,12 @@ async fn resolve_workflow_target_session(
                 match availability {
                     WorkflowSessionAvailability::Usable
                     | WorkflowSessionAvailability::Unknown => {
-                        return Ok((reusable.to_owned(), false));
+                        return Ok(ResolvedWorkflowSession {
+                            session_id: reusable.to_owned(),
+                            ephemeral: false,
+                            session_kind: "implementer session",
+                            fallback_reason: None,
+                        });
                     }
                     WorkflowSessionAvailability::Busy => {
                         tracing::info!(
@@ -9531,6 +9590,17 @@ async fn resolve_workflow_target_session(
                             purpose = req.purpose,
                             "implementer card session is busy; falling back to a short-lived host workflow session"
                         );
+                        let session_id =
+                            create_workflow_host_session(state, &req.session_directory).await?;
+                        return Ok(ResolvedWorkflowSession {
+                            session_id,
+                            ephemeral: true,
+                            session_kind: "short-lived session",
+                            fallback_reason: Some(
+                                "implementer session stayed busy; fell back to a short-lived session"
+                                    .to_owned(),
+                            ),
+                        });
                     }
                     WorkflowSessionAvailability::MissingOrArchived => {
                         tracing::info!(
@@ -9538,13 +9608,29 @@ async fn resolve_workflow_target_session(
                             purpose = req.purpose,
                             "implementer card session is missing or archived; starting a short-lived host workflow session"
                         );
+                        let session_id =
+                            create_workflow_host_session(state, &req.session_directory).await?;
+                        return Ok(ResolvedWorkflowSession {
+                            session_id,
+                            ephemeral: true,
+                            session_kind: "short-lived session",
+                            fallback_reason: Some(
+                                "implementer session missing or archived; fell back to a short-lived session"
+                                    .to_owned(),
+                            ),
+                        });
                     }
                 }
             }
         }
     }
-    let session_id = create_workflow_host_session(state, &req.cwd).await?;
-    Ok((session_id, true))
+    let session_id = create_workflow_host_session(state, &req.session_directory).await?;
+    Ok(ResolvedWorkflowSession {
+        session_id,
+        ephemeral: true,
+        session_kind: "short-lived session",
+        fallback_reason: None,
+    })
 }
 
 async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<String, String> {
@@ -9634,14 +9720,17 @@ async fn run_host_workflow_command(
     .await
     .map_err(|err| format!("could not record workflow command run: {err}"))?;
 
-    let (mut session_id, mut ephemeral_session) =
-        match resolve_workflow_target_session(state, &req).await {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                mark_workflow_run_failed(&state.pool, &run_id).await;
-                return Err(err);
-            }
-        };
+    let resolved = match resolve_workflow_target_session(state, &req).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            mark_workflow_run_failed(&state.pool, &run_id).await;
+            return Err(err);
+        }
+    };
+    let mut session_id = resolved.session_id;
+    let mut ephemeral_session = resolved.ephemeral;
+    let mut session_kind = resolved.session_kind.to_owned();
+    let mut fallback_reason = resolved.fallback_reason;
     let _ = sqlx::query("UPDATE workflow_command_runs SET session_id = ? WHERE id = ?")
         .bind(&session_id)
         .bind(&run_id)
@@ -9673,7 +9762,7 @@ async fn run_host_workflow_command(
         // The implementer session may have been deleted/archived between the
         // availability check and prompt; fall back to a fresh short-lived
         // host session rather than failing the command outright.
-        match create_workflow_host_session(state, &req.cwd).await {
+        match create_workflow_host_session(state, &req.session_directory).await {
             Ok(fresh_session_id) => {
                 tracing::info!(
                     reused_session_id = %session_id,
@@ -9683,6 +9772,11 @@ async fn run_host_workflow_command(
                 );
                 session_id = fresh_session_id;
                 ephemeral_session = true;
+                session_kind = "short-lived session".to_owned();
+                fallback_reason = Some(
+                    "implementer session could not be prompted; fell back to a short-lived session"
+                        .to_owned(),
+                );
                 let _ = sqlx::query(
                     "UPDATE workflow_command_runs SET session_id = ? WHERE id = ?",
                 )
@@ -9783,6 +9877,13 @@ async fn run_host_workflow_command(
         .await;
         if ephemeral_session {
             cleanup_workflow_session(state, &session_id).await;
+        } else {
+            let _ = state
+                .oc_post(
+                    &format!("/api/session/{session_id}/interrupt"),
+                    &json!({}),
+                )
+                .await;
         }
         return Ok(WorkflowCommandResult {
             status: format!("timed out after {timeout_secs} second(s)"),
@@ -9790,6 +9891,8 @@ async fn run_host_workflow_command(
             timed_out: true,
             output_tail: String::new(),
             session_id: Some(session_id),
+            session_kind,
+            fallback_reason,
         });
     }
 
@@ -9819,15 +9922,29 @@ async fn run_host_workflow_command(
                 timed_out: reported_timed_out,
                 output_tail,
                 session_id: Some(session_id),
+                session_kind,
+                fallback_reason,
             })
         }
-        "timed_out" => Ok(WorkflowCommandResult {
-            status: format!("timed out after {timeout_secs} second(s)"),
-            success: false,
-            timed_out: true,
-            output_tail: String::new(),
-            session_id: Some(session_id),
-        }),
+        "timed_out" => {
+            if !ephemeral_session {
+                let _ = state
+                    .oc_post(
+                        &format!("/api/session/{session_id}/interrupt"),
+                        &json!({}),
+                    )
+                    .await;
+            }
+            Ok(WorkflowCommandResult {
+                status: format!("timed out after {timeout_secs} second(s)"),
+                success: false,
+                timed_out: true,
+                output_tail: String::new(),
+                session_id: Some(session_id),
+                session_kind,
+                fallback_reason,
+            })
+        }
         other => Err(format!(
             "host workflow command run {run_id} did not complete ({other}); ensure the \
              opencode-board plugin with workflow command support is installed and can \
@@ -10087,6 +10204,7 @@ async fn run_pre_worktree_command(
             cwd: project_directory.to_owned(),
             env: envs,
             timeout_secs,
+            session_directory: project_directory.to_owned(),
             session_target: WorkflowSessionTarget::Existing(session_id.to_owned()),
         },
     )
@@ -10098,16 +10216,16 @@ async fn run_pre_worktree_command(
         )),
         Ok(outcome) if outcome.timed_out => Err(format!(
             "pre-worktree command timed out after {timeout_secs} seconds: `{command}` \
-             (host OpenCode session {sid} did not report a result; ensure the \
+             ({}, cwd {project_directory}, did not report a result; ensure the \
              opencode-board plugin with workflow command support is installed and can \
              reach the board callback URL)",
-            sid = outcome.session_id.as_deref().unwrap_or("?")
+            workflow_session_label(&outcome)
         )),
         Ok(outcome) if outcome.success => {
+            let label = workflow_session_label(&outcome);
             let tail = outcome.output_tail;
-            let sid = outcome.session_id.as_deref().unwrap_or("?");
             let mut body = format!(
-                "Pre-worktree command succeeded: `{command}` (exit 0, host session {sid})"
+                "Pre-worktree command succeeded: `{command}` (exit 0, {label}, cwd {project_directory})"
             );
             if !tail.is_empty() {
                 body.push_str("\n\nOutput tail:\n");
@@ -10117,16 +10235,16 @@ async fn run_pre_worktree_command(
             Ok(())
         }
         Ok(outcome) => {
+            let label = workflow_session_label(&outcome);
             let tail = outcome.output_tail;
-            let sid = outcome.session_id.as_deref().unwrap_or("?");
             if tail.is_empty() {
                 Err(format!(
-                    "pre-worktree command failed: `{command}` ({}, host session {sid})",
+                    "pre-worktree command failed: `{command}` ({}, {label}, cwd {project_directory})",
                     outcome.status
                 ))
             } else {
                 Err(format!(
-                    "pre-worktree command failed: `{command}` ({}, host session {sid}): {tail}",
+                    "pre-worktree command failed: `{command}` ({}, {label}, cwd {project_directory}): {tail}",
                     outcome.status
                 ))
             }
@@ -16939,6 +17057,7 @@ async fn run_pre_landing_command(
             cwd: main_dir.to_owned(),
             env: envs,
             timeout_secs,
+            session_directory: main_dir.to_owned(),
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
@@ -17006,6 +17125,7 @@ async fn append_post_landing_command_step(
             cwd: main_dir.to_owned(),
             env: envs,
             timeout_secs,
+            session_directory: main_dir.to_owned(),
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
@@ -17021,9 +17141,9 @@ async fn append_post_landing_command_step(
             };
             steps.push(format!(
                 "post-landing-command: `landing.post_landing_command` `{command}` passed \
-                 in main checkout ({}, host session {}){tail}",
+                 in main checkout ({}, {}, cwd {main_dir}){tail}",
                 outcome.status,
-                outcome.session_id.as_deref().unwrap_or("?")
+                workflow_session_label(&outcome)
             ));
         }
         Ok(outcome) => {
@@ -17034,13 +17154,13 @@ async fn append_post_landing_command_step(
             };
             steps.push(format!(
                 "post-landing-command: `landing.post_landing_command` `{command}` {} in \
-                 main checkout ({}, host session {}){tail}; the landing itself already \
+                 main checkout ({}, {}, cwd {main_dir}){tail}; the landing itself already \
                  completed and stays landed (remedy: fix the command configured as \
                  `landing.post_landing_command` in project settings and run it manually \
                  if needed)",
                 if outcome.timed_out { "timed out" } else { "failed" },
                 outcome.status,
-                outcome.session_id.as_deref().unwrap_or("?")
+                workflow_session_label(&outcome)
             ));
         }
         Err(err) => {
@@ -17848,9 +17968,9 @@ async fn run_landing(state: AppState, card_id: String) {
                 };
                 steps.push(format!(
                     "pre-landing-command: `landing.pre_landing_command` `{pre_landing_command}` \
-                     passed in main checkout ({}, host session {}){tail}",
+                     passed in main checkout ({}, {}, cwd {main_dir}){tail}",
                     outcome.status,
-                    outcome.session_id.as_deref().unwrap_or("?")
+                    workflow_session_label(&outcome)
                 ));
             }
             Ok(outcome) => {
@@ -17859,17 +17979,17 @@ async fn run_landing(state: AppState, card_id: String) {
                 } else {
                     format!("; output tail: {}", outcome.output_tail)
                 };
-                let sid = outcome.session_id.as_deref().unwrap_or("?");
+                let label = workflow_session_label(&outcome);
                 let detail = if outcome.timed_out {
                     format!(
                         "pre-landing command `landing.pre_landing_command` `{pre_landing_command}` \
-                         did not finish in the main checkout ({}, host session {sid}){tail}",
+                         did not finish in the main checkout ({}, {label}, cwd {main_dir}){tail}",
                         outcome.status
                     )
                 } else {
                     format!(
                         "pre-landing command `landing.pre_landing_command` `{pre_landing_command}` \
-                         failed in the main checkout ({}, host session {sid}){tail}",
+                         failed in the main checkout ({}, {label}, cwd {main_dir}){tail}",
                         outcome.status
                     )
                 };
@@ -18391,6 +18511,7 @@ async fn run_landing(state: AppState, card_id: String) {
                 cwd: main_dir.clone(),
                 env: envs,
                 timeout_secs,
+                session_directory: main_dir.clone(),
                 session_target: WorkflowSessionTarget::ReuseOrNew(
                     card_session_id.clone(),
                 ),
@@ -18405,9 +18526,9 @@ async fn run_landing(state: AppState, card_id: String) {
                     format!("; output tail: {}", outcome.output_tail)
                 };
                 steps.push(format!(
-                    "custom-landing: `{command}` passed in main checkout ({}, host session {}){tail}",
+                    "custom-landing: `{command}` passed in main checkout ({}, {}, cwd {main_dir}){tail}",
                     outcome.status,
-                    outcome.session_id.as_deref().unwrap_or("?")
+                    workflow_session_label(&outcome)
                 ));
             }
             Ok(outcome) => {
@@ -18422,10 +18543,10 @@ async fn run_landing(state: AppState, card_id: String) {
                     &project_id,
                     "custom-landing",
                     &format!(
-                        "custom landing command `{command}` {} in the main checkout ({}, host session {}){tail}",
+                        "custom landing command `{command}` {} in the main checkout ({}, {}, cwd {main_dir}){tail}",
                         if outcome.timed_out { "timed out" } else { "failed" },
                         outcome.status,
-                        outcome.session_id.as_deref().unwrap_or("?")
+                        workflow_session_label(&outcome)
                     ),
                     "fix the cause reported by the custom landing command, then approve \
                      again (the command is re-run on retry; make external side effects such \
@@ -18760,6 +18881,7 @@ async fn run_landing(state: AppState, card_id: String) {
                 cwd: test_working_dir.clone(),
                 env: envs,
                 timeout_secs: state.landing_test_command_timeout_secs,
+                session_directory: main_dir.clone(),
                 session_target: WorkflowSessionTarget::ReuseOrNew(
                     card_session_id.clone(),
                 ),
@@ -18769,8 +18891,8 @@ async fn run_landing(state: AppState, card_id: String) {
         match test_result {
             Ok(outcome) if outcome.success => {
                 steps.push(format!(
-                    "test: `{command}` passed (working directory: {test_working_dir}, host session {})",
-                    outcome.session_id.as_deref().unwrap_or("?")
+                    "test: `{command}` passed (working directory: {test_working_dir}, {})",
+                    workflow_session_label(&outcome)
                 ));
             }
             Ok(outcome) => {
@@ -18788,9 +18910,9 @@ async fn run_landing(state: AppState, card_id: String) {
                     "test",
                     &format!(
                         "landing test command failed: `{command}` (test {} in \
-                         working directory {test_working_dir}, host session {}){detail}",
+                         working directory {test_working_dir}, {}){detail}",
                         outcome.status,
-                        outcome.session_id.as_deref().unwrap_or("?")
+                        workflow_session_label(&outcome)
                     ),
                     "fix the failure on the ticket branch so the AGENTS.md \
                      test-command passes in the configured landing test working \

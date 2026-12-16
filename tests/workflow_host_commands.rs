@@ -92,6 +92,7 @@ struct FakeState {
     worktree_dir: String,
     project_list: Value,
     session_list: Value,
+    created_session_directories: Vec<String>,
     /// When true, do not auto-execute workflow commands (test drives callback).
     manual_workflow: bool,
     /// When true, report a successful result without running the shell command
@@ -136,9 +137,20 @@ async fn fake_create_session(
     body: Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let _ = body_text(&body);
+    let raw = body_text(&body);
+    let directory = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("location")
+                .and_then(|loc| loc.get("directory"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
     let mut st = state.lock().expect("fake lock");
     st.sessions += 1;
+    st.created_session_directories.push(directory);
     let id = format!("wf_ses_{}", st.sessions);
     st.active.insert(id.clone());
     Ok(Json(json!({ "data": { "id": id } })))
@@ -1256,8 +1268,8 @@ async fn landing_reuses_usable_implementer_session_for_pre_tests_post_and_logs_i
     assert_eq!(prompts[2].cwd, main.display().to_string());
     let comments = comments_text(&s, &card_id).await;
     assert!(
-        comments.contains(&format!("host session {existing}")),
-        "landing steps should log the session that executed each command: {comments}"
+        comments.contains(&format!("host session {existing} (implementer session)")),
+        "landing steps should log the implementer session that executed each command: {comments}"
     );
     let st = s.fake.lock().expect("fake lock");
     assert_eq!(st.sessions, 0, "no short-lived session should be created when reusing");
@@ -1288,7 +1300,7 @@ async fn run_fallback_scenario(kind: &str) -> (Vec<WorkflowPrompt>, Vec<String>,
         "busy" => "impl_busy",
         _ => unreachable!(),
     };
-    let (s, _main, _worktree, _project_id, card_id) = prepare_landing_card(
+    let (s, main, _worktree, _project_id, card_id) = prepare_landing_card(
         &format!("fallback-{kind}"),
         Some(card_session),
         list,
@@ -1327,8 +1339,25 @@ async fn run_fallback_scenario(kind: &str) -> (Vec<WorkflowPrompt>, Vec<String>,
         "{kind}: short-lived sessions should be cleaned up: prompts={prompts:?} deleted={deleted:?} interrupted={interrupted:?}"
     );
     assert!(
-        comments.contains(&format!("host session {}", prompts[0].session_id)),
-        "{kind}: landing comment should log the fallback host session: {comments}"
+        comments.contains(&format!("host session {} (short-lived session", prompts[0].session_id)),
+        "{kind}: landing comment should log the short-lived fallback host session: {comments}"
+    );
+    let expected_reason = match kind {
+        "busy" => "busy",
+        "archived" => "archived",
+        "deleted" => "missing or archived",
+        _ => "",
+    };
+    assert!(
+        comments.contains(expected_reason),
+        "{kind}: landing comment should log the fallback reason ({expected_reason}): {comments}"
+    );
+    assert!(
+        st.created_session_directories
+            .iter()
+            .all(|dir| dir == &main.display().to_string()),
+        "{kind}: short-lived fallback sessions should be created in the project main checkout: {:?}",
+        st.created_session_directories
     );
     (prompts, deleted, interrupted, comments)
 }
@@ -1405,6 +1434,11 @@ async fn pre_worktree_session_is_repointed_to_ticket_worktree_and_same_session_r
     assert_eq!(card["worktree_dir"], json!(worktree_str));
     let st = s.fake.lock().expect("fake lock");
     assert_eq!(st.sessions, 1, "no second implementer session should be created");
+    assert_eq!(
+        st.created_session_directories,
+        vec![main.display().to_string()],
+        "card-start session should be created in the project main checkout"
+    );
     assert_eq!(
         st.moved_sessions,
         vec![(setup_session.clone(), worktree_str.clone())],

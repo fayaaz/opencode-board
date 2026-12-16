@@ -229,10 +229,12 @@ to it (no second implementer session). On failure/timeout the session is
 cleaned up and no worktree or implementer prompt is created. Approval/landing
 commands (`pre_landing_command`, `test_commands`, `custom_command`/
 `pr_command`, `post_landing_command`) reuse the implementer's existing card
-session when it still exists and is usable (waiting briefly if busy, falling
-back to a new short-lived session when archived/deleted/busy); post-landing
-uses the same routing, preferring the implementer session again if it is
-usable by then. Each prompt carries an explicit per-command `cwd`
+session when it still exists and is usable (waiting briefly if busy/running
+or waiting on a permission/question, falling back to a new short-lived
+session in the project main checkout when archived/deleted/busy, and logging
+which session kind ran the step plus any fallback reason); post-landing uses
+the same routing, preferring the implementer session again if it is usable
+by then. Each prompt carries an explicit per-command `cwd`
 (the implementer session's own directory is the ticket worktree, while
 landing hooks/tests may target main or the landing worktree) and the
 callback uses the per-run token, so it keeps working after Done revokes the

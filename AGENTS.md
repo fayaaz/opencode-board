@@ -542,9 +542,12 @@ completed (for rebase-ff, after the rebase), with a bounded timeout
 (default 1800s) and the same `BOARD_*` env vars. Approval/landing commands
 (`pre_landing_command`, test commands, `custom_command`/`pr_command`, and
 `post_landing_command`) reuse the usable implementer session or fall back
-to a short-lived host session if it is archived/deleted or stays busy;
-short-lived sessions are cleaned up, never counted as card attempts, and
-each landing step logs the executing host session id. `post_landing_command`
+to a short-lived host session if it is archived/deleted or stays busy
+(including waiting on a permission/question); short-lived sessions are
+created in the project main checkout using the configured/default agent,
+cleaned up, never counted as card attempts, and each landing step logs the
+executing host session id plus whether it was the implementer session or a
+short-lived fallback (and why), with explicit cwd/exit status/output tail. `post_landing_command`
 also reuses the implementer session after Done revokes card tokens because
 workflow callbacks use the per-run token; if approval fell back to a
 short-lived session, post-landing still prefers the implementer session

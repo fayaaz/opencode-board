@@ -945,13 +945,17 @@ canonical AGENTS.md example):
   commands (`pre_landing_command`, test commands, `custom_command`/
   `pr_command`, and `post_landing_command`) reuse the usable implementer
   session or fall back to a short-lived session if it is archived/deleted
-  or stays busy; `post_landing_command` runs in the main checkout with the
-  same routing (always preferring the implementer session if it exists by
-  then, never a permanent dedicated post session), keeps non-fatal logged-
-  only failure/timeout behavior, and uses the per-run command token so it
-  works after Done revokes card tokens. Short-lived sessions are cleaned
-  up, each step logs the executing session id, and explicit per-command
-  cwd is preserved. A plan listing no test-command falls back to the
+  or stays busy/running a turn/waiting on a permission or question;
+  `post_landing_command` runs in the main checkout with the same routing
+  (always preferring the implementer session if it exists by then, never a
+  permanent dedicated post session), keeps non-fatal logged-only failure/
+  timeout behavior, and uses the per-run command token so it works after
+  Done revokes card tokens. Short-lived fallback sessions are created in
+  the project main checkout, cleaned up after the result, and never
+  increment card attempts; each step logs the executing session id plus
+  whether it was the implementer session or a short-lived fallback (with
+  the fallback reason), explicit per-command cwd, exit status and output
+  tail. A plan listing no test-command falls back to the
   board's `LANDING_TEST_COMMAND` env var (logged as a step on the card).
 - `conflict-policy:` is free text quoted on the card when a merge
   conflict aborts landing, alongside the conflicted file list.
