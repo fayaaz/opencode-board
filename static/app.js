@@ -53,6 +53,7 @@ let coordinatorChatGeneration = 0;
 let providersModelsGeneration = 0;
 let coordinatorChatSessions = [];
 let activeCoordinatorSessionId = null;
+let coordinatorChatSessionFilter = "";
 let pendingChatAttachments = [];
 let coordinatorChatBuiltins = [];
 let coordinatorChatOpencodeAgents = [];
@@ -895,6 +896,139 @@ function chatCopyButton(text) {
   btn.dataset.copyText = String(text == null ? "" : text);
   bindChatCopyButton(btn);
   return btn;
+}
+
+function chatMessageActions(messageId, surface) {
+  const id = String(messageId == null ? "" : messageId).trim();
+  if (!id) return null;
+  // Child/standalone session views render another session's transcript:
+  // never offer actions that would target the card's own session.
+  if (surface === "session" && viewedSessionId) return null;
+  const actions = document.createElement("div");
+  actions.className = "chat-message-actions";
+  const forkBtn = document.createElement("button");
+  forkBtn.type = "button";
+  forkBtn.className = "chat-fork-btn";
+  forkBtn.textContent = "Fork";
+  forkBtn.title = "Fork a new session from this message";
+  forkBtn.addEventListener("click", () => forkChatMessage(surface, id));
+  actions.appendChild(forkBtn);
+  const revertBtn = document.createElement("button");
+  revertBtn.type = "button";
+  revertBtn.className = "chat-revert-btn";
+  revertBtn.textContent = "Revert";
+  revertBtn.title = "Revert the session to this message";
+  revertBtn.addEventListener("click", () => revertChatMessage(surface, id));
+  actions.appendChild(revertBtn);
+  return actions;
+}
+
+async function forkChatMessage(surface, messageId) {
+  const id = String(messageId == null ? "" : messageId).trim();
+  if (!id) {
+    setMessage("Cannot fork: missing message id.");
+    return false;
+  }
+  if (
+    !confirm(
+      "Fork a new session from this message? The original session is kept."
+    )
+  ) {
+    return false;
+  }
+  const payload = { message_id: id };
+  try {
+    if (surface === "coordinator") {
+      if (!currentProjectId || isAllProjectsView) {
+        setMessage("Select a project first.");
+        return false;
+      }
+      const pid = currentProjectId;
+      const localId = String(activeCoordinatorSessionId || "").trim();
+      if (!localId) {
+        setMessage("No active coordinator session to fork.");
+        return false;
+      }
+      await fetchJson(
+        `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(localId)}/fork`,
+        jsonOptions("POST", payload)
+      );
+      await loadCoordinatorChat(pid).catch(() => {});
+      setMessage("Forked coordinator session from message.");
+      return true;
+    }
+    if (!currentCard || !currentCard.id) {
+      setMessage("Open a card session first.");
+      return false;
+    }
+    const cardId = currentCard.id;
+    const result = await fetchJson(
+      `/api/cards/${cardId}/session-fork`,
+      jsonOptions("POST", payload)
+    );
+    if (result && result.session_id) {
+      currentCard.session_id = result.session_id;
+    }
+    resetSessionViewNavigation();
+    await loadSessionMessages(cardId).catch(() => {});
+    setMessage("Forked card session from message.");
+    return true;
+  } catch (e) {
+    setMessage("Failed to fork session from message: " + e.message);
+    return false;
+  }
+}
+
+async function revertChatMessage(surface, messageId) {
+  const id = String(messageId == null ? "" : messageId).trim();
+  if (!id) {
+    setMessage("Cannot revert: missing message id.");
+    return false;
+  }
+  if (
+    !confirm(
+      "Revert this session to this message? Later messages are rolled back."
+    )
+  ) {
+    return false;
+  }
+  const payload = { message_id: id };
+  try {
+    if (surface === "coordinator") {
+      if (!currentProjectId || isAllProjectsView) {
+        setMessage("Select a project first.");
+        return false;
+      }
+      const pid = currentProjectId;
+      const localId = String(activeCoordinatorSessionId || "").trim();
+      if (!localId) {
+        setMessage("No active coordinator session to revert.");
+        return false;
+      }
+      await fetchJson(
+        `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(localId)}/revert`,
+        jsonOptions("POST", payload)
+      );
+      await loadCoordinatorChat(pid).catch(() => {});
+      setMessage("Reverted coordinator session to message.");
+      return true;
+    }
+    if (!currentCard || !currentCard.id) {
+      setMessage("Open a card session first.");
+      return false;
+    }
+    const cardId = currentCard.id;
+    await fetchJson(
+      `/api/cards/${cardId}/session-revert`,
+      jsonOptions("POST", payload)
+    );
+    await loadSessionMessages(cardId).catch(() => {});
+    setMessage("Reverted card session to message.");
+    return true;
+  } catch (e) {
+    setMessage("Failed to revert session to message: " + e.message);
+    return false;
+  }
 }
 
 function decorateCodeBlocks(root) {
@@ -4640,10 +4774,20 @@ function handleCoordinatorInboxEvent(data) {
 function populateCoordinatorChatSessionSelect(sessions, activeId) {
   const select = $("coordinator-chat-session-select");
   if (!select) return;
-  const list = Array.isArray(sessions) ? sessions : [];
-  const wanted = activeId || (list.find((s) => s && s.is_active) || {}).id || "";
+  const all = Array.isArray(sessions) ? sessions : [];
+  const wanted = activeId || (all.find((s) => s && s.is_active) || {}).id || "";
+  const filterText = String(coordinatorChatSessionFilter || "").trim().toLowerCase();
+  const list = filterText
+    ? all.filter((session) => {
+        if (!session) return false;
+        return [session.title, session.label, session.preview]
+          .filter((value) => value != null && value !== "")
+          .map((value) => String(value).toLowerCase())
+          .some((value) => value.includes(filterText));
+      })
+    : all;
   select.innerHTML = "";
-  if (!list.length) {
+  if (!all.length) {
     const opt = document.createElement("option");
     opt.value = "";
     opt.textContent = "No session yet";
@@ -4665,12 +4809,109 @@ function populateCoordinatorChatSessionSelect(sessions, activeId) {
     select.appendChild(opt);
   }
   if (wanted && !selectedSeen) {
+    const activeSession = all.find((s) => s && String(s.id || "") === String(wanted));
     const opt = document.createElement("option");
     opt.value = wanted;
-    opt.textContent = "Session";
+    opt.textContent =
+      (activeSession && (activeSession.label || activeSession.title)) || "Session";
     select.appendChild(opt);
   }
-  select.value = wanted || list[0].id || "";
+  select.value = wanted || (list[0] && list[0].id) || "";
+}
+
+async function renameCoordinatorChatSession(localId) {
+  if (!currentProjectId || isAllProjectsView) {
+    setMessage("Select a project first.");
+    return false;
+  }
+  const pid = currentProjectId;
+  const targetId = String(localId || activeCoordinatorSessionId || "").trim();
+  if (!targetId) {
+    setMessage("Select a coordinator session to rename.");
+    return false;
+  }
+  const existing = (Array.isArray(coordinatorChatSessions) ? coordinatorChatSessions : [])
+    .find((s) => s && String(s.id || "") === targetId);
+  const entered = prompt(
+    "Rename coordinator session",
+    (existing && existing.title) || ""
+  );
+  if (entered === null) return false;
+  const title = String(entered).trim();
+  if (!title) {
+    setMessage("Coordinator session title cannot be empty.");
+    return false;
+  }
+  try {
+    const result = await fetchJson(
+      `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(targetId)}`,
+      jsonOptions("PATCH", { title })
+    );
+    if (!coordinatorChatIsCurrent(pid)) return false;
+    if (result && result.upstream_synced === false) {
+      setMessage(
+        "Session renamed locally; " +
+          (result.upstream_note || "upstream title not synced.")
+      );
+    } else {
+      setMessage("Coordinator session renamed.");
+    }
+    await loadCoordinatorChat(pid);
+    return true;
+  } catch (e) {
+    if (coordinatorChatIsCurrent(pid)) {
+      setMessage("Failed to rename coordinator session: " + e.message);
+      await loadCoordinatorChat(pid).catch(() => {});
+    }
+    return false;
+  }
+}
+
+async function archiveCoordinatorChatSession(localId) {
+  if (!currentProjectId || isAllProjectsView) {
+    setMessage("Select a project first.");
+    return false;
+  }
+  const pid = currentProjectId;
+  const targetId = String(localId || activeCoordinatorSessionId || "").trim();
+  if (!targetId) {
+    setMessage("Select a coordinator session to archive.");
+    return false;
+  }
+  if (coordinatorChatSendInFlight) {
+    setMessage("Wait for the current Coordinator Chat message to finish before archiving a session.");
+    return false;
+  }
+  if (
+    !confirm(
+      "Archive this coordinator session? It will be hidden from the session list."
+    )
+  ) {
+    return false;
+  }
+  try {
+    const result = await fetchJson(
+      `/api/projects/${pid}/coordinator-chat/sessions/${encodeURIComponent(targetId)}`,
+      jsonOptions("DELETE")
+    );
+    if (!coordinatorChatIsCurrent(pid)) return false;
+    if (result && result.upstream_synced === false) {
+      setMessage(
+        "Session archived locally; " +
+          (result.upstream_note || "upstream archive not synced.")
+      );
+    } else {
+      setMessage("Coordinator session archived.");
+    }
+    await loadCoordinatorChat(pid);
+    return true;
+  } catch (e) {
+    if (coordinatorChatIsCurrent(pid)) {
+      setMessage("Failed to archive coordinator session: " + e.message);
+      await loadCoordinatorChat(pid).catch(() => {});
+    }
+    return false;
+  }
 }
 
 function stashCoordinatorDraftAndClearComposer() {
@@ -9856,6 +10097,15 @@ function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
     el.appendChild(actions);
   }
   if (copyText) el.appendChild(chatCopyButton(copyText));
+  if (kind === "user" || kind === "assistant") {
+    const msgId = msg.id != null ? String(msg.id).trim() : "";
+    if (msgId) {
+      const inSession = !($("session-viewer") && $("session-viewer").hidden);
+      const surface = inSession ? "session" : "coordinator";
+      const actionsEl = chatMessageActions(msgId, surface);
+      if (actionsEl) el.appendChild(actionsEl);
+    }
+  }
   decorateCodeBlocks(el);
   return el;
 }
@@ -9995,6 +10245,64 @@ async function openSessionById(sessionId) {
   }
   updateSessionViewNav();
   if (bodyEl) bodyEl.scrollTop = 0;
+}
+
+async function loadSessionInfo() {
+  const panel = $("session-viewer-session-info");
+  const titleEl = $("session-info-title");
+  const agentEl = $("session-info-agent");
+  const modelEl = $("session-info-model");
+  const createdEl = $("session-info-created");
+  const updatedEl = $("session-info-updated");
+  if (panel) panel.hidden = false;
+  const sessionId = String(currentSessionViewId() || "").trim();
+  const cardId = String((currentCard && currentCard.id) || lastSessionCardId || "").trim();
+  if (!sessionId && !cardId) {
+    if (titleEl) titleEl.textContent = "No session selected.";
+    if (agentEl) agentEl.textContent = "";
+    if (modelEl) modelEl.textContent = "";
+    if (createdEl) createdEl.textContent = "";
+    if (updatedEl) updatedEl.textContent = "";
+    return null;
+  }
+  if (titleEl) titleEl.textContent = "Loading session info…";
+  if (agentEl) agentEl.textContent = "";
+  if (modelEl) modelEl.textContent = "";
+  if (createdEl) createdEl.textContent = "";
+  if (updatedEl) updatedEl.textContent = "";
+  const url = cardId
+    ? `/api/cards/${encodeURIComponent(cardId)}/session-info` +
+      (sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "")
+    : `/api/sessions/${encodeURIComponent(sessionId)}/info`;
+  try {
+    const info = await fetchJson(url);
+    if (titleEl) titleEl.textContent = (info && info.title) || "Untitled session";
+    if (agentEl) agentEl.textContent = (info && info.agent) || "—";
+    const model =
+      info && info.model && typeof info.model === "object" ? info.model : {};
+    const providerId =
+      (info && info.provider_id) || model.providerID || model.provider_id || "";
+    const modelId =
+      (info && info.model_id) || model.id || model.modelID || model.model_id || "";
+    const variant = (info && info.variant) || model.variant || "";
+    if (modelEl) {
+      modelEl.textContent = modelId
+        ? formatProviderModel(providerId, modelId, variant)
+        : "default model";
+    }
+    if (createdEl) createdEl.textContent = (info && info.created_at) || "—";
+    if (updatedEl) updatedEl.textContent = (info && info.updated_at) || "—";
+    return info;
+  } catch (e) {
+    const message =
+      "Session info unavailable: " + (e && e.message ? e.message : String(e));
+    if (titleEl) titleEl.textContent = message;
+    if (agentEl) agentEl.textContent = "";
+    if (modelEl) modelEl.textContent = "";
+    if (createdEl) createdEl.textContent = "";
+    if (updatedEl) updatedEl.textContent = "";
+    return null;
+  }
 }
 
 async function openChildSession(childSessionId) {
@@ -12271,6 +12579,31 @@ function wireEvents() {
     });
   }
 
+  const coordinatorChatSessionFilterInput = $("coordinator-chat-session-filter");
+  if (coordinatorChatSessionFilterInput) {
+    coordinatorChatSessionFilterInput.addEventListener("input", (event) => {
+      coordinatorChatSessionFilter = event.target.value || "";
+      populateCoordinatorChatSessionSelect(
+        coordinatorChatSessions,
+        activeCoordinatorSessionId
+      );
+    });
+  }
+
+  const coordinatorChatSessionRenameBtn = $("coordinator-chat-session-rename-btn");
+  if (coordinatorChatSessionRenameBtn) {
+    coordinatorChatSessionRenameBtn.addEventListener("click", async () => {
+      await renameCoordinatorChatSession(activeCoordinatorSessionId);
+    });
+  }
+
+  const coordinatorChatSessionArchiveBtn = $("coordinator-chat-session-archive-btn");
+  if (coordinatorChatSessionArchiveBtn) {
+    coordinatorChatSessionArchiveBtn.addEventListener("click", async () => {
+      await archiveCoordinatorChatSession(activeCoordinatorSessionId);
+    });
+  }
+
   // "New session" (formerly "Clear chat"): starts a fresh coordinator
   // session instead of deleting history — the current conversation is
   // archived and stays reachable from the Session selector above.
@@ -12823,6 +13156,13 @@ function wireEvents() {
     viewSessionBtn.addEventListener("click", () => {
       if (!currentCard) return;
       openSessionChatModal();
+    });
+  }
+
+  const sessionInfoBtn = $("session-viewer-info-btn");
+  if (sessionInfoBtn) {
+    sessionInfoBtn.addEventListener("click", async () => {
+      await loadSessionInfo();
     });
   }
 

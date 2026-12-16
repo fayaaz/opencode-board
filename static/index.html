@@ -291,9 +291,14 @@
             </label>
             <button id="chat-model-save-btn" class="chat-shell-action" type="button">Save model</button>
           </div>
-          <label class="chat-shell-control">Session
-            <select id="coordinator-chat-session-select" class="chat-shell-select coordinator-chat-session-select" aria-label="Coordinator chat session"></select>
-          </label>
+          <div id="coordinator-chat-session-management" class="chat-session-management">
+            <label class="chat-shell-control">Session
+              <select id="coordinator-chat-session-select" class="chat-shell-select coordinator-chat-session-select" aria-label="Coordinator chat session"></select>
+            </label>
+            <input id="coordinator-chat-session-filter" class="chat-session-filter" type="search" placeholder="Filter sessions…" aria-label="Filter coordinator sessions by title" autocomplete="off">
+            <button id="coordinator-chat-session-rename-btn" class="chat-shell-action" type="button" title="Rename the active coordinator session">Rename</button>
+            <button id="coordinator-chat-session-archive-btn" class="chat-shell-action" type="button" title="Archive the active coordinator session">Archive</button>
+          </div>
           <details class="chat-shell-open-menu" data-open-in-opencode data-surface="coordinator">
             <summary class="chat-shell-action" title="Open this OpenCode session elsewhere">Open in OpenCode</summary>
             <div class="chat-shell-open-menu-panel" aria-label="Open in OpenCode">
@@ -617,8 +622,16 @@
         </div>
       </details>
       <button id="session-viewer-create-task-btn" class="chat-shell-action session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
+      <button id="session-viewer-info-btn" class="chat-shell-action" type="button" title="Show session info">Info</button>
       <button id="session-viewer-refresh-btn" class="chat-shell-action" type="button">Refresh</button>
       <button id="session-viewer-close-btn" class="chat-shell-action" type="button">Close</button>
+    </div>
+    <div id="session-viewer-session-info" class="sv-session-info" hidden>
+      <div class="sv-session-info-row"><span class="sv-session-info-label">Title</span><span id="session-info-title"></span></div>
+      <div class="sv-session-info-row"><span class="sv-session-info-label">Agent</span><span id="session-info-agent"></span></div>
+      <div class="sv-session-info-row"><span class="sv-session-info-label">Model</span><span id="session-info-model"></span></div>
+      <div class="sv-session-info-row"><span class="sv-session-info-label">Created</span><span id="session-info-created"></span></div>
+      <div class="sv-session-info-row"><span class="sv-session-info-label">Updated</span><span id="session-info-updated"></span></div>
     </div>
     <div class="chat-transcript-wrap sv-transcript-wrap">
       <div id="session-viewer-body" class="session-viewer-body chat-shell-transcript" role="log" aria-live="polite" aria-label="Session conversation" tabindex="0">
