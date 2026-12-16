@@ -7277,7 +7277,11 @@ function reviewBadgeText(card) {
   const status = card && card.review_status;
   const verdict = card && card.review_verdict;
   if (!status && !verdict) return "";
-  if (status === "reviewing") return "AI reviewing…";
+  if (status === "reviewing") {
+    const stale = !!(card.review && card.review.stale);
+    if (stale) return "AI reviewing… (stale, recovering)";
+    return "AI reviewing…";
+  }
   if (status === "failed") return "AI review failed";
   if (status === "needs_human") {
     return verdict === "request_changes" ? "AI: changes — needs human" : "AI needs human";
