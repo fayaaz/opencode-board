@@ -198,7 +198,7 @@ fn docs_describe_mounted_deployment_and_actual_plugin_capabilities() {
         assert_contains_ci(&content, "not", name);
         assert!(
             normalized_lower(&content).contains("openco-150"),
-            "{name} must say the bridge migration (OPENCO-150/151/152/153) has not landed"
+            "{name} must name the remaining bridge migration (OPENCO-150/...) as not landed"
         );
     }
 
@@ -209,7 +209,9 @@ fn docs_describe_mounted_deployment_and_actual_plugin_capabilities() {
         "service.json",
         "board_run_workflow_command",
         "board_report_workflow_command",
-        "does not yet provide a host file/git bridge",
+        "board_run_host_operation",
+        "host-operation bridge",
+        "host file/git bridge",
         "OPENCODE_PASSWORD_FILE",
         "PROJECTS_DIR",
         "OPENCODE_WORKTREE_DIR",
@@ -235,7 +237,9 @@ fn docs_describe_mounted_deployment_and_actual_plugin_capabilities() {
     for needle in [
         "board_run_workflow_command",
         "board_report_workflow_command",
-        "does not yet provide a host file/git bridge",
+        "board_run_host_operation",
+        "host-operation bridge",
+        "host file/git bridge",
         "identity",
         "PROJECTS_DIR",
         "OPENCODE_WORKTREE_DIR",
@@ -262,7 +266,9 @@ fn docs_describe_mounted_deployment_and_actual_plugin_capabilities() {
     for needle in [
         "board_run_workflow_command",
         "board_report_workflow_command",
-        "does not yet provide a host file/git bridge",
+        "board_run_host_operation",
+        "host-operation bridge",
+        "host file/git bridge",
         "identity mounts",
         "git",
         "OPENCO-150",

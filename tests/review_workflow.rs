@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/host_ops.rs"]
+mod host_ops;
+
 const EMAIL: &str = "admin@example.com";
 const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
@@ -345,7 +348,13 @@ async fn fake_session_prompt(
     }
     drop(st);
     if let Some(block) = workflow_block {
-        spawn_fake_host_workflow(block);
+        if block.get("kind").and_then(Value::as_str) == Some("host-operation") {
+            tokio::spawn(async move {
+                host_ops::spawn_fake_host_operation(block).await;
+            });
+        } else {
+            spawn_fake_host_workflow(block);
+        }
     }
     Ok(Json(json!({ "data": {} })))
 }
