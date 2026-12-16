@@ -1122,6 +1122,11 @@ ignored):
   description contains task-list items. Card JSON also carries
   `checklist_done` / `checklist_total` and a `checklist` object with the
   per-item state.
+- The card face shows only a short escaped Markdown preview of the
+  description (bounded to about 300 characters / four lines with a clean
+  ellipsis; long words and code wrap instead of overflowing). The complete
+  saved description is unchanged in storage/API and remains visible and
+  editable in the card drawer.
 - When a dispatched card's description contains a checklist, the dispatch
   prompt tells the agent to tick each item off (`- [ ]` → `- [x]`) as it
   completes it — via a `board update` CLI if one is available in the
