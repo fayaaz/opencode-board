@@ -13,19 +13,13 @@ const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-board-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("opencode-board-board-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
 /// A fresh, real directory that acts as the single configured project root.
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-board-root-{}",
-        Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("opencode-board-board-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -47,10 +41,7 @@ fn outside_dir() -> PathBuf {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -92,9 +83,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(
-            serde_json::to_string(payload).expect("payload should serialize"),
-        ),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -112,11 +103,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -157,12 +144,7 @@ async fn setup() -> (Router, String, PathBuf) {
     (app, cookie, root)
 }
 
-async fn create_project_ok(
-    app: Router,
-    cookie: &str,
-    name: &str,
-    directory: &Path,
-) -> Value {
+async fn create_project_ok(app: Router, cookie: &str, name: &str, directory: &Path) -> Value {
     let (status, _h, body) = post_json(
         app,
         "/api/projects",
@@ -396,7 +378,9 @@ async fn list_projects_contains_created_project() {
     let (status, _h, body) = get_json(app, "/api/projects", Some(&cookie)).await;
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    let projects = body.as_array().expect("GET /api/projects should return an array");
+    let projects = body
+        .as_array()
+        .expect("GET /api/projects should return an array");
     let found = projects
         .iter()
         .find(|project| project["id"] == created["id"])
@@ -412,8 +396,12 @@ async fn board_returns_six_seeded_lists_in_order_with_empty_cards() {
     let created = create_project_ok(app.clone(), &cookie, "Alpha", &dir).await;
     let project_id = created["id"].as_str().expect("project id").to_owned();
 
-    let (status, _h, board) =
-        get_json(app, &format!("/api/projects/{project_id}/board"), Some(&cookie)).await;
+    let (status, _h, board) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/board"),
+        Some(&cookie),
+    )
+    .await;
 
     assert_eq!(status, StatusCode::OK, "body: {board}");
     assert_eq!(board["project"]["id"], project_id);
@@ -421,11 +409,20 @@ async fn board_returns_six_seeded_lists_in_order_with_empty_cards() {
     assert_eq!(board["project"]["directory"], dir.display().to_string());
 
     let board_lists = lists(&board);
-    assert_eq!(board_lists.len(), 6, "board should have exactly 6 lists, got: {board}");
+    assert_eq!(
+        board_lists.len(),
+        6,
+        "board should have exactly 6 lists, got: {board}"
+    );
 
     let kinds: Vec<String> = board_lists
         .iter()
-        .map(|list| list["kind"].as_str().expect("list kind should be a string").to_owned())
+        .map(|list| {
+            list["kind"]
+                .as_str()
+                .expect("list kind should be a string")
+                .to_owned()
+        })
         .collect();
     assert_eq!(
         kinds,
@@ -441,7 +438,12 @@ async fn board_returns_six_seeded_lists_in_order_with_empty_cards() {
 
     let names: Vec<String> = board_lists
         .iter()
-        .map(|list| list["name"].as_str().expect("list name should be a string").to_owned())
+        .map(|list| {
+            list["name"]
+                .as_str()
+                .expect("list name should be a string")
+                .to_owned()
+        })
         .collect();
     assert_eq!(
         names,
@@ -460,7 +462,11 @@ async fn board_returns_six_seeded_lists_in_order_with_empty_cards() {
             list["id"].is_string() && !list["id"].as_str().unwrap().is_empty(),
             "each list should have a non-empty string id, got: {list}"
         );
-        assert_eq!(list["cards"], json!([]), "each seeded list should start empty, got: {list}");
+        assert_eq!(
+            list["cards"],
+            json!([]),
+            "each seeded list should start empty, got: {list}"
+        );
     }
 }
 
@@ -503,16 +509,31 @@ async fn create_card_defaults_to_backlog_with_expected_fields() {
         "card should have a non-empty string id, got: {card}"
     );
     assert_eq!(card["project_id"], project_id);
-    assert_eq!(card["list_id"], backlog_id, "card should default to the backlog list");
+    assert_eq!(
+        card["list_id"], backlog_id,
+        "card should default to the backlog list"
+    );
     assert_eq!(card["title"], "First card");
     assert_eq!(card["description"], "");
     assert_eq!(card["priority"], "medium");
     assert_eq!(card["labels"], json!([]));
-    assert!(card["position"].is_number(), "position should be a number, got: {card}");
-    assert!(card["session_id"].is_null(), "session_id should be null, got: {card}");
-    assert!(card["agent_id"].is_null(), "agent_id should be null, got: {card}");
+    assert!(
+        card["position"].is_number(),
+        "position should be a number, got: {card}"
+    );
+    assert!(
+        card["session_id"].is_null(),
+        "session_id should be null, got: {card}"
+    );
+    assert!(
+        card["agent_id"].is_null(),
+        "agent_id should be null, got: {card}"
+    );
     assert_eq!(card["attempts"], json!(0));
-    assert!(card["last_error"].is_null(), "last_error should be null, got: {card}");
+    assert!(
+        card["last_error"].is_null(),
+        "last_error should be null, got: {card}"
+    );
 }
 
 #[tokio::test]
@@ -616,7 +637,8 @@ async fn get_card_unknown_returns_404() {
     let _card = create_card_ok(app.clone(), &cookie, &project_id, "Existing card", None).await;
     let unknown_id = Uuid::new_v4().to_string();
 
-    let (status, _h, _body) = get_json(app, &format!("/api/cards/{unknown_id}"), Some(&cookie)).await;
+    let (status, _h, _body) =
+        get_json(app, &format!("/api/cards/{unknown_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -649,7 +671,8 @@ async fn patch_card_updates_title_description_priority_labels() {
     assert_eq!(body["priority"], "high");
     assert_eq!(body["labels"], json!(["bug", "ui"]));
 
-    let (status, _h, fetched) = get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
+    let (status, _h, fetched) =
+        get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "body: {fetched}");
     assert_eq!(fetched["title"], "Updated title");
     assert_eq!(fetched["description"], "Some details");
@@ -680,7 +703,8 @@ async fn patch_card_moves_to_ready_list() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["list_id"], ready_id);
 
-    let (status, _h, fetched) = get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
+    let (status, _h, fetched) =
+        get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "body: {fetched}");
     assert_eq!(fetched["list_id"], ready_id);
 }
@@ -711,9 +735,13 @@ async fn patch_card_to_other_projects_list_returns_400() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (status, _h, fetched) = get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
+    let (status, _h, fetched) =
+        get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "body: {fetched}");
-    assert_eq!(fetched["list_id"], original_list_id, "rejected move should not change the card");
+    assert_eq!(
+        fetched["list_id"], original_list_id,
+        "rejected move should not change the card"
+    );
 }
 
 #[tokio::test]
@@ -735,7 +763,8 @@ async fn patch_card_position_updates_position() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["position"], json!(1.5));
 
-    let (status, _h, fetched) = get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
+    let (status, _h, fetched) =
+        get_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "body: {fetched}");
     assert_eq!(fetched["position"], json!(1.5));
 }
@@ -768,14 +797,17 @@ async fn delete_card_returns_ok_then_get_404_and_second_delete_404() {
     let card = create_card_ok(app.clone(), &cookie, &project_id, "Delete me", None).await;
     let card_id = card["id"].as_str().expect("card id").to_owned();
 
-    let (status, _h, body) = delete_json(app.clone(), &format!("/api/cards/{card_id}"), Some(&cookie)).await;
+    let (status, _h, body) =
+        delete_json(app.clone(), &format!("/api/cards/{card_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body, json!({ "status": "ok" }));
 
-    let (status, _h, _body) = get_json(app.clone(), &format!("/api/cards/{card_id}"), Some(&cookie)).await;
+    let (status, _h, _body) =
+        get_json(app.clone(), &format!("/api/cards/{card_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, _h, _body) = delete_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
+    let (status, _h, _body) =
+        delete_json(app, &format!("/api/cards/{card_id}"), Some(&cookie)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 

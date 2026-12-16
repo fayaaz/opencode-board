@@ -739,7 +739,11 @@ async fn live_child_metadata_is_persisted_for_quick_view() {
     assert_eq!(grand["agent"], json!("free-flint"));
     // The quick view nests the same flat nodes under the implementer.
     let root = &card["quick_view"]["tree"][0];
-    assert_eq!(root["children"][0]["id"], json!("ses_child"), "card: {card}");
+    assert_eq!(
+        root["children"][0]["id"],
+        json!("ses_child"),
+        "card: {card}"
+    );
     assert_eq!(
         root["children"][0]["children"][0]["id"],
         json!("ses_grand"),

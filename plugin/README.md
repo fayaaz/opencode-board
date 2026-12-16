@@ -10,7 +10,13 @@ for every operation.
 Native tools cover the full agent workflow, including image attachments
 (`board_list_attachments`, `board_upload_attachment`,
 `board_download_attachment`), polling (`board_wait`, the equivalent of
-`board wait`) and reviewer verdict submission (`board_review_verdict`). Attachment tools accept PNG/JPEG/GIF/WebP images up to
+`board wait`) and reviewer verdict submission (`board_review_verdict`). The
+host bridge tool `board_run_host_operation` executes the board's pending host
+git/filesystem/agent/project operation (from a `board-host-operation` prompt
+block) without a shell and reports the structured result to the board
+callback, so the containerised board needs no project bind mounts. If the
+plugin is missing or outdated the board fails closed with an actionable error
+instead of touching the host directly. Attachment tools accept PNG/JPEG/GIF/WebP images up to
 10 MiB. **Relative attachment paths resolve against the session's working
 directory** (the dispatched card's worktree), not the OpenCode server
 process cwd; absolute paths are used as-is.

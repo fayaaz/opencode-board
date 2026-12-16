@@ -17,18 +17,12 @@ const PASSWORD: &str = "correct-horse-battery";
 const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-proxy-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("opencode-board-proxy-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-proxy-root-{}",
-        Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("opencode-board-proxy-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -53,10 +47,7 @@ struct FakeState {
     projects: Vec<Value>,
 }
 
-fn require_auth(
-    headers: &HeaderMap,
-    state: &FakeState,
-) -> Result<(), (StatusCode, Json<Value>)> {
+fn require_auth(headers: &HeaderMap, state: &FakeState) -> Result<(), (StatusCode, Json<Value>)> {
     let got = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -149,7 +140,9 @@ async fn spawn_fake_opencode_with_projects(root: &Path, projects: Vec<Value>) ->
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake opencode should bind");
-    let addr = listener.local_addr().expect("fake opencode should have a local addr");
+    let addr = listener
+        .local_addr()
+        .expect("fake opencode should have a local addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -161,10 +154,7 @@ async fn spawn_fake_opencode_with_projects(root: &Path, projects: Vec<Value>) ->
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -205,9 +195,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(
-            serde_json::to_string(payload).expect("payload should serialize"),
-        ),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -241,11 +231,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -257,7 +243,11 @@ async fn bootstrap_cookie(app: Router) -> String {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "bootstrap should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
     session_cookie_pair(&headers)
 }
 
@@ -299,25 +289,25 @@ async fn setup() -> (Router, String, PathBuf, String, String) {
 }
 
 async fn sync_ok(app: Router, cookie: &str) -> Value {
-    let (status, _h, body) =
-        post_json(app, "/api/projects/sync", &json!({}), Some(cookie)).await;
+    let (status, _h, body) = post_json(app, "/api/projects/sync", &json!({}), Some(cookie)).await;
     assert_eq!(status, StatusCode::OK, "sync should succeed, got: {body}");
     body
 }
 
 async fn list_projects(app: Router, cookie: &str) -> Vec<Value> {
     let (status, _h, body) = get_json(app, "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {body}"
+    );
     body.as_array()
         .expect("GET /api/projects should return an array")
         .clone()
 }
 
 fn directory_of(project: &Value) -> String {
-    project["directory"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
+    project["directory"].as_str().unwrap_or_default().to_owned()
 }
 
 fn count_by_suffix(projects: &[Value], suffix: &str) -> usize {
@@ -354,12 +344,22 @@ async fn health_authed_contains_version_and_unauthenticated_401() {
 
     let (status, _h, text) =
         request_raw(app.clone(), "GET", "/api/opencode/health", Some(&cookie)).await;
-    assert_eq!(status, StatusCode::OK, "health should succeed, got body: {text}");
-    assert!(text.contains("2.4.5"), "health body should contain version 2.4.5, got: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "health should succeed, got body: {text}"
+    );
+    assert!(
+        text.contains("2.4.5"),
+        "health body should contain version 2.4.5, got: {text}"
+    );
 
-    let (status, _h, _body) =
-        get_json(app, "/api/opencode/health", None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated health should be 401");
+    let (status, _h, _body) = get_json(app, "/api/opencode/health", None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated health should be 401"
+    );
 }
 
 #[tokio::test]
@@ -370,8 +370,7 @@ async fn health_wrong_password_returns_502() {
     let app2 = app_with(&db_url, &fake_url, Some("wrong"), &root).await;
     let cookie2 = login_cookie(app2.clone()).await;
 
-    let (status, _h, body) =
-        get_json(app2, "/api/opencode/health", Some(&cookie2)).await;
+    let (status, _h, body) = get_json(app2, "/api/opencode/health", Some(&cookie2)).await;
     assert_eq!(
         status,
         StatusCode::BAD_GATEWAY,
@@ -388,8 +387,7 @@ async fn health_unreachable_returns_502_with_error_json() {
     let app = app_with(&db_url, "http://127.0.0.1:1", Some("testpw"), &root).await;
     let cookie = bootstrap_cookie(app.clone()).await;
 
-    let (status, _h, body) =
-        get_json(app, "/api/opencode/health", Some(&cookie)).await;
+    let (status, _h, body) = get_json(app, "/api/opencode/health", Some(&cookie)).await;
     assert_eq!(
         status,
         StatusCode::BAD_GATEWAY,
@@ -406,34 +404,71 @@ async fn sync_imports_alpha_beta_skips_outside_idempotent_and_seeds_board() {
     let (app, cookie, _root, _fake_url, _db_url) = setup().await;
 
     let body = sync_ok(app.clone(), &cookie).await;
-    assert_eq!(body["synced"], json!(2), "first sync should sync 2, got: {body}");
-    assert_eq!(body["skipped"], json!(1), "first sync should skip 1, got: {body}");
+    assert_eq!(
+        body["synced"],
+        json!(2),
+        "first sync should sync 2, got: {body}"
+    );
+    assert_eq!(
+        body["skipped"],
+        json!(1),
+        "first sync should skip 1, got: {body}"
+    );
 
     let projects = list_projects(app.clone(), &cookie).await;
-    assert_eq!(count_by_suffix(&projects, "alpha"), 1, "alpha should be listed once, got: {projects:?}");
-    assert_eq!(count_by_suffix(&projects, "beta"), 1, "beta should be listed once, got: {projects:?}");
+    assert_eq!(
+        count_by_suffix(&projects, "alpha"),
+        1,
+        "alpha should be listed once, got: {projects:?}"
+    );
+    assert_eq!(
+        count_by_suffix(&projects, "beta"),
+        1,
+        "beta should be listed once, got: {projects:?}"
+    );
     assert!(
-        !projects.iter().any(|p| directory_of(p) == "/etc/outside"
-            || directory_of(p).ends_with("/outside")),
+        !projects
+            .iter()
+            .any(|p| directory_of(p) == "/etc/outside" || directory_of(p).ends_with("/outside")),
         "outside project should not be synced, got: {projects:?}"
     );
 
     // Second sync must not create duplicates.
     let _second = sync_ok(app.clone(), &cookie).await;
     let projects2 = list_projects(app.clone(), &cookie).await;
-    assert_eq!(count_by_suffix(&projects2, "alpha"), 1, "alpha must not be duplicated, got: {projects2:?}");
-    assert_eq!(count_by_suffix(&projects2, "beta"), 1, "beta must not be duplicated, got: {projects2:?}");
+    assert_eq!(
+        count_by_suffix(&projects2, "alpha"),
+        1,
+        "alpha must not be duplicated, got: {projects2:?}"
+    );
+    assert_eq!(
+        count_by_suffix(&projects2, "beta"),
+        1,
+        "beta must not be duplicated, got: {projects2:?}"
+    );
 
     // Synced project has a seeded board with 6 lists.
     let alpha = find_project_by_suffix(app.clone(), &cookie, "alpha").await;
     let alpha_id = project_id(&alpha);
-    let (status, _h, board) =
-        get_json(app, &format!("/api/projects/{alpha_id}/board"), Some(&cookie)).await;
-    assert_eq!(status, StatusCode::OK, "synced project board should succeed, got: {board}");
+    let (status, _h, board) = get_json(
+        app,
+        &format!("/api/projects/{alpha_id}/board"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "synced project board should succeed, got: {board}"
+    );
     let lists = board["lists"]
         .as_array()
         .unwrap_or_else(|| panic!("board.lists should be an array, got: {board}"));
-    assert_eq!(lists.len(), 6, "synced project board should have 6 lists, got: {board}");
+    assert_eq!(
+        lists.len(),
+        6,
+        "synced project board should have 6 lists, got: {board}"
+    );
 }
 
 #[cfg(unix)]
@@ -444,10 +479,8 @@ async fn sync_trusts_opencode_canonical_for_symlinked_project_inside_root() {
     // A directory OUTSIDE the configured root, and `<root>/linked` pointing
     // at it. OpenCode reports the project as `<root>/linked`, which is what
     // the board must trust instead of resolving the symlink itself.
-    let outside = std::env::temp_dir().join(format!(
-        "opencode-board-proxy-outside-{}",
-        Uuid::new_v4()
-    ));
+    let outside =
+        std::env::temp_dir().join(format!("opencode-board-proxy-outside-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&outside).expect("outside dir should be creatable");
     let outside = std::fs::canonicalize(&outside).expect("outside dir should canonicalize");
     let linked = root.join("linked");
@@ -499,8 +532,15 @@ async fn project_opencode_agents_contains_build_and_unknown_project_404() {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "agents proxy should succeed, got body: {text}");
-    assert!(text.contains("\"build\""), "agents body should contain \"build\", got: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "agents proxy should succeed, got body: {text}"
+    );
+    assert!(
+        text.contains("\"build\""),
+        "agents body should contain \"build\", got: {text}"
+    );
 
     let unknown_id = Uuid::new_v4().to_string();
     let (status, _h, _body) = get_json(
@@ -509,7 +549,11 @@ async fn project_opencode_agents_contains_build_and_unknown_project_404() {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown project agents proxy should be 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown project agents proxy should be 404"
+    );
 }
 
 #[tokio::test]
@@ -526,8 +570,15 @@ async fn project_opencode_models_and_providers_passthrough() {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "models proxy should succeed, got body: {text}");
-    assert!(text.contains("gpt-5"), "models body should contain gpt-5, got: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "models proxy should succeed, got body: {text}"
+    );
+    assert!(
+        text.contains("gpt-5"),
+        "models body should contain gpt-5, got: {text}"
+    );
 
     let (status, _h, text) = request_raw(
         app,
@@ -536,6 +587,13 @@ async fn project_opencode_models_and_providers_passthrough() {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "providers proxy should succeed, got body: {text}");
-    assert!(text.contains("OpenAI"), "providers body should contain OpenAI, got: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "providers proxy should succeed, got body: {text}"
+    );
+    assert!(
+        text.contains("OpenAI"),
+        "providers body should contain OpenAI, got: {text}"
+    );
 }

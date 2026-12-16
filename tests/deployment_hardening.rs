@@ -1,13 +1,14 @@
-//! Deployment hardening guards for the board container.
+//! Deployment hardening guards for the mountless board control plane.
 //!
-//! The container deployment still relies on identity host bind mounts and
-//! host-path filesystem/git work in the board process until the host
-//! file/git bridge migration (OPENCO-150/151/152/153) lands. The host
-//! `opencode-board` plugin currently exposes only host workflow-command
-//! tools, not a host file/git bridge. These tests pin the compose/Docker
-//! wiring, operator/plugin docs, and the source architecture guard so a
-//! future change cannot silently drift back to a mountless/control-plane
-//! claim that skips worktree dispatch or landing.
+//! The board container is a **control plane**: the only mount is the
+//! `board-data` volume at `/data`, host project/worktree/credential access
+//! goes through the host bridge (`src/host_bridge.rs` → the
+//! `opencode-board` plugin's `board_run_host_operation`), and OpenCode API
+//! calls are used first wherever the API exposes a capability. These tests
+//! pin the compose/Docker wiring, the operator/plugin docs, and the source
+//! architecture guard so a future change cannot silently drift back to
+//! bind-mounting host trees or performing host-path git/fs work in the board
+//! process.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -68,68 +69,42 @@ fn service_volumes(compose: &str) -> Vec<String> {
 }
 
 #[test]
-fn compose_keeps_identity_mounts_and_service_password_mount() {
+fn compose_is_a_mountless_control_plane() {
     let compose = read_repo_file("docker-compose.yml");
     let volumes = service_volumes(&compose);
 
-    // The board process still needs the identity host mounts for project
-    // agent files, worktree dispatch/cleanup and landing until the host
-    // file/git bridge lands. Only the board DB volume plus the two identity
-    // mounts and the read-only service password file are mounted.
+    // The board database is the only persistent state; host project trees,
+    // OpenCode worktrees and the OpenCode credential are never bind-mounted.
     assert_eq!(
-        volumes.len(),
-        4,
-        "docker-compose.yml must keep board-data + service.json + project/worktree identity mounts; found: {volumes:?}\n{compose}"
-    );
-    assert!(
-        volumes.iter().any(|v| v == "board-data:/data"),
-        "board-data:/data volume missing: {volumes:?}"
-    );
-    assert!(
-        volumes
-            .iter()
-            .any(|v| v.contains("/run/opencode/service.json:ro")),
-        "read-only OpenCode password service.json mount missing: {volumes:?}"
-    );
-    assert!(
-        volumes
-            .iter()
-            .any(|v| v.contains("${PROJECTS_DIR:-/home/fayaaz/Documents}:${PROJECTS_DIR:-/home/fayaaz/Documents}:rw")),
-        "identity PROJECTS_DIR mount missing: {volumes:?}"
-    );
-    assert!(
-        volumes
-            .iter()
-            .any(|v| v.contains("${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw")),
-        "identity OPENCODE_WORKTREE_DIR mount missing: {volumes:?}"
+        volumes,
+        vec!["board-data:/data"],
+        "docker-compose.yml must mount only the board-data volume; found: {volumes:?}\n{compose}"
     );
 
-    // Do not ship the broken mountless/secret wiring: it removes the mounts
-    // before the bridge exists and makes `docker compose up` require
-    // OPENCODE_PASSWORD even though the service env has an empty fallback.
     for forbidden in [
-        "secrets:",
-        "secrets.opencode_password",
-        "opencode_password:",
-        "environment: OPENCODE_PASSWORD",
-        "OPENCODE_PASSWORD: \"${OPENCODE_PASSWORD:-}\"",
+        "PROJECTS_DIR",
+        "OPENCODE_WORKTREE_DIR",
+        "service.json",
+        "OPENCODE_PASSWORD_FILE",
         "/run/secrets/opencode_password",
+        "host.docker.internal",
     ] {
         assert!(
             !compose.contains(forbidden),
-            "docker-compose.yml must not require the mountless secret wiring `{forbidden}`:\n{compose}"
+            "docker-compose.yml must not reference `{forbidden}` after becoming a mountless \
+             control plane:\n{compose}"
         );
     }
 
-    // Host networking remains required to reach the loopback-bound host
-    // OpenCode service; the database and port stay as before.
+    // Host networking reaches the loopback-bound OpenCode service; auth comes
+    // from the environment, and the host bridge is the production default.
     for needle in [
         "network_mode: host",
         "DATABASE_URL: \"sqlite:/data/board.db?mode=rwc\"",
         "PORT: \"${BOARD_PORT:-8787}\"",
         "OPENCODE_URL: \"${OPENCODE_URL:-http://127.0.0.1:49374}\"",
-        "OPENCODE_PASSWORD_FILE: \"/run/opencode/service.json\"",
-        "BOARD_PROJECT_ROOTS: \"${BOARD_PROJECT_ROOTS:-/home/fayaaz/Documents}\"",
+        "OPENCODE_PASSWORD",
+        "BOARD_HOST_BRIDGE: \"${BOARD_HOST_BRIDGE:-opencode}\"",
     ] {
         assert!(
             compose.contains(needle),
@@ -139,7 +114,7 @@ fn compose_keeps_identity_mounts_and_service_password_mount() {
 }
 
 #[test]
-fn runtime_image_keeps_git_and_toolchain_until_host_bridge_lands() {
+fn runtime_image_is_a_mountless_control_plane() {
     let dockerfile = read_repo_file("Dockerfile");
     let last_from = dockerfile
         .rfind("\nFROM ")
@@ -147,24 +122,36 @@ fn runtime_image_keeps_git_and_toolchain_until_host_bridge_lands() {
         .expect("Dockerfile must have runtime stage");
     let runtime = last_from;
     assert!(
-        runtime.contains("FROM rust:1-bookworm"),
-        "runtime stage must stay on rust:1-bookworm with git/cargo until the host file/git bridge lands:\n{runtime}"
+        runtime.contains("FROM debian:bookworm-slim"),
+        "runtime stage must be the slim control-plane image:\n{runtime}"
     );
-    for forbidden in ["debian:bookworm-slim", "Slim runtime only", "control plane"] {
-        assert!(
-            !runtime.contains(forbidden),
-            "runtime stage must not drop to a mountless/git-less image (`{forbidden}`):\n{runtime}"
-        );
+    assert!(
+        !runtime.contains("rust:1-bookworm"),
+        "runtime stage must not be the Rust build image:\n{runtime}"
+    );
+
+    // git/cargo belong to the host OpenCode sessions, not this container.
+    if let Some(pos) = runtime.find("apt-get install") {
+        let tail = &runtime[pos + "apt-get install".len()..];
+        let block = tail.split("&&").next().unwrap_or(tail);
+        for token in block.split_whitespace() {
+            let package = token.trim_end_matches('\\').trim();
+            assert_ne!(
+                package, "git",
+                "the runtime stage must not install git (host bridge runs git host-side):\n{runtime}"
+            );
+        }
     }
-    // git + cargo are still required by the direct host-path landing/dispatch
-    // work in the board process (run_git, landing worktrees, test gate).
+    assert!(
+        !runtime.contains("CARGO_HOME"),
+        "runtime stage must not keep the Rust toolchain (`CARGO_HOME`):\n{runtime}"
+    );
+
     for needle in [
-        "git",
-        "cargo",
-        "CARGO_HOME=/data/cargo",
         "ca-certificates",
         "curl",
         "gosu",
+        "appuser",
         "/data",
         "HEALTHCHECK",
         "/healthz",
@@ -177,78 +164,71 @@ fn runtime_image_keeps_git_and_toolchain_until_host_bridge_lands() {
 }
 
 #[test]
-fn docs_describe_mounted_deployment_and_actual_plugin_capabilities() {
+fn docs_describe_mountless_deployment_and_plugin_capabilities() {
+    let readme = read_repo_file("README.md");
+    let agents = read_repo_file("AGENTS.md");
+    let install = read_repo_file("docs/opencode-plugin-install.md");
+    let design = read_repo_file("docs/opencode-plugin.md");
+
     for (name, content) in [
-        ("README.md", read_repo_file("README.md")),
-        ("AGENTS.md", read_repo_file("AGENTS.md")),
-        (
-            "docs/opencode-plugin-install.md",
-            read_repo_file("docs/opencode-plugin-install.md"),
-        ),
-        (
-            "docs/opencode-plugin.md",
-            read_repo_file("docs/opencode-plugin.md"),
-        ),
+        ("README.md", &readme),
+        ("AGENTS.md", &agents),
+        ("docs/opencode-plugin-install.md", &install),
+        ("docs/opencode-plugin.md", &design),
     ] {
-        assert_contains_ci(
-            &content,
-            "host file/git bridge",
-            name,
-        );
-        assert_contains_ci(&content, "not", name);
-        assert!(
-            normalized_lower(&content).contains("openco-150"),
-            "{name} must name the remaining bridge migration (OPENCO-150/...) as not landed"
-        );
+        assert_contains_ci(content, "mountless control plane", name);
+        assert_contains_ci(content, "host bridge", name);
     }
 
-    let readme = read_repo_file("README.md");
+    // README: the operator-facing deployment story is mountless and
+    // API-first, with host paths as opaque handles and credentials in the env.
     for needle in [
-        "identity project/worktree bind mounts",
-        "git",
-        "service.json",
-        "board_run_workflow_command",
-        "board_report_workflow_command",
+        "host bridge",
         "board_run_host_operation",
-        "host-operation bridge",
-        "host file/git bridge",
-        "OPENCODE_PASSWORD_FILE",
-        "PROJECTS_DIR",
-        "OPENCODE_WORKTREE_DIR",
+        "board-host-operation",
+        "host operation",
+        "opaque host-local handles",
+        "OPENCO-16",
+        "OpenCode API",
+        "OPENCODE_PASSWORD",
+        "rotate",
     ] {
         assert_contains_ci(&readme, needle, "README.md");
     }
 
-    let agents = read_repo_file("AGENTS.md");
+    // AGENTS.md: the repo instructions describe the same invariants.
     for needle in [
-        "identity mounts",
-        "still required",
-        "host file/git bridge",
-        "workflow command tools",
-        "tests/deployment_hardening.rs",
-        "tests/mountless_deployment.rs",
-        "git",
-        "service.json",
+        "host bridge",
+        "board_run_host_operation",
+        "board-host-operation",
+        "opaque host-local handles",
+        "OPENCO-16",
+        "OPENCODE_PASSWORD",
+        "rotate",
     ] {
         assert_contains_ci(&agents, needle, "AGENTS.md");
     }
 
-    let install = read_repo_file("docs/opencode-plugin-install.md");
+    // Install/troubleshooting docs cover the host-operation tool and the
+    // fail-closed remedy for a missing/outdated plugin.
+    for needle in [
+        "board_run_host_operation",
+        "host operation",
+        "fails closed",
+        "outdated",
+    ] {
+        assert_contains_ci(&install, needle, "docs/opencode-plugin-install.md");
+    }
+
+    // Design note: both host-operation protocols and the workflow tools.
     for needle in [
         "board_run_workflow_command",
         "board_report_workflow_command",
         "board_run_host_operation",
-        "host-operation bridge",
-        "host file/git bridge",
-        "identity",
-        "PROJECTS_DIR",
-        "OPENCODE_WORKTREE_DIR",
-        "OPENCO-150",
-        "git",
-        "mounted",
-        "troubleshoot",
+        "board-host-operation",
+        "board_review_verdict",
     ] {
-        assert_contains_ci(&install, needle, "docs/opencode-plugin-install.md");
+        assert_contains_ci(&design, needle, "docs/opencode-plugin.md");
     }
 
     for (name, doc) in [("AGENTS.md", &agents), ("README.md", &readme)] {
@@ -260,20 +240,6 @@ fn docs_describe_mounted_deployment_and_actual_plugin_capabilities() {
             !doc.contains("host.docker.internal"),
             "{name} must not document the stale host.docker.internal OpenCode URL"
         );
-    }
-
-    let design = read_repo_file("docs/opencode-plugin.md");
-    for needle in [
-        "board_run_workflow_command",
-        "board_report_workflow_command",
-        "board_run_host_operation",
-        "host-operation bridge",
-        "host file/git bridge",
-        "identity mounts",
-        "git",
-        "OPENCO-150",
-    ] {
-        assert_contains_ci(&design, needle, "docs/opencode-plugin.md");
     }
 }
 
@@ -300,41 +266,12 @@ fn board_source_has_no_stale_absolute_host_assumptions_in_prompts() {
     );
 }
 
-/// Functions that still perform direct host-path filesystem/git operations
-/// in the board process. These are expected and required while the mounted
-/// deployment remains in place (the host file/git bridge migration,
-/// OPENCO-150/151/152/153, has not landed). The guard is a ratchet: new
-/// functions must not add direct host-path operations unless they are
-/// explicitly added here, and workflow commands still must never run via
-/// `sh -c` in the board container.
-const LEGACY_DIRECT_HOST_PATH_FUNCTIONS: &[&str] = &[
-    "agent_json",
-    "auto_finalize_ticket_worktree",
-    "build_landing_preview",
-    "canonicalize_or_normalize",
-    "cleanup_landing_worktree",
-    "coordinator_tick_inner",
-    "copy_agent_files",
-    "create_project",
-    "directory_is_visible",
-    "dirty_main_paths",
-    "discover_landing",
-    "ensure_ticket_branch",
-    "explicit_landing_plan_present",
-    "inference_sources",
-    "is_git_dir",
-    "landing_commit_changed_paths",
-    "local_landing_path",
-    "persist_local_landing",
-    "prepare_dirty_main_for_fast_forward",
-    "prepare_dispatch_directory",
-    "resolve_test_working_directory",
-    "run_ai_review",
-    "run_git",
-    "run_landing",
-    "sync_project_agent_files",
-    "sync_projects",
-];
+/// Functions allowed to perform direct host-path filesystem/git operations in
+/// the board process. The list is intentionally empty: the mountless control
+/// plane routes all host project/worktree access through
+/// `src/host_bridge.rs`. The guard is a ratchet: new direct host-path
+/// operations must not be added without an explicit, reviewed entry here.
+const LEGACY_DIRECT_HOST_PATH_FUNCTIONS: &[&str] = &[];
 
 fn forbidden_direct_ops(line: &str) -> Option<&'static str> {
     let line = line.trim();
@@ -346,22 +283,25 @@ fn forbidden_direct_ops(line: &str) -> Option<&'static str> {
         ("std::process::Command", "std::process::Command"),
         ("tokio::process::Command", "tokio::process::Command"),
         ("Command::new(", "Command::new"),
-        ("run_git(", "run_git"),
         ("canonicalize_or_normalize(", "canonicalize_or_normalize"),
         (".exists()", "Path::exists"),
         (".is_dir()", "Path::is_dir"),
         (".canonicalize(", "Path::canonicalize"),
-        ("Path::new(", "Path::new"),
     ] {
         if line.contains(needle) {
             return Some(label);
         }
     }
+    // `host_bridge::run_git` is the reviewed host-routing helper; a bare
+    // `run_git(` call would be direct in-process git access.
+    if line.contains("run_git(") && !line.contains("host_bridge::run_git(") {
+        return Some("run_git");
+    }
     None
 }
 
 #[test]
-fn architecture_guard_tracks_direct_host_path_functions_and_blocks_sh_c() {
+fn architecture_guard_blocks_direct_host_path_work_and_sh_c() {
     let source = read_repo_file("src/lib.rs");
     let production = source
         .split("\n#[cfg(test)]\n")
@@ -390,8 +330,7 @@ fn architecture_guard_tracks_direct_host_path_functions_and_blocks_sh_c() {
         if let Some(label) = forbidden_direct_ops(line) {
             if !allowed.contains(current_fn.as_str()) {
                 unexpected.push(format!(
-                    "{}:{} in fn {}: {} ({label})",
-                    "src/lib.rs",
+                    "src/lib.rs:{} in fn {}: {} ({label})",
                     index + 1,
                     current_fn,
                     line.trim()
@@ -401,11 +340,16 @@ fn architecture_guard_tracks_direct_host_path_functions_and_blocks_sh_c() {
     }
     assert!(
         unexpected.is_empty(),
-        "new direct host-path filesystem/git operations must be reviewed (the mounted deployment still \
-         performs them, but the host file/git bridge migration will replace them; keep the legacy list \
-         accurate). Offending lines:\n{}",
+        "host project/worktree filesystem/git access must go through src/host_bridge.rs; \
+         the direct-operation allowlist is empty. Offending lines:\n{}",
         unexpected.join("\n")
     );
+
+    // The host bridge is where host-side git lives, and it speaks the
+    // structured host-operation protocol.
+    let bridge = read_repo_file("src/host_bridge.rs");
+    assert!(bridge.contains("Command::new(\"git\")"));
+    assert!(bridge.contains("board-host-operation"));
 
     // No shell execution in the board process at all (OPENCO-144 safety).
     assert!(

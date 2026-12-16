@@ -6,7 +6,9 @@ It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_create_card`, `board_update_card`, `board_move_card`,
 `board_comment_card`, `board_assign_card`, `board_list_attachments`,
 `board_upload_attachment`, `board_download_attachment`, `board_wait`,
-`board_review_verdict`, `board_status`), a read-only `/board` command, and an
+`board_review_verdict`, `board_status`), host workflow tools
+(`board_run_workflow_command`, `board_report_workflow_command`), the host
+bridge tool `board_run_host_operation`, a read-only `/board` command, and an
 embedded `opencode-board` skill — over the same HTTP API and per-card token
 the `board` CLI already uses. The plugin is optional and is **not** required
 for project workflow shell commands (`pre_worktree_command`,
@@ -28,8 +30,12 @@ shell API; a missing shell API or any non-2xx shell API response (including
 HTTP 403) fails closed with an actionable shell API error naming the command
 and status, never container `sh -c`, and does not require plugin workflow
 tools or callbacks. OpenCode v2.4.5's session shell API does not enforce
-agent-file permission entries for these commands.
-Packaging, versioning,
+agent-file permission entries for these commands. The host bridge tool
+executes the board's pending host git/filesystem/project/agent operation
+(from a `board-host-operation` prompt block) without a shell; without the
+plugin (or with an older/**outdated** plugin lacking these tools) those
+operations **fail closed** with an actionable error: update the plugin and
+restart OpenCode. Packaging, versioning,
 and scope are designed in [`docs/opencode-plugin.md`](opencode-plugin.md);
 this page is the install/verify/update/troubleshoot procedure. An agent or
 human following only this page should succeed on the first try.
@@ -63,22 +69,24 @@ OpenCode config, disk, or logs. In a session with no dispatch prompt,
 OpenCode Board and tools return an actionable error; the `board` CLI stays
 the fallback for shell calls.
 
-### Capability boundary (landing host bridge; dispatch still mounted)
+### Capability boundary (mountless control plane)
 
-The plugin exposes the native `board_*` tools, the host workflow-command tools
-(`board_run_workflow_command` / `board_report_workflow_command`), and the
-deterministic host-operation bridge (`board_run_host_operation`) used for
-landing git plumbing and ticket-start branch preparation; landing guidance
-files use the host OpenCode V2 file API with the host-operation
-`fs_read_text`/`fs_write_text` bridge as fallback. The plugin does **not** yet
-cover every host file/git operation: project sync, worktree dispatch and
-agent-file copying still run in the mounted board container, so its identity
-`PROJECTS_DIR` / `OPENCODE_WORKTREE_DIR` bind mounts and `git` (plus the
-Rust/cargo toolchain) runtime image stay required until the remaining host
-file/git bridge migration (OPENCO-150/152/153 follow-ups) lands. Removing them
-early would make project paths invisible and is refused by the board
-(dispatch fails closed with an identity-mount remedy and approval never marks a
-card Done without merging/testing).
+The board container is a mountless control plane: the only volume is
+`board-data` at `/data`, and there are no host project, worktree or credential
+bind mounts. The plugin exposes the native `board_*` tools, the host
+workflow-command tools (`board_run_workflow_command` /
+`board_report_workflow_command`), and the deterministic host-operation bridge
+(`board_run_host_operation`) used for landing git plumbing, ticket-start branch
+preparation and host project/agent-file access; landing guidance files use the
+host OpenCode V2 file API with the host-operation `fs_read_text`/`fs_write_text`
+bridge as fallback. OpenCode API calls are used first wherever the API exposes
+a capability; host operations cover only what it lacks, running without a
+shell (strict git subcommand allowlist, absolute-path filesystem operations).
+Project, main-checkout and worktree paths are opaque host-local handles, so the
+board stays compatible with OPENCO-16 per-node path mapping. If the plugin is
+missing or **outdated** (no host-operation tool), the board **fails closed**
+with an actionable error; there is no container-side shell or direct host
+fallback.
 
 ## Prerequisites
 
@@ -252,6 +260,8 @@ configured timeout.
 - **Environment/PATH issues**: make sure the OpenCode host service can see
   your SSH agent and toolchains (host networking/credentials); the board
   container never runs these commands.
+
+**Host operation fails with "host operation ... plugin ..." / "host bridge unavailable"**: the board is running with `BOARD_HOST_BRIDGE=opencode` and needs the plugin's `board_run_host_operation` tool. An **outdated** plugin without it makes the operation fail closed (no container-side host filesystem/git fallback). Update the plugin (`opencode plugin update`, or re-add the `#main` spec), restart OpenCode, and retry the card action. The operation runs host-side with the OpenCode process's permissions, so a git/filesystem error also means checking that host user's access to the project path.
 
 ### Plugin not loading
 

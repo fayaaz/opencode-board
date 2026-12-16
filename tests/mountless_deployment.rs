@@ -1,17 +1,17 @@
 //! Mounted-deployment and invisible-path contract tests.
 //!
-//! The host file/git bridge migration (OPENCO-150/151/152/153) has not landed
-//! yet, so the board container keeps its identity project/worktree mounts and
-//! host-path git/fs work. These tests pin the two deployment-critical
-//! behaviors:
-//! 1. A mountless board (project paths invisible to the container) must fail
-//!    closed: dispatch blocks with an identity-mount remedy and approval
-//!    refuses to mark a review card Done without merging/testing (never the
-//!    old no-worktree Done shortcut).
-//! 2. With real mounted project paths, dispatch creates a real OpenCode
-//!    worktree (and copies project agent files into it), and approval runs
-//!    real landing (merge + host test command) and cleans up the isolated
-//!    landing worktree.
+//! The board container is a mountless control plane: host project/worktree
+//! access goes through the host bridge. `HostBridgeMode::Local` (tests and
+//! local dev, where board and projects share a filesystem) still exercises
+//! the deployment-critical behaviors:
+//! 1. A board that cannot see project paths must fail closed: dispatch blocks
+//!    with a host-bridge/mount remedy and approval refuses to mark a review
+//!    card Done without merging/testing (never the old no-worktree Done
+//!    shortcut).
+//! 2. With visible project paths, dispatch creates a real OpenCode worktree
+//!    (and copies project agent files into it), and approval runs real
+//!    landing (merge + host test command) and cleans up the isolated landing
+//!    worktree.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -141,7 +141,12 @@ fn init_main_repo_with_landing(main_dir: &Path, marker: &Path) {
     git_ok(main_dir, &["init", "-b", "master"]);
     git_ok(main_dir, &["config", "user.email", "test@example.com"]);
     git_ok(main_dir, &["config", "user.name", "Test User"]);
-    write_and_commit(main_dir, ".gitignore", ".opencode/\n", "ignore local opencode state");
+    write_and_commit(
+        main_dir,
+        ".gitignore",
+        ".opencode/\n",
+        "ignore local opencode state",
+    );
     write_and_commit(main_dir, "base.txt", "original line\n", "base");
     let agents = format!(
         "# Test project\n\n## Landing\n\
@@ -159,9 +164,17 @@ fn create_real_worktree(main_dir: &Path, worktree: &Path) {
     }
     git_ok(
         main_dir,
-        &["worktree", "add", "--detach", &worktree.display().to_string()],
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            &worktree.display().to_string(),
+        ],
     );
-    assert!(worktree.join(".git").exists(), "worktree should be a real git worktree");
+    assert!(
+        worktree.join(".git").exists(),
+        "worktree should be a real git worktree"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +203,10 @@ fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     if got == EXPECTED_AUTH {
         Ok(())
     } else {
-        Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))))
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
     }
 }
 
@@ -236,7 +252,10 @@ fn spawn_fake_host_workflow(block: Value) {
         let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
         let timeout_secs = block["timeout_seconds"].as_u64().unwrap_or(300).max(1);
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(&command).current_dir(&cwd).kill_on_drop(true);
+        cmd.arg("-c")
+            .arg(&command)
+            .current_dir(&cwd)
+            .kill_on_drop(true);
         if let Some(env) = block.get("env").and_then(Value::as_object) {
             for (key, value) in env {
                 if let Some(value) = value.as_str() {
@@ -245,21 +264,19 @@ fn spawn_fake_host_workflow(block: Value) {
             }
         }
         let started = std::time::Instant::now();
-        let (exit_code, stdout, stderr, timed_out) = match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            cmd.output(),
-        )
-        .await
-        {
-            Ok(Ok(output)) => (
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-                false,
-            ),
-            Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
-            Err(_) => (None, String::new(), String::new(), true),
-        };
+        let (exit_code, stdout, stderr, timed_out) =
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+                .await
+            {
+                Ok(Ok(output)) => (
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                    false,
+                ),
+                Ok(Err(err)) => (Some(1), String::new(), err.to_string(), false),
+                Err(_) => (None, String::new(), String::new(), true),
+            };
         let duration_ms = started.elapsed().as_millis() as u64;
         let client = reqwest::Client::new();
         let _ = client
@@ -283,7 +300,10 @@ fn spawn_fake_host_workflow(block: Value) {
 }
 
 fn fake_query_directory(query: &HashMap<String, String>) -> String {
-    query.get("location[directory]").cloned().unwrap_or_default()
+    query
+        .get("location[directory]")
+        .cloned()
+        .unwrap_or_default()
 }
 
 async fn fake_fs_read(
@@ -592,7 +612,10 @@ async fn fake_interrupt(
     Ok(Json(json!({ "data": {} })))
 }
 
-async fn spawn_fake_opencode(project_list: Value, worktree_dir: &str) -> (String, Arc<Mutex<FakeState>>) {
+async fn spawn_fake_opencode(
+    project_list: Value,
+    worktree_dir: &str,
+) -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState {
         project_list,
         worktree_dir: worktree_dir.to_owned(),
@@ -606,7 +629,10 @@ async fn spawn_fake_opencode(project_list: Value, worktree_dir: &str) -> (String
         .route("/api/agent", get(fake_empty_list))
         .route("/api/worktree", post(fake_worktree))
         .route("/api/session/active", get(fake_active))
-        .route("/api/session", post(fake_create_session).get(fake_empty_list))
+        .route(
+            "/api/session",
+            post(fake_create_session).get(fake_empty_list),
+        )
         .route("/api/session/{id}", delete(fake_delete))
         .route("/api/session/{id}/agent", post(fake_ok))
         .route("/api/session/{id}/model", post(fake_ok))
@@ -742,7 +768,9 @@ async fn move_card_to(app: Router, cookie: &str, project_id: &str, card_id: &str
     )
     .await;
     assert_eq!(status, StatusCode::OK, "board: {board}");
-    let lists = board["lists"].as_array().unwrap_or_else(|| panic!("lists missing: {board}"));
+    let lists = board["lists"]
+        .as_array()
+        .unwrap_or_else(|| panic!("lists missing: {board}"));
     let list_id = lists
         .iter()
         .find(|l| l["kind"].as_str() == Some(kind))
@@ -807,14 +835,21 @@ async fn mountless_invisible_project_path_fails_closed_and_cannot_mark_done() {
     let cookie = bootstrap(app.clone()).await;
 
     sync_project_list(&fake, "oc-alpha", &project_dir);
-    let (status, sync) = post_json(app.clone(), "/api/projects/sync", Some(&cookie), &json!({})).await;
+    let (status, sync) =
+        post_json(app.clone(), "/api/projects/sync", Some(&cookie), &json!({})).await;
     assert_eq!(status, StatusCode::OK, "sync: {sync}");
     let (status, projects) = get_json(app.clone(), "/api/projects", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "projects: {projects}");
     let project_id = projects[0]["id"].as_str().expect("project id").to_owned();
 
     // DB-only attachments still work even when host project dirs are absent.
-    let card_id = create_card(app.clone(), &cookie, &project_id, "Invisible project dispatch").await;
+    let card_id = create_card(
+        app.clone(),
+        &cookie,
+        &project_id,
+        "Invisible project dispatch",
+    )
+    .await;
     let (status, attachment) = post_json(
         app.clone(),
         &format!("/api/cards/{card_id}/attachments"),
@@ -822,7 +857,11 @@ async fn mountless_invisible_project_path_fails_closed_and_cannot_mark_done() {
         &json!({ "filename": "shot.png", "content_type": "image/png", "data_base64": PNG_B64 }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "upload attachment: {attachment}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "upload attachment: {attachment}"
+    );
     let attachment_id = attachment["id"].as_str().expect("attachment id").to_owned();
     let (status, _headers, bytes) = send(
         app.clone(),
@@ -840,10 +879,24 @@ async fn mountless_invisible_project_path_fails_closed_and_cannot_mark_done() {
     // Dispatch must fail closed with an identity-mount remedy instead of
     // silently skipping worktree creation and running in an invisible path.
     move_card_to(app.clone(), &cookie, &project_id, &card_id, "ready").await;
-    let (status, tick) = post_json(app.clone(), "/api/coordinator/tick", Some(&cookie), &json!({})).await;
+    let (status, tick) = post_json(
+        app.clone(),
+        "/api/coordinator/tick",
+        Some(&cookie),
+        &json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "tick: {tick}");
-    assert_eq!(tick["dispatched"], json!(0), "absent project must not dispatch: {tick}");
-    assert_eq!(tick["failed"], json!(1), "dispatch failure should be counted: {tick}");
+    assert_eq!(
+        tick["dispatched"],
+        json!(0),
+        "absent project must not dispatch: {tick}"
+    );
+    assert_eq!(
+        tick["failed"],
+        json!(1),
+        "dispatch failure should be counted: {tick}"
+    );
     let blocked = fetch_card(app.clone(), &cookie, &card_id).await;
     assert_eq!(blocked["list_kind"], json!("blocked"), "card: {blocked}");
     let last_error = blocked["last_error"].as_str().unwrap_or("");
@@ -855,17 +908,39 @@ async fn mountless_invisible_project_path_fails_closed_and_cannot_mark_done() {
     );
     {
         let st = fake.lock().expect("fake lock");
-        assert_eq!(st.worktree_calls, 0, "must not call /api/worktree for an absent project path");
-        assert!(st.prompts.is_empty(), "must not create/prompt a session in an invisible directory: {:?}", st.prompts);
+        assert_eq!(
+            st.worktree_calls, 0,
+            "must not call /api/worktree for an absent project path"
+        );
+        assert!(
+            st.prompts.is_empty(),
+            "must not create/prompt a session in an invisible directory: {:?}",
+            st.prompts
+        );
     }
-    assert!(!root.exists(), "board must not create host project directories");
+    assert!(
+        !root.exists(),
+        "board must not create host project directories"
+    );
 
     // Approval of a Review card must refuse (not take the no-worktree Done
     // shortcut) when the project/worktree path is invisible to the container.
-    let review_card = create_card(app.clone(), &cookie, &project_id, "Review card with invisible path").await;
+    let review_card = create_card(
+        app.clone(),
+        &cookie,
+        &project_id,
+        "Review card with invisible path",
+    )
+    .await;
     let pool = sqlx::SqlitePool::connect(&db_url).await.expect("db");
     sqlx::query("UPDATE cards SET worktree_dir = ? WHERE id = ?")
-        .bind(project_dir.join("wt").join("task-invisible").display().to_string())
+        .bind(
+            project_dir
+                .join("wt")
+                .join("task-invisible")
+                .display()
+                .to_string(),
+        )
         .bind(&review_card)
         .execute(&pool)
         .await
@@ -891,7 +966,11 @@ async fn mountless_invisible_project_path_fails_closed_and_cannot_mark_done() {
         "approval error must refuse the Done shortcut with a mount remedy, got: {body}"
     );
     let still_review = fetch_card(app.clone(), &cookie, &review_card).await;
-    assert_eq!(still_review["list_kind"], json!("review"), "card must stay in Review: {still_review}");
+    assert_eq!(
+        still_review["list_kind"],
+        json!("review"),
+        "card must stay in Review: {still_review}"
+    );
     assert!(
         still_review["landing_status"].is_null(),
         "no landing may be reported landed/done: {still_review}"
@@ -913,7 +992,10 @@ async fn mountless_invisible_project_path_fails_closed_and_cannot_mark_done() {
         done_cards.is_empty(),
         "no card may be marked Done while the project path is invisible: {done_board}"
     );
-    assert!(!root.exists(), "approval/refusal must not create host project directories");
+    assert!(
+        !root.exists(),
+        "approval/refusal must not create host project directories"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -938,8 +1020,11 @@ async fn mounted_project_dispatches_real_worktree_and_landing_merges_tests_clean
     // Project agent file that dispatch must copy into the real worktree.
     let agent_dir = main_dir.join(".opencode").join("agents");
     std::fs::create_dir_all(&agent_dir).expect("agent dir creatable");
-    std::fs::write(agent_dir.join("smoke.md"), "---\ndescription: smoke\n---\nAgent body\n")
-        .expect("agent file writable");
+    std::fs::write(
+        agent_dir.join("smoke.md"),
+        "---\ndescription: smoke\n---\nAgent body\n",
+    )
+    .expect("agent file writable");
 
     let (fake_url, fake) = spawn_fake_opencode(json!([]), &worktree_dir).await;
     sync_project_list(&fake, "oc-repo", &main_dir);
@@ -963,7 +1048,8 @@ async fn mounted_project_dispatches_real_worktree_and_landing_merges_tests_clean
     });
     let cookie = bootstrap(app.clone()).await;
 
-    let (status, sync) = post_json(app.clone(), "/api/projects/sync", Some(&cookie), &json!({})).await;
+    let (status, sync) =
+        post_json(app.clone(), "/api/projects/sync", Some(&cookie), &json!({})).await;
     assert_eq!(status, StatusCode::OK, "sync: {sync}");
     let (status, projects) = get_json(app.clone(), "/api/projects", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "projects: {projects}");
@@ -974,9 +1060,19 @@ async fn mounted_project_dispatches_real_worktree_and_landing_merges_tests_clean
     let head_before = git_head(&main_dir);
 
     // Dispatch creates the real worktree and copies project agent files.
-    let (status, tick) = post_json(app.clone(), "/api/coordinator/tick", Some(&cookie), &json!({})).await;
+    let (status, tick) = post_json(
+        app.clone(),
+        "/api/coordinator/tick",
+        Some(&cookie),
+        &json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "tick dispatch: {tick}");
-    assert_eq!(tick["dispatched"], json!(1), "dispatch should create a worktree: {tick}");
+    assert_eq!(
+        tick["dispatched"],
+        json!(1),
+        "dispatch should create a worktree: {tick}"
+    );
     assert_eq!(tick["failed"], json!(0), "dispatch should succeed: {tick}");
     let dispatched = fetch_card(app.clone(), &cookie, &card_id).await;
     assert_eq!(
@@ -990,36 +1086,69 @@ async fn mounted_project_dispatches_real_worktree_and_landing_merges_tests_clean
     );
     {
         let st = fake.lock().expect("fake lock");
-        assert_eq!(st.worktree_calls, 1, "worktree endpoint should be called once");
+        assert_eq!(
+            st.worktree_calls, 1,
+            "worktree endpoint should be called once"
+        );
         assert!(
-            st.prompts.iter().any(|(_, text)| text.contains("BOARD_TOKEN=")),
+            st.prompts
+                .iter()
+                .any(|(_, text)| text.contains("BOARD_TOKEN=")),
             "dispatch prompt should reach the real worktree session: {:?}",
             st.prompts
         );
     }
 
     // Accept into In Progress.
-    let (status, tick) = post_json(app.clone(), "/api/coordinator/tick", Some(&cookie), &json!({})).await;
+    let (status, tick) = post_json(
+        app.clone(),
+        "/api/coordinator/tick",
+        Some(&cookie),
+        &json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "tick accept: {tick}");
     let in_progress = fetch_card(app.clone(), &cookie, &card_id).await;
-    assert_eq!(in_progress["list_kind"], json!("in_progress"), "card: {in_progress}");
+    assert_eq!(
+        in_progress["list_kind"],
+        json!("in_progress"),
+        "card: {in_progress}"
+    );
 
     // The implementer commits work on its ticket branch in the real worktree.
     let branch = format!("board/{}", card_id8(&card_id));
     git_ok(&worktree, &["checkout", "-b", &branch]);
-    write_and_commit(&worktree, "feature.txt", "hello from mounted landing\n", "add feature");
+    write_and_commit(
+        &worktree,
+        "feature.txt",
+        "hello from mounted landing\n",
+        "add feature",
+    );
     assert!(
         worktree.join(".opencode/agents/smoke.md").is_file(),
         "copied agent file remains in worktree"
     );
 
     // Session ends -> coordinator finishes the card to Review.
-    let session_id = dispatched["session_id"].as_str().expect("session id").to_owned();
+    let session_id = dispatched["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
     fake.lock().expect("fake lock").active.remove(&session_id);
-    let (status, tick) = post_json(app.clone(), "/api/coordinator/tick", Some(&cookie), &json!({})).await;
+    let (status, tick) = post_json(
+        app.clone(),
+        "/api/coordinator/tick",
+        Some(&cookie),
+        &json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "tick finish: {tick}");
     let review = fetch_card(app.clone(), &cookie, &card_id).await;
-    assert_eq!(review["list_kind"], json!("review"), "card should reach Review: {review}");
+    assert_eq!(
+        review["list_kind"],
+        json!("review"),
+        "card should reach Review: {review}"
+    );
 
     // Approve runs real landing: merge + host test command + cleanup.
     let (status, approved) = post_json(
@@ -1029,15 +1158,28 @@ async fn mounted_project_dispatches_real_worktree_and_landing_merges_tests_clean
         &json!({}),
     )
     .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "approve should start landing: {approved}");
-    assert_eq!(approved["status"], json!("landing"), "approve body: {approved}");
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "approve should start landing: {approved}"
+    );
+    assert_eq!(
+        approved["status"],
+        json!("landing"),
+        "approve body: {approved}"
+    );
     let landed = poll_landing_status(app.clone(), &cookie, &card_id, "landed").await;
     assert_eq!(landed["list_kind"], json!("done"), "landed card: {landed}");
     assert_eq!(landed["landing_status"], json!("landed"), "card: {landed}");
-    assert_eq!(landed["worktree_dir"], json!(worktree_dir), "worktree path recorded: {landed}");
+    assert_eq!(
+        landed["worktree_dir"],
+        json!(worktree_dir),
+        "worktree path recorded: {landed}"
+    );
 
-    let marker_text = std::fs::read_to_string(&marker)
-        .expect("landing test command must have run in the landing worktree and written the marker");
+    let marker_text = std::fs::read_to_string(&marker).expect(
+        "landing test command must have run in the landing worktree and written the marker",
+    );
     assert_eq!(marker_text.trim(), "tested");
     let feature = std::fs::read_to_string(main_dir.join("feature.txt"))
         .expect("landing must merge feature.txt into main");

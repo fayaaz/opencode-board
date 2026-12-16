@@ -248,11 +248,7 @@ fn landing_setup_discovery_is_read_only_and_docs_are_scoped() {
         "landing_setup_prompt_body",
         "local_landing_display",
     ];
-    let forbidden = [
-        "run_git(",
-        "Command::new(",
-        "std::fs::",
-    ];
+    let forbidden = ["run_git(", "Command::new(", "std::fs::"];
     let mut violations: Vec<String> = Vec::new();
     for name in discovery_functions {
         let body = extract_fn_body(&source, name).unwrap_or_else(|| {

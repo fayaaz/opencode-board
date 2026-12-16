@@ -26,6 +26,25 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::broadcast;
 
+mod host_bridge;
+
+pub use host_bridge::{
+    HostOperationContext, HOST_OPERATION_MAX_RESULT_BYTES, HOST_OPERATION_TIMEOUT_SECS,
+};
+
+/// Where host-side git and filesystem access runs.
+///
+/// `Local` executes directly in this process (unit/integration tests and
+/// local development where the board shares the host filesystem).
+/// `Opencode` dispatches a structured operation to a host OpenCode session
+/// through the `opencode-board` plugin and waits for the authenticated
+/// one-shot callback, so a containerised board needs no project bind mounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostBridgeMode {
+    Local,
+    Opencode,
+}
+
 /// Parse an opencode password file: a JSON object with a non-empty
 /// `"password"` string, or a raw (trimmed) password. JSON objects
 /// without a usable password yield `None` (no raw fallback).
@@ -141,6 +160,10 @@ pub struct Config {
     /// Poll interval while waiting for an AI reviewer reply (env
     /// `REVIEW_POLL_INTERVAL_MS`, default 200).
     pub review_poll_interval_ms: u64,
+    /// Where host-side git/filesystem/agent access runs (env
+    /// `BOARD_HOST_BRIDGE`: `opencode` default in production, `local` for
+    /// development/tests). Tests default to `Local`.
+    pub host_bridge: HostBridgeMode,
 }
 
 impl Config {
@@ -180,6 +203,7 @@ impl Config {
             board_url: None,
             review_timeout_secs: 300,
             review_poll_interval_ms: 200,
+            host_bridge: HostBridgeMode::Local,
         }
     }
 }
@@ -219,9 +243,13 @@ struct AppState {
     /// In-process waiters for host-operation workflow command callbacks,
     /// keyed by run id.
     workflow_waiters: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>>,
+    /// In-process waiters for host operation callbacks, keyed by run id.
+    host_operation_waiters:
+        Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>>,
     landing_lock: Arc<tokio::sync::Mutex<()>>,
     review_timeout_secs: u64,
     review_poll_interval_ms: u64,
+    host_bridge: HostBridgeMode,
     /// Process-instance id recorded on claimed AI review rows so a restarted
     /// process can tell a dead owner's 'reviewing' row from its own live run.
     instance_id: String,
@@ -1732,18 +1760,46 @@ fn normalize_under_project_roots(roots: &[PathBuf], path: &Path) -> Option<PathB
         .then_some(normalized)
 }
 
-fn is_git_dir(directory: &str) -> bool {
-    Path::new(directory).join(".git").exists()
+/// The configured project roots as opaque host path strings (the host bridge
+/// never interprets them; the host plugin compares them component-wise).
+fn project_root_strings(state: &AppState) -> Vec<String> {
+    state
+        .project_roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect()
 }
 
-/// Whether a host project path is actually present and a directory in the
-/// board process. The mounted deployment relies on identity bind mounts; a
-/// missing path therefore means the container cannot see host projects
-/// (deployment/mount breakage), not a non-git project, and callers must fail
-/// closed instead of silently skipping worktree dispatch or landing.
-fn directory_is_visible(directory: &str) -> bool {
+/// Does `<directory>/.git` exist on the host? (A worktree's `.git` is a file.)
+async fn host_git_entry_exists(
+    state: &AppState,
+    ctx: &HostOperationContext,
+    directory: &str,
+) -> bool {
+    let git_entry = format!("{}/.git", directory.trim_end_matches('/'));
+    host_bridge::fs_exists(state, ctx, &git_entry).await
+}
+
+/// Whether a host project path is present and a directory.
+///
+/// `Local` keeps the mounted-deployment semantics: a missing path means the
+/// board cannot see host projects (deployment/mount breakage), not a non-git
+/// project, so callers fail closed. `Opencode` treats project paths as opaque
+/// host-local handles it cannot stat from the container: container
+/// invisibility proves nothing and the host probe decides.
+async fn directory_is_visible(
+    state: &AppState,
+    ctx: &HostOperationContext,
+    directory: &str,
+) -> bool {
     let trimmed = directory.trim();
-    !trimmed.is_empty() && Path::new(trimmed).is_dir()
+    if trimmed.is_empty() {
+        return false;
+    }
+    match state.host_bridge {
+        HostBridgeMode::Local => host_bridge::fs_is_dir(state, ctx, trimmed).await,
+        HostBridgeMode::Opencode => true,
+    }
 }
 
 fn project_directory_unavailable_message(directory: &str) -> String {
@@ -4288,7 +4344,12 @@ fn derive_prefix(name: &str) -> String {
 
 async fn project_json(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value {
     let directory: String = row.get::<String, _>("directory");
-    let is_git = is_git_dir(&directory);
+    let project_id: String = row.get::<String, _>("id");
+    let host_ctx = HostOperationContext::for_project(&project_id, &directory);
+    let is_git = host_bridge::project_probe(state, &host_ctx, &directory, &[])
+        .await
+        .map(|probe| probe.is_git)
+        .unwrap_or(false);
     let name: String = row.get::<String, _>("name");
     let settings = project_settings_from_row(row);
     let mut settings_json = settings.to_api_json();
@@ -5918,9 +5979,10 @@ async fn maybe_surface_workflow_setup_prompt(
     let Ok(Some(main_dir)) = state.project_directory(project_id).await else {
         return false;
     };
+    let host_ctx = HostOperationContext::for_project(project_id, &main_dir);
     // Worktree/branch/commit/landing workflow only applies to git projects;
     // non-git projects dispatch in place with a warning and have no landing.
-    if !is_git_dir(&main_dir) {
+    if !host_git_entry_exists(state, &host_ctx, &main_dir).await {
         return false;
     }
     let Ok(Some(settings)) = fetch_project_settings(&state.pool, project_id).await else {
@@ -6160,7 +6222,11 @@ async fn agent_label_for_card(
     agent_label(pool, agent_id, agent_slug).await
 }
 
-fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+async fn agent_json(
+    state: &AppState,
+    ctx: &HostOperationContext,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Value {
     let tags_text: String = row.get::<String, _>("tags");
     let tags: Value = serde_json::from_str(&tags_text).unwrap_or_else(|_| json!([]));
     // A row whose defining .opencode/agents/<slug>.md file has been
@@ -6169,7 +6235,7 @@ fn agent_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     // OpenCode global/builtin agents have no project file (file_path
     // NULL) and are not orphaned.
     let orphaned = match row.try_get::<Option<String>, _>("file_path") {
-        Ok(Some(path)) => !Path::new(&path).exists(),
+        Ok(Some(path)) => !host_bridge::fs_exists(state, ctx, &path).await,
         _ => false,
     };
     json!({
@@ -6567,15 +6633,44 @@ async fn create_project(
         return Err(bad_request("directory is required"));
     }
 
-    if !Path::new(&directory_raw).is_absolute() {
+    let raw_path = Path::new(directory_raw.as_str());
+    if !raw_path.is_absolute() {
         return Err(bad_request("directory must be an absolute path"));
     }
-    let Some(canonical_dir) =
-        normalize_under_project_roots(&state.project_roots, Path::new(&directory_raw))
-    else {
-        return Err(bad_request("directory is outside project roots"));
+    let host_ctx = HostOperationContext::for_project("", &directory_raw);
+    // Local mode keeps the lexical allowlist check (no symlink resolution,
+    // no container filesystem access). Opencode mode cannot see host paths
+    // at all, so the host probe is authoritative for the canonical handle,
+    // the allowlist decision and git-ness.
+    let (directory, is_git) = match state.host_bridge {
+        HostBridgeMode::Local => {
+            let Some(canonical_dir) =
+                normalize_under_project_roots(&state.project_roots, raw_path)
+            else {
+                return Err(bad_request("directory is outside project roots"));
+            };
+            let directory = canonical_dir.display().to_string();
+            let is_git = host_bridge::project_probe(&state, &host_ctx, &directory, &[])
+                .await
+                .map(|probe| probe.is_git)
+                .unwrap_or(false);
+            (directory, is_git)
+        }
+        HostBridgeMode::Opencode => {
+            let probe = host_bridge::project_probe(
+                &state,
+                &host_ctx,
+                &directory_raw,
+                &project_root_strings(&state),
+            )
+            .await
+            .map_err(internal_error)?;
+            if !probe.under_root {
+                return Err(bad_request("directory is outside project roots"));
+            }
+            (probe.canonical, probe.is_git)
+        }
     };
-    let directory = canonical_dir.display().to_string();
 
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE directory = ?")
         .bind(&directory)
@@ -6611,7 +6706,6 @@ async fn create_project(
 
     publish_board_changed(&state, &id, None);
 
-    let is_git = is_git_dir(&directory);
     let settings = ProjectSettings::default();
     let settings_json = settings.to_api_json();
     Ok((
@@ -8987,28 +9081,25 @@ async fn sync_project_agent_files(
         return Ok(report);
     }
 
+    // The project's agent files live on the host: list them (with contents)
+    // through the host bridge instead of reading the container filesystem.
+    let host_ctx = HostOperationContext::for_project(project_id, directory);
     let agents_dir = Path::new(directory).join(".opencode").join("agents");
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut agents_dir_read = false;
-    if let Ok(entries) = std::fs::read_dir(&agents_dir) {
-        agents_dir_read = true;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().map(|ext| ext == "md").unwrap_or(false) {
-                paths.push(path);
-            }
-        }
-    }
-    paths.sort();
+    let agents_dir_read = host_bridge::fs_is_dir(
+        state,
+        &host_ctx,
+        &agents_dir.display().to_string(),
+    )
+    .await;
+    let agent_files = host_bridge::agents_list(state, &host_ctx, directory)
+        .await
+        .map_err(internal_error)?;
 
     let mut present_slugs: HashSet<String> = HashSet::new();
-    for path in &paths {
-        let slug = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    for agent_file in &agent_files {
+        let slug = agent_file.slug.clone();
         present_slugs.insert(slug.clone());
-        let file_path = path.display().to_string();
+        let file_path = agent_file.file.clone();
         if !valid_slug(&slug) {
             let entry = agent_file_entry(
                 &slug,
@@ -9019,9 +9110,16 @@ async fn sync_project_agent_files(
             report.agent_files.push(entry);
             continue;
         }
-        let parsed = match std::fs::read_to_string(path)
-            .map_err(|err| err.to_string())
-            .and_then(|content| parse_agent_markdown(&content))
+        let parsed = match agent_file
+            .content
+            .as_deref()
+            .ok_or_else(|| {
+                agent_file
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "could not read agent file".to_owned())
+            })
+            .and_then(parse_agent_markdown)
         {
             Ok(parsed) => parsed,
             Err(message) => {
@@ -9187,8 +9285,13 @@ async fn list_agents(
             None => true,
         })
         .collect::<Vec<Value>>();
+    let host_ctx = HostOperationContext::for_project(&project_id, &directory);
+    let mut agents = Vec::with_capacity(rows.len());
+    for row in &rows {
+        agents.push(agent_json(&state, &host_ctx, row).await);
+    }
     Ok(Json(json!({
-        "agents": rows.iter().map(agent_json).collect::<Vec<Value>>(),
+        "agents": agents,
         "agent_files": sync_report.agent_files,
         "opencode_agents": opencode_agents,
         "builtins": [
@@ -10019,59 +10122,6 @@ async fn cancel_pending_forms_best_effort(state: &AppState, session_id: &str) {
     }
 }
 
-fn copy_agent_files(
-    project_directory: &str,
-    worktree_directory: &str,
-    assigned_agent_file_path: Option<&str>,
-) -> Result<(), String> {
-    if let Some(source) = assigned_agent_file_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !Path::new(source).exists() {
-            return Err(format!("agent file missing: {source}"));
-        }
-    }
-    let src_dir = Path::new(project_directory)
-        .join(".opencode")
-        .join("agents");
-    if !src_dir.exists() {
-        return Ok(());
-    }
-    let mut files: Vec<PathBuf> = Vec::new();
-    let entries = std::fs::read_dir(&src_dir)
-        .map_err(|e| format!("failed to copy agent file from {}: {e}", src_dir.display()))?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| format!("failed to copy agent file from {}: {e}", src_dir.display()))?;
-        let path = entry.path();
-        let is_md = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext == "md");
-        if is_md && path.is_file() {
-            files.push(path);
-        }
-    }
-    if files.is_empty() {
-        return Ok(());
-    }
-    let dest_dir = Path::new(worktree_directory)
-        .join(".opencode")
-        .join("agents");
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("failed to copy agent file into {}: {e}", dest_dir.display()))?;
-    for src in &files {
-        let Some(file_name) = src.file_name() else {
-            continue;
-        };
-        let dest = dest_dir.join(file_name);
-        std::fs::copy(src, &dest)
-            .map_err(|e| format!("failed to copy agent file {}: {e}", src.display()))?;
-    }
-    Ok(())
-}
-
 /// Check out the ticket branch in a fresh worktree for opted-in
 /// projects. Idempotent when already on the branch; creates it when
 /// absent, otherwise checks out the existing branch. Runs through the
@@ -10635,7 +10685,7 @@ const LANDING_PREVIEW_OPERATION_TIMEOUT_SECS: u64 = 5;
 const LANDING_PREVIEW_BUDGET_SECS: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkflowSessionAvailability {
+pub(crate) enum WorkflowSessionAvailability {
     Usable,
     Busy,
     MissingOrArchived,
@@ -10773,6 +10823,23 @@ async fn check_workflow_session_availability(
     }
 }
 
+/// Poll a reusable card session until it stops being busy (bounded by
+/// [`WORKFLOW_SESSION_BUSY_WAIT_MS`]) and return its final availability.
+pub(crate) async fn await_workflow_session_availability(
+    state: &AppState,
+    session_id: &str,
+) -> WorkflowSessionAvailability {
+    let mut availability = check_workflow_session_availability(state, session_id).await;
+    let started = std::time::Instant::now();
+    while availability == WorkflowSessionAvailability::Busy
+        && started.elapsed() < std::time::Duration::from_millis(WORKFLOW_SESSION_BUSY_WAIT_MS)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        availability = check_workflow_session_availability(state, session_id).await;
+    }
+    availability
+}
+
 /// Resolve the host session for a workflow command: reuse the implementer
 /// card session when usable (waiting briefly if busy, falling back when
 /// archived/deleted), otherwise create a new short-lived host session. The
@@ -10817,18 +10884,7 @@ async fn resolve_workflow_target_session(
                 .map(str::trim)
                 .filter(|session_id| !session_id.is_empty())
             {
-                let mut availability =
-                    check_workflow_session_availability(state, reusable).await;
-                let started = std::time::Instant::now();
-                while availability == WorkflowSessionAvailability::Busy
-                    && started.elapsed()
-                        < std::time::Duration::from_millis(WORKFLOW_SESSION_BUSY_WAIT_MS)
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    availability =
-                        check_workflow_session_availability(state, reusable).await;
-                }
-                match availability {
+                match await_workflow_session_availability(state, reusable).await {
                     WorkflowSessionAvailability::Usable
                     | WorkflowSessionAvailability::Unknown => {
                         return Ok(ResolvedWorkflowSession {
@@ -11649,6 +11705,26 @@ fn host_string_array(result: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// First echoed scope field in `body` that does not match the stored run.
+///
+/// `expected` lists the fields in verification order; `None` means the run
+/// has no value for that field, so any echoed non-null value is a mismatch.
+/// Absent or null body fields are not checked: a callback only verifies the
+/// scope fields it echoes back. Shared by the workflow command and host
+/// operation callbacks.
+pub(crate) fn callback_scope_mismatch(
+    body: &Value,
+    expected: &[(&'static str, Option<&str>)],
+) -> Option<&'static str> {
+    expected.iter().find_map(|(field, expected)| {
+        let value = body.get(*field).filter(|value| !value.is_null())?;
+        match (expected, value.as_str()) {
+            (Some(expected), Some(actual)) if *expected == actual => None,
+            _ => Some(*field),
+        }
+    })
+}
+
 /// Authenticated per-run callback endpoint:
 /// `POST /api/workflow-commands/{run_id}/complete` (also aliased under
 /// `/api/workflow-runs/...`). Authorization is the one-time run token from
@@ -12121,12 +12197,16 @@ async fn prepare_dispatch_directory(
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
-    if !directory_is_visible(project_directory) {
+    let host_ctx = HostOperationContext::for_card(project_id, card_id, None, project_directory);
+    if !directory_is_visible(state, &host_ctx, project_directory).await {
         return Err(project_directory_unavailable_message(project_directory));
     }
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
-    let project_is_git = is_git_dir(project_directory);
+    let project_is_git = host_bridge::project_probe(state, &host_ctx, project_directory, &[])
+        .await
+        .map(|probe| probe.is_git)
+        .unwrap_or(false);
     let mut warning: Option<String> = None;
     let worktree_preparation_enabled = ticket_start.worktree != "none";
     let directory: String = match opencode_project_id
@@ -12206,11 +12286,14 @@ async fn prepare_dispatch_directory(
             },
             None => None,
         };
-        copy_agent_files(
+        host_bridge::agents_copy(
+            state,
+            &host_ctx,
             project_directory,
             worktree,
             assigned_agent_file_path.as_deref(),
-        )?;
+        )
+        .await?;
     }
     Ok((directory, worktree_dir, branch, warning))
 }
@@ -12227,7 +12310,9 @@ async fn dispatch_to_opencode(
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
-    if !directory_is_visible(project_directory) {
+    let start_host_ctx =
+        HostOperationContext::for_card(project_id, card_id, None, project_directory);
+    if !directory_is_visible(state, &start_host_ctx, project_directory).await {
         return Err(project_directory_unavailable_message(project_directory));
     }
     let pre_worktree_configured = ticket_start
@@ -12588,6 +12673,8 @@ fn descendant_session_ids(
 /// The caller gates this on the project settings — unconfigured projects
 /// get no automatic git mutations.
 async fn auto_finalize_ticket_worktree(
+    state: &AppState,
+    project_id: &str,
     project_directory: &str,
     worktree_dir: &str,
     card_id: &str,
@@ -12597,11 +12684,18 @@ async fn auto_finalize_ticket_worktree(
     if worktree.is_empty() || project_directory.trim().is_empty() {
         return Ok(None);
     }
-    let (project_real_git, _) = run_git(project_directory, &["rev-parse", "--git-dir"]).await;
-    if !project_real_git && !is_git_dir(project_directory) {
+    let host_ctx = HostOperationContext::for_card(project_id, card_id, None, project_directory);
+    let (project_real_git, _) = host_bridge::run_git(
+        state,
+        &host_ctx,
+        project_directory,
+        &["rev-parse", "--git-dir"],
+    )
+    .await;
+    if !project_real_git && !host_git_entry_exists(state, &host_ctx, project_directory).await {
         return Ok(None);
     }
-    let worktree_git_entry = Path::new(worktree).join(".git").exists();
+    let worktree_git_entry = host_git_entry_exists(state, &host_ctx, worktree).await;
     if !worktree_git_entry && !project_real_git {
         return Ok(None);
     }
@@ -12609,28 +12703,28 @@ async fn auto_finalize_ticket_worktree(
     let expected_branch = ticket_start.resolve_branch(card_id);
     let mut actions: Vec<String> = Vec::new();
 
-    let (ok, out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let (ok, out) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     if !ok {
         return Err(format!("could not determine worktree branch: {}", out.trim()));
     }
     let current = out.trim().to_owned();
     if current == "HEAD" || current.is_empty() {
         let ref_name = format!("refs/heads/{expected_branch}");
-        let branch_exists = run_git(worktree, &["show-ref", "--verify", "--quiet", &ref_name])
+        let branch_exists = host_bridge::run_git(state, &host_ctx, worktree, &["show-ref", "--verify", "--quiet", &ref_name])
             .await
             .0;
         let (ok, out) = if branch_exists {
             let branch_is_ancestor =
-                run_git(worktree, &["merge-base", "--is-ancestor", &expected_branch, "HEAD"])
+                host_bridge::run_git(state, &host_ctx, worktree, &["merge-base", "--is-ancestor", &expected_branch, "HEAD"])
                     .await
                     .0;
             if branch_is_ancestor {
-                run_git(worktree, &["checkout", "-B", &expected_branch]).await
+                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", "-B", &expected_branch]).await
             } else {
-                run_git(worktree, &["checkout", &expected_branch]).await
+                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", &expected_branch]).await
             }
         } else {
-            run_git(worktree, &["checkout", "-b", &expected_branch]).await
+            host_bridge::run_git(state, &host_ctx, worktree, &["checkout", "-b", &expected_branch]).await
         };
         if !ok {
             return Err(format!(
@@ -12643,14 +12737,14 @@ async fn auto_finalize_ticket_worktree(
         ));
     }
 
-    let (ok, branch_out) = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let (ok, branch_out) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     let branch = if ok && !branch_out.trim().is_empty() {
         branch_out.trim().to_owned()
     } else {
         expected_branch
     };
 
-    let (ok, porcelain) = run_git(worktree, &["status", "--porcelain"]).await;
+    let (ok, porcelain) = host_bridge::run_git(state, &host_ctx, worktree, &["status", "--porcelain"]).await;
     if !ok {
         return Err(format!(
             "could not determine ticket worktree status: {}",
@@ -12669,19 +12763,19 @@ async fn auto_finalize_ticket_worktree(
                 }
             })
             .collect();
-        let (ok, out) = run_git(worktree, &["add", "-A"]).await;
+        let (ok, out) = host_bridge::run_git(state, &host_ctx, worktree, &["add", "-A"]).await;
         if !ok {
             return Err(format!("could not stage uncommitted work: {}", out.trim()));
         }
         let message = ticket_start.resolve_commit_message(card_id);
-        let (ok, out) = run_git(worktree, &["commit", "-m", &message]).await;
+        let (ok, out) = host_bridge::run_git(state, &host_ctx, worktree, &["commit", "-m", &message]).await;
         if !ok {
             return Err(format!(
                 "could not auto-commit uncommitted work: {}",
                 out.trim()
             ));
         }
-        let (ok, hash) = run_git(worktree, &["rev-parse", "--short", "HEAD"]).await;
+        let (ok, hash) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--short", "HEAD"]).await;
         let hash = if ok { hash.trim().to_owned() } else { String::new() };
         let hash_note = if hash.is_empty() {
             String::new()
@@ -13163,17 +13257,27 @@ fn ai_review_comment_body(
     body
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_ai_review_prompt(
-    card_id: &str,
-    title: &str,
-    description: &str,
-    transcript_summary: &str,
-    diff_files: &[String],
-    diff_text: &str,
-    test_context: &str,
-    settings: &ReviewSettings,
-) -> String {
+/// Card and transcript context fed to [`build_ai_review_prompt`].
+struct AiReviewPromptInput<'a> {
+    card_id: &'a str,
+    title: &'a str,
+    description: &'a str,
+    transcript_summary: &'a str,
+    diff_files: &'a [String],
+    diff_text: &'a str,
+    test_context: &'a str,
+}
+
+fn build_ai_review_prompt(input: AiReviewPromptInput<'_>, settings: &ReviewSettings) -> String {
+    let AiReviewPromptInput {
+        card_id,
+        title,
+        description,
+        transcript_summary,
+        diff_files,
+        diff_text,
+        test_context,
+    } = input;
     let verdict_instructions = "Submit your final structured verdict through the authenticated board tool \
 before finishing: call the `board_review_verdict` plugin tool (or run \
 `board review-verdict <card_id> --verdict approve|request_changes|needs_human --feedback \"...\"` \
@@ -14226,11 +14330,18 @@ async fn run_ai_review(
     .ok()
     .flatten()
     .unwrap_or_default();
-    let review_directory = worktree_dir
-        .as_ref()
-        .filter(|dir| Path::new(dir.as_str()).exists())
-        .cloned()
-        .unwrap_or_else(|| project_directory.clone());
+    let host_ctx = HostOperationContext::for_card(
+        &project_id,
+        &card_id,
+        card_session_id.as_deref(),
+        &project_directory,
+    );
+    let mut review_directory = project_directory.clone();
+    if let Some(dir) = worktree_dir.as_deref() {
+        if host_bridge::fs_exists(&state, &host_ctx, dir).await {
+            review_directory = dir.to_owned();
+        }
+    }
 
     let mut audit = resolve_review_audit(&state, &project_id, &settings).await;
     let mut transcript_summary = String::new();
@@ -14284,7 +14395,8 @@ async fn run_ai_review(
         }
         if diff_files.is_empty() {
             if let Some(dir) = worktree_dir.as_deref() {
-                let (ok, out) = run_git(dir, &["status", "--porcelain"]).await;
+                let (ok, out) =
+                    host_bridge::run_git(&state, &host_ctx, dir, &["status", "--porcelain"]).await;
                 if ok {
                     for line in out.lines() {
                         let path = line.get(3..).unwrap_or(line).trim();
@@ -14346,13 +14458,15 @@ async fn run_ai_review(
     }
 
     let prompt = build_ai_review_prompt(
-        &card_id,
-        &title,
-        &description,
-        &transcript_summary,
-        &diff_files,
-        &diff_text,
-        &test_context,
+        AiReviewPromptInput {
+            card_id: &card_id,
+            title: &title,
+            description: &description,
+            transcript_summary: &transcript_summary,
+            diff_files: &diff_files,
+            diff_text: &diff_text,
+            test_context: &test_context,
+        },
         &settings,
     );
     let session_result = run_reviewer_session(
@@ -15295,6 +15409,8 @@ async fn coordinator_tick_inner(
                 // remains the place that verifies what a merge really needs.
                 if !no_output && ticket_start.auto_finalize_commit() {
                     match auto_finalize_ticket_worktree(
+                        state,
+                        &project_id,
                         &project_directory,
                         &worktree_dir,
                         &card_id,
@@ -15912,8 +16028,19 @@ async fn coordinator_tick_inner(
                         (prior_worktree_dir.as_deref(), worktree_dir.as_deref())
                     {
                         if prior_dir != new_dir {
-                            let (ok, porcelain) =
-                                run_git(prior_dir, &["status", "--porcelain"]).await;
+                            let host_ctx = HostOperationContext::for_card(
+                                &project_id,
+                                card_id,
+                                Some(&session_id),
+                                &project_directory,
+                            );
+                            let (ok, porcelain) = host_bridge::run_git(
+                                state,
+                                &host_ctx,
+                                prior_dir,
+                                &["status", "--porcelain"],
+                            )
+                            .await;
                             if ok {
                                 let files: Vec<String> = porcelain
                                     .lines()
@@ -17801,36 +17928,6 @@ async fn reply_opencode_question(
         Ok(Json(json!({})))
     } else {
         Ok(Json(upstream))
-    }
-}
-
-/// Run a git command in `dir`; returns (success, stdout+stderr combined).
-async fn run_git(dir: &str, args: &[&str]) -> (bool, String) {
-    let mut command = tokio::process::Command::new("git");
-    command.arg("-C").arg(dir).args(args);
-    for (key, value) in [
-        ("GIT_AUTHOR_NAME", "opencode-board"),
-        ("GIT_COMMITTER_NAME", "opencode-board"),
-        ("GIT_AUTHOR_EMAIL", "board@local"),
-        ("GIT_COMMITTER_EMAIL", "board@local"),
-    ] {
-        if std::env::var_os(key).is_none() {
-            command.env(key, value);
-        }
-    }
-    match command.output().await {
-        Ok(output) => {
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr);
-            }
-            (output.status.success(), combined)
-        }
-        Err(err) => (false, format!("failed to run git: {err}")),
     }
 }
 
@@ -23120,7 +23217,9 @@ async fn start_landing_for_review_card(
     .await
     .map_err(internal_error)?;
     let project_dir_text = project_directory.as_deref().unwrap_or("");
-    let container_visible = directory_is_visible(project_dir_text);
+    let approval_host_ctx =
+        HostOperationContext::for_project(&project_id, project_dir_text);
+    let container_visible = directory_is_visible(state, &approval_host_ctx, project_dir_text).await;
     let has_worktree = worktree_dir
         .as_deref()
         .map(|s| !s.trim().is_empty())
@@ -23130,9 +23229,14 @@ async fn start_landing_for_review_card(
     if has_worktree {
         if let Some(project_directory) = project_directory.as_deref() {
             if container_visible {
-                // Mounted deployment: the identity project mount is visible
-                // in the container, so the normal host-path git check applies.
-                project_is_git = is_git_dir(project_directory);
+                // Local/mounted deployment: the project path is visible, so
+                // the host-path git check applies. Opencode mode treats the
+                // path as an opaque host handle and probes it instead.
+                project_is_git =
+                    host_bridge::project_probe(state, &approval_host_ctx, project_directory, &[])
+                        .await
+                        .map(|probe| probe.is_git)
+                        .unwrap_or(false);
             } else {
                 // Invisible project path: a mountless deployment can still
                 // approve through host operations. Probe the host-operation
@@ -31969,7 +32073,9 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         custom_landing_command_timeout_secs: config.custom_landing_command_timeout_secs,
         landing_test_command_timeout_secs: config.landing_test_command_timeout_secs,
         workflow_waiters: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        host_operation_waiters: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         landing_lock: Arc::new(tokio::sync::Mutex::new(())),
+        host_bridge: config.host_bridge,
     };
 
     // Any workflow command run still pending from before a restart has no
@@ -31977,6 +32083,16 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     // rejected/ignored instead of lingering forever.
     let _ = sqlx::query(
         "UPDATE workflow_command_runs SET status = 'abandoned', timed_out = 1, consumed_at = ? \
+         WHERE status = 'pending' AND consumed_at IS NULL",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .execute(&state.pool)
+    .await;
+
+    // Same restart rule for host operation runs: no live waiter survives a
+    // restart, so a late callback must be rejected rather than hang.
+    let _ = sqlx::query(
+        "UPDATE host_operation_runs SET status = 'abandoned', timed_out = 1, consumed_at = ? \
          WHERE status = 'pending' AND consumed_at IS NULL",
     )
     .bind(Utc::now().to_rfc3339())
@@ -32032,6 +32148,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/workflow-runs/{run_id}/complete",
             post(workflow_command_callback),
+        )
+        .route(
+            "/api/host-operations/{run_id}/complete",
+            post(host_bridge::host_operation_callback),
         )
         .route("/api/ws", get(ws_handler))
         .route("/api/auth/setup-status", get(setup_status))
@@ -32837,9 +32957,9 @@ mod landing_instructions_tests {
     fn this_repos_agents_md_parses_as_merge_with_cargo_test() {
         // The canonical example must stay parseable: board approval
         // landing this very project reads §11 of this file.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("AGENTS.md");
-        let content = std::fs::read_to_string(&path).expect("AGENTS.md readable");
-        let parsed = parse_landing_instructions(&content, &path.display().to_string())
+        let path = format!("{}/AGENTS.md", env!("CARGO_MANIFEST_DIR"));
+        let content = include_str!("../AGENTS.md");
+        let parsed = parse_landing_instructions(content, &path)
             .expect("this repo's AGENTS.md landing section parses");
         assert_eq!(parsed.strategy, LandingStrategy::Merge);
         assert_eq!(parsed.test_commands, ["cargo test"]);

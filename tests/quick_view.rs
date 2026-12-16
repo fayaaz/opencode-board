@@ -47,10 +47,8 @@ fn temp_database_url() -> String {
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-quick-view-root-{}",
-        Uuid::new_v4()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("opencode-board-quick-view-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -62,10 +60,7 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -315,15 +310,13 @@ async fn quick_view_handles_legacy_string_children_and_no_reviewer() {
     let s = setup().await;
     move_card_to(&s, "in_progress").await;
     let pool = db_pool(&s).await;
-    sqlx::query(
-        "UPDATE cards SET session_id = ?, live_child_sessions = ? WHERE id = ?",
-    )
-    .bind("ses_impl")
-    .bind(json!(["ses_a", "ses_b"]).to_string())
-    .bind(&s.card_id)
-    .execute(&pool)
-    .await
-    .expect("card metadata should update");
+    sqlx::query("UPDATE cards SET session_id = ?, live_child_sessions = ? WHERE id = ?")
+        .bind("ses_impl")
+        .bind(json!(["ses_a", "ses_b"]).to_string())
+        .bind(&s.card_id)
+        .execute(&pool)
+        .await
+        .expect("card metadata should update");
     pool.close().await;
 
     let card = fetch_card(&s).await;

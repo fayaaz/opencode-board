@@ -9,7 +9,9 @@ import { Plugin, Skill } from "@opencode/plugin";
 import { createBoardClientResolver } from "./board-client.ts";
 import { createBoardCommand } from "./commands.ts";
 import {
+  SessionContextCache,
   SessionCredentialCache,
+  SessionHostOperationContextCache,
   SessionWorkflowContextCache,
   createPromptHook,
   normalizeBoardUrl,
@@ -36,6 +38,26 @@ export default Plugin.define({
 
     const cache = new SessionCredentialCache();
     const workflowCache = new SessionWorkflowContextCache();
+    const hostOperationCache = new SessionHostOperationContextCache();
+    /**
+     * Cached per-session context, falling back to one best-effort scan of the
+     * session's recent messages.
+     */
+    const resolveCachedContext = async <T>(
+      sessionCache: SessionContextCache<T>,
+      sessionID: string,
+    ): Promise<T | undefined> => {
+      let found = sessionCache.get(sessionID);
+      if (!found) {
+        try {
+          const messages = await ctx.session.context({ sessionID: sessionID as any });
+          found = sessionCache.observeMessages(sessionID, messages, optionUrl);
+        } catch {
+          // best-effort cache-miss scan
+        }
+      }
+      return found;
+    };
     const resolveClient = createBoardClientResolver({
       cache,
       defaultUrl: optionUrl,
@@ -44,7 +66,7 @@ export default Plugin.define({
 
     await ctx.session.hook(
       "prompt",
-      createPromptHook(cache, optionUrl, workflowCache) as any,
+      createPromptHook(cache, optionUrl, workflowCache, hostOperationCache) as any,
     );
 
     const tools = createBoardTools(resolveClient, {
@@ -57,18 +79,10 @@ export default Plugin.define({
         };
         return info?.location?.directory;
       },
-      resolveWorkflowContext: async (sessionID) => {
-        let workflow = workflowCache.get(sessionID);
-        if (!workflow) {
-          try {
-            const messages = await ctx.session.context({ sessionID: sessionID as any });
-            workflow = workflowCache.observeMessages(sessionID, messages, optionUrl);
-          } catch {
-            // best-effort cache-miss scan
-          }
-        }
-        return workflow;
-      },
+      resolveWorkflowContext: (sessionID) =>
+        resolveCachedContext(workflowCache, sessionID),
+      resolveHostOperationContext: (sessionID) =>
+        resolveCachedContext(hostOperationCache, sessionID),
     });
     await ctx.tool.transform((editor) => {
       for (const tool of tools) (editor as any).add(tool);

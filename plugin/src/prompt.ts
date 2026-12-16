@@ -212,9 +212,22 @@ function workflowContextFromValue(value: unknown, fallbackUrl?: string): Workflo
   return context;
 }
 
-function parseWorkflowContextBlock(text: string, fallbackUrl?: string): WorkflowContext | undefined {
-  const blockPattern = /```board-workflow[^\S\r\n]*(?:\r?\n|\\r\\n|\\n)?([\s\S]*?)```/g;
-  let found: WorkflowContext | undefined;
+/**
+ * Parse the last valid fenced ```<blockName> JSON block in `text` with
+ * `fromValue`. Prompts may carry the block JSON-escaped on a single line, so a
+ * failed parse is retried after unescaping.
+ */
+function parseFencedContextBlock<T>(
+  text: string,
+  blockName: string,
+  fromValue: (value: unknown, fallbackUrl?: string) => T | undefined,
+  fallbackUrl?: string,
+): T | undefined {
+  const blockPattern = new RegExp(
+    `\`\`\`${blockName}[^\\S\\r\\n]*(?:\\r?\\n|\\\\r\\\\n|\\\\n)?([\\s\\S]*?)\`\`\``,
+    "g",
+  );
+  let found: T | undefined;
   for (const match of text.matchAll(blockPattern)) {
     const raw = match[1].trim();
     let parsed: unknown;
@@ -227,20 +240,16 @@ function parseWorkflowContextBlock(text: string, fallbackUrl?: string): Workflow
         continue;
       }
     }
-    found = workflowContextFromValue(parsed, fallbackUrl) ?? found;
+    found = fromValue(parsed, fallbackUrl) ?? found;
   }
   return found;
 }
 
-export function parseWorkflowContext(text: string, fallbackUrl?: string): WorkflowContext | undefined {
-  if (!text) return undefined;
-  return parseWorkflowContextBlock(text, fallbackUrl);
-}
-
-export function extractWorkflowContextFromMessages(
+/** Scan recent messages newest-first and return the first parsed context. */
+function extractContextFromMessages<T>(
   messages: readonly unknown[],
-  fallbackUrl?: string,
-): WorkflowContext | undefined {
+  parse: (text: string) => T | undefined,
+): T | undefined {
   const recent = messages.slice(-RECENT_MESSAGE_LIMIT);
   for (let i = recent.length - 1; i >= 0; i--) {
     const message = recent[i];
@@ -254,21 +263,42 @@ export function extractWorkflowContextFromMessages(
               return "";
             }
           })();
-    const found = parseWorkflowContext(text, fallbackUrl);
+    const found = parse(text);
     if (found) return found;
   }
   return undefined;
 }
 
-/** In-memory cache of the latest workflow command context per session. */
-export class SessionWorkflowContextCache {
-  readonly #bySession = new Map<string, WorkflowContext>();
+function parseWorkflowContextBlock(text: string, fallbackUrl?: string): WorkflowContext | undefined {
+  return parseFencedContextBlock(text, "board-workflow", workflowContextFromValue, fallbackUrl);
+}
 
-  get(sessionID: string): WorkflowContext | undefined {
+export function parseWorkflowContext(text: string, fallbackUrl?: string): WorkflowContext | undefined {
+  if (!text) return undefined;
+  return parseWorkflowContextBlock(text, fallbackUrl);
+}
+
+export function extractWorkflowContextFromMessages(
+  messages: readonly unknown[],
+  fallbackUrl?: string,
+): WorkflowContext | undefined {
+  return extractContextFromMessages(messages, (text) => parseWorkflowContext(text, fallbackUrl));
+}
+
+/** In-memory cache of the latest parsed context per session. */
+export class SessionContextCache<T> {
+  readonly #bySession = new Map<string, T>();
+  readonly #parse: (text: string, fallbackUrl?: string) => T | undefined;
+
+  constructor(parse: (text: string, fallbackUrl?: string) => T | undefined) {
+    this.#parse = parse;
+  }
+
+  get(sessionID: string): T | undefined {
     return this.#bySession.get(sessionID);
   }
 
-  set(sessionID: string, context: WorkflowContext): void {
+  set(sessionID: string, context: T): void {
     this.#bySession.set(sessionID, context);
   }
 
@@ -276,16 +306,100 @@ export class SessionWorkflowContextCache {
     this.#bySession.delete(sessionID);
   }
 
-  observePrompt(sessionID: string, text: string, fallbackUrl?: string): WorkflowContext | undefined {
-    const found = parseWorkflowContext(text, fallbackUrl);
+  observePrompt(sessionID: string, text: string, fallbackUrl?: string): T | undefined {
+    const found = this.#parse(text, fallbackUrl);
     if (found) this.#bySession.set(sessionID, found);
     return found;
   }
 
-  observeMessages(sessionID: string, messages: readonly unknown[], fallbackUrl?: string): WorkflowContext | undefined {
-    const found = extractWorkflowContextFromMessages(messages, fallbackUrl);
+  observeMessages(sessionID: string, messages: readonly unknown[], fallbackUrl?: string): T | undefined {
+    const found = extractContextFromMessages(messages, (text) => this.#parse(text, fallbackUrl));
     if (found) this.#bySession.set(sessionID, found);
     return found;
+  }
+}
+
+/** In-memory cache of the latest workflow command context per session. */
+export class SessionWorkflowContextCache extends SessionContextCache<WorkflowContext> {
+  constructor() {
+    super(parseWorkflowContext);
+  }
+}
+
+/**
+ * Per-run host operation context delivered in a fenced
+ * ```board-host-operation JSON block. The one-time token authorizes only the
+ * structured callback for this single run; the plugin executes the operation
+ * host-side and reports the result.
+ */
+export interface HostOperationContext {
+  run_id: string;
+  token: string;
+  url: string;
+  callback_url: string;
+  operation: string;
+  params: Record<string, unknown>;
+  timeout_seconds: number;
+  card_id?: string;
+  project_id?: string;
+}
+
+function hostOperationContextFromValue(value: unknown, fallbackUrl?: string): HostOperationContext | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const runId = typeof record.run_id === "string" ? record.run_id.trim() : "";
+  const token = typeof record.token === "string" && HEX_64.test(record.token) ? record.token : undefined;
+  const operation = typeof record.operation === "string" ? record.operation.trim() : "";
+  if (!runId || !token || !operation) return undefined;
+  const url =
+    (typeof record.url === "string" ? normalizeBoardUrl(record.url) : undefined) ??
+    (fallbackUrl ? normalizeBoardUrl(fallbackUrl) : undefined) ??
+    "http://127.0.0.1:8787";
+  const callbackUrl =
+    (typeof record.callback_url === "string" ? record.callback_url : undefined) ??
+    `${url}/api/host-operations/${encodeURIComponent(runId)}/complete`;
+  const params =
+    typeof record.params === "object" && record.params !== null && !Array.isArray(record.params)
+      ? (record.params as Record<string, unknown>)
+      : {};
+  const timeout =
+    typeof record.timeout_seconds === "number" &&
+    Number.isFinite(record.timeout_seconds) &&
+    record.timeout_seconds > 0
+      ? record.timeout_seconds
+      : 300;
+  return {
+    run_id: runId,
+    token,
+    url,
+    callback_url: callbackUrl,
+    operation,
+    params,
+    timeout_seconds: timeout,
+    card_id: typeof record.card_id === "string" ? record.card_id : undefined,
+    project_id: typeof record.project_id === "string" ? record.project_id : undefined,
+  };
+}
+
+export function parseHostOperationContext(
+  text: string,
+  fallbackUrl?: string,
+): HostOperationContext | undefined {
+  if (!text) return undefined;
+  return parseFencedContextBlock(text, "board-host-operation", hostOperationContextFromValue, fallbackUrl);
+}
+
+export function extractHostOperationContextFromMessages(
+  messages: readonly unknown[],
+  fallbackUrl?: string,
+): HostOperationContext | undefined {
+  return extractContextFromMessages(messages, (text) => parseHostOperationContext(text, fallbackUrl));
+}
+
+/** In-memory cache of the latest host operation context per session. */
+export class SessionHostOperationContextCache extends SessionContextCache<HostOperationContext> {
+  constructor() {
+    super(parseHostOperationContext);
   }
 }
 
@@ -333,10 +447,12 @@ export function createPromptHook(
   cache: SessionCredentialCache,
   fallbackUrl?: string,
   workflowCache?: SessionWorkflowContextCache,
+  hostOperationCache?: SessionHostOperationContextCache,
 ): (event: SessionPromptEventLike) => void {
   return (event) => {
     const text = event.prompt?.text ?? "";
     cache.observePrompt(String(event.sessionID), text, fallbackUrl);
     workflowCache?.observePrompt(String(event.sessionID), text, fallbackUrl);
+    hostOperationCache?.observePrompt(String(event.sessionID), text, fallbackUrl);
   };
 }

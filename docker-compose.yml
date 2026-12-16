@@ -12,27 +12,26 @@ services:
       DATABASE_URL: "sqlite:/data/board.db?mode=rwc"
       PORT: "${BOARD_PORT:-8787}"
       OPENCODE_URL: "${OPENCODE_URL:-http://127.0.0.1:49374}"
-      OPENCODE_PASSWORD_FILE: "/run/opencode/service.json"
+      # OpenCode HTTP basic-auth password. The board is a mountless control
+      # plane: read it from the host OpenCode service credentials (see
+      # README for the jq one-liner) and restart the container after
+      # rotating it.
+      OPENCODE_PASSWORD: "${OPENCODE_PASSWORD:-}"
+      # Host-path allowlist only (a value the host bridge/probe validates
+      # against); nothing is mounted from it into the container.
       BOARD_PROJECT_ROOTS: "${BOARD_PROJECT_ROOTS:-/home/fayaaz/Documents}"
+      # Host git/filesystem/project/agent access runs through the
+      # opencode-board plugin's host bridge, never in this container.
+      BOARD_HOST_BRIDGE: "${BOARD_HOST_BRIDGE:-opencode}"
       COORDINATOR_ENABLED: "${COORDINATOR_ENABLED:-true}"
       COORDINATOR_INTERVAL_SECS: "${COORDINATOR_INTERVAL_SECS:-30}"
       RUST_LOG: "${RUST_LOG:-info}"
     volumes:
-      # Board database (SQLite + WAL) and migrations state.
+      # Board database (SQLite + WAL) is the only persistent state. There are
+      # no host project, worktree or credential bind mounts: host paths are
+      # opaque handles resolved by the host bridge, and OpenCode auth comes
+      # from the OPENCODE_PASSWORD environment variable above.
       - "board-data:/data"
-      # OpenCode service password ({"password": ...}), read-only. The board
-      # uses it for HTTP basic auth against the host OpenCode service.
-      - "${OPENCODE_SERVICE_JSON:-/home/fayaaz/.config/opencode/service.json}:/run/opencode/service.json:ro"
-      # Host project trees. Identity mount (same path inside and outside the
-      # container) is required: BOARD_PROJECT_ROOTS and the OpenCode project
-      # directories are host absolute paths. Agent definitions are read from
-      # <project>/.opencode/agents/<slug>.md on the host (the board never
-      # writes agent files) and copied into ticket worktrees at dispatch.
-      - "${PROJECTS_DIR:-/home/fayaaz/Documents}:${PROJECTS_DIR:-/home/fayaaz/Documents}:rw"
-      # OpenCode worktrees live outside the project trees on the host. Mount
-      # them identity-rw so the container can copy project agent files into
-      # host-created worktrees at dispatch.
-      - "${OPENCODE_WORKTREE_DIR:-/home/fayaaz/.local/share/opencode/worktree}:/home/fayaaz/.local/share/opencode/worktree:rw"
 
 volumes:
   board-data:

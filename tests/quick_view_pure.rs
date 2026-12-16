@@ -62,7 +62,11 @@ fn unique_harness_path() -> PathBuf {
 #[test]
 fn quick_view_pure_helpers_contract() {
     let path = app_js_path();
-    assert!(path.is_file(), "static/app.js not found at {}", path.display());
+    assert!(
+        path.is_file(),
+        "static/app.js not found at {}",
+        path.display()
+    );
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
 

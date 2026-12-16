@@ -1,0 +1,770 @@
+//! Host bridge, remote mode: the board container is a pure control plane.
+//!
+//! In `HostBridgeMode::Opencode` the board must never touch project/worktree
+//! files itself: project discovery/validation, agent-file sync and (in
+//! `tests/landing.rs`) landing configuration/persistence all dispatch
+//! structured host operations to a host OpenCode session through the
+//! `board-host-operation` prompt block and consume the authenticated
+//! one-shot callback result. `HostBridgeMode::Local` (used by
+//! `Config::for_test`) keeps the direct local behavior for the existing
+//! suite.
+//!
+//! The fake OpenCode server below plays the host: it parses the
+//! `board-host-operation` block and reports a structured result back to the
+//! board's real callback URL, exactly like the `opencode-board` plugin's
+//! `board_run_host_operation` tool.
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use opencode_board::{build_app, Config, HostBridgeMode};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const EMAIL: &str = "admin@example.com";
+const NAME: &str = "Admin User";
+const PASSWORD: &str = "correct-horse-battery";
+// base64("opencode:testpw") == "b3BlbmNvZGU6dGVzdHB3"
+const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
+
+const HOST_PROJECT_ROOT: &str = "/host-node-a/projects";
+const HOST_PROJECT_DIR: &str = "/host-node-a/projects/demo";
+const HOST_AGENT_FILE: &str = "/host-node-a/projects/demo/.opencode/agents/remote-helper.md";
+const HOST_AGENT_CONTENT: &str = "---\ndescription: Remote helper\nmode: primary\nmodel: opencode/test-model\n---\n\nYou are remote.";
+
+fn temp_database_url() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "opencode-board-host-bridge-remote-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    format!("sqlite://{}?mode=rwc", path.display())
+}
+
+async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app.oneshot(request).await.expect("service should respond");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body should be readable")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn session_cookie_pair(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(header::SET_COOKIE)
+        .expect("response should have a Set-Cookie header")
+        .to_str()
+        .expect("Set-Cookie should be valid UTF-8");
+    raw.split(';')
+        .map(str::trim)
+        .find(|part| part.starts_with("session="))
+        .expect("Set-Cookie should contain a session= cookie")
+        .to_owned()
+}
+
+async fn request_json(
+    app: Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    payload: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if payload.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let body = match payload {
+        Some(payload) => Body::from(serde_json::to_string(payload).expect("payload serializes")),
+        None => Body::empty(),
+    };
+    let request = builder.body(body).expect("request should build");
+    let (status, headers, bytes) = send(app, request).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "POST", uri, cookie, Some(payload)).await
+}
+
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+    request_json(app, "GET", uri, cookie, None).await
+}
+
+// ---------------------------------------------------------------------------
+// Fake host OpenCode server: executes board-host-operation prompts.
+// ---------------------------------------------------------------------------
+
+struct FakeState {
+    host_operations: Vec<Value>,
+    active: HashSet<String>,
+    session_counter: u32,
+    project_list: Value,
+}
+
+fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let got = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if got == EXPECTED_AUTH {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
+    }
+}
+
+fn body_text(body: &Bytes) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn parse_host_operation_block(text: &str) -> Option<Value> {
+    let marker = "```board-host-operation";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .unwrap_or(rest);
+    let end = rest.find("```")?;
+    serde_json::from_str(rest[..end].trim()).ok()
+}
+
+fn param_str<'a>(params: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .find_map(|key| params.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+/// Execute one host operation the way the host plugin would (the test process
+/// plays the host, so real temp paths are used where they exist and the
+/// synthetic `/host-node-a` project is served from the configured fixture).
+fn execute_host_operation(operation: &str, params: &Value) -> (bool, Value, Option<String>) {
+    match operation {
+        "project.probe" => {
+            let path = param_str(params, &["path", "directory", "project_dir"]);
+            let roots: Vec<String> = params
+                .get("roots")
+                .or_else(|| params.get("project_roots"))
+                .and_then(Value::as_array)
+                .map(|roots| {
+                    roots
+                        .iter()
+                        .filter_map(|root| root.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let local = Path::new(path);
+            let synthetic = path.starts_with(HOST_PROJECT_ROOT);
+            let exists = local.exists() || synthetic;
+            let is_dir = local.is_dir() || synthetic;
+            let is_git = local.join(".git").exists() || synthetic;
+            let canonical = std::fs::canonicalize(path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.to_owned());
+            let under_root = if roots.is_empty() {
+                synthetic
+            } else {
+                roots.iter().any(|root| {
+                    canonical.starts_with(root.trim_end_matches('/'))
+                        || path.starts_with(root.trim_end_matches('/'))
+                })
+            };
+            (
+                true,
+                json!({
+                    "ok": exists && is_dir && is_git && under_root,
+                    "path": path,
+                    "exists": exists,
+                    "is_dir": is_dir,
+                    "is_git": is_git,
+                    "canonical": canonical,
+                    "under_root": under_root,
+                }),
+                None,
+            )
+        }
+        "agents.list" => {
+            let project_dir = param_str(params, &["project_dir", "directory", "path"]);
+            let agents = if project_dir.trim_end_matches('/') == HOST_PROJECT_DIR {
+                vec![json!({
+                    "name": "remote-helper",
+                    "slug": "remote-helper",
+                    "file": HOST_AGENT_FILE,
+                    "content": HOST_AGENT_CONTENT,
+                    "size": HOST_AGENT_CONTENT.len(),
+                })]
+            } else {
+                Vec::new()
+            };
+            (
+                true,
+                json!({ "ok": true, "project_dir": project_dir, "agents": agents }),
+                None,
+            )
+        }
+        "fs.exists" | "fs.is_file" | "fs.is_dir" => {
+            let path = param_str(params, &["path"]);
+            let local = Path::new(path);
+            let synthetic = path.starts_with(HOST_PROJECT_DIR);
+            let exists = local.exists() || synthetic;
+            let is_file = local.is_file() || path == HOST_AGENT_FILE;
+            let is_dir = local.is_dir() || (synthetic && path == HOST_PROJECT_DIR);
+            (
+                true,
+                json!({
+                    "ok": true,
+                    "path": path,
+                    "exists": exists,
+                    "is_file": is_file,
+                    "is_dir": is_dir,
+                }),
+                None,
+            )
+        }
+        "fs.read_file" => {
+            let path = param_str(params, &["path"]);
+            let local = std::fs::read_to_string(path);
+            let content = local.ok().or_else(|| {
+                if path == HOST_AGENT_FILE {
+                    Some(HOST_AGENT_CONTENT.to_owned())
+                } else {
+                    None
+                }
+            });
+            match content {
+                Some(content) => (
+                    true,
+                    json!({ "ok": true, "path": path, "content": content, "text": content }),
+                    None,
+                ),
+                None => (
+                    false,
+                    Value::Null,
+                    Some(format!("host file not found: {path}")),
+                ),
+            }
+        }
+        "fs.canonicalize" => {
+            let path = param_str(params, &["path"]);
+            let canonical = std::fs::canonicalize(path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.to_owned());
+            (
+                true,
+                json!({ "ok": true, "path": path, "canonical": canonical }),
+                None,
+            )
+        }
+        "fs.list_dir" => {
+            let path = param_str(params, &["path"]);
+            match std::fs::read_dir(path) {
+                Ok(entries) => {
+                    let names: Vec<String> = entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    (
+                        true,
+                        json!({ "ok": true, "path": path, "entries": names }),
+                        None,
+                    )
+                }
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("could not list {path}: {err}")),
+                ),
+            }
+        }
+        "fs.create_dir_all" => {
+            let path = param_str(params, &["path"]);
+            match std::fs::create_dir_all(path) {
+                Ok(()) => (true, json!({ "ok": true, "path": path }), None),
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("could not create {path}: {err}")),
+                ),
+            }
+        }
+        "fs.write_file" => {
+            let path = param_str(params, &["path"]);
+            let content = param_str(params, &["content", "text"]);
+            match std::fs::write(path, content) {
+                Ok(()) => (
+                    true,
+                    json!({ "ok": true, "path": path, "bytes": content.len() }),
+                    None,
+                ),
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("could not write {path}: {err}")),
+                ),
+            }
+        }
+        "fs.remove_path" => {
+            let path = param_str(params, &["path"]);
+            let local = Path::new(path);
+            let removed = if local.is_dir() {
+                std::fs::remove_dir_all(path).is_ok()
+            } else if local.exists() {
+                std::fs::remove_file(path).is_ok()
+            } else {
+                true
+            };
+            (
+                true,
+                json!({ "ok": true, "path": path, "removed": removed }),
+                None,
+            )
+        }
+        "git" => {
+            let dir = param_str(params, &["dir", "cwd"]);
+            let args: Vec<String> = params
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|args| {
+                    args.iter()
+                        .filter_map(|arg| arg.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(dir).args(&args);
+            for (key, value) in [
+                ("GIT_AUTHOR_NAME", "opencode-board"),
+                ("GIT_COMMITTER_NAME", "opencode-board"),
+                ("GIT_AUTHOR_EMAIL", "board@local"),
+                ("GIT_COMMITTER_EMAIL", "board@local"),
+            ] {
+                if std::env::var_os(key).is_none() {
+                    command.env(key, value);
+                }
+            }
+            match command.output() {
+                Ok(output) => {
+                    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if !stderr.is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    (
+                        true,
+                        json!({
+                            "success": output.status.success(),
+                            "output": combined,
+                        }),
+                        None,
+                    )
+                }
+                Err(err) => (
+                    false,
+                    Value::Null,
+                    Some(format!("failed to run git: {err}")),
+                ),
+            }
+        }
+        other => (
+            false,
+            Value::Null,
+            Some(format!("unsupported host operation: {other}")),
+        ),
+    }
+}
+
+/// Simulate the host agent executing a `board-host-operation` prompt: run the
+/// operation host-side (test process) and report the structured result to the
+/// authenticated callback URL from the block, like the plugin tool does.
+fn spawn_fake_host_operation(block: Value) {
+    tokio::spawn(async move {
+        let run_id = block["run_id"].as_str().unwrap_or("").to_owned();
+        let token = block["token"].as_str().unwrap_or("").to_owned();
+        let callback_url = block["callback_url"].as_str().unwrap_or("").to_owned();
+        let operation = block["operation"].as_str().unwrap_or("").to_owned();
+        let params = block.get("params").cloned().unwrap_or(Value::Null);
+        let started = std::time::Instant::now();
+        let (ok, result, error) = execute_host_operation(&operation, &params);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let client = reqwest::Client::new();
+        let _ = client
+            .post(&callback_url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "run_id": run_id,
+                "card_id": block.get("card_id").cloned().unwrap_or(Value::Null),
+                "project_id": block.get("project_id").cloned().unwrap_or(Value::Null),
+                "operation": operation,
+                "ok": ok,
+                "result": result,
+                "error": error,
+                "duration_ms": duration_ms,
+                "timed_out": false,
+            }))
+            .send()
+            .await;
+    });
+}
+
+async fn fake_create_session(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let id = {
+        let mut st = state.lock().expect("fake state lock");
+        st.session_counter += 1;
+        let id = format!("ses_{}", st.session_counter);
+        st.active.insert(id.clone());
+        id
+    };
+    Ok(Json(json!({ "data": { "id": id, "projectID": "oc-1" } })))
+}
+
+async fn fake_session_agent(
+    AxumPath(_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let value: Value = serde_json::from_str(&body_text(&body)).unwrap_or(Value::Null);
+    if value.get("agent").and_then(Value::as_str).is_some() {
+        Ok(Json(json!({ "data": {} })))
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "_tag": "InvalidRequestError" })),
+        ))
+    }
+}
+
+async fn fake_session_prompt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let raw = body_text(&body);
+    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let Some(text) = value.get("text").and_then(Value::as_str) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "_tag": "InvalidRequestError" })),
+        ));
+    };
+    if let Some(block) = parse_host_operation_block(text) {
+        {
+            let mut st = state.lock().expect("fake state lock");
+            st.host_operations.push(json!({
+                "operation": block["operation"].clone(),
+                "params": block.get("params").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        spawn_fake_host_operation(block);
+    }
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_interrupt(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    state.lock().expect("fake state lock").active.remove(&id);
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_delete(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    state.lock().expect("fake state lock").active.remove(&id);
+    Ok(Json(json!({ "data": {} })))
+}
+
+async fn fake_session_active(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    let mut map = serde_json::Map::new();
+    for id in state.lock().expect("fake state lock").active.iter() {
+        map.insert(id.clone(), json!({ "type": "running" }));
+    }
+    Ok(Json(json!({ "data": Value::Object(map) })))
+}
+
+async fn fake_agent_catalog(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    Ok(Json(json!([])))
+}
+
+async fn fake_project(
+    State(state): State<Arc<Mutex<FakeState>>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    Ok(Json(
+        state.lock().expect("fake state lock").project_list.clone(),
+    ))
+}
+
+async fn fake_info(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_auth(&headers)?;
+    Ok(Json(json!({ "version": "2.4.5" })))
+}
+
+async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
+    let state = Arc::new(Mutex::new(FakeState {
+        host_operations: Vec::new(),
+        active: HashSet::new(),
+        session_counter: 0,
+        project_list: json!([]),
+    }));
+    let app = Router::new()
+        .route("/api/session", post(fake_create_session))
+        .route("/api/session/active", get(fake_session_active))
+        .route("/api/session/{id}/agent", post(fake_session_agent))
+        .route("/api/session/{id}/prompt", post(fake_session_prompt))
+        .route("/api/session/{id}/interrupt", post(fake_session_interrupt))
+        .route("/api/session/{id}", delete(fake_session_delete))
+        .route("/session/{id}", patch(fake_session_delete))
+        .route("/api/agent", get(fake_agent_catalog))
+        .route("/api/project", get(fake_project))
+        .route("/api/info", get(fake_info))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake opencode should bind");
+    let addr = listener
+        .local_addr()
+        .expect("fake opencode should have a local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+fn recorded_operations(fake: &Arc<Mutex<FakeState>>) -> Vec<Value> {
+    fake.lock()
+        .expect("fake state lock")
+        .host_operations
+        .clone()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Source boundary: src/lib.rs must not touch the local filesystem.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn board_source_has_no_direct_project_filesystem_access() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let lib_source =
+        std::fs::read_to_string(format!("{manifest_dir}/src/lib.rs")).expect("read src/lib.rs");
+
+    assert!(
+        Path::new(&format!("{manifest_dir}/src/host_bridge.rs")).exists(),
+        "src/host_bridge.rs must exist and be the only owner of host-side filesystem/git access"
+    );
+
+    for forbidden in [
+        "std::fs::",
+        ".canonicalize(",
+        ".is_file()",
+        ".is_dir()",
+        "create_dir_all",
+        "remove_dir_all",
+        "Path::new(&directory",
+    ] {
+        assert!(
+            !lib_source.contains(forbidden),
+            "src/lib.rs must route host filesystem access through the host bridge, \
+             but still contains `{forbidden}`"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Remote project probe + agent sync.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn remote_host_bridge_project_probe_and_agent_sync_use_host_operations() {
+    let (fake_url, fake) = spawn_fake_opencode().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("board test listener should bind");
+    let board_addr = listener.local_addr().expect("board test listener address");
+
+    let mut config = Config::for_test(&temp_database_url());
+    config.host_bridge = HostBridgeMode::Opencode;
+    config.opencode_url = fake_url;
+    config.opencode_password = Some("testpw".to_owned());
+    // A host-local opaque root: it does NOT exist in the container/test fs.
+    config.project_roots = vec![PathBuf::from(HOST_PROJECT_ROOT)];
+    config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
+    let app = build_app(config).await.expect("build_app should succeed");
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+
+    let (status, headers, body) = post_json(
+        app.clone(),
+        "/api/auth/bootstrap",
+        &json!({ "email": EMAIL, "name": NAME, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
+    let cookie = session_cookie_pair(&headers);
+
+    // The project directory only exists on the host: creation must trust the
+    // host `project.probe` result, not stat the container filesystem.
+    let (status, _h, project) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "Demo", "directory": HOST_PROJECT_DIR }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating a host-local project in Opencode mode should succeed via project.probe, got: {project}"
+    );
+    assert_eq!(
+        project["directory"],
+        json!(HOST_PROJECT_DIR),
+        "project must store the canonical host handle, got: {project}"
+    );
+    assert_eq!(
+        project["is_git"],
+        json!(true),
+        "project.probe reported a git project, so project JSON must say is_git=true, got: {project}"
+    );
+    let project_id = project["id"]
+        .as_str()
+        .expect("created project should have an id")
+        .to_owned();
+
+    let ops = recorded_operations(&fake);
+    assert!(
+        ops.iter()
+            .any(|op| op["operation"].as_str() == Some("project.probe")),
+        "creating a remote project must dispatch a host `project.probe` operation, recorded: {ops:?}"
+    );
+
+    // Agent files also live only on the host: sync must consume `agents.list`
+    // instead of reading the container's (missing) `.opencode/agents` dir.
+    let (status, _h, sync_report) = post_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents/sync"),
+        &json!({}),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "agent sync in Opencode mode should succeed via agents.list, got: {sync_report}"
+    );
+    assert_eq!(
+        sync_report["created"],
+        json!(1),
+        "agents.list reported one host agent file, so sync should create one agent, got: {sync_report}"
+    );
+
+    let (status, _h, agents) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing agents should succeed, got: {agents}"
+    );
+    let remote = agents["agents"]
+        .as_array()
+        .expect("agents list should be an array")
+        .iter()
+        .find(|agent| agent["slug"] == json!("remote-helper"))
+        .unwrap_or_else(|| {
+            panic!("agents list should contain the host-synced remote-helper, got: {agents}")
+        })
+        .clone();
+    assert_eq!(
+        remote["description"],
+        json!("Remote helper"),
+        "remote agent description should be parsed from host content, got: {remote}"
+    );
+    assert_eq!(
+        remote["mode"],
+        json!("primary"),
+        "remote agent mode should be parsed from host content, got: {remote}"
+    );
+    assert_eq!(
+        remote["provider_id"],
+        json!("opencode"),
+        "remote agent provider should be parsed from its model, got: {remote}"
+    );
+    assert_eq!(
+        remote["model_id"],
+        json!("test-model"),
+        "remote agent model should be parsed from its model, got: {remote}"
+    );
+    assert_eq!(
+        remote["file_path"],
+        json!(HOST_AGENT_FILE),
+        "remote agent should keep the host file handle, got: {remote}"
+    );
+    assert_eq!(
+        remote["orphaned"],
+        json!(false),
+        "the host says the agent file exists, so it is not orphaned, got: {remote}"
+    );
+
+    let ops = recorded_operations(&fake);
+    assert!(
+        ops.iter()
+            .any(|op| op["operation"].as_str() == Some("agents.list")),
+        "agent sync must dispatch a host `agents.list` operation, recorded: {ops:?}"
+    );
+}
