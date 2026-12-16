@@ -6,6 +6,7 @@ It gives agents native `board_*` tools (`board_list_cards`, `board_get_card`,
 `board_create_card`, `board_update_card`, `board_move_card`,
 `board_comment_card`, `board_assign_card`, `board_list_attachments`,
 `board_upload_attachment`, `board_download_attachment`, `board_wait`,
+`board_download_attachment`, `board_wait`, `board_review_verdict`,
 `board_status`), host workflow tools (`board_run_workflow_command`,
 `board_report_workflow_command`), the host bridge tool
 `board_run_host_operation`, a read-only `/board` command, and an
@@ -53,6 +54,25 @@ OpenCode config, disk, or logs. In a session with no dispatch prompt,
 `/board` explains that native tools only work in a session dispatched by
 OpenCode Board and tools return an actionable error; the `board` CLI stays
 the fallback for shell calls.
+
+### Capability boundary (mountless control plane)
+
+The board container is a mountless control plane: the only volume is
+`board-data` at `/data`, and there are no host project, worktree or credential
+bind mounts. The plugin exposes the native `board_*` tools, the host
+workflow-command tools (`board_run_workflow_command` /
+`board_report_workflow_command`), and the deterministic host-operation bridge
+(`board_run_host_operation`) used for landing git plumbing, ticket-start branch
+preparation and host project/agent-file access; landing guidance files use the
+host OpenCode V2 file API with the host-operation `fs_read_text`/`fs_write_text`
+bridge as fallback. OpenCode API calls are used first wherever the API exposes
+a capability; host operations cover only what it lacks, running without a
+shell (strict git subcommand allowlist, absolute-path filesystem operations).
+Project, main-checkout and worktree paths are opaque host-local handles, so the
+board stays compatible with OPENCO-16 per-node path mapping. If the plugin is
+missing or **outdated** (no host-operation tool), the board **fails closed**
+with an actionable error; there is no container-side shell or direct host
+fallback.
 
 ## Prerequisites
 

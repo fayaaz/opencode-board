@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -160,8 +160,9 @@ pub struct Config {
     /// Poll interval while waiting for an AI reviewer reply (env
     /// `REVIEW_POLL_INTERVAL_MS`, default 200).
     pub review_poll_interval_ms: u64,
-    /// Where host-side git/filesystem access runs (local process or the
-    /// host OpenCode bridge).
+    /// Where host-side git/filesystem/agent access runs (env
+    /// `BOARD_HOST_BRIDGE`: `opencode` default in production, `local` for
+    /// development/tests). Tests default to `Local`.
     pub host_bridge: HostBridgeMode,
 }
 
@@ -915,31 +916,60 @@ fn bad_gateway(message: String) -> (StatusCode, Json<Value>) {
 }
 
 impl AppState {
-    /// Send an authenticated request to the host OpenCode service and decode
-    /// its JSON body: non-2xx statuses become a truncated error string (callers
-    /// map them to `bad_gateway`), empty bodies become `Value::Null`.
-    async fn oc_request(&self, mut request: reqwest::RequestBuilder) -> Result<Value, String> {
+    /// Add the host Basic auth (when configured), send the request and
+    /// return `(status, body text)`. Shared by the JSON proxy helpers and the
+    /// raw host file API reads/writes.
+    async fn oc_send(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         if let Some(password) = &self.opencode_password {
             request = request.basic_auth("opencode", Some(password.as_str()));
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| format!("opencode request failed: {err}"))?;
+        let response = request.send().await.map_err(|err| {
+            format!(
+                "opencode request failed: {err}; remedy: check OPENCODE_URL points at the \
+                 running host OpenCode service (`opencode service status`) and that the \
+                 opencode-board host plugin with workflow-command support is installed"
+            )
+        })?;
         let status = response.status();
         let text = response
             .text()
             .await
             .map_err(|err| format!("opencode request failed: {err}"))?;
+        Ok((status, text))
+    }
+
+    /// Send an authenticated request to the host OpenCode service and decode
+    /// its JSON body: non-2xx statuses become a truncated error string (callers
+    /// map them to `bad_gateway`), empty bodies become `Value::Null`.
+    async fn oc_request(&self, request: reqwest::RequestBuilder) -> Result<Value, String> {
+        let (status, text) = self.oc_send(request).await?;
         if !status.is_success() {
             let truncated: String = text.chars().take(500).collect();
-            return Err(format!("opencode {status}: {truncated}"));
+            let remedy = if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                "check OPENCODE_PASSWORD / OPENCODE_PASSWORD_FILE (mounted password file) \
+                 matches the host OpenCode service and recreate the container after rotating it"
+            } else {
+                "check the host OpenCode service is running at OPENCODE_URL, the board version \
+                 matches the host opencode-board plugin capabilities, and the plugin is current"
+            };
+            return Err(format!(
+                "opencode {status}: {truncated}; remedy: {remedy}"
+            ));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str::<Value>(&text)
-            .map_err(|err| format!("opencode returned invalid JSON: {err}"))
+        serde_json::from_str::<Value>(&text).map_err(|err| {
+            format!(
+                "opencode returned invalid JSON: {err}; remedy: verify OPENCODE_URL points at \
+                 the host OpenCode service and that it is returning valid JSON"
+            )
+        })
     }
 
     async fn oc_get_value(&self, path: &str) -> Result<Value, String> {
@@ -984,6 +1014,81 @@ impl AppState {
             .oc_client
             .delete(format!("{}{}", self.opencode_url, path));
         self.oc_request(request).await
+    }
+
+    /// Read a text file from the host through the OpenCode V2 file API
+    /// (`GET /api/fs/read/{relative/path}?location[directory]=...`). The
+    /// board container never reads project paths itself. A 404 means the
+    /// file is missing (`Ok(None)`); other non-2xx statuses are errors.
+    async fn oc_read_host_file(
+        &self,
+        directory: &str,
+        relative_path: &str,
+    ) -> Result<Option<String>, String> {
+        let encoded_path = relative_path
+            .trim_start_matches('/')
+            .split('/')
+            .map(encode_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!(
+            "{}/api/fs/read/{}",
+            self.opencode_url.trim_end_matches('/'),
+            encoded_path
+        );
+        let request = self
+            .oc_client
+            .get(url)
+            .query(&[("location[directory]", directory)]);
+        let (status, text) = self.oc_send(request).await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        Ok(Some(text))
+    }
+
+    /// Write a text file on the host through the OpenCode V2 file API
+    /// (`POST /api/experimental/fs/write?location[directory]=...&path=...`
+    /// with an `application/octet-stream` body). Returns the path the host
+    /// reports (`data.path`) or the requested relative path.
+    async fn oc_write_host_file(
+        &self,
+        directory: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let rel = relative_path.trim_start_matches('/');
+        let url = format!(
+            "{}/api/experimental/fs/write",
+            self.opencode_url.trim_end_matches('/')
+        );
+        let request = self
+            .oc_client
+            .post(url)
+            .query(&[("location[directory]", directory), ("path", rel)])
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(content.to_owned());
+        let (status, text) = self.oc_send(request).await?;
+        if !status.is_success() {
+            let truncated: String = text.chars().take(500).collect();
+            return Err(format!("opencode {status}: {truncated}"));
+        }
+        let written = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("data")
+                    .and_then(|data| data.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(|| rel.to_owned());
+        Ok(written)
     }
 
     async fn oc_get(&self, path: &str) -> Result<Value, (StatusCode, Json<Value>)> {
@@ -1047,9 +1152,10 @@ async fn seed_project_lists(
 struct ApiTokenScope {
     project_id: String,
     card_id: Option<String>,
-    #[allow(dead_code)]
     session_id: Option<String>,
     agent_slug: Option<String>,
+    token_kind: String,
+    review_round: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -1128,13 +1234,17 @@ fn bearer_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> 
 /// Agent definitions are file-defined (.opencode/agents/*.md): tokens
 /// may list agents and trigger the read-only ingestion sync, but the
 /// former create/import routes are 410 stubs and are not allowlisted.
-fn api_token_route_allowed(
-    method: &axum::http::Method,
-    path: &str,
-    card_id: Option<&str>,
-) -> bool {
+fn api_token_route_allowed(method: &axum::http::Method, path: &str, token_kind: &str) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if matches!(
+    if token_kind == "review" {
+        // A review-scoped token may only submit its structured verdict; the
+        // handler additionally pins the path card to the token's card.
+        return matches!(
+            (method.as_str(), segs.as_slice()),
+            ("POST", ["api", "cards", _, "review-verdict"])
+        );
+    }
+    matches!(
         (method.as_str(), segs.as_slice()),
         ("GET", ["api", "projects"])
             | ("GET", ["api", "projects", _, "board"])
@@ -1152,13 +1262,6 @@ fn api_token_route_allowed(
             | ("GET", ["api", "cards", _, "attachments"])
             | ("POST", ["api", "cards", _, "attachments"])
             | ("GET", ["api", "cards", _, "attachments", _])
-    ) {
-        return true;
-    }
-    let _ = card_id;
-    matches!(
-        (method.as_str(), segs.as_slice()),
-        ("POST", ["api", "projects", _, "agents", "sync"])
     )
 }
 
@@ -1178,7 +1281,8 @@ impl FromRequestParts<AppState> for AuthUser {
             let token_hash = sha256_hex(raw_token.as_bytes());
             let now = Utc::now().to_rfc3339();
             let row = sqlx::query(
-                "SELECT id, project_id, card_id, session_id, agent_slug, expires_at, revoked_at \
+                "SELECT id, project_id, card_id, session_id, agent_slug, token_kind, review_round, \
+                 expires_at, revoked_at \
                  FROM api_tokens WHERE token_hash = ?",
             )
             .bind(&token_hash)
@@ -1195,11 +1299,15 @@ impl FromRequestParts<AppState> for AuthUser {
             if expires_at <= now {
                 return Err(unauthorized());
             }
-            if !api_token_route_allowed(
-                &parts.method,
-                parts.uri.path(),
-                row.get::<Option<String>, _>("card_id").as_deref(),
-            ) {
+            let token_kind: String = row
+                .try_get::<Option<String>, _>("token_kind")
+                .ok()
+                .flatten()
+                .filter(|kind| !kind.trim().is_empty())
+                .unwrap_or_else(|| "agent".to_owned());
+            let review_round: Option<i64> =
+                row.try_get::<Option<i64>, _>("review_round").ok().flatten();
+            if !api_token_route_allowed(&parts.method, parts.uri.path(), &token_kind) {
                 return Err(forbidden());
             }
             let agent_slug: Option<String> = row.get("agent_slug");
@@ -1218,6 +1326,8 @@ impl FromRequestParts<AppState> for AuthUser {
                     card_id: row.get("card_id"),
                     session_id: row.get("session_id"),
                     agent_slug,
+                    token_kind,
+                    review_round,
                 }),
             });
         }
@@ -1371,6 +1481,66 @@ async fn revoke_api_tokens_for_card_best_effort(pool: &SqlitePool, card_id: &str
     if let Err(err) = revoke_api_tokens_for_card(pool, card_id).await {
         tracing::error!("failed to revoke api tokens for card {card_id}: {err}");
     }
+}
+
+/// Revoke only the review-scoped tokens for a card (never the implementer /
+/// card dispatch token).
+async fn revoke_review_tokens_for_card(
+    pool: &SqlitePool,
+    card_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE api_tokens SET revoked_at = ? \
+         WHERE card_id = ? AND token_kind = 'review' AND revoked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(card_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn revoke_review_tokens_for_card_best_effort(pool: &SqlitePool, card_id: &str) {
+    if let Err(err) = revoke_review_tokens_for_card(pool, card_id).await {
+        tracing::error!("failed to revoke review tokens for card {card_id}: {err}");
+    }
+}
+
+/// Mint a short-lived review-scoped token bound to one card review round and
+/// reviewer session. It may only submit the structured verdict for that
+/// review and is revoked/expires when the review ends. Only prior review
+/// tokens for the card are rotated; the implementer token is untouched.
+async fn mint_review_token(
+    pool: &SqlitePool,
+    project_id: &str,
+    card_id: &str,
+    session_id: &str,
+    review_round: i64,
+    ttl_secs: i64,
+) -> Result<String, sqlx::Error> {
+    revoke_review_tokens_for_card(pool, card_id).await?;
+    let token = hex_encode(&random_bytes::<32>());
+    let token_hash = sha256_hex(token.as_bytes());
+    let now = Utc::now();
+    let expires_at = now + Duration::seconds(ttl_secs.max(1));
+    sqlx::query(
+        "INSERT INTO api_tokens \
+         (id, token_hash, project_id, card_id, session_id, agent_slug, token_kind, \
+          review_round, created_at, expires_at, revoked_at) \
+         VALUES (?, ?, ?, ?, ?, NULL, 'review', ?, ?, ?, NULL)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&token_hash)
+    .bind(project_id)
+    .bind(card_id)
+    .bind(session_id)
+    .bind(review_round)
+    .bind(now.to_rfc3339())
+    .bind(expires_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(token)
 }
 
 /// Mint a fresh API token scoped to `project_id` (and bound to the given
@@ -1531,23 +1701,102 @@ fn user_json_with_created_at(row: &sqlx::sqlite::SqliteRow) -> Value {
     })
 }
 
-/// Does `<directory>/.git` exist on the host? (A worktree's `.git` is a file.)
-async fn host_git_entry_exists(
-    state: &AppState,
-    ctx: &HostOperationContext,
-    directory: &str,
-) -> bool {
-    let git_entry = Path::new(directory).join(".git").display().to_string();
-    host_bridge::fs_exists(state, ctx, &git_entry).await
+fn normalize_absolute_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
 }
 
-/// The configured project roots as opaque host path strings.
+/// Lexically normalize `path` and return it when it lies under one of the
+/// configured project roots, else `None`.
+///
+/// The board runs in a container that cannot resolve host paths reliably, so
+/// this never touches the filesystem: `.`/`..`/trailing slashes are folded
+/// textually and `Path::starts_with` compares whole components (a root
+/// `/a/b` never matches `/a/bc`). OpenCode's canonical project metadata is
+/// authoritative for sync, so a symlink under a root is accepted by its
+/// lexical path rather than resolved.
+fn normalize_under_project_roots(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_absolute_path(path);
+    roots
+        .iter()
+        .any(|root| normalized.starts_with(normalize_absolute_path(root)))
+        .then_some(normalized)
+}
+
+/// The configured project roots as opaque host path strings (the host bridge
+/// never interprets them; the host plugin compares them component-wise).
 fn project_root_strings(state: &AppState) -> Vec<String> {
     state
         .project_roots
         .iter()
         .map(|root| root.display().to_string())
         .collect()
+}
+
+/// Does `<directory>/.git` exist on the host? (A worktree's `.git` is a file.)
+async fn host_git_entry_exists(
+    state: &AppState,
+    ctx: &HostOperationContext,
+    directory: &str,
+) -> bool {
+    let git_entry = format!("{}/.git", directory.trim_end_matches('/'));
+    host_bridge::fs_exists(state, ctx, &git_entry).await
+}
+
+/// Whether a host project path is present and a directory.
+///
+/// `Local` keeps the mounted-deployment semantics: a missing path means the
+/// board cannot see host projects (deployment/mount breakage), not a non-git
+/// project, so callers fail closed. `Opencode` treats project paths as opaque
+/// host-local handles it cannot stat from the container: container
+/// invisibility proves nothing and the host probe decides.
+async fn directory_is_visible(
+    state: &AppState,
+    ctx: &HostOperationContext,
+    directory: &str,
+) -> bool {
+    let trimmed = directory.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match state.host_bridge {
+        HostBridgeMode::Local => host_bridge::fs_is_dir(state, ctx, trimmed).await,
+        HostBridgeMode::Opencode => true,
+    }
+}
+
+fn project_directory_unavailable_message(directory: &str) -> String {
+    let shown = directory.trim();
+    let shown = if shown.is_empty() { "(unknown)" } else { shown };
+    format!(
+        "project directory `{shown}` is not accessible in the board container \
+         (missing or not a directory); remedy: restore the identity project/worktree \
+         bind mounts (PROJECTS_DIR and OPENCODE_WORKTREE_DIR) so host paths are visible \
+         in the container, or land the host file/git bridge before removing them; \
+         the board will not silently skip worktree dispatch or mark a card Done without \
+         merging and running tests"
+    )
 }
 
 /// Per-project ticket start/dispatch behavior. Defaults are deliberately
@@ -2840,7 +3089,10 @@ fn parse_dirty_main_policy_setting(value: &Value) -> Result<DirtyMainPolicy, Str
     match value {
         Value::Null => Ok(DirtyMainPolicy::Block),
         Value::String(text) => {
-            let norm = text.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+            let norm = text
+                .trim()
+                .to_ascii_lowercase()
+                .replace(['_', ' '], "-");
             match norm.as_str() {
                 "" | "block" | "fail" | "refuse" | "error" | "none" | "default" => {
                     Ok(DirtyMainPolicy::Block)
@@ -3837,21 +4089,27 @@ async fn resolve_created_card_pin(
     }
 }
 
+/// Is a landing plan explicitly configured on disk (local landing file or a
+/// structured AGENTS.md section) for the project's main checkout, read
+/// through the host file API? `false` when the directory is unavailable.
+async fn landing_file_configured(state: &AppState, main_dir: Option<&str>) -> bool {
+    match main_dir {
+        Some(dir) => explicit_landing_plan_present(state, dir, None).await,
+        None => false,
+    }
+}
+
 async fn landing_setup_info_json(
     state: &AppState,
-    host_ctx: &HostOperationContext,
     main_dir: Option<&str>,
     settings: &ProjectSettings,
 ) -> Value {
     let plan_configured = settings.landing.is_plan_configured();
-    let file_configured = match main_dir {
-        Some(dir) => explicit_landing_plan_present(state, host_ctx, dir, None).await,
-        None => false,
-    };
+    let file_configured = landing_file_configured(state, main_dir).await;
     let explicitly_configured = plan_configured || file_configured;
     let prompt_required = !settings.acknowledged && !explicitly_configured;
     let discovered = match main_dir {
-        Some(dir) => landing_setup_discovered_json(state, host_ctx, dir, None, settings).await,
+        Some(dir) => landing_setup_discovered_json(state, dir, None, settings).await,
         None => json!({
             "available": false,
             "reason": "project directory unavailable",
@@ -3870,32 +4128,6 @@ fn ticket_start_is_configured(ticket_start: &TicketStartSettings) -> bool {
     *ticket_start != TicketStartSettings::default()
 }
 
-/// Has this project configured its ticket workflow? Every section must be
-/// covered: a ticket-start policy, an explicit landing plan (stored plan or
-/// structured/local landing file; inferred plans do not count), and a
-/// review policy. One configured section never suppresses onboarding for
-/// the others — e.g. a project with only an AGENTS.md landing section
-/// still gets prompted for its unconfigured ticket-start/review policy.
-/// Projects deliberately kept on defaults are covered by the explicit
-/// `acknowledged` / `workflow_acknowledged` (start+landing) and
-/// `review_acknowledged` flags instead.
-async fn workflow_setup_configured(
-    state: &AppState,
-    host_ctx: &HostOperationContext,
-    main_dir: Option<&str>,
-    settings: &ProjectSettings,
-) -> bool {
-    let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
-    let landing_plan_configured = settings.landing.is_plan_configured();
-    let landing_file_configured = match main_dir {
-        Some(dir) => explicit_landing_plan_present(state, host_ctx, dir, None).await,
-        None => false,
-    };
-    ticket_start_configured
-        && (landing_plan_configured || landing_file_configured)
-        && settings.review.is_configured()
-}
-
 fn review_setup_info_json(settings: &ProjectSettings) -> Value {
     let configured = settings.review.is_configured();
     let acknowledged = settings.review_acknowledged;
@@ -3911,19 +4143,21 @@ fn review_setup_info_json(settings: &ProjectSettings) -> Value {
 
 async fn workflow_setup_info_json(
     state: &AppState,
-    host_ctx: &HostOperationContext,
     main_dir: Option<&str>,
     settings: &ProjectSettings,
 ) -> Value {
     let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
     let landing_plan_configured = settings.landing.is_plan_configured();
-    let landing_file_configured = match main_dir {
-        Some(dir) => explicit_landing_plan_present(state, host_ctx, dir, None).await,
-        None => false,
-    };
-    let landing_configured = landing_plan_configured || landing_file_configured;
+    let landing_file_present = landing_file_configured(state, main_dir).await;
+    let landing_configured = landing_plan_configured || landing_file_present;
     let review_configured = settings.review.is_configured();
-    let configured = workflow_setup_configured(state, host_ctx, main_dir, settings).await;
+    // Every section must be covered for the workflow to count as configured:
+    // a ticket-start policy, an explicit landing plan (stored plan or
+    // structured/local landing file; inferred plans do not count) and a
+    // review policy. One configured section never suppresses onboarding for
+    // the others; defaults kept on purpose are covered by the
+    // `acknowledged` / `workflow_acknowledged` / `review_acknowledged` flags.
+    let configured = ticket_start_configured && landing_configured && review_configured;
     let acknowledged = settings.workflow_acknowledged || settings.acknowledged;
     let review_acknowledged = settings.review_acknowledged;
     // A section needs setup when it is neither configured nor covered by an
@@ -3936,7 +4170,7 @@ async fn workflow_setup_info_json(
     let review_prompt_required =
         !review_configured && !review_acknowledged && !settings.review_prompted;
     let discovered = match main_dir {
-        Some(dir) => landing_setup_discovered_json(state, host_ctx, dir, None, settings).await,
+        Some(dir) => landing_setup_discovered_json(state, dir, None, settings).await,
         None => json!({
             "available": false,
             "reason": "project directory unavailable",
@@ -3964,26 +4198,23 @@ async fn workflow_setup_info_json(
 
 async fn workflow_setup_prompt_body(
     state: &AppState,
-    host_ctx: &HostOperationContext,
     project_id: &str,
     main_dir: Option<&str>,
     settings: &ProjectSettings,
 ) -> String {
     let ticket_start = &settings.ticket_start;
-    let discovery = match main_dir {
-        Some(dir) => Some(discover_landing(state, host_ctx, dir, "", settings).await),
-        None => None,
-    };
-    let landing_defaults = match discovery {
-        Some(LandingDiscovery::Ready(instr)) => format!(
-            "{} (source: {}, {})",
-            instr.describe(),
-            instr.origin.describe(),
-            instr.source_path
-        ),
-        Some(LandingDiscovery::NeedsInput { reason, .. }) => {
-            format!("no confident landing plan discovered yet: {reason}")
-        }
+    let landing_defaults = match main_dir {
+        Some(dir) => match discover_landing(state, dir, "", settings).await {
+            LandingDiscovery::Ready(instr) => format!(
+                "{} (source: {}, {})",
+                instr.describe(),
+                instr.origin.describe(),
+                instr.source_path
+            ),
+            LandingDiscovery::NeedsInput { reason, .. } => {
+                format!("no confident landing plan discovered yet: {reason}")
+            }
+        },
         None => "project directory unavailable; landing discovery has not run yet".to_owned(),
     };
     let clean = if settings.landing.require_clean_worktree {
@@ -4052,8 +4283,6 @@ async fn project_settings_api_json(
     main_dir: Option<&str>,
     settings: &ProjectSettings,
 ) -> Value {
-    let host_ctx =
-        HostOperationContext::for_project(project_id.unwrap_or(""), main_dir.unwrap_or(""));
     let mut value = settings.to_api_json();
     if let (Some(id), Some(obj)) = (project_id, value.as_object_mut()) {
         obj.insert("project_id".to_owned(), Value::String(id.to_owned()));
@@ -4065,11 +4294,11 @@ async fn project_settings_api_json(
         obj.insert("review_settings".to_owned(), review);
         obj.insert(
             "landing_setup".to_owned(),
-            landing_setup_info_json(state, &host_ctx, main_dir, settings).await,
+            landing_setup_info_json(state, main_dir, settings).await,
         );
         obj.insert(
             "workflow_setup".to_owned(),
-            workflow_setup_info_json(state, &host_ctx, main_dir, settings).await,
+            workflow_setup_info_json(state, main_dir, settings).await,
         );
         obj.insert(
             "review_setup".to_owned(),
@@ -4108,8 +4337,7 @@ async fn project_json(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value 
     let name: String = row.get::<String, _>("name");
     let settings = project_settings_from_row(row);
     let mut settings_json = settings.to_api_json();
-    let workflow_setup =
-        workflow_setup_info_json(state, &host_ctx, Some(&directory), &settings).await;
+    let workflow_setup = workflow_setup_info_json(state, Some(&directory), &settings).await;
     if let Some(obj) = settings_json.as_object_mut() {
         obj.insert(
             "workflow_setup".to_owned(),
@@ -4602,6 +4830,206 @@ fn resolve_card_model(
     }
 }
 
+/// One persisted live-child entry (legacy id string or the rich node object
+/// written by the coordinator) normalized to `(id, node)`. The node keeps the
+/// session id, parent link, role and agent/model identity the quick view
+/// renders; legacy string entries get null metadata with a running default.
+fn live_child_entry(entry: &Value) -> Option<(String, Value)> {
+    match entry {
+        Value::String(raw) => {
+            let id = raw.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some((
+                id.to_owned(),
+                json!({
+                    "id": id,
+                    "parent_id": Value::Null,
+                    "role": "subagent",
+                    "agent": Value::Null,
+                    "provider_id": Value::Null,
+                    "model_id": Value::Null,
+                    "variant": Value::Null,
+                    "running": true,
+                }),
+            ))
+        }
+        Value::Object(map) => {
+            let id = map
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("session_id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?
+                .to_owned();
+            let mut node = map.clone();
+            node.entry("id").or_insert(Value::String(id.clone()));
+            node.entry("parent_id").or_insert(Value::Null);
+            node.entry("role").or_insert(json!("subagent"));
+            node.entry("agent").or_insert(Value::Null);
+            node.entry("provider_id").or_insert(Value::Null);
+            node.entry("model_id").or_insert(Value::Null);
+            node.entry("variant").or_insert(Value::Null);
+            node.entry("running").or_insert(json!(true));
+            Some((id, Value::Object(node)))
+        }
+        _ => None,
+    }
+}
+
+/// Nest flat live-session nodes under `root_id` by their `parent_id` links.
+/// Nodes whose parent is not part of the live set (an idle intermediate
+/// session, a transcript-only link) attach to the root instead of vanishing.
+fn nest_live_session_nodes(root_id: &str, nodes: &[Value]) -> Vec<Value> {
+    let ids: HashSet<&str> = nodes
+        .iter()
+        .filter_map(|node| node.get("id").and_then(Value::as_str))
+        .collect();
+    let mut children_of: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    for node in nodes {
+        let Some(id) = node.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let parent = node
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .filter(|parent| *parent != id && ids.contains(parent))
+            .unwrap_or(root_id)
+            .to_owned();
+        children_of.entry(parent).or_default().push(node.clone());
+    }
+    fn build(
+        parent: &str,
+        children_of: &mut std::collections::HashMap<String, Vec<Value>>,
+    ) -> Vec<Value> {
+        let mut children = children_of.remove(parent).unwrap_or_default();
+        children.sort_by(|a, b| {
+            a.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+        });
+        for node in children.iter_mut() {
+            let Some(id) = node.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let nested = build(&id, children_of);
+            if let Some(obj) = node.as_object_mut() {
+                obj.insert("children".to_owned(), Value::Array(nested));
+            }
+        }
+        children
+    }
+    build(root_id, &mut children_of)
+}
+
+fn quick_view_opt(value: Option<&str>) -> Value {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| Value::String(value.to_owned()))
+        .unwrap_or(Value::Null)
+}
+
+fn quick_view_role_node(
+    role: &str,
+    session_id: Option<&str>,
+    agent: Option<&str>,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    variant: Option<&str>,
+    running: bool,
+) -> Value {
+    json!({
+        "id": quick_view_opt(session_id),
+        "session_id": quick_view_opt(session_id),
+        "parent_id": Value::Null,
+        "role": role,
+        "agent": quick_view_opt(agent),
+        "provider_id": quick_view_opt(provider_id),
+        "model_id": quick_view_opt(model_id),
+        "variant": quick_view_opt(variant),
+        "running": running,
+        "status": if running { "running" } else { "idle" },
+    })
+}
+
+/// Additive quick-view payload for the "Now" strip: ticket key, the
+/// implementer and reviewer roles with their session/agent/model identity,
+/// the nested subagent tree and a roll-up `running` flag. Derived from board
+/// storage only (no OpenCode call on the board path).
+fn build_quick_view(card: &Value, session_running: bool, model: &CardModelSelection) -> Value {
+    let implementer_session = card.get("session_id").and_then(Value::as_str);
+    let implementer_agent = card.get("agent_slug").and_then(Value::as_str);
+    let implementer = quick_view_role_node(
+        "implementer",
+        implementer_session,
+        implementer_agent,
+        model.provider_id.as_deref(),
+        model.model_id.as_deref(),
+        model.variant.as_deref(),
+        session_running,
+    );
+
+    let reviewer_session = card.get("review_session_id").and_then(Value::as_str);
+    let reviewer_agent = card.get("review_agent").and_then(Value::as_str);
+    let reviewer_status = card.get("review_status").and_then(Value::as_str);
+    let reviewer_provider = card.get("review_provider_id").and_then(Value::as_str);
+    let reviewer_model = card.get("review_model").and_then(Value::as_str);
+    let reviewer_variant = card.get("review_variant").and_then(Value::as_str);
+    let reviewer_round = card.get("review_rounds").cloned().unwrap_or(json!(0));
+    let reviewer_verdict = card
+        .get("review_verdict")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let reviewer_running = reviewer_status == Some("reviewing");
+    let reviewer_present =
+        reviewer_session.is_some() || reviewer_agent.is_some() || reviewer_status.is_some();
+    let reviewer = if reviewer_present {
+        let mut node = quick_view_role_node(
+            "reviewer",
+            reviewer_session,
+            reviewer_agent,
+            reviewer_provider,
+            reviewer_model,
+            reviewer_variant,
+            reviewer_running,
+        );
+        if let Some(obj) = node.as_object_mut() {
+            obj.insert("status".to_owned(), quick_view_opt(reviewer_status));
+            obj.insert("verdict".to_owned(), reviewer_verdict);
+            obj.insert("round".to_owned(), reviewer_round);
+        }
+        node
+    } else {
+        Value::Null
+    };
+
+    let live_nodes: Vec<Value> = card
+        .get("live_session_tree")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let subagents_running = live_nodes
+        .iter()
+        .any(|node| node.get("running").and_then(Value::as_bool).unwrap_or(true));
+    let root_id = implementer_session.unwrap_or_default();
+    let children = nest_live_session_nodes(root_id, &live_nodes);
+    let mut implementer_root = implementer.clone();
+    if let Some(obj) = implementer_root.as_object_mut() {
+        obj.insert("children".to_owned(), Value::Array(children));
+    }
+    json!({
+        "ticket_key": card.get("ticket_key").cloned().unwrap_or(Value::Null),
+        "running": session_running || reviewer_running || subagents_running,
+        "implementer": implementer,
+        "reviewer": reviewer,
+        "tree": [implementer_root],
+    })
+}
+
 fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let labels_text: String = row.get::<String, _>("labels");
     let labels: Value = serde_json::from_str(&labels_text).unwrap_or_else(|_| json!([]));
@@ -4782,16 +5210,31 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         // running (session assigned + In Progress list).
         obj.insert("session_running".to_owned(), json!(false));
         // Live descendant (subagent child) sessions, as last observed by
-        // the coordinator tick's transitive-liveness gate. Additive and
-        // always present; `try_get` keeps rows from partial SELECTs safe.
-        let live_children: Value = row
+        // the coordinator tick's transitive-liveness gate. Stored entries
+        // may be legacy id strings or rich node objects; the id list stays
+        // an array of strings for existing API/UI consumers while
+        // `live_session_tree` carries the additive role/agent/model
+        // metadata. Always present; `try_get` keeps rows from partial
+        // SELECTs safe.
+        let live_entries: Vec<Value> = row
             .try_get::<Option<String>, _>("live_child_sessions")
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]));
-        obj.insert("live_child_session_ids".to_owned(), live_children);
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        let mut live_ids: Vec<String> = Vec::new();
+        let mut live_nodes: Vec<Value> = Vec::new();
+        for entry in &live_entries {
+            if let Some((id, node)) = live_child_entry(entry) {
+                if !live_ids.contains(&id) {
+                    live_ids.push(id);
+                    live_nodes.push(node);
+                }
+            }
+        }
+        obj.insert("live_child_session_ids".to_owned(), json!(live_ids));
+        obj.insert("live_session_tree".to_owned(), Value::Array(live_nodes));
         let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
         obj.insert("provider_id".to_owned(), opt(&ticket_model_provider_id));
         obj.insert(
@@ -5030,13 +5473,14 @@ async fn card_json_with_agent(
             opt_string(&pinned_agent_model.variant),
         );
     }
-    let landing_preview = if list_kind_row.as_deref() == Some("review") {
-        build_landing_preview(state, row).await
-    } else {
-        Value::Null
-    };
+    let quick_view = build_quick_view(&value, session_running, &effective);
+    // The additive `landing_preview` field is always present but serialized
+    // as null: card/list serialization is a hot path and must never compute
+    // the preview or run host operations. The preview is computed lazily
+    // only by GET `/api/cards/{id}/landing-preview`.
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("landing_preview".to_owned(), landing_preview);
+        obj.insert("quick_view".to_owned(), quick_view);
+        obj.insert("landing_preview".to_owned(), Value::Null);
     }
     Ok(value)
 }
@@ -5461,12 +5905,11 @@ async fn maybe_surface_workflow_setup_prompt(
     let Ok(Some(settings)) = fetch_project_settings(&state.pool, project_id).await else {
         return false;
     };
-    let info = workflow_setup_info_json(state, &host_ctx, Some(&main_dir), &settings).await;
+    let info = workflow_setup_info_json(state, Some(&main_dir), &settings).await;
     if !info["prompt_required"].as_bool().unwrap_or(false) {
         return false;
     }
-    let body =
-        workflow_setup_prompt_body(state, &host_ctx, project_id, Some(&main_dir), &settings).await;
+    let body = workflow_setup_prompt_body(state, project_id, Some(&main_dir), &settings).await;
     post_workflow_outcome_comment(&state.pool, card_id, &body).await;
     let mut updated = settings;
     updated.workflow_prompted = true;
@@ -5698,7 +6141,7 @@ async fn agent_label_for_card(
 
 async fn agent_json(
     state: &AppState,
-    host_ctx: &HostOperationContext,
+    ctx: &HostOperationContext,
     row: &sqlx::sqlite::SqliteRow,
 ) -> Value {
     let tags_text: String = row.get::<String, _>("tags");
@@ -5709,7 +6152,7 @@ async fn agent_json(
     // OpenCode global/builtin agents have no project file (file_path
     // NULL) and are not orphaned.
     let orphaned = match row.try_get::<Option<String>, _>("file_path") {
-        Ok(Some(path)) => !host_bridge::fs_exists(state, host_ctx, &path).await,
+        Ok(Some(path)) => !host_bridge::fs_exists(state, ctx, &path).await,
         _ => false,
     };
     json!({
@@ -6076,7 +6519,7 @@ async fn list_projects(
         .await
         .map_err(internal_error)?
     };
-    let mut projects = Vec::new();
+    let mut projects = Vec::with_capacity(rows.len());
     for row in &rows {
         projects.push(project_json(&state, row).await);
     }
@@ -6107,19 +6550,44 @@ async fn create_project(
         return Err(bad_request("directory is required"));
     }
 
-    let host_ctx = HostOperationContext::for_project("", &directory_raw);
-    let probe = host_bridge::project_probe(
-        &state,
-        &host_ctx,
-        &directory_raw,
-        &project_root_strings(&state),
-    )
-    .await
-    .map_err(internal_error)?;
-    if !probe.under_root {
-        return Err(bad_request("directory is outside project roots"));
+    let raw_path = Path::new(directory_raw.as_str());
+    if !raw_path.is_absolute() {
+        return Err(bad_request("directory must be an absolute path"));
     }
-    let directory = probe.canonical;
+    let host_ctx = HostOperationContext::for_project("", &directory_raw);
+    // Local mode keeps the lexical allowlist check (no symlink resolution,
+    // no container filesystem access). Opencode mode cannot see host paths
+    // at all, so the host probe is authoritative for the canonical handle,
+    // the allowlist decision and git-ness.
+    let (directory, is_git) = match state.host_bridge {
+        HostBridgeMode::Local => {
+            let Some(canonical_dir) =
+                normalize_under_project_roots(&state.project_roots, raw_path)
+            else {
+                return Err(bad_request("directory is outside project roots"));
+            };
+            let directory = canonical_dir.display().to_string();
+            let is_git = host_bridge::project_probe(&state, &host_ctx, &directory, &[])
+                .await
+                .map(|probe| probe.is_git)
+                .unwrap_or(false);
+            (directory, is_git)
+        }
+        HostBridgeMode::Opencode => {
+            let probe = host_bridge::project_probe(
+                &state,
+                &host_ctx,
+                &directory_raw,
+                &project_root_strings(&state),
+            )
+            .await
+            .map_err(internal_error)?;
+            if !probe.under_root {
+                return Err(bad_request("directory is outside project roots"));
+            }
+            (probe.canonical, probe.is_git)
+        }
+    };
 
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE directory = ?")
         .bind(&directory)
@@ -6155,7 +6623,6 @@ async fn create_project(
 
     publish_board_changed(&state, &id, None);
 
-    let is_git = probe.is_git;
     let settings = ProjectSettings::default();
     let settings_json = settings.to_api_json();
     Ok((
@@ -6555,7 +7022,7 @@ async fn all_projects_board_response(
     .fetch_all(&state.pool)
     .await
     .map_err(internal_error)?;
-    let mut projects: Vec<Value> = Vec::new();
+    let mut projects = Vec::with_capacity(project_rows.len());
     for row in &project_rows {
         projects.push(project_json(state, row).await);
     }
@@ -7770,21 +8237,13 @@ async fn sync_projects(
             skipped += 1;
             continue;
         };
-        let host_ctx = HostOperationContext::for_project("", canonical_raw);
-        let probe = host_bridge::project_probe(
-            &state,
-            &host_ctx,
-            canonical_raw,
-            &project_root_strings(&state),
-        )
-        .await
-        .map_err(internal_error)?;
-        if !probe.under_root {
+        let Some(canonical_path) =
+            normalize_under_project_roots(&state.project_roots, Path::new(canonical_raw))
+        else {
             skipped += 1;
             continue;
-        }
-        let directory = probe.canonical;
-        let canonical_path = PathBuf::from(&directory);
+        };
+        let directory = canonical_path.display().to_string();
         let name = canonical_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -7896,6 +8355,142 @@ async fn fetch_opencode_agents(
     Err("opencode agent response missing data array".to_owned())
 }
 
+/// Result of consulting OpenCode's agent catalog for project-local agents.
+struct ProjectLocalAgents {
+    /// Whether the catalog could be consulted at all: both the scoped and the
+    /// unscoped listing succeeded. A scoped listing without a global baseline
+    /// is UNAVAILABLE, never an empty catalog.
+    available: bool,
+    /// Project-local catalog entries (see [`fetch_project_local_agents`]).
+    agents: Vec<Value>,
+}
+
+impl ProjectLocalAgents {
+    /// The catalog could not be consulted, so it proves nothing about which
+    /// agents are project-local.
+    fn unavailable() -> Self {
+        Self {
+            available: false,
+            agents: Vec::new(),
+        }
+    }
+}
+
+/// Project-local agents from OpenCode's catalog: entries in the
+/// directory-scoped listing that the unscoped listing does not also return
+/// (the latter covers builtins and host-global agents) or that override a
+/// global entry's id with different agent-defining metadata.
+///
+/// `available` is false when either listing fails, so callers fall back to
+/// the file scan without treating the missing global baseline as "everything
+/// scoped is project-local".
+async fn fetch_project_local_agents(state: &AppState, directory: &str) -> ProjectLocalAgents {
+    let scoped = fetch_opencode_agents(state, Some(directory)).await;
+    let unscoped = fetch_opencode_agents(state, None).await;
+    let (scoped, unscoped) = match (scoped, unscoped) {
+        (Ok(scoped), Ok(unscoped)) => (scoped, unscoped),
+        (Err(err), _) => {
+            tracing::debug!("scoped agent catalog unavailable for {directory}: {err}");
+            return ProjectLocalAgents::unavailable();
+        }
+        (_, Err(err)) => {
+            tracing::debug!("unscoped agent catalog unavailable for {directory}: {err}");
+            return ProjectLocalAgents::unavailable();
+        }
+    };
+    let global_by_id: HashMap<&str, &Value> = unscoped
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| (id, entry))
+        })
+        .collect();
+    let agents = scoped
+        .into_iter()
+        .filter(|entry| match entry.get("id").and_then(Value::as_str) {
+            Some(id) => match global_by_id.get(id) {
+                // A same-id scoped entry is a project override only when its
+                // agent-defining metadata differs from the global entry.
+                // Identical metadata stays global.
+                Some(global) => {
+                    CatalogAgentFields::from_entry(id, entry)
+                        != CatalogAgentFields::from_entry(id, global)
+                }
+                None => true,
+            },
+            None => true,
+        })
+        .collect();
+    ProjectLocalAgents {
+        available: true,
+        agents,
+    }
+}
+
+/// Normalised fields of an upstream `GET /api/agent` catalog entry, shared by
+/// the import route and the read-model sync so both parse entries the same way.
+///
+/// Equality is the agent's identity: two entries with equal fields describe the
+/// same agent regardless of unrelated location/transport fields, which is how a
+/// project override (same id, different definition) is told apart from a global
+/// agent that merely also appears in the directory-scoped listing.
+#[derive(PartialEq, Eq)]
+struct CatalogAgentFields {
+    name: String,
+    description: String,
+    mode: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+    system: String,
+    color: Option<String>,
+}
+
+impl CatalogAgentFields {
+    fn from_entry(slug: &str, entry: &Value) -> Self {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slug.to_owned());
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mode = entry
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "primary".to_owned());
+        let (provider_id, model_id, variant) = parse_agent_model(entry);
+        let system = entry
+            .get("system")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let color = entry
+            .get("color")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self {
+            name,
+            description,
+            mode,
+            provider_id,
+            model_id,
+            variant,
+            system,
+            color,
+        }
+    }
+}
+
 fn parse_agent_model(entry: &Value) -> (Option<String>, Option<String>, Option<String>) {
     fn cleaned(value: Option<&str>) -> Option<String> {
         value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
@@ -7969,34 +8564,7 @@ async fn materialize_opencode_agent(
     if duplicate > 0 {
         return Err(conflict("agent slug already exists"));
     }
-    let name = entry
-        .get("name")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| slug.to_owned());
-    let description = entry
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mode = entry
-        .get("mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "primary".to_owned());
-    let (provider_id, model_id, variant) = parse_agent_model(entry);
-    let system = entry
-        .get("system")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let color = entry
-        .get("color")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let fields = CatalogAgentFields::from_entry(slug, entry);
     let file_path: Option<String> = None;
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -8010,14 +8578,14 @@ async fn materialize_opencode_agent(
     .bind(&id)
     .bind(project_id)
     .bind(slug)
-    .bind(&name)
-    .bind(&description)
-    .bind(&mode)
-    .bind(&provider_id)
-    .bind(&model_id)
-    .bind(&variant)
-    .bind(&system)
-    .bind(&color)
+    .bind(&fields.name)
+    .bind(&fields.description)
+    .bind(&fields.mode)
+    .bind(&fields.provider_id)
+    .bind(&fields.model_id)
+    .bind(&fields.variant)
+    .bind(&fields.system)
+    .bind(&fields.color)
     .bind(file_path)
     .bind(&now)
     .bind(&now)
@@ -8262,20 +8830,184 @@ struct AgentSyncReport {
     agent_files: Vec<Value>,
 }
 
-/// Scan `<project>/.opencode/agents/*.md` and upsert the board's
-/// read-model agent rows from the files (the single source of truth).
+/// One `agent_files` entry: `synced` when `error` is `None`, else `error`.
+fn agent_file_entry(slug: &str, file_path: &str, error: Option<String>) -> Value {
+    json!({
+        "slug": slug,
+        "file_path": file_path,
+        "status": if error.is_some() { "error" } else { "synced" },
+        "error": error,
+    })
+}
+
+/// Upsert one OpenCode catalog entry into the agent read-model, returning
+/// `true` when a new row was created. The catalog exposes no
+/// steps/max_concurrent/enabled or file path, so an existing row keeps its DB
+/// id and those local columns.
+async fn upsert_catalog_agent(
+    state: &AppState,
+    project_id: &str,
+    slug: &str,
+    fields: &CatalogAgentFields,
+    file_path: &str,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    let now = Utc::now().to_rfc3339();
+    let existing_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(project_id)
+            .bind(slug)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    let Some(row_id) = existing_id else {
+        sqlx::query(
+            "INSERT INTO agents \
+             (id, project_id, slug, name, description, mode, provider_id, model_id, \
+              variant, system, color, steps, tags, max_concurrent, enabled, file_path, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', 3, 1, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(project_id)
+        .bind(slug)
+        .bind(&fields.name)
+        .bind(&fields.description)
+        .bind(&fields.mode)
+        .bind(&fields.provider_id)
+        .bind(&fields.model_id)
+        .bind(&fields.variant)
+        .bind(&fields.system)
+        .bind(&fields.color)
+        .bind(file_path)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
+        return Ok(true);
+    };
+    sqlx::query(
+        "UPDATE agents SET name = ?, description = ?, mode = ?, provider_id = ?, \
+         model_id = ?, variant = ?, system = ?, color = ?, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&fields.name)
+    .bind(&fields.description)
+    .bind(&fields.mode)
+    .bind(&fields.provider_id)
+    .bind(&fields.model_id)
+    .bind(&fields.variant)
+    .bind(&fields.system)
+    .bind(&fields.color)
+    .bind(&now)
+    .bind(&row_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(false)
+}
+
+/// File-backed rows whose slug no longer appears in the sync source: kept so
+/// pinned cards still resolve, but reported as orphaned (never deleted).
+async fn orphaned_file_agent_slugs(
+    state: &AppState,
+    project_id: &str,
+    present_slugs: &HashSet<String>,
+) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+    let rows =
+        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND file_path IS NOT NULL")
+            .bind(project_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get::<String, _>("slug"))
+        .filter(|slug| !present_slugs.contains(slug))
+        .map(|slug| json!(slug))
+        .collect())
+}
+
+/// Upsert OpenCode's project-local catalog entries into the read model and
+/// report the departed file-backed rows as orphaned.
+async fn mirror_project_local_agents(
+    state: &AppState,
+    project_id: &str,
+    directory: &str,
+    agents: &[Value],
+    report: &mut AgentSyncReport,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let mut present_slugs: HashSet<String> = HashSet::new();
+    for entry in agents {
+        let slug = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        present_slugs.insert(slug.clone());
+        // The catalog carries no file path; the conventional location
+        // doubles as the sync-owned marker orphan detection reads.
+        let file_path = format!("{directory}/.opencode/agents/{slug}.md");
+        if !valid_slug(&slug) {
+            let entry = agent_file_entry(
+                &slug,
+                &file_path,
+                Some(format!("invalid agent slug: {slug}")),
+            );
+            report.errors.push(entry.clone());
+            report.agent_files.push(entry);
+            continue;
+        }
+        let fields = CatalogAgentFields::from_entry(&slug, entry);
+        if upsert_catalog_agent(state, project_id, &slug, &fields, &file_path).await? {
+            report.created += 1;
+        } else {
+            report.updated += 1;
+        }
+        report
+            .agent_files
+            .push(agent_file_entry(&slug, &file_path, None));
+    }
+    report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
+    Ok(())
+}
+
+/// Sync the board's read-model agent rows for a project.
 ///
-/// Every existing row for a slug tracks its file, keeping its DB id
-/// stable across edits; the board never writes agent files. Deleted
-/// files keep their row and surface as orphaned, never a silent delete.
-/// Malformed files are reported per-file, never fatal.
+/// OpenCode's agent catalog is consulted first: when it is available and lists
+/// project-local agents, those entries are upserted and departed ones are
+/// reported orphaned. The `<project>/.opencode/agents/*.md` scan runs only as a
+/// fallback when the catalog is unavailable or lists no project-local agents.
+///
+/// Every existing row for a slug keeps its DB id stable across edits; the
+/// board never writes agent files. Departed agents keep their row and surface
+/// as orphaned, never a silent delete. Malformed files/entries are reported
+/// per item, never fatal.
 async fn sync_project_agent_files(
     state: &AppState,
     project_id: &str,
     directory: &str,
 ) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
     let mut report = AgentSyncReport::default();
+
+    let catalog = fetch_project_local_agents(state, directory).await;
+    if catalog.available && !catalog.agents.is_empty() {
+        mirror_project_local_agents(state, project_id, directory, &catalog.agents, &mut report)
+            .await?;
+        return Ok(report);
+    }
+
+    // The project's agent files live on the host: list them (with contents)
+    // through the host bridge instead of reading the container filesystem.
     let host_ctx = HostOperationContext::for_project(project_id, directory);
+    let agents_dir = Path::new(directory).join(".opencode").join("agents");
+    let agents_dir_read = host_bridge::fs_is_dir(
+        state,
+        &host_ctx,
+        &agents_dir.display().to_string(),
+    )
+    .await;
     let agent_files = host_bridge::agents_list(state, &host_ctx, directory)
         .await
         .map_err(internal_error)?;
@@ -8285,38 +9017,30 @@ async fn sync_project_agent_files(
         let slug = agent_file.slug.clone();
         present_slugs.insert(slug.clone());
         let file_path = agent_file.file.clone();
-        let error_entry = |message: String| {
-            json!({
-                "slug": slug,
-                "file_path": file_path,
-                "status": "error",
-                "error": message,
-            })
-        };
         if !valid_slug(&slug) {
-            let entry = error_entry(format!("invalid agent slug: {slug}"));
+            let entry = agent_file_entry(
+                &slug,
+                &file_path,
+                Some(format!("invalid agent slug: {slug}")),
+            );
             report.errors.push(entry.clone());
             report.agent_files.push(entry);
             continue;
         }
-        let content = match &agent_file.content {
-            Some(content) => content.clone(),
-            None => {
-                let entry = error_entry(
-                    agent_file
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "could not read agent file".to_owned()),
-                );
-                report.errors.push(entry.clone());
-                report.agent_files.push(entry);
-                continue;
-            }
-        };
-        let parsed = match parse_agent_markdown(&content) {
+        let parsed = match agent_file
+            .content
+            .as_deref()
+            .ok_or_else(|| {
+                agent_file
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "could not read agent file".to_owned())
+            })
+            .and_then(parse_agent_markdown)
+        {
             Ok(parsed) => parsed,
             Err(message) => {
-                let entry = error_entry(message);
+                let entry = agent_file_entry(&slug, &file_path, Some(message));
                 report.errors.push(entry.clone());
                 report.agent_files.push(entry);
                 continue;
@@ -8362,12 +9086,9 @@ async fn sync_project_agent_files(
             .await
             .map_err(internal_error)?;
             report.created += 1;
-            report.agent_files.push(json!({
-                "slug": slug,
-                "file_path": file_path,
-                "status": "synced",
-                "error": Value::Null,
-            }));
+            report
+                .agent_files
+                .push(agent_file_entry(&slug, &file_path, None));
             continue;
         };
 
@@ -8410,25 +9131,18 @@ async fn sync_project_agent_files(
             .map_err(internal_error)?;
             report.updated += 1;
         }
-        report.agent_files.push(json!({
-            "slug": slug,
-            "file_path": file_path,
-            "status": "synced",
-            "error": Value::Null,
-        }));
+        report
+            .agent_files
+            .push(agent_file_entry(&slug, &file_path, None));
     }
 
-    let file_rows =
-        sqlx::query("SELECT slug FROM agents WHERE project_id = ? AND file_path IS NOT NULL")
-            .bind(project_id)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(internal_error)?;
-    for row in &file_rows {
-        let slug: String = row.get("slug");
-        if !present_slugs.contains(&slug) {
-            report.orphaned.push(json!(slug));
-        }
+    // Only positive evidence that rows were deleted may orphan them: a
+    // successfully read `.opencode/agents` directory, or a successfully
+    // consulted catalog (which already established the project-local set).
+    // A missing/unreadable directory proves nothing, and neither does an
+    // unavailable catalog (a scoped listing without a global baseline).
+    if agents_dir_read || catalog.available {
+        report.orphaned = orphaned_file_agent_slugs(state, project_id, &present_slugs).await?;
     }
     Ok(report)
 }
@@ -8489,12 +9203,12 @@ async fn list_agents(
         })
         .collect::<Vec<Value>>();
     let host_ctx = HostOperationContext::for_project(&project_id, &directory);
-    let mut agents_json = Vec::new();
+    let mut agents = Vec::with_capacity(rows.len());
     for row in &rows {
-        agents_json.push(agent_json(&state, &host_ctx, row).await);
+        agents.push(agent_json(&state, &host_ctx, row).await);
     }
     Ok(Json(json!({
-        "agents": agents_json,
+        "agents": agents,
         "agent_files": sync_report.agent_files,
         "opencode_agents": opencode_agents,
         "builtins": [
@@ -9327,48 +10041,54 @@ async fn cancel_pending_forms_best_effort(state: &AppState, session_id: &str) {
 
 /// Check out the ticket branch in a fresh worktree for opted-in
 /// projects. Idempotent when already on the branch; creates it when
-/// absent, otherwise checks out the existing branch.
+/// absent, otherwise checks out the existing branch. Runs through the
+/// host-operation bridge (never container-side git on project paths).
+/// Returns `true` when `worktree` is a git repository and the branch is
+/// ensured, `false` when it is not a git repository.
 async fn ensure_ticket_branch(
     state: &AppState,
-    host_ctx: &HostOperationContext,
+    card_id: &str,
+    project_id: &str,
     worktree: &str,
     branch: &str,
-) -> Result<(), String> {
-    let (ok, out) = host_bridge::run_git(
+    session_directory: &str,
+    initial_session: Option<&str>,
+) -> Result<bool, String> {
+    let mut host = HostOperationBridge::new(
         state,
-        host_ctx,
-        worktree,
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    )
-    .await;
-    if !ok {
+        Some(card_id),
+        project_id,
+        "ticket-start-branch",
+        initial_session.map(str::to_owned),
+        session_directory.to_owned(),
+    );
+    let result = ensure_ticket_branch_with_host(&mut host, worktree, branch).await;
+    host.cleanup().await;
+    result
+}
+
+async fn ensure_ticket_branch_with_host(
+    host: &mut HostOperationBridge,
+    worktree: &str,
+    branch: &str,
+) -> Result<bool, String> {
+    let repo = host.call("git_is_repo", json!({ "dir": worktree })).await?;
+    if !host_ok(&repo) {
+        return Ok(false);
+    }
+    let result = host
+        .call(
+            "git_ensure_branch",
+            json!({ "dir": worktree, "branch": branch }),
+        )
+        .await?;
+    if !host_ok(&result) {
         return Err(format!(
             "could not determine worktree branch: {}",
-            out.trim()
+            host_error_text(&result)
         ));
     }
-    if out.trim() == branch {
-        return Ok(());
-    }
-    let ref_name = format!("refs/heads/{branch}");
-    let branch_exists = host_bridge::run_git(
-        state,
-        host_ctx,
-        worktree,
-        &["show-ref", "--verify", "--quiet", &ref_name],
-    )
-    .await
-    .0;
-    let (ok, out) = if branch_exists {
-        host_bridge::run_git(state, host_ctx, worktree, &["checkout", branch]).await
-    } else {
-        host_bridge::run_git(state, host_ctx, worktree, &["checkout", "-b", branch]).await
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(out.trim().to_owned())
-    }
+    Ok(true)
 }
 
 /// Result of one host-side workflow command run reported through the
@@ -9383,6 +10103,22 @@ struct WorkflowCommandResult {
     session_id: Option<String>,
     session_kind: String,
     fallback_reason: Option<String>,
+    /// Whether the resolved session was created short-lived by the workflow
+    /// runner and would normally be cleaned up after the run.
+    session_ephemeral: bool,
+    /// Structured result reported by a deterministic host operation (empty
+    /// object for shell workflow commands).
+    result: Value,
+}
+
+/// Snapshot of the final `workflow_command_runs` row observed while waiting
+/// for the host callback.
+struct WorkflowRunSnapshot {
+    status: String,
+    exit_code: Option<i64>,
+    output_tail: String,
+    timed_out: bool,
+    result_json: String,
 }
 
 /// Human-readable audit suffix naming the host session that ran a workflow
@@ -9408,6 +10144,23 @@ enum WorkflowSessionTarget {
     /// session that becomes the implementer session after pre-worktree
     /// succeeds); never availability-checked or cleaned up by the runner.
     Existing(String),
+    /// Use an already-resolved session with its recorded kind/fallback
+    /// metadata (shared from a host-operation bridge), never availability
+    /// checked or re-created.
+    Resolved {
+        session_id: String,
+        ephemeral: bool,
+        session_kind: String,
+        fallback_reason: Option<String>,
+    },
+}
+
+/// A fixed deterministic host operation executed by the plugin through
+/// `board_run_host_operation` rather than a shell command.
+#[derive(Clone, Debug)]
+struct HostOperationRequest {
+    operation: String,
+    args: Value,
 }
 
 struct WorkflowCommandRequest {
@@ -9422,6 +10175,14 @@ struct WorkflowCommandRequest {
     /// main checkout); the command's own cwd is passed explicitly in `cwd`.
     session_directory: String,
     session_target: WorkflowSessionTarget,
+    /// When true, a short-lived session resolved for this run is not cleaned
+    /// up on completion/timeout; the caller owns cleanup (used by the
+    /// deterministic host-operation bridge to reuse one session across
+    /// related operations).
+    retain_ephemeral_session: bool,
+    /// When `Some`, dispatch a deterministic host operation rather than a
+    /// shell command.
+    host_operation: Option<HostOperationRequest>,
 }
 
 /// Keep the last ~2000 characters of workflow command output, stripping
@@ -9451,6 +10212,44 @@ fn workflow_command_prompt(
     callback_url: &str,
     req: &WorkflowCommandRequest,
 ) -> String {
+    if let Some(host_operation) = &req.host_operation {
+        let block = json!({
+            "kind": "host-operation",
+            "run_id": run_id,
+            "token": token,
+            "url": board_url,
+            "callback_url": callback_url,
+            "card_id": req.card_id,
+            "project_id": req.project_id,
+            "purpose": req.purpose,
+            "operation": host_operation.operation,
+            "args": host_operation.args,
+            "timeout_seconds": req.timeout_secs,
+        });
+        let args_pretty = serde_json::to_string_pretty(&host_operation.args)
+            .unwrap_or_else(|_| host_operation.args.to_string());
+        return format!(
+            "OpenCode Board host operation (run {run_id}, purpose: {purpose}).\n\n\
+             Execute this fixed deterministic host operation on the HOST and report its \
+             structured result to the board. It is a fixed plumbing operation: do not \
+             decide, replace, or modify git commands, and do not do any other work before \
+             reporting the result.\n\n\
+             Operation: {operation}\n\
+             Arguments:\n```json\n{args_pretty}\n```\n\n\
+             Timeout: {timeout_secs} seconds\n\n\
+             Call `board_run_host_operation` with {{\"run_id\":\"{run_id}\"}}; it executes \
+             exactly this fixed operation on the host and posts the structured result for \
+             you. The board accepts only the authenticated structured callback for this \
+             run (per-run token below); plain assistant text is ignored.\n\n\
+             ```board-workflow\n{block}\n```\n",
+            purpose = req.purpose,
+            operation = host_operation.operation,
+            args_pretty = args_pretty,
+            timeout_secs = req.timeout_secs,
+            run_id = run_id,
+            block = block,
+        );
+    }
     let mut env_obj = serde_json::Map::new();
     for (key, value) in &req.env {
         env_obj.insert(key.clone(), Value::String(value.clone()));
@@ -9527,9 +10326,14 @@ async fn cleanup_workflow_session(state: &AppState, session_id: &str) {
 /// How long to wait for a busy implementer card session before falling back
 /// to a fresh short-lived host session for a workflow command.
 const WORKFLOW_SESSION_BUSY_WAIT_MS: u64 = 500;
+/// Bounded per-operation timeout and overall budget for read-only landing
+/// previews (short-lived host work; card/list serialization never computes
+/// the preview).
+const LANDING_PREVIEW_OPERATION_TIMEOUT_SECS: u64 = 5;
+const LANDING_PREVIEW_BUDGET_SECS: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkflowSessionAvailability {
+pub(crate) enum WorkflowSessionAvailability {
     Usable,
     Busy,
     MissingOrArchived,
@@ -9692,7 +10496,7 @@ pub(crate) async fn await_workflow_session_availability(
 struct ResolvedWorkflowSession {
     session_id: String,
     ephemeral: bool,
-    session_kind: &'static str,
+    session_kind: String,
     fallback_reason: Option<String>,
 }
 
@@ -9705,8 +10509,21 @@ async fn resolve_workflow_target_session(
             return Ok(ResolvedWorkflowSession {
                 session_id: session_id.clone(),
                 ephemeral: false,
-                session_kind: "card-start/implementer session",
+                session_kind: "card-start/implementer session".to_owned(),
                 fallback_reason: None,
+            });
+        }
+        WorkflowSessionTarget::Resolved {
+            session_id,
+            ephemeral,
+            session_kind,
+            fallback_reason,
+        } => {
+            return Ok(ResolvedWorkflowSession {
+                session_id: session_id.clone(),
+                ephemeral: *ephemeral,
+                session_kind: session_kind.clone(),
+                fallback_reason: fallback_reason.clone(),
             });
         }
         WorkflowSessionTarget::ReuseOrNew(reusable) => {
@@ -9721,7 +10538,7 @@ async fn resolve_workflow_target_session(
                         return Ok(ResolvedWorkflowSession {
                             session_id: reusable.to_owned(),
                             ephemeral: false,
-                            session_kind: "implementer session",
+                            session_kind: "implementer session".to_owned(),
                             fallback_reason: None,
                         });
                     }
@@ -9736,7 +10553,7 @@ async fn resolve_workflow_target_session(
                         return Ok(ResolvedWorkflowSession {
                             session_id,
                             ephemeral: true,
-                            session_kind: "short-lived session",
+                            session_kind: "short-lived session".to_owned(),
                             fallback_reason: Some(
                                 "implementer session stayed busy; fell back to a short-lived session"
                                     .to_owned(),
@@ -9754,7 +10571,7 @@ async fn resolve_workflow_target_session(
                         return Ok(ResolvedWorkflowSession {
                             session_id,
                             ephemeral: true,
-                            session_kind: "short-lived session",
+                            session_kind: "short-lived session".to_owned(),
                             fallback_reason: Some(
                                 "implementer session missing or archived; fell back to a short-lived session"
                                     .to_owned(),
@@ -9769,7 +10586,7 @@ async fn resolve_workflow_target_session(
     Ok(ResolvedWorkflowSession {
         session_id,
         ephemeral: true,
-        session_kind: "short-lived session",
+        session_kind: "short-lived session".to_owned(),
         fallback_reason: None,
     })
 }
@@ -9817,10 +10634,6 @@ async fn mark_workflow_run_failed(pool: &SqlitePool, run_id: &str) {
     .await;
 }
 
-/// Snapshot of a finished workflow command run row:
-/// `(status, exit code, output tail, timed-out flag, duration ms)`.
-type WorkflowRunRow = (String, Option<i64>, String, i64, Option<i64>);
-
 /// Dispatch one workflow shell command to a host OpenCode session in `cwd`
 /// and wait for the authenticated structured callback. The board itself
 /// never spawns `sh`; a timeout marks the run timed out, invalidates the
@@ -9844,23 +10657,43 @@ async fn run_host_workflow_command(
         }
         Value::Object(obj).to_string()
     };
+    let (kind, operation_name, args_json, command_for_row, cwd_for_row) = match &req.host_operation
+    {
+        Some(operation) => (
+            "host-operation",
+            Some(operation.operation.as_str()),
+            operation.args.to_string(),
+            operation.operation.as_str(),
+            "",
+        ),
+        None => (
+            "workflow-command",
+            None,
+            "{}".to_owned(),
+            req.command.as_str(),
+            req.cwd.as_str(),
+        ),
+    };
     sqlx::query(
         "INSERT INTO workflow_command_runs \
          (id, token_hash, card_id, project_id, purpose, command, cwd, env_json, \
-          timeout_secs, status, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+          timeout_secs, status, created_at, expires_at, kind, operation, args_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
     )
     .bind(&run_id)
     .bind(&token_hash)
     .bind(req.card_id.as_deref())
     .bind(&req.project_id)
     .bind(req.purpose)
-    .bind(&req.command)
-    .bind(&req.cwd)
+    .bind(command_for_row)
+    .bind(cwd_for_row)
     .bind(&env_json)
     .bind(timeout_secs as i64)
     .bind(&now)
     .bind(&expires_at)
+    .bind(kind)
+    .bind(operation_name)
+    .bind(&args_json)
     .execute(&state.pool)
     .await
     .map_err(|err| format!("could not record workflow command run: {err}"))?;
@@ -9963,10 +10796,10 @@ async fn run_host_workflow_command(
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let mut timed_out = false;
-    let mut final_row: Option<WorkflowRunRow> = None;
+    let mut final_row: Option<WorkflowRunSnapshot> = None;
     loop {
         match sqlx::query(
-            "SELECT status, exit_code, output_tail, timed_out, duration_ms \
+            "SELECT status, exit_code, output_tail, timed_out, result_json \
              FROM workflow_command_runs WHERE id = ?",
         )
         .bind(&run_id)
@@ -9975,17 +10808,27 @@ async fn run_host_workflow_command(
         {
             Ok(Some(row)) => {
                 let status: String = row.get("status");
-                let exit_code: Option<i64> = row.try_get("exit_code").ok().flatten();
-                let output_tail: String = row.try_get("output_tail").unwrap_or_default();
-                let timed_out_flag: i64 = row.try_get("timed_out").unwrap_or(0);
-                let duration_ms: Option<i64> = row.try_get("duration_ms").ok().flatten();
                 if status != "pending" {
-                    final_row = Some((status, exit_code, output_tail, timed_out_flag, duration_ms));
+                    final_row = Some(WorkflowRunSnapshot {
+                        status,
+                        exit_code: row.try_get("exit_code").ok().flatten(),
+                        output_tail: row.try_get("output_tail").unwrap_or_default(),
+                        timed_out: row.try_get::<i64, _>("timed_out").unwrap_or(0) != 0,
+                        result_json: row
+                            .try_get("result_json")
+                            .unwrap_or_else(|_| "{}".to_owned()),
+                    });
                     break;
                 }
             }
             Ok(None) => {
-                final_row = Some(("missing".to_owned(), None, String::new(), 0, None));
+                final_row = Some(WorkflowRunSnapshot {
+                    status: "missing".to_owned(),
+                    exit_code: None,
+                    output_tail: String::new(),
+                    timed_out: false,
+                    result_json: "{}".to_owned(),
+                });
                 break;
             }
             Err(err) => {
@@ -10020,9 +10863,10 @@ async fn run_host_workflow_command(
         .bind(&run_id)
         .execute(&state.pool)
         .await;
-        if ephemeral_session {
+        let retain = req.retain_ephemeral_session;
+        if ephemeral_session && !retain {
             cleanup_workflow_session(state, &session_id).await;
-        } else {
+        } else if !ephemeral_session {
             let _ = state
                 .oc_post(
                     &format!("/api/session/{session_id}/interrupt"),
@@ -10038,37 +10882,46 @@ async fn run_host_workflow_command(
             session_id: Some(session_id),
             session_kind,
             fallback_reason,
+            session_ephemeral: ephemeral_session,
+            result: json!({}),
         });
     }
 
-    if ephemeral_session {
+    if ephemeral_session && !req.retain_ephemeral_session {
         cleanup_workflow_session(state, &session_id).await;
     }
-    let Some((status, exit_code, output_tail, timed_out_flag, _duration_ms)) = final_row else {
+    let Some(snapshot) = final_row else {
+        if ephemeral_session && req.retain_ephemeral_session {
+            cleanup_workflow_session(state, &session_id).await;
+        }
         return Err(format!(
             "host workflow command run {run_id} ended without a result; ensure the \
              opencode-board plugin with workflow command support is installed and can \
              reach the board callback URL {callback_url}"
         ));
     };
-    match status.as_str() {
+    match snapshot.status.as_str() {
         "completed" => {
-            let exit_code_i32 = exit_code.map(|code| code as i32);
-            let reported_timed_out = timed_out_flag != 0;
+            let exit_code_i32 = snapshot.exit_code.map(|code| code as i32);
+            let reported_timed_out = snapshot.timed_out;
             let success = !reported_timed_out && exit_code_i32 == Some(0);
             let status_text = if reported_timed_out {
                 format!("timed out after {timeout_secs} second(s)")
             } else {
                 format!("exit status: {}", exit_code_i32.unwrap_or(1))
             };
+            let result_value =
+                serde_json::from_str::<Value>(&snapshot.result_json).unwrap_or_else(|_| json!({}));
             Ok(WorkflowCommandResult {
                 status: status_text,
                 success,
                 timed_out: reported_timed_out,
-                output_tail,
+                output_tail: snapshot.output_tail,
                 session_id: Some(session_id),
                 session_kind,
                 fallback_reason,
+                session_ephemeral: ephemeral_session,
+                result: result_value,
             })
         }
         "timed_out" => {
@@ -10088,14 +10941,225 @@ async fn run_host_workflow_command(
                 session_id: Some(session_id),
                 session_kind,
                 fallback_reason,
+                session_ephemeral: ephemeral_session,
+                result: json!({}),
             })
         }
-        other => Err(format!(
-            "host workflow command run {run_id} did not complete ({other}); ensure the \
-             opencode-board plugin with workflow command support is installed and can \
-             reach the board callback URL {callback_url}"
-        )),
+        other => {
+            if ephemeral_session && req.retain_ephemeral_session {
+                cleanup_workflow_session(state, &session_id).await;
+            }
+            Err(format!(
+                "host workflow command run {run_id} did not complete ({other}); ensure the \
+                 opencode-board plugin with workflow command support is installed and can \
+                 reach the board callback URL {callback_url}"
+            ))
+        }
     }
+}
+
+/// Host-operation bridge used by landing discovery, preview, execution and
+/// choice persistence. Each fixed operation runs through the same
+/// authenticated workflow-command callback contract with `kind =
+/// host-operation`; the resolved session is cached so related operations
+/// reuse one host OpenCode session and an ephemeral short-lived session is
+/// cleaned up by [`HostOperationBridge::cleanup`].
+struct HostOperationBridge {
+    state: AppState,
+    card_id: Option<String>,
+    project_id: String,
+    purpose: &'static str,
+    session_directory: String,
+    initial_session: Option<String>,
+    timeout_secs: u64,
+    /// Optional overall deadline for a short-lived bridge (e.g. landing
+    /// preview): once exhausted, remaining operations are skipped and each
+    /// call's timeout is capped to the remaining budget.
+    deadline: Option<tokio::time::Instant>,
+    cached_session: Option<String>,
+    cached_ephemeral: bool,
+    cached_session_kind: String,
+    cached_fallback_reason: Option<String>,
+}
+
+impl HostOperationBridge {
+    fn new(
+        state: &AppState,
+        card_id: Option<&str>,
+        project_id: &str,
+        purpose: &'static str,
+        initial_session: Option<String>,
+        session_directory: String,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            card_id: card_id.map(str::to_owned),
+            project_id: project_id.to_owned(),
+            purpose,
+            session_directory,
+            initial_session: initial_session
+                .map(|session| session.trim().to_owned())
+                .filter(|session| !session.is_empty()),
+            timeout_secs: 120,
+            deadline: None,
+            cached_session: None,
+            cached_ephemeral: false,
+            cached_session_kind: String::new(),
+            cached_fallback_reason: None,
+        }
+    }
+
+    fn cached_resolved_target(&self) -> Option<WorkflowSessionTarget> {
+        self.cached_session
+            .as_ref()
+            .map(|session_id| WorkflowSessionTarget::Resolved {
+                session_id: session_id.clone(),
+                ephemeral: self.cached_ephemeral,
+                session_kind: self.cached_session_kind.clone(),
+                fallback_reason: self.cached_fallback_reason.clone(),
+            })
+    }
+
+    async fn call(&mut self, operation: &str, args: Value) -> Result<Value, String> {
+        let mut effective_timeout_secs = self.timeout_secs;
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "host operation `{operation}` skipped: preview timeout budget exhausted; \
+                     ensure the host OpenCode service and opencode-board plugin are responsive"
+                ));
+            }
+            let remaining_secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            effective_timeout_secs = self.timeout_secs.min(remaining_secs);
+        }
+        let target = match &self.cached_session {
+            Some(session_id) => WorkflowSessionTarget::Existing(session_id.clone()),
+            None => WorkflowSessionTarget::ReuseOrNew(self.initial_session.clone()),
+        };
+        let request = WorkflowCommandRequest {
+            card_id: self.card_id.clone(),
+            project_id: self.project_id.clone(),
+            purpose: self.purpose,
+            command: operation.to_owned(),
+            cwd: self.session_directory.clone(),
+            env: Vec::new(),
+            timeout_secs: effective_timeout_secs,
+            session_directory: self.session_directory.clone(),
+            session_target: target,
+            retain_ephemeral_session: true,
+            host_operation: Some(HostOperationRequest {
+                operation: operation.to_owned(),
+                args,
+            }),
+        };
+        match run_host_workflow_command(&self.state, request).await {
+            Ok(outcome) => {
+                if self.cached_session.is_none() {
+                    self.cached_session = outcome.session_id.clone();
+                    self.cached_ephemeral = outcome.session_ephemeral;
+                    self.cached_session_kind = outcome.session_kind.clone();
+                    self.cached_fallback_reason = outcome.fallback_reason.clone();
+                }
+                if outcome.timed_out {
+                    return Err(format!(
+                        "host operation `{operation}` timed out after {} second(s); ensure the \
+                         host OpenCode service is reachable and the opencode-board plugin with \
+                         host-operation support is installed and active",
+                        effective_timeout_secs
+                    ));
+                }
+                Ok(outcome.result)
+            }
+            Err(err) => Err(format!(
+                "host operation `{operation}` could not run: {err} (ensure the \
+                 opencode-board plugin with host-operation support is installed and active \
+                 in the host OpenCode service)"
+            )),
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        if self.cached_ephemeral {
+            if let Some(session_id) = self.cached_session.take() {
+                cleanup_workflow_session(&self.state, &session_id).await;
+            }
+        } else {
+            self.cached_session = None;
+        }
+        self.cached_ephemeral = false;
+        self.cached_session_kind.clear();
+        self.cached_fallback_reason = None;
+    }
+}
+
+fn host_ok(result: &Value) -> bool {
+    result.get("ok").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn host_bool_field(result: &Value, key: &str) -> bool {
+    result.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn host_output(result: &Value) -> String {
+    result
+        .get("output")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+fn host_path_field(result: &Value, key: &str) -> String {
+    result
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+fn host_error_text(result: &Value) -> String {
+    let error = result
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !error.is_empty() {
+        error.to_owned()
+    } else {
+        let output = host_output(result);
+        if output.is_empty() {
+            "host operation failed".to_owned()
+        } else {
+            output
+        }
+    }
+}
+
+fn host_failure_detail(result: &Value) -> String {
+    let output = host_output(result);
+    if output.is_empty() {
+        host_error_text(result)
+    } else {
+        output
+    }
+}
+
+fn host_string_array(result: &Value, key: &str) -> Vec<String> {
+    result
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// First echoed scope field in `body` that does not match the stored run.
@@ -10134,7 +11198,8 @@ async fn workflow_command_callback(
     };
     let row = sqlx::query(
         "SELECT token_hash, card_id, project_id, command, cwd, timeout_secs, status, \
-         consumed_at, expires_at FROM workflow_command_runs WHERE id = ?",
+         consumed_at, expires_at, kind, operation, args_json, result_json \
+         FROM workflow_command_runs WHERE id = ?",
     )
     .bind(&run_id)
     .fetch_optional(&state.pool)
@@ -10191,16 +11256,69 @@ async fn workflow_command_callback(
     let expected_command: String = row.get("command");
     let expected_cwd: String = row.get("cwd");
     let timeout_secs: i64 = row.get("timeout_secs");
-    if let Some(field) = callback_scope_mismatch(
-        &body,
-        &[
-            ("run_id", Some(run_id.as_str())),
-            ("card_id", row_card_id.as_deref()),
-            ("project_id", Some(row_project_id.as_str())),
-            ("command", Some(expected_command.as_str())),
-            ("cwd", Some(expected_cwd.as_str())),
-        ],
-    ) {
+    let kind: String = row
+        .try_get("kind")
+        .unwrap_or_else(|_| "workflow-command".to_owned());
+    let stored_operation: Option<String> = row.try_get("operation").ok().flatten();
+    let stored_args_json: String = row.try_get("args_json").unwrap_or_else(|_| "{}".to_owned());
+    let stored_result_json: String = row
+        .try_get("result_json")
+        .unwrap_or_else(|_| "{}".to_owned());
+    let is_host_operation = kind == "host-operation";
+    let mut mismatch: Option<&'static str> = None;
+    if let Some(value) = body.get("run_id").filter(|v| !v.is_null()) {
+        if value.as_str() != Some(run_id.as_str()) {
+            mismatch = Some("run_id");
+        }
+    }
+    if mismatch.is_none() {
+        if let Some(value) = body.get("card_id").filter(|v| !v.is_null()) {
+            let ok = match (&row_card_id, value.as_str()) {
+                (Some(expected), Some(got)) => expected == got,
+                _ => false,
+            };
+            if !ok {
+                mismatch = Some("card_id");
+            }
+        }
+    }
+    if mismatch.is_none() {
+        if let Some(value) = body.get("project_id").filter(|v| !v.is_null()) {
+            if value.as_str() != Some(row_project_id.as_str()) {
+                mismatch = Some("project_id");
+            }
+        }
+    }
+    if mismatch.is_none() && is_host_operation {
+        match (
+            body.get("operation").and_then(Value::as_str),
+            stored_operation.as_deref(),
+        ) {
+            (Some(got), Some(expected)) if got == expected => {}
+            _ => mismatch = Some("operation"),
+        }
+        if mismatch.is_none() {
+            match serde_json::from_str::<Value>(&stored_args_json) {
+                Ok(expected_args) if body.get("args") == Some(&expected_args) => {}
+                _ => mismatch = Some("args"),
+            }
+        }
+    }
+    if mismatch.is_none() && !is_host_operation {
+        if let Some(value) = body.get("command").filter(|v| !v.is_null()) {
+            if value.as_str() != Some(expected_command.as_str()) {
+                mismatch = Some("command");
+            }
+        }
+    }
+    if mismatch.is_none() && !is_host_operation {
+        if let Some(value) = body.get("cwd").filter(|v| !v.is_null()) {
+            if value.as_str() != Some(expected_cwd.as_str()) {
+                mismatch = Some("cwd");
+            }
+        }
+    }
+    if let Some(field) = mismatch {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -10208,6 +11326,19 @@ async fn workflow_command_callback(
             })),
         ));
     }
+
+    let host_operation_result = if is_host_operation {
+        match body.get("result") {
+            Some(value @ Value::Object(_)) => Some(value.clone()),
+            _ => {
+                return Err(bad_request(
+                    "result must be a JSON object for host-operation runs",
+                ))
+            }
+        }
+    } else {
+        None
+    };
 
     let timed_out = match body.get("timed_out") {
         None | Some(Value::Null) => false,
@@ -10253,15 +11384,21 @@ async fn workflow_command_callback(
     let output_tail = sanitize_workflow_output(&combined);
 
     let completed_at = Utc::now().to_rfc3339();
+    let result_json_to_store = host_operation_result
+        .as_ref()
+        .map(Value::to_string)
+        .unwrap_or(stored_result_json);
     let result = sqlx::query(
         "UPDATE workflow_command_runs SET status = 'completed', exit_code = ?, \
-         output_tail = ?, timed_out = ?, duration_ms = ?, completed_at = ?, \
-         consumed_at = ? WHERE id = ? AND status = 'pending' AND consumed_at IS NULL",
+         output_tail = ?, timed_out = ?, duration_ms = ?, result_json = ?, \
+         completed_at = ?, consumed_at = ? WHERE id = ? AND status = 'pending' \
+         AND consumed_at IS NULL",
     )
     .bind(exit_code)
     .bind(&output_tail)
     .bind(if timed_out { 1_i64 } else { 0_i64 })
     .bind(duration_ms)
+    .bind(&result_json_to_store)
     .bind(&completed_at)
     .bind(&completed_at)
     .bind(&run_id)
@@ -10297,6 +11434,8 @@ async fn workflow_command_callback(
         "timed_out": timed_out,
         "timeout_seconds": timeout_secs,
         "output_tail_chars": output_tail.chars().count(),
+        "kind": kind,
+        "result_received": host_operation_result.is_some(),
     })))
 }
 
@@ -10342,6 +11481,8 @@ async fn run_pre_worktree_command(
             timeout_secs,
             session_directory: project_directory.to_owned(),
             session_target: WorkflowSessionTarget::Existing(session_id.to_owned()),
+            retain_ephemeral_session: false,
+            host_operation: None,
         },
     )
     .await;
@@ -10505,17 +11646,21 @@ async fn move_workflow_session_to_directory(
 #[allow(clippy::too_many_arguments)]
 async fn prepare_dispatch_directory(
     state: &AppState,
-    project_id: &str,
     card_id: &str,
+    project_id: &str,
     candidate: &DispatchCandidate,
     opencode_project_id: &Option<String>,
     project_directory: &str,
+    initial_session: Option<&str>,
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    let host_ctx = HostOperationContext::for_card(project_id, card_id, None, project_directory);
+    if !directory_is_visible(state, &host_ctx, project_directory).await {
+        return Err(project_directory_unavailable_message(project_directory));
+    }
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
-    let host_ctx = HostOperationContext::for_card(project_id, card_id, None, project_directory);
     let project_is_git = host_bridge::project_probe(state, &host_ctx, project_directory, &[])
         .await
         .map(|probe| probe.is_git)
@@ -10569,16 +11714,20 @@ async fn prepare_dispatch_directory(
     if let Some(worktree) = worktree_dir.as_deref() {
         if ticket_start.branch_enabled() {
             let expected = ticket_start.resolve_branch(card_id);
-            let (is_real_repo, _) =
-                host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--git-dir"]).await;
-            if is_real_repo {
-                ensure_ticket_branch(state, &host_ctx, worktree, &expected)
-                    .await
-                    .map_err(|err| {
-                        format!(
-                            "could not prepare ticket branch {expected} in worktree {worktree}: {err}"
-                        )
-                    })?;
+            let branch_ensured = ensure_ticket_branch(
+                state,
+                card_id,
+                project_id,
+                worktree,
+                &expected,
+                project_directory,
+                initial_session,
+            )
+            .await
+            .map_err(|err| {
+                format!("could not prepare ticket branch {expected} in worktree {worktree}: {err}")
+            })?;
+            if branch_ensured {
                 branch = Some(expected);
             }
         }
@@ -10619,6 +11768,11 @@ async fn dispatch_to_opencode(
     attempts_before_increment: i64,
     ticket_start: &TicketStartSettings,
 ) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    let start_host_ctx =
+        HostOperationContext::for_card(project_id, card_id, None, project_directory);
+    if !directory_is_visible(state, &start_host_ctx, project_directory).await {
+        return Err(project_directory_unavailable_message(project_directory));
+    }
     let pre_worktree_configured = ticket_start
         .pre_worktree_command
         .as_deref()
@@ -10656,11 +11810,12 @@ async fn dispatch_to_opencode(
 
     let (directory, worktree_dir, branch, warning) = match prepare_dispatch_directory(
         state,
-        project_id,
         card_id,
+        project_id,
         candidate,
         opencode_project_id,
         project_directory,
+        card_start_session_id.as_deref(),
         attempts_before_increment,
         ticket_start,
     )
@@ -10825,9 +11980,43 @@ fn transcript_has_unfinished_step(value: &Value) -> bool {
 /// `{"data": [{id, parentID?, ...}]}`; tolerant of a bare array, a
 /// `data` object keyed by session id, and `parentId`/`parent_id`/
 /// `parent` spellings — the OPENCO-69 discovery shapes).
+/// Agent/model identity of one upstream session, as far as the session list
+/// exposes it. Tolerant like the other upstream parsers: absent fields stay
+/// `None` and the UI falls back to a generic subagent badge.
+#[derive(Clone, Default)]
+struct SessionMeta {
+    agent: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    variant: Option<String>,
+}
+
 #[derive(Clone)]
 struct SessionListInfo {
     parent_of: std::collections::HashMap<String, String>,
+    meta_of: std::collections::HashMap<String, SessionMeta>,
+}
+
+fn session_meta(item: &Value) -> SessionMeta {
+    let (model_provider, model_id, model_variant) = parse_agent_model(item);
+    SessionMeta {
+        agent: session_string(
+            item,
+            &[
+                "agent",
+                "agentID",
+                "agentId",
+                "agent_id",
+                "agentSlug",
+                "agent_slug",
+            ],
+        ),
+        provider_id: model_provider
+            .or_else(|| session_string(item, &["providerID", "providerId", "provider_id"])),
+        model_id: model_id
+            .or_else(|| session_string(item, &["modelID", "modelId", "model_id"])),
+        variant: model_variant.or_else(|| session_string(item, &["variant"])),
+    }
 }
 
 fn parse_session_list_info(value: &Value) -> SessionListInfo {
@@ -10845,6 +12034,7 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
         },
     }
     let mut parent_of = std::collections::HashMap::new();
+    let mut meta_of = std::collections::HashMap::new();
     for (key_id, item) in entries {
         let Some(id) = session_string(item, &["id", "sessionID", "sessionId", "session_id"])
             .or(key_id)
@@ -10855,11 +12045,19 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
             session_string(item, &["parentID", "parentId", "parent_id", "parent"])
         {
             if parent != id {
-                parent_of.insert(id, parent);
+                parent_of.insert(id.clone(), parent);
             }
         }
+        let meta = session_meta(item);
+        if meta.agent.is_some()
+            || meta.provider_id.is_some()
+            || meta.model_id.is_some()
+            || meta.variant.is_some()
+        {
+            meta_of.insert(id, meta);
+        }
     }
-    SessionListInfo { parent_of }
+    SessionListInfo { parent_of, meta_of }
 }
 
 /// Fetch the session list for descendant discovery. Best-effort: a
@@ -10963,56 +12161,28 @@ async fn auto_finalize_ticket_worktree(
     let expected_branch = ticket_start.resolve_branch(card_id);
     let mut actions: Vec<String> = Vec::new();
 
-    let (ok, out) = host_bridge::run_git(
-        state,
-        &host_ctx,
-        worktree,
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    )
-    .await;
+    let (ok, out) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     if !ok {
         return Err(format!("could not determine worktree branch: {}", out.trim()));
     }
     let current = out.trim().to_owned();
     if current == "HEAD" || current.is_empty() {
         let ref_name = format!("refs/heads/{expected_branch}");
-        let branch_exists = host_bridge::run_git(
-            state,
-            &host_ctx,
-            worktree,
-            &["show-ref", "--verify", "--quiet", &ref_name],
-        )
-        .await
-        .0;
-        let (ok, out) = if branch_exists {
-            let branch_is_ancestor = host_bridge::run_git(
-                state,
-                &host_ctx,
-                worktree,
-                &["merge-base", "--is-ancestor", &expected_branch, "HEAD"],
-            )
+        let branch_exists = host_bridge::run_git(state, &host_ctx, worktree, &["show-ref", "--verify", "--quiet", &ref_name])
             .await
             .0;
-            if branch_is_ancestor {
-                host_bridge::run_git(
-                    state,
-                    &host_ctx,
-                    worktree,
-                    &["checkout", "-B", &expected_branch],
-                )
-                .await
-            } else {
-                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", &expected_branch])
+        let (ok, out) = if branch_exists {
+            let branch_is_ancestor =
+                host_bridge::run_git(state, &host_ctx, worktree, &["merge-base", "--is-ancestor", &expected_branch, "HEAD"])
                     .await
+                    .0;
+            if branch_is_ancestor {
+                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", "-B", &expected_branch]).await
+            } else {
+                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", &expected_branch]).await
             }
         } else {
-            host_bridge::run_git(
-                state,
-                &host_ctx,
-                worktree,
-                &["checkout", "-b", &expected_branch],
-            )
-            .await
+            host_bridge::run_git(state, &host_ctx, worktree, &["checkout", "-b", &expected_branch]).await
         };
         if !ok {
             return Err(format!(
@@ -11025,21 +12195,14 @@ async fn auto_finalize_ticket_worktree(
         ));
     }
 
-    let (ok, branch_out) = host_bridge::run_git(
-        state,
-        &host_ctx,
-        worktree,
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    )
-    .await;
+    let (ok, branch_out) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
     let branch = if ok && !branch_out.trim().is_empty() {
         branch_out.trim().to_owned()
     } else {
         expected_branch
     };
 
-    let (ok, porcelain) =
-        host_bridge::run_git(state, &host_ctx, worktree, &["status", "--porcelain"]).await;
+    let (ok, porcelain) = host_bridge::run_git(state, &host_ctx, worktree, &["status", "--porcelain"]).await;
     if !ok {
         return Err(format!(
             "could not determine ticket worktree status: {}",
@@ -11063,26 +12226,15 @@ async fn auto_finalize_ticket_worktree(
             return Err(format!("could not stage uncommitted work: {}", out.trim()));
         }
         let message = ticket_start.resolve_commit_message(card_id);
-        let (ok, out) =
-            host_bridge::run_git(state, &host_ctx, worktree, &["commit", "-m", &message]).await;
+        let (ok, out) = host_bridge::run_git(state, &host_ctx, worktree, &["commit", "-m", &message]).await;
         if !ok {
             return Err(format!(
                 "could not auto-commit uncommitted work: {}",
                 out.trim()
             ));
         }
-        let (ok, hash) = host_bridge::run_git(
-            state,
-            &host_ctx,
-            worktree,
-            &["rev-parse", "--short", "HEAD"],
-        )
-        .await;
-        let hash = if ok {
-            hash.trim().to_owned()
-        } else {
-            String::new()
-        };
+        let (ok, hash) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--short", "HEAD"]).await;
+        let hash = if ok { hash.trim().to_owned() } else { String::new() };
         let hash_note = if hash.is_empty() {
             String::new()
         } else {
@@ -11385,8 +12537,8 @@ fn parse_review_verdict_text(text: &str) -> Option<(String, String)> {
                     verdict_line = Some(index);
                 }
             }
-            "review_feedback" | "feedback" | "reason" | "summary" | "comments" | "notes"
-            | "details"
+            "review_feedback" | "feedback" | "reason" | "summary" | "comments"
+            | "notes" | "details"
                 if !value.is_empty() =>
             {
                 feedback = Some(value);
@@ -11563,18 +12715,33 @@ fn ai_review_comment_body(
     body
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_ai_review_prompt(
-    card_id: &str,
-    title: &str,
-    description: &str,
-    transcript_summary: &str,
-    diff_files: &[String],
-    diff_text: &str,
-    test_context: &str,
-    settings: &ReviewSettings,
-) -> String {
-    let verdict_instructions = "Respond with your final structured verdict in this exact format:\n\
+/// Card and transcript context fed to [`build_ai_review_prompt`].
+struct AiReviewPromptInput<'a> {
+    card_id: &'a str,
+    title: &'a str,
+    description: &'a str,
+    transcript_summary: &'a str,
+    diff_files: &'a [String],
+    diff_text: &'a str,
+    test_context: &'a str,
+}
+
+fn build_ai_review_prompt(input: AiReviewPromptInput<'_>, settings: &ReviewSettings) -> String {
+    let AiReviewPromptInput {
+        card_id,
+        title,
+        description,
+        transcript_summary,
+        diff_files,
+        diff_text,
+        test_context,
+    } = input;
+    let verdict_instructions = "Submit your final structured verdict through the authenticated board tool \
+before finishing: call the `board_review_verdict` plugin tool (or run \
+`board review-verdict <card_id> --verdict approve|request_changes|needs_human --feedback \"...\"` \
+with the review-scoped board token from the board-context block below) and include concise, \
+actionable feedback. Do not only describe the verdict in prose.\n\n\
+Fallback only if the tool is unavailable: respond with your final structured verdict in this exact format:\n\
 REVIEW_VERDICT: approve | request_changes | needs_human\n\
 REVIEW_FEEDBACK: <concise, actionable feedback>\n\n\
 Use `approve` only when the card is complete and correct, `request_changes` for concrete \
@@ -11657,9 +12824,83 @@ Test context:\n{}\n",
     )
 }
 
+/// Appended to the reviewer prompt: carries the review-scoped token and
+/// instructs the reviewer to submit its verdict through the authenticated
+/// board tool/CLI rather than only describing it in streamed text.
+fn review_tool_prompt_section(
+    state: &AppState,
+    token: &str,
+    card_id: &str,
+    project_id: &str,
+) -> String {
+    let prefix = board_cli_prefix(state, token);
+    let context_block = board_context_block(
+        state.board_url.trim_end_matches('/'),
+        token,
+        Some(card_id),
+        project_id,
+    );
+    format!(
+        "{context_block}\n\
+         Submit your structured verdict through the authenticated board review tool before \
+         finishing — do not only describe the verdict in prose. Submit exactly one verdict \
+         for this review round:\n\
+         - Plugin tool: `board_review_verdict` with `verdict` one of `approve`, \
+         `request_changes` or `needs_human`, plus concise `feedback`.\n\
+         - CLI: `{prefix} board review-verdict {card_id} --verdict approve|request_changes|needs_human --feedback \"...\"`\n\
+         This review-scoped token only works for this card's review-verdict endpoint, expires \
+         when the review ends, and cannot approve landing or modify cards.\n\n\
+         Fallback only if the tool is unavailable: end your response with exactly \
+         `REVIEW_VERDICT: approve | request_changes | needs_human` and \
+         `REVIEW_FEEDBACK: <feedback>`.\n"
+    )
+}
+
+/// Outcome of a reviewer session: either the streamed assistant text (the
+/// legacy path) or a structured verdict the reviewer submitted through its
+/// scoped board tool.
+enum ReviewerResult {
+    Texts(Vec<String>),
+    Submitted { verdict: String, feedback: String },
+}
+
+/// Per-run inputs of a reviewer session that are not part of the audit or
+/// the prompt itself.
+#[derive(Clone, Copy)]
+struct ReviewerRun {
+    /// Review round the scoped verdict token is bound to.
+    round: u32,
+    /// Project-level timeout override; falls back to the board default.
+    timeout_override_secs: Option<u64>,
+}
+
 enum ReviewerRunError {
     Aborted,
     Failed(String),
+}
+
+/// The one-shot tool-submitted verdict recorded for `(card, review round)`,
+/// if the reviewer already submitted one.
+async fn review_verdict_submission(
+    pool: &SqlitePool,
+    card_id: &str,
+    review_round: i64,
+) -> Option<ReviewerResult> {
+    match sqlx::query(
+        "SELECT verdict, feedback FROM review_verdict_submissions \
+         WHERE card_id = ? AND review_round = ?",
+    )
+    .bind(card_id)
+    .bind(review_round)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(row)) => Some(ReviewerResult::Submitted {
+            verdict: row.get("verdict"),
+            feedback: row.get("feedback"),
+        }),
+        _ => None,
+    }
 }
 
 fn transcript_has_running_tool_part(value: &Value) -> bool {
@@ -11693,6 +12934,25 @@ fn reviewer_reply_is_terminal(value: &Value) -> bool {
         .is_some()
 }
 
+/// Whether the reviewer's latest assistant reply is still streaming, so a
+/// repeated text snapshot must not be taken as a finished reply.
+///
+/// A non-terminal reply is in flight when its newest item is an active step
+/// (`assistant_step_in_flight`: `finish:"tool-calls"`, an unfinished tool
+/// part, or real-shaped parts without `time.completed`) or carries a `time`
+/// object (e.g. `time.created` while streaming, with no `time.completed`
+/// yet). Legacy timestamp-less, progress-less text-only items carry none of
+/// these signals and may still finalize via the stability fallback.
+fn reviewer_reply_is_in_flight(value: &Value) -> bool {
+    if reviewer_reply_is_terminal(value) {
+        return false;
+    }
+    sorted_assistant_items(value)
+        .last()
+        .copied()
+        .is_some_and(|item| assistant_step_in_flight(item) || item.get("time").is_some())
+}
+
 async fn run_reviewer_session(
     state: &AppState,
     card_id: &str,
@@ -11700,8 +12960,8 @@ async fn run_reviewer_session(
     audit: &mut ReviewAudit,
     directory: &str,
     prompt: &str,
-    timeout_override_secs: Option<u64>,
-) -> Result<Vec<String>, (Option<String>, ReviewerRunError)> {
+    run: ReviewerRun,
+) -> Result<ReviewerResult, (Option<String>, ReviewerRunError)> {
     let session_resp = state
         .oc_post(
             "/api/session",
@@ -11764,17 +13024,40 @@ async fn run_reviewer_session(
             .await
             .map_err(|err| fail(format!("could not assign reviewer model: {err}"), &session_id))?;
     }
+    let timeout_secs = run
+        .timeout_override_secs
+        .unwrap_or(state.review_timeout_secs)
+        .max(1);
+    // The scoped token lives at most as long as the reviewer's overall cap.
+    let review_token_ttl_secs =
+        i64::try_from(timeout_secs.saturating_mul(10)).unwrap_or(API_TOKEN_TTL_SECS);
+    let review_token = mint_review_token(
+        &state.pool,
+        project_id,
+        card_id,
+        &session_id,
+        i64::from(run.round),
+        review_token_ttl_secs,
+    )
+    .await
+    .map_err(|err| fail(format!("could not mint review token: {err}"), &session_id))?;
+    let reviewer_prompt = format!(
+        "{prompt}{}",
+        review_tool_prompt_section(state, &review_token, card_id, project_id)
+    );
     state
         .oc_post(
             &format!("/api/session/{session_id}/prompt"),
-            &json!({ "text": prompt }),
+            &json!({ "text": reviewer_prompt }),
         )
         .await
-        .map_err(|err| fail(format!("could not prompt reviewer session: {err}"), &session_id))?;
+        .map_err(|err| {
+            fail(
+                format!("could not prompt reviewer session: {err}"),
+                &session_id,
+            )
+        })?;
 
-    let timeout_secs = timeout_override_secs
-        .unwrap_or(state.review_timeout_secs)
-        .max(1);
     // The reviewer timeout is an idle/no-progress window (reset by transcript
     // progress), bounded by an overall hard cap of 10x from prompt start.
     let idle_timeout = std::time::Duration::from_secs(timeout_secs);
@@ -11824,6 +13107,11 @@ async fn run_reviewer_session(
             }
             Err(_) => {}
         }
+        if let Some(result) =
+            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+        {
+            return Ok(result);
+        }
         let now_instant = tokio::time::Instant::now();
         let sleep_for = idle_deadline
             .saturating_duration_since(now_instant)
@@ -11834,6 +13122,11 @@ async fn run_reviewer_session(
             .await
         {
             Ok(value) => {
+                if let Some(result) =
+                    review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+                {
+                    return Ok(result);
+                }
                 let texts = extract_assistant_texts(&value);
                 let transcript_snapshot = chat_messages_snapshot(&value, &texts.join("\n"));
                 if !transcript_snapshot.is_empty()
@@ -11853,19 +13146,26 @@ async fn run_reviewer_session(
                         .map(|set| set.contains(&session_id))
                         .unwrap_or(false);
                     if !is_active {
-                        return Ok(texts);
+                        return Ok(ReviewerResult::Texts(texts));
                     }
                     let running_tool = transcript_has_running_tool_part(&value);
                     let terminal = reviewer_reply_is_terminal(&value);
+                    let in_flight = reviewer_reply_is_in_flight(&value);
                     let snapshot = texts.join("\n");
-                    let stable = previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
+                    let stable =
+                        !in_flight && previous_reply_snapshot.as_deref() == Some(snapshot.as_str());
                     if !running_tool && (terminal || stable) {
-                        return Ok(texts);
+                        return Ok(ReviewerResult::Texts(texts));
                     }
                     previous_reply_snapshot = Some(snapshot);
                 }
             }
             Err(_err) => {}
+        }
+        if let Some(result) =
+            review_verdict_submission(&state.pool, card_id, i64::from(run.round)).await
+        {
+            return Ok(result);
         }
         let now_after_fetch = tokio::time::Instant::now();
         if now_after_fetch >= idle_deadline {
@@ -11943,6 +13243,20 @@ async fn finish_ai_review_failure(
     publish_board_changed(state, project_id, Some(card_id));
 }
 
+/// Last few assistant texts of a reviewer reply, newest last, trimmed and
+/// joined for verdict parsing and failure excerpts.
+fn review_text_excerpt(texts: &[String]) -> String {
+    let mut recent: Vec<&str> = texts
+        .iter()
+        .rev()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .take(4)
+        .collect();
+    recent.reverse();
+    recent.join("\n\n")
+}
+
 async fn apply_ai_review_outcome(
     state: &AppState,
     card_id: &str,
@@ -11950,7 +13264,7 @@ async fn apply_ai_review_outcome(
     settings: &ReviewSettings,
     round: u32,
     audit: &ReviewAudit,
-    texts: &[String],
+    output: ReviewerResult,
 ) {
     let row = match fetch_card_row(&state.pool, card_id).await {
         Ok(Some(row)) => row,
@@ -11978,25 +13292,22 @@ async fn apply_ai_review_outcome(
     {
         return;
     }
-    let combined: String = texts
-        .iter()
-        .rev()
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let Some((verdict, feedback)) = parse_review_verdict_text(&combined) else {
+    let (submitted_verdict, combined) = match output {
+        ReviewerResult::Submitted { verdict, feedback } => {
+            (Some((verdict, feedback)), String::new())
+        }
+        ReviewerResult::Texts(texts) => (None, review_text_excerpt(&texts)),
+    };
+    let parsed = submitted_verdict.or_else(|| parse_review_verdict_text(&combined));
+    let Some((verdict, feedback)) = parsed else {
         finish_ai_review_failure(
             state,
             card_id,
             project_id,
             audit,
             round,
-            "reviewer response did not contain a recognised verdict (approve, request_changes or needs_human)",
+            "reviewer response did not contain a recognised verdict (approve, request_changes or needs_human); \
+             the reviewer must submit its verdict via board_review_verdict / board review-verdict",
             Some(&combined),
         )
         .await;
@@ -12500,13 +13811,15 @@ async fn run_ai_review(
     }
 
     let prompt = build_ai_review_prompt(
-        &card_id,
-        &title,
-        &description,
-        &transcript_summary,
-        &diff_files,
-        &diff_text,
-        &test_context,
+        AiReviewPromptInput {
+            card_id: &card_id,
+            title: &title,
+            description: &description,
+            transcript_summary: &transcript_summary,
+            diff_files: &diff_files,
+            diff_text: &diff_text,
+            test_context: &test_context,
+        },
         &settings,
     );
     let session_result = run_reviewer_session(
@@ -12516,9 +13829,13 @@ async fn run_ai_review(
         &mut audit,
         &review_directory,
         &prompt,
-        settings.timeout_secs,
+        ReviewerRun {
+            round: review_round,
+            timeout_override_secs: settings.timeout_secs,
+        },
     )
     .await;
+    revoke_review_tokens_for_card_best_effort(&state.pool, &card_id).await;
     match session_result {
         Err((_session_id, ReviewerRunError::Aborted)) => {}
         Err((_session_id, ReviewerRunError::Failed(error))) => {
@@ -12533,7 +13850,7 @@ async fn run_ai_review(
             )
             .await;
         }
-        Ok(texts) => {
+        Ok(output) => {
             apply_ai_review_outcome(
                 &state,
                 &card_id,
@@ -12541,7 +13858,7 @@ async fn run_ai_review(
                 &settings,
                 review_round,
                 &audit,
-                &texts,
+                output,
             )
             .await;
         }
@@ -13084,7 +14401,35 @@ async fn coordinator_tick_inner(
                         .await
                         .map_err(internal_error)?;
                     }
-                    let live_json = serde_json::to_string(&known_live_children)
+                    // Persist the live children as rich nodes (id, parent
+                    // link, agent/model identity from the session list) so
+                    // the quick view can render the subagent tree without an
+                    // upstream call on the board path. `live_child_session_ids`
+                    // is derived from these entries at read time.
+                    let live_nodes: Vec<Value> = known_live_children
+                        .iter()
+                        .map(|child| {
+                            let meta = list_info
+                                .as_ref()
+                                .and_then(|info| info.meta_of.get(child));
+                            let parent = list_info
+                                .as_ref()
+                                .and_then(|info| info.parent_of.get(child))
+                                .cloned()
+                                .unwrap_or_else(|| session_id.clone());
+                            json!({
+                                "id": child,
+                                "parent_id": parent,
+                                "role": "subagent",
+                                "agent": meta.and_then(|m| m.agent.clone()),
+                                "provider_id": meta.and_then(|m| m.provider_id.clone()),
+                                "model_id": meta.and_then(|m| m.model_id.clone()),
+                                "variant": meta.and_then(|m| m.variant.clone()),
+                                "running": true,
+                            })
+                        })
+                        .collect();
+                    let live_json = serde_json::to_string(&live_nodes)
                         .unwrap_or_else(|_| "[]".to_owned());
                     sqlx::query(
                         "UPDATE cards SET live_child_sessions = ?, updated_at = ? WHERE id = ?",
@@ -15989,28 +17334,27 @@ impl LandingInstructions {
 /// Inference alone is *not* explicit configuration.
 async fn explicit_landing_plan_present(
     state: &AppState,
-    host_ctx: &HostOperationContext,
     main_dir: &str,
     worktree: Option<&str>,
 ) -> bool {
-    let local = local_landing_path(main_dir).display().to_string();
-    if host_bridge::fs_is_file(state, host_ctx, &local).await {
+    if let Ok(Some(_)) = state
+        .oc_read_host_file(main_dir, LOCAL_LANDING_REL_PATH)
+        .await
+    {
         return true;
     }
-    let mut candidates = vec![Path::new(main_dir).join("AGENTS.md")];
+    let mut candidates = vec![main_dir.to_owned()];
     if let Some(worktree) = worktree.map(str::trim).filter(|w| !w.is_empty()) {
-        candidates.push(Path::new(worktree).join("AGENTS.md"));
+        candidates.push(worktree.to_owned());
     }
-    for candidate in candidates {
-        let candidate = candidate.display().to_string();
-        if host_bridge::fs_is_file(state, host_ctx, &candidate).await {
-            let source = candidate.clone();
-            if let Ok(content) = host_bridge::fs_read_file(state, host_ctx, &candidate).await {
-                if parse_landing_instructions(&content, &source).is_ok() {
-                    return true;
-                }
+    for dir in candidates {
+        let source = Path::new(&dir).join("AGENTS.md").display().to_string();
+        match state.oc_read_host_file(&dir, "AGENTS.md").await {
+            Ok(Some(content)) => {
+                return parse_landing_instructions(&content, &source).is_ok();
             }
-            return false;
+            Ok(None) => continue,
+            Err(_) => return false,
         }
     }
     false
@@ -16018,13 +17362,12 @@ async fn explicit_landing_plan_present(
 
 async fn landing_setup_discovered_json(
     state: &AppState,
-    host_ctx: &HostOperationContext,
     main_dir: &str,
     worktree: Option<&str>,
     settings: &ProjectSettings,
 ) -> Value {
     let worktree = worktree.unwrap_or("");
-    match discover_landing(state, host_ctx, main_dir, worktree, settings).await {
+    match discover_landing(state, main_dir, worktree, settings).await {
         LandingDiscovery::Ready(instr) => json!({
             "available": true,
             "source": instr.source_path,
@@ -16356,11 +17699,21 @@ fn parse_landing_keys(
     })
 }
 
-/// Path of the local landing config in the MAIN checkout. This is
-/// local board-workflow state (not committed project docs): the
-/// ticket-worktree copy is never read or written.
-fn local_landing_path(main_dir: &str) -> PathBuf {
-    Path::new(main_dir).join(".opencode").join("landing.md")
+/// Relative path of the local landing config in the MAIN checkout. This
+/// is local board-workflow state (not committed project docs): the
+/// ticket-worktree copy is never read or written. Discovery reads and
+/// writes it through the host OpenCode file API.
+const LOCAL_LANDING_REL_PATH: &str = ".opencode/landing.md";
+
+/// Display path of the local landing config in the main checkout (used in
+/// messages/evidence only — no container filesystem access).
+fn local_landing_display(main_dir: &str) -> String {
+    let base = main_dir.trim_end_matches('/');
+    if base.is_empty() {
+        LOCAL_LANDING_REL_PATH.to_owned()
+    } else {
+        format!("{base}/{LOCAL_LANDING_REL_PATH}")
+    }
 }
 
 /// Outcome of landing discovery (see `discover_landing`).
@@ -16382,31 +17735,28 @@ enum LandingDiscovery {
 /// ticket cannot rewrite its own inference either.
 async fn inference_sources(
     state: &AppState,
-    host_ctx: &HostOperationContext,
     main_dir: &str,
     worktree: &str,
 ) -> Vec<(PathBuf, String)> {
     let mut sources: Vec<(PathBuf, String)> = Vec::new();
-    let agents_candidates = [
-        Path::new(main_dir).join("AGENTS.md"),
-        Path::new(worktree).join("AGENTS.md"),
-    ];
-    for candidate in &agents_candidates {
-        let path = candidate.display().to_string();
-        if host_bridge::fs_is_file(state, host_ctx, &path).await {
-            if let Ok(content) = host_bridge::fs_read_file(state, host_ctx, &path).await {
-                sources.push((candidate.clone(), content));
+    let mut agents_candidates = vec![main_dir.to_owned()];
+    let worktree = worktree.trim();
+    if !worktree.is_empty() {
+        agents_candidates.push(worktree.to_owned());
+    }
+    for dir in agents_candidates {
+        match state.oc_read_host_file(&dir, "AGENTS.md").await {
+            Ok(Some(content)) => {
+                sources.push((Path::new(&dir).join("AGENTS.md"), content));
+                break;
             }
-            break;
+            Ok(None) => continue,
+            Err(_) => break,
         }
     }
     for rel in ["docs/releasing.md", ".opencode/memory.md"] {
-        let candidate = Path::new(main_dir).join(rel);
-        let path = candidate.display().to_string();
-        if host_bridge::fs_is_file(state, host_ctx, &path).await {
-            if let Ok(content) = host_bridge::fs_read_file(state, host_ctx, &path).await {
-                sources.push((candidate, content));
-            }
+        if let Ok(Some(content)) = state.oc_read_host_file(main_dir, rel).await {
+            sources.push((Path::new(main_dir).join(rel), content));
         }
     }
     sources
@@ -16432,7 +17782,6 @@ async fn inference_sources(
 /// fallback/import source).
 async fn discover_landing(
     state: &AppState,
-    host_ctx: &HostOperationContext,
     main_dir: &str,
     worktree: &str,
     settings: &ProjectSettings,
@@ -16478,90 +17827,403 @@ async fn discover_landing(
         });
     }
 
-    // 1. Local config in the main checkout.
-    let local = local_landing_path(main_dir);
-    let local_path = local.display().to_string();
-    if host_bridge::fs_is_file(state, host_ctx, &local_path).await {
-        let source = local_path.clone();
-        return match host_bridge::fs_read_file(state, host_ctx, &local_path).await {
-            Ok(content) => match parse_local_landing_instructions(&content, &source) {
+    // 1. Local config in the main checkout (via the host file API).
+    let local = local_landing_display(main_dir);
+    match state
+        .oc_read_host_file(main_dir, LOCAL_LANDING_REL_PATH)
+        .await
+    {
+        Ok(Some(content)) => {
+            return match parse_local_landing_instructions(&content, &local) {
                 Ok(mut instr) => {
                     instr.origin = LandingOrigin::LocalConfig;
                     LandingDiscovery::Ready(apply_requirements(instr))
                 }
                 Err(err) => LandingDiscovery::NeedsInput {
                     reason: format!(
-                        "{err}; fix {source} (exactly one `strategy:` plus any \
+                        "{err}; fix {local} (exactly one `strategy:` plus any \
                          `test-command:` / `conflict-policy:` lines) or delete it, \
                          then approve again"
                     ),
                     evidence: Vec::new(),
-                    source_path: Some(source),
+                    source_path: Some(local),
                 },
-            },
-            Err(err) => LandingDiscovery::NeedsInput {
-                reason: format!("could not read local landing instructions at {source}: {err}"),
+            };
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return LandingDiscovery::NeedsInput {
+                reason: format!("could not read local landing instructions at {local}: {err}"),
                 evidence: Vec::new(),
-                source_path: Some(source),
-            },
-        };
+                source_path: Some(local),
+            };
+        }
     }
 
-    // 2. Structured AGENTS.md section (authoritative copy first).
-    let agents_candidates = [
-        Path::new(main_dir).join("AGENTS.md"),
-        Path::new(worktree).join("AGENTS.md"),
-    ];
-    for candidate in &agents_candidates {
-        let candidate_path = candidate.display().to_string();
-        if host_bridge::fs_is_file(state, host_ctx, &candidate_path).await {
-            let source = candidate_path.clone();
-            let content = match host_bridge::fs_read_file(state, host_ctx, &candidate_path).await {
-                Ok(content) => content,
-                Err(err) => {
-                    return LandingDiscovery::NeedsInput {
-                        reason: format!(
-                            "could not read AGENTS.md landing instructions at {source}: {err}"
-                        ),
-                        evidence: Vec::new(),
-                        source_path: Some(source),
-                    };
-                }
-            };
-            return match parse_landing_instructions(&content, &source) {
-                Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
-                Err(err) => {
-                    match infer_landing_plan(
-                        &inference_sources(state, host_ctx, main_dir, worktree).await,
-                    ) {
-                        Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
-                        Err((why, evidence)) => LandingDiscovery::NeedsInput {
-                            reason: format!("{err}; inference was not confident: {why}"),
-                            evidence,
-                            source_path: Some(source),
-                        },
+    // 2. Structured AGENTS.md section (authoritative copy first), read via
+    // the host file API. The ticket-worktree copy is only a fallback when
+    // the main checkout has none.
+    let main_agents_source = Path::new(main_dir).join("AGENTS.md");
+    let worktree_trimmed = worktree.trim();
+    let worktree_agents_source = if worktree_trimmed.is_empty() {
+        PathBuf::from("(no ticket worktree)")
+    } else {
+        Path::new(worktree_trimmed).join("AGENTS.md")
+    };
+    let mut agents_candidates = vec![(main_dir.to_owned(), main_agents_source.clone())];
+    if !worktree_trimmed.is_empty() {
+        agents_candidates.push((
+            worktree_trimmed.to_owned(),
+            Path::new(worktree_trimmed).join("AGENTS.md"),
+        ));
+    }
+    for (dir, candidate) in &agents_candidates {
+        let source = candidate.display().to_string();
+        match state.oc_read_host_file(dir, "AGENTS.md").await {
+            Ok(Some(content)) => {
+                return match parse_landing_instructions(&content, &source) {
+                    Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
+                    Err(err) => {
+                        match infer_landing_plan(
+                            &inference_sources(state, main_dir, worktree).await,
+                        ) {
+                            Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
+                            Err((why, evidence)) => LandingDiscovery::NeedsInput {
+                                reason: format!("{err}; inference was not confident: {why}"),
+                                evidence,
+                                source_path: Some(source),
+                            },
+                        }
                     }
-                }
-            };
+                };
+            }
+            Ok(None) => continue,
+            Err(err) => {
+                return LandingDiscovery::NeedsInput {
+                    reason: format!(
+                        "could not read AGENTS.md landing instructions at {source}: {err}"
+                    ),
+                    evidence: Vec::new(),
+                    source_path: Some(source),
+                };
+            }
         }
     }
 
     // No AGENTS.md anywhere: inference may still succeed from
     // main-checkout supplements (e.g. releasing docs).
-    match infer_landing_plan(&inference_sources(state, host_ctx, main_dir, worktree).await) {
+    match infer_landing_plan(&inference_sources(state, main_dir, worktree).await) {
         Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
         Err((why, evidence)) => LandingDiscovery::NeedsInput {
             reason: format!(
                 "no AGENTS.md found in the main checkout ({}) or the ticket worktree ({}), \
                  and no local {} landing config exists; inference was not confident: {why}",
-                agents_candidates[0].display(),
-                agents_candidates[1].display(),
-                local.display()
+                main_agents_source.display(),
+                worktree_agents_source.display(),
+                local
             ),
             evidence,
             source_path: None,
         },
     }
+}
+
+/// Read a project guidance/landing file path host-side. Prefer the host
+/// OpenCode V2 file API (authoritative and override-aware in tests);
+/// when that API is unavailable or reports a missing path, fall back to
+/// the deterministic host-operation bridge so mountless/plugin-only
+/// deployments still read host files.
+async fn read_host_text_via_bridge_or_file_api(
+    host: &mut HostOperationBridge,
+    path: &str,
+) -> Result<Value, String> {
+    let trimmed = path.trim_end_matches('/');
+    for (suffix, rel) in [
+        ("/AGENTS.md", "AGENTS.md"),
+        ("/.opencode/landing.md", LOCAL_LANDING_REL_PATH),
+        ("/.opencode/memory.md", ".opencode/memory.md"),
+        ("/docs/releasing.md", "docs/releasing.md"),
+    ] {
+        if let Some(dir) = trimmed.strip_suffix(suffix) {
+            if !dir.is_empty() {
+                if let Ok(Some(content)) = host.state.oc_read_host_file(dir, rel).await {
+                    return Ok(json!({
+                        "ok": true,
+                        "exists": true,
+                        "is_file": true,
+                        "content": content,
+                        "path": path,
+                    }));
+                }
+            }
+        }
+    }
+    host.call("fs_read_text", json!({ "path": path })).await
+}
+
+/// Read the guidance sources used for inference through host file
+/// operations (main AGENTS.md authoritative, ticket worktree only as
+/// fallback, then main-checkout releasing docs and memory notes).
+async fn inference_sources_via_host(
+    host: &mut HostOperationBridge,
+    layout: &Value,
+) -> Result<Vec<(String, String)>, String> {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    let mut agents_candidates = vec![host_path_field(layout, "main_agents")];
+    let worktree_agents = host_path_field(layout, "worktree_agents");
+    if !worktree_agents.is_empty() {
+        agents_candidates.push(worktree_agents);
+    }
+    for candidate in agents_candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        let res = read_host_text_via_bridge_or_file_api(host, &candidate).await?;
+        if host_ok(&res) && host_bool_field(&res, "exists") && host_bool_field(&res, "is_file") {
+            let content = res
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            sources.push((candidate, content));
+            break;
+        }
+        if host_bool_field(&res, "is_file") || (!host_ok(&res) && host_bool_field(&res, "exists")) {
+            break;
+        }
+    }
+    for key in ["releasing_docs", "memory"] {
+        let candidate = host_path_field(layout, key);
+        if candidate.is_empty() {
+            continue;
+        }
+        let res = read_host_text_via_bridge_or_file_api(host, &candidate).await?;
+        if host_ok(&res) && host_bool_field(&res, "exists") && host_bool_field(&res, "is_file") {
+            let content = res
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            sources.push((candidate, content));
+        }
+    }
+    Ok(sources)
+}
+
+/// Host-operation discovery equivalent of [`discover_landing`]: every
+/// project file read goes through the deterministic host-operation bridge
+/// using paths from the host landing layout. A bridge/plugin failure is an
+/// `Err` (the board never falls back to container-side filesystem access).
+async fn discover_landing_via_host(
+    host: &mut HostOperationBridge,
+    _main_dir: &str,
+    worktree: &str,
+    layout: &Value,
+    settings: &ProjectSettings,
+) -> Result<LandingDiscovery, String> {
+    let apply_requirements = |mut instr: LandingInstructions| -> LandingInstructions {
+        instr.require_clean_worktree = settings.landing.require_clean_worktree;
+        instr.require_commits_ahead = settings.landing.require_commits_ahead;
+        instr
+    };
+
+    // 0. Per-project landing settings stored in the board.
+    if settings.landing.is_plan_configured() {
+        let landing = &settings.landing;
+        let strategy = landing.strategy.unwrap_or(LandingStrategy::Merge);
+        let custom_command = match strategy {
+            LandingStrategy::Custom => {
+                let cmd = landing.custom_command.trim();
+                (!cmd.is_empty()).then(|| cmd.to_owned())
+            }
+            LandingStrategy::PrOnly => {
+                let pr = landing.pr_command.trim();
+                let custom = landing.custom_command.trim();
+                if !pr.is_empty() {
+                    Some(pr.to_owned())
+                } else if !custom.is_empty() {
+                    Some(custom.to_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        return Ok(LandingDiscovery::Ready(LandingInstructions {
+            source_path: "project settings".to_owned(),
+            strategy,
+            test_commands: landing.test_commands.clone(),
+            conflict_policy: landing.conflict_policy.clone(),
+            custom_command,
+            require_clean_worktree: landing.require_clean_worktree,
+            require_commits_ahead: landing.require_commits_ahead,
+            origin: LandingOrigin::ProjectConfig,
+            evidence: Vec::new(),
+        }));
+    }
+
+    // 1. Local config in the main checkout.
+    let local_source = host_path_field(layout, "local_landing");
+    if !local_source.is_empty() {
+        let res = read_host_text_via_bridge_or_file_api(host, &local_source).await?;
+        if !host_ok(&res) {
+            let err = host_error_text(&res);
+            return Ok(LandingDiscovery::NeedsInput {
+                reason: format!(
+                    "could not read local landing instructions at {local_source}: {err}"
+                ),
+                evidence: Vec::new(),
+                source_path: Some(local_source),
+            });
+        }
+        if host_bool_field(&res, "exists") && host_bool_field(&res, "is_file") {
+            let content = res
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            return Ok(
+                match parse_local_landing_instructions(&content, &local_source) {
+                    Ok(mut instr) => {
+                        instr.origin = LandingOrigin::LocalConfig;
+                        LandingDiscovery::Ready(apply_requirements(instr))
+                    }
+                    Err(err) => LandingDiscovery::NeedsInput {
+                        reason: format!(
+                            "{err}; fix {local_source} (exactly one `strategy:` plus any \
+                             `test-command:` / `conflict-policy:` lines) or delete it, \
+                             then approve again"
+                        ),
+                        evidence: Vec::new(),
+                        source_path: Some(local_source),
+                    },
+                },
+            );
+        }
+    }
+
+    // 2. Structured AGENTS.md section (authoritative copy first).
+    let mut agents_candidates = vec![host_path_field(layout, "main_agents")];
+    let worktree_agents = host_path_field(layout, "worktree_agents");
+    if !worktree_agents.is_empty() {
+        agents_candidates.push(worktree_agents);
+    }
+    for candidate in agents_candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        let res = read_host_text_via_bridge_or_file_api(host, &candidate).await?;
+        if !host_ok(&res) {
+            let err = host_error_text(&res);
+            return Ok(LandingDiscovery::NeedsInput {
+                reason: format!(
+                    "could not read AGENTS.md landing instructions at {candidate}: {err}"
+                ),
+                evidence: Vec::new(),
+                source_path: Some(candidate),
+            });
+        }
+        if host_bool_field(&res, "exists") && host_bool_field(&res, "is_file") {
+            let content = res
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            return Ok(match parse_landing_instructions(&content, &candidate) {
+                Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
+                Err(err) => {
+                    let sources = inference_sources_via_host(host, layout).await?;
+                    match infer_landing_plan_strings(&sources) {
+                        Ok(instr) => LandingDiscovery::Ready(apply_requirements(instr)),
+                        Err((why, evidence)) => LandingDiscovery::NeedsInput {
+                            reason: format!("{err}; inference was not confident: {why}"),
+                            evidence,
+                            source_path: Some(candidate),
+                        },
+                    }
+                }
+            });
+        }
+    }
+
+    // No AGENTS.md anywhere: inference may still succeed from
+    // main-checkout supplements (e.g. releasing docs).
+    let sources = inference_sources_via_host(host, layout).await?;
+    match infer_landing_plan_strings(&sources) {
+        Ok(instr) => Ok(LandingDiscovery::Ready(apply_requirements(instr))),
+        Err((why, evidence)) => {
+            let main_agents = host_path_field(layout, "main_agents");
+            let worktree_agents_display = {
+                let from_layout = host_path_field(layout, "worktree_agents");
+                if !from_layout.is_empty() {
+                    from_layout
+                } else if worktree.trim().is_empty() {
+                    "AGENTS.md".to_owned()
+                } else {
+                    format!("{}/AGENTS.md", worktree.trim().trim_end_matches('/'))
+                }
+            };
+            let local_display = host_path_field(layout, "local_landing");
+            Ok(LandingDiscovery::NeedsInput {
+                reason: format!(
+                    "no AGENTS.md found in the main checkout ({main_agents}) or the ticket \
+                     worktree ({worktree_agents_display}), and no local {local_display} landing \
+                     config exists; inference was not confident: {why}"
+                ),
+                evidence,
+                source_path: None,
+            })
+        }
+    }
+}
+
+/// Host-operation equivalent of [`explicit_landing_plan_present`]: a valid
+/// local landing file or the first existing AGENTS.md copy yielding a valid
+/// structured landing section counts as explicit configuration.
+async fn explicit_landing_plan_present_via_host(
+    host: &mut HostOperationBridge,
+    layout: &Value,
+) -> Result<bool, String> {
+    let local_source = host_path_field(layout, "local_landing");
+    if !local_source.is_empty() {
+        let res = read_host_text_via_bridge_or_file_api(host, &local_source).await?;
+        if host_ok(&res) && host_bool_field(&res, "exists") && host_bool_field(&res, "is_file") {
+            let content = res
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if parse_local_landing_instructions(&content, &local_source).is_ok() {
+                return Ok(true);
+            }
+        }
+    }
+    let mut candidates = vec![host_path_field(layout, "main_agents")];
+    let worktree_agents = host_path_field(layout, "worktree_agents");
+    if !worktree_agents.is_empty() {
+        candidates.push(worktree_agents);
+    }
+    for candidate in candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        let res = read_host_text_via_bridge_or_file_api(host, &candidate).await?;
+        if !host_ok(&res) {
+            if host_bool_field(&res, "exists") || host_bool_field(&res, "is_file") {
+                return Ok(false);
+            }
+            continue;
+        }
+        if host_bool_field(&res, "exists") && host_bool_field(&res, "is_file") {
+            let content = res
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            return Ok(parse_landing_instructions(&content, &candidate).is_ok());
+        }
+    }
+    Ok(false)
 }
 
 /// Is the text before `pos` (since the last sentence/clause break)
@@ -16690,6 +18352,18 @@ fn looks_like_test_command(command: &str) -> bool {
 fn infer_landing_plan(
     sources: &[(PathBuf, String)],
 ) -> Result<LandingInstructions, (String, Vec<String>)> {
+    let strings: Vec<(String, String)> = sources
+        .iter()
+        .map(|(path, content)| (path.display().to_string(), content.clone()))
+        .collect();
+    infer_landing_plan_strings(&strings)
+}
+
+/// String-path form of [`infer_landing_plan`] used by host-operation landing
+/// discovery (paths come from the host landing layout, never container fs).
+fn infer_landing_plan_strings(
+    sources: &[(String, String)],
+) -> Result<LandingInstructions, (String, Vec<String>)> {
     if sources.is_empty() {
         return Err((
             "no project guidance found to infer from".to_owned(),
@@ -16743,7 +18417,7 @@ fn infer_landing_plan(
                             &mut strategies,
                             &mut evidence,
                             LandingStrategy::RebaseFastForward,
-                            format!("{}: {}", path.display(), line.trim()),
+                            format!("{}: {}", path, line.trim()),
                         );
                     }
                     break;
@@ -16760,7 +18434,7 @@ fn infer_landing_plan(
                 continue;
             }
             let lower = line.to_ascii_lowercase();
-            let evidence_line = format!("{}: {}", path.display(), line.trim());
+            let evidence_line = format!("{}: {}", path, line.trim());
 
             // --- test commands (fenced or not) ---
             let mut body = line.trim();
@@ -16980,7 +18654,7 @@ fn infer_landing_plan(
     }
 
     Ok(LandingInstructions {
-        source_path: sources[0].0.display().to_string(),
+        source_path: sources[0].0.clone(),
         strategy,
         test_commands,
         conflict_policy,
@@ -17033,34 +18707,49 @@ fn render_local_landing(instr: &LandingInstructions, provenance: &str) -> String
 }
 
 /// Create/update the local landing file in the main checkout only.
-/// Returns the path written. Callers invoke this after the landing
-/// fast-forward (or at user-choice time, before spawning), so the
-/// write can never block landing: an untracked/dirty local file in
-/// main does not overlap the landed commits.
+/// Prefers the host OpenCode file API so writes create missing
+/// `.opencode` directories host-side; falls back to the deterministic
+/// host-operation write bridge when the file API is unavailable.
+/// Callers invoke this after the landing fast-forward (or at
+/// user-choice time, before spawning), so the write can never block
+/// landing: an untracked/dirty local file in main does not overlap the
+/// landed commits.
 async fn persist_local_landing(
     state: &AppState,
-    host_ctx: &HostOperationContext,
+    host: &mut HostOperationBridge,
     main_dir: &str,
+    local_path: &str,
     instr: &LandingInstructions,
     provenance: &str,
-) -> Result<PathBuf, String> {
-    let path = local_landing_path(main_dir);
-    if let Some(parent) = path.parent() {
-        let parent = parent.display().to_string();
-        host_bridge::fs_make_dirs(state, host_ctx, &parent)
-            .await
-            .map_err(|err| format!("could not create {parent}: {err}"))?;
+) -> Result<String, String> {
+    let content = render_local_landing(instr, provenance);
+    let display = local_landing_display(main_dir);
+    match state
+        .oc_write_host_file(main_dir, LOCAL_LANDING_REL_PATH, &content)
+        .await
+    {
+        Ok(_written) => Ok(display),
+        Err(api_err) => {
+            let result = host
+                .call(
+                    "fs_write_text",
+                    json!({ "path": local_path, "content": content }),
+                )
+                .await?;
+            if !host_ok(&result) {
+                let err = host_error_text(&result);
+                return Err(format!(
+                    "could not write {display} via host file API ({api_err}) or host operation ({err})"
+                ));
+            }
+            let written = host_path_field(&result, "path");
+            Ok(if written.is_empty() {
+                local_path.to_owned()
+            } else {
+                written
+            })
+        }
     }
-    let path_string = path.display().to_string();
-    host_bridge::fs_write_file(
-        state,
-        host_ctx,
-        &path_string,
-        &render_local_landing(instr, provenance),
-    )
-    .await
-    .map_err(|err| format!("could not write {path_string}: {err}"))?;
-    Ok(path)
 }
 
 /// After a successful landing that used an inferred plan, record the
@@ -17071,8 +18760,9 @@ async fn persist_local_landing(
 /// recorded where the board reads them.
 async fn persist_inferred_local_landing(
     state: &AppState,
-    host_ctx: &HostOperationContext,
+    host: &mut HostOperationBridge,
     main_dir: &str,
+    local_path: &str,
     instr: &LandingInstructions,
     card_id: &str,
     steps: &mut Vec<String>,
@@ -17086,10 +18776,9 @@ async fn persist_inferred_local_landing(
         card_id8(card_id),
         Utc::now().to_rfc3339()
     );
-    match persist_local_landing(state, host_ctx, main_dir, instr, &provenance).await {
+    match persist_local_landing(state, host, main_dir, local_path, instr, &provenance).await {
         Ok(path) => steps.push(format!(
-            "persist-local-landing: wrote inferred plan to {} (main checkout only, not committed, not in the ticket worktree)",
-            path.display()
+            "persist-local-landing: wrote inferred plan to {path} (main checkout only, not committed, not in the ticket worktree)"
         )),
         Err(err) => {
             tracing::error!("landing: could not persist local landing file: {err}");
@@ -17172,12 +18861,12 @@ async fn needs_input_landing(
     state: &AppState,
     card_id: &str,
     project_id: &str,
-    main_dir: &str,
+    local_landing_path: &str,
     reason: &str,
     evidence: &[String],
     source_path: Option<&str>,
 ) {
-    let local = local_landing_path(main_dir);
+    let local = local_landing_path.to_owned();
     let evidence_block = if evidence.is_empty() {
         "none found".to_owned()
     } else {
@@ -17206,7 +18895,7 @@ async fn needs_input_landing(
          with `- strategy: ...` and `- test-command: ...` lines and \
          approve again. Nothing was merged and main was not touched; \
          the card stays in Review.",
-        local = local.display()
+        local = local
     );
     // Comment before flipping the status, like fail_landing. Identical
     // needs-input evidence for the same card/generation is posted
@@ -17250,24 +18939,19 @@ async fn fail_landing(state: &AppState, card_id: &str, project_id: &str, body: &
     publish_board_changed(state, project_id, Some(card_id));
 }
 
-/// Best-effort removal of the isolated landing worktree: unregister it
-/// with git, fall back to deleting the directory, then prune stale
-/// worktree registrations.
+/// Best-effort removal of the isolated landing worktree through the host
+/// git operation bridge (unregister + remove + prune).
 async fn cleanup_landing_worktree(
-    state: &AppState,
-    host_ctx: &HostOperationContext,
+    host: &mut HostOperationBridge,
     main_dir: &str,
     landing_dir: &str,
 ) {
-    let _ = host_bridge::run_git(
-        state,
-        host_ctx,
-        main_dir,
-        &["worktree", "remove", "--force", landing_dir],
-    )
-    .await;
-    let _ = host_bridge::fs_remove_path(state, host_ctx, landing_dir, true).await;
-    let _ = host_bridge::run_git(state, host_ctx, main_dir, &["worktree", "prune"]).await;
+    let _ = host
+        .call(
+            "git_worktree_remove",
+            json!({ "main_dir": main_dir, "landing_dir": landing_dir }),
+        )
+        .await;
 }
 
 /// Timeout for the per-project freeform pre-landing command hook.
@@ -17306,6 +18990,8 @@ async fn run_pre_landing_command(
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
+            retain_ephemeral_session: false,
+            host_operation: None,
         },
     )
     .await
@@ -17383,6 +19069,8 @@ async fn append_post_landing_command_step(
             session_target: WorkflowSessionTarget::ReuseOrNew(
                 reuse_session_id.map(str::to_owned),
             ),
+            retain_ephemeral_session: false,
+            host_operation: None,
         },
     )
     .await;
@@ -17783,80 +19471,62 @@ fn resolve_test_working_directory(
     let expanded = trimmed
         .replace("{main}", main_dir)
         .replace("{landing_worktree}", landing_dir);
-    let path = Path::new(&expanded);
-    if path.is_absolute() {
-        expanded
+    if expanded.starts_with('/') {
+        return expanded;
+    }
+    let base = main_dir.trim_end_matches('/');
+    let rel = expanded.trim_start_matches('/');
+    if base.is_empty() {
+        rel.to_owned()
+    } else if rel.is_empty() {
+        base.to_owned()
     } else {
-        Path::new(main_dir).join(path).display().to_string()
+        format!("{base}/{rel}")
     }
 }
 
 /// Paths relative to the repo root that are dirty (modified/staged/
-/// untracked) in `main_dir`. Read-only helper shared by the dirty-main
-/// tolerance handling and the preview.
+/// untracked) in `main_dir`, read through the host git status operation.
+/// Read-only helper shared by the dirty-main tolerance handling and preview.
 async fn dirty_main_paths(
-    state: &AppState,
-    host_ctx: &HostOperationContext,
+    host: &mut HostOperationBridge,
     main_dir: &str,
 ) -> Result<Vec<String>, String> {
-    let (ok, out) =
-        host_bridge::run_git(state, host_ctx, main_dir, &["status", "--porcelain"]).await;
-    if !ok {
-        return Err(out.trim().to_owned());
+    let result = host.call("git_status", json!({ "dir": main_dir })).await?;
+    if !host_ok(&result) {
+        let detail = host_error_text(&result);
+        return Err(detail);
     }
-    let mut paths = Vec::new();
-    for line in out.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let path = line.get(3..).unwrap_or(line).trim();
-        let path = path.trim_matches('"');
-        let path = match path.rsplit_once(" -> ") {
-            Some((_, renamed)) => renamed.trim().trim_matches('"'),
-            None => path,
-        };
-        if !path.is_empty() && !paths.iter().any(|p| p == path) {
-            paths.push(path.to_owned());
-        }
-    }
-    Ok(paths)
+    Ok(host_string_array(&result, "paths"))
 }
 
 /// Files changed by the landing commit relative to the main base it was
-/// applied on (read-only).
+/// applied on (read-only host git operation).
 async fn landing_commit_changed_paths(
-    state: &AppState,
-    host_ctx: &HostOperationContext,
+    host: &mut HostOperationBridge,
     main_dir: &str,
     main_head: &str,
     landing_commit: &str,
 ) -> Result<Vec<String>, String> {
-    let (ok, out) = host_bridge::run_git(
-        state,
-        host_ctx,
-        main_dir,
-        &["diff", "--name-only", main_head, landing_commit],
-    )
-    .await;
-    if !ok {
-        return Err(out.trim().to_owned());
+    let result = host
+        .call(
+            "git_diff_name_only",
+            json!({ "dir": main_dir, "from": main_head, "to": landing_commit }),
+        )
+        .await?;
+    if !host_ok(&result) {
+        return Err(host_error_text(&result));
     }
-    Ok(out
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect())
+    Ok(host_string_array(&result, "paths"))
 }
 
 /// Handle dirty files in the main checkout that would block the final
 /// fast-forward according to `dirty_main_policy`. Returns the list of
 /// handled overlapping paths on success (empty when nothing overlapped),
-/// or an error string naming the offending dirty files for `block`.
-#[allow(clippy::too_many_arguments)]
+/// or an error string naming the offending dirty files for `block`. All
+/// git inspection/mutation runs host-side through the operation bridge.
 async fn prepare_dirty_main_for_fast_forward(
-    state: &AppState,
-    host_ctx: &HostOperationContext,
+    host: &mut HostOperationBridge,
     main_dir: &str,
     main_head: &str,
     landing_commit: &str,
@@ -17864,12 +19534,11 @@ async fn prepare_dirty_main_for_fast_forward(
     policy: DirtyMainPolicy,
     steps: &mut Vec<String>,
 ) -> Result<(), String> {
-    let dirty = dirty_main_paths(state, host_ctx, main_dir).await?;
+    let dirty = dirty_main_paths(host, main_dir).await?;
     if dirty.is_empty() {
         return Ok(());
     }
-    let changed =
-        landing_commit_changed_paths(state, host_ctx, main_dir, main_head, landing_commit).await?;
+    let changed = landing_commit_changed_paths(host, main_dir, main_head, landing_commit).await?;
     let overlapping: Vec<String> = dirty
         .into_iter()
         .filter(|path| changed.iter().any(|changed| changed == path))
@@ -17884,22 +19553,21 @@ async fn prepare_dirty_main_for_fast_forward(
         )),
         DirtyMainPolicy::Stash => {
             let message = format!("board landing auto-stash for ticket {}", card_id8(card_id));
-            let mut args: Vec<String> = vec![
-                "stash".to_owned(),
-                "push".to_owned(),
-                "-u".to_owned(),
-                "-m".to_owned(),
-                message,
-                "--".to_owned(),
-            ];
-            args.extend(overlapping.iter().cloned());
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let (ok, out) = host_bridge::run_git(state, host_ctx, main_dir, &arg_refs).await;
-            if !ok {
+            let result = host
+                .call(
+                    "git_stash_paths",
+                    json!({
+                        "dir": main_dir,
+                        "message": message,
+                        "paths": overlapping.clone(),
+                    }),
+                )
+                .await?;
+            if !host_ok(&result) {
                 return Err(format!(
                     "could not auto-stash overlapping dirty files ({}) in main checkout: {}",
                     overlapping.join(", "),
-                    out.trim()
+                    host_error_text(&result)
                 ));
             }
             steps.push(format!(
@@ -17912,86 +19580,68 @@ async fn prepare_dirty_main_for_fast_forward(
             Ok(())
         }
         DirtyMainPolicy::Clean => {
-            let mut cleaned: Vec<String> = Vec::new();
-            for path in &overlapping {
-                let full = Path::new(main_dir).join(path);
-                let tracked = host_bridge::run_git(
-                    state,
-                    host_ctx,
-                    main_dir,
-                    &["ls-files", "--error-unmatch", "--", path],
+            let result = host
+                .call(
+                    "git_clean_paths",
+                    json!({ "dir": main_dir, "paths": overlapping.clone() }),
                 )
-                .await
-                .0;
-                if tracked {
-                    let (ok, out) = host_bridge::run_git(
-                        state,
-                        host_ctx,
-                        main_dir,
-                        &["restore", "--staged", "--worktree", "--", path],
-                    )
-                    .await;
-                    if !ok {
-                        return Err(format!(
-                            "could not auto-clean overlapping dirty file `{path}` in main \
-                             checkout: {}",
-                            out.trim()
-                        ));
-                    }
-                } else {
-                    let full = full.display().to_string();
-                    if host_bridge::fs_is_dir(state, host_ctx, &full).await {
-                        host_bridge::fs_remove_path(state, host_ctx, &full, true)
-                            .await
-                            .map_err(|err| {
-                                format!("could not auto-clean untracked directory `{path}`: {err}")
-                            })?;
-                    } else if host_bridge::fs_exists(state, host_ctx, &full).await {
-                        host_bridge::fs_remove_path(state, host_ctx, &full, false)
-                            .await
-                            .map_err(|err| {
-                                format!("could not auto-clean untracked file `{path}`: {err}")
-                            })?;
-                    }
-                }
-                cleaned.push(path.clone());
+                .await?;
+            if !host_ok(&result) {
+                return Err(format!(
+                    "could not auto-clean overlapping dirty files ({}) in main checkout: {}",
+                    overlapping.join(", "),
+                    host_error_text(&result)
+                ));
             }
             steps.push(format!(
                 "dirty-main: auto-clean (`dirty_main_policy=clean`) discarded overlapping dirty \
                  file(s) {} in main checkout before fast-forward",
-                cleaned.join(", ")
+                overlapping.join(", ")
             ));
             Ok(())
         }
     }
 }
 
-/// Build the read-only landing-plan preview for a card: what Approve will
-/// resolve and execute, without any side effects (no hooks, no worktree,
-/// no local landing file writes, no card/DB mutations). Used both by
-/// `GET /api/cards/{id}/landing-preview` and the embedded `landing_preview`
-/// field on Review card JSON.
+fn landing_preview_unavailable(card_id: &str, project_id: &str, reason: String) -> Value {
+    json!({
+        "read_only": true,
+        "available": false,
+        "status": "unavailable",
+        "card_id": card_id,
+        "project_id": project_id,
+        "reason": reason,
+    })
+}
+
+/// Build the read-only landing-plan preview for a card through host
+/// operations: what Approve will resolve and execute, without creating a
+/// persistent session, running hooks/worktree/tests, writing the local
+/// landing file or mutating the card/DB. Computed lazily only by
+/// `GET /api/cards/{id}/landing-preview`; card/list JSON carries an additive
+/// null `landing_preview` and never runs these operations.
 async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value {
-    let card_id: String = row
-        .try_get("id")
-        .unwrap_or_default();
-    let project_id: String = row
-        .try_get("project_id")
-        .unwrap_or_default();
+    let card_id: String = row.try_get("id").unwrap_or_default();
+    let project_id: String = row.try_get("project_id").unwrap_or_default();
     let worktree_dir: Option<String> = row
         .try_get::<Option<String>, _>("worktree_dir")
         .ok()
         .flatten()
-        .filter(|s| !s.trim().is_empty());
-    let worktree = worktree_dir.clone().unwrap_or_default();
-    let main_dir: Option<String> = sqlx::query_scalar::<_, String>(
-        "SELECT directory FROM projects WHERE id = ?",
-    )
-    .bind(&project_id)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+        .filter(|dir| !dir.trim().is_empty());
+    if worktree_dir.is_none() {
+        return landing_preview_unavailable(
+            &card_id,
+            &project_id,
+            "card has no ticket worktree".to_owned(),
+        );
+    }
+    let main_dir: Option<String> =
+        sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
     let Some(main_dir) = main_dir else {
         return json!({
             "read_only": true,
@@ -18002,48 +19652,105 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
             "reason": "project directory unavailable",
         });
     };
+    // Preview uses a dedicated short-lived host session in the main checkout
+    // (never the card's implementer session) with a short bounded per-operation
+    // timeout and overall budget; cleanup removes the ephemeral session.
+    let mut host = HostOperationBridge::new(
+        state,
+        Some(&card_id),
+        &project_id,
+        "landing-preview",
+        None,
+        main_dir.clone(),
+    );
+    host.timeout_secs = LANDING_PREVIEW_OPERATION_TIMEOUT_SECS;
+    host.deadline = Some(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(LANDING_PREVIEW_BUDGET_SECS),
+    );
+    let preview = build_landing_preview_with_host(state, row, &main_dir, &mut host).await;
+    host.cleanup().await;
+    preview
+}
+
+async fn build_landing_preview_with_host(
+    state: &AppState,
+    row: &sqlx::sqlite::SqliteRow,
+    main_dir: &str,
+    host: &mut HostOperationBridge,
+) -> Value {
+    let card_id: String = row.try_get("id").unwrap_or_default();
+    let project_id: String = row.try_get("project_id").unwrap_or_default();
+    let worktree_dir: Option<String> = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let worktree = worktree_dir.clone().unwrap_or_default();
     let project_settings = fetch_project_settings(&state.pool, &project_id)
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
-    let card_session_id: Option<String> = row
-        .try_get::<Option<String>, _>("session_id")
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty());
-    let host_ctx = HostOperationContext::for_card(
-        &project_id,
-        &card_id,
-        card_session_id.as_deref(),
-        &main_dir,
-    );
 
     let id8 = card_id8(&card_id);
+    let layout = match host
+        .call(
+            "landing_layout",
+            json!({ "main_dir": main_dir, "worktree": worktree, "id8": id8 }),
+        )
+        .await
+    {
+        Ok(layout) if host_ok(&layout) => layout,
+        Ok(layout) => {
+            return landing_preview_unavailable(
+                &card_id,
+                &project_id,
+                format!(
+                    "could not resolve landing layout via host operation: {}",
+                    host_error_text(&layout)
+                ),
+            )
+        }
+        Err(err) => {
+            return landing_preview_unavailable(
+                &card_id,
+                &project_id,
+                format!("could not resolve landing layout via host operation: {err}"),
+            )
+        }
+    };
+
     let mut branch = String::new();
     let mut branch_will_be_created = false;
-    let main_head: Option<String> = {
-        let (ok, out) =
-            host_bridge::run_git(state, &host_ctx, &main_dir, &["rev-parse", "HEAD"]).await;
-        (ok && !out.trim().is_empty()).then(|| out.trim().to_owned())
+    let main_head: Option<String> = match host.call("git_head", json!({ "dir": main_dir })).await {
+        Ok(result) if host_ok(&result) => {
+            let commit = host_path_field(&result, "commit");
+            (!commit.is_empty()).then_some(commit)
+        }
+        _ => None,
     };
-    let worktree_exists =
-        !worktree.is_empty() && host_bridge::fs_is_dir(state, &host_ctx, &worktree).await;
-    if worktree_exists {
-        let (ok, out) = host_bridge::run_git(
-            state,
-            &host_ctx,
-            &worktree,
-            &["rev-parse", "--abbrev-ref", "HEAD"],
-        )
-        .await;
-        if ok {
-            let current = out.trim().to_owned();
-            if current == "HEAD" || current.is_empty() {
-                branch = format!("board/{id8}");
-                branch_will_be_created = true;
-            } else {
-                branch = current;
+    let worktree_is_dir = if !worktree.trim().is_empty() {
+        match host.call("fs_stat", json!({ "path": worktree })).await {
+            Ok(result) => {
+                host_ok(&result)
+                    && host_bool_field(&result, "exists")
+                    && host_bool_field(&result, "is_dir")
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    if worktree_is_dir {
+        if let Ok(result) = host.call("git_branch", json!({ "dir": worktree })).await {
+            if host_ok(&result) {
+                let current = host_path_field(&result, "branch");
+                if current == "HEAD" || current.is_empty() {
+                    branch = format!("board/{id8}");
+                    branch_will_be_created = true;
+                } else {
+                    branch = current;
+                }
             }
         }
     }
@@ -18056,8 +19763,8 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
         branch = stored.unwrap_or_else(|| format!("board/{id8}"));
         branch_will_be_created = true;
     }
-    let (worktree_clean, dirty_worktree_files) = if worktree_exists {
-        match dirty_main_paths(state, &host_ctx, &worktree).await {
+    let (worktree_clean, dirty_worktree_files) = if worktree_is_dir {
+        match dirty_main_paths(host, &worktree).await {
             Ok(files) => (Some(files.is_empty()), files),
             Err(_) => (None, Vec::new()),
         }
@@ -18065,49 +19772,43 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
         (None, Vec::new())
     };
     let commits_ahead: Option<i64> = match main_head.as_deref() {
-        Some(head) if worktree_exists => {
-            let (ok, base) =
-                host_bridge::run_git(state, &host_ctx, &main_dir, &["merge-base", head, &branch])
-                    .await;
-            if ok && !base.trim().is_empty() {
-                let range = format!("{}..{branch}", base.trim());
-                let (ok, count) = host_bridge::run_git(
-                    state,
-                    &host_ctx,
-                    &main_dir,
-                    &["rev-list", "--count", &range],
-                )
-                .await;
-                ok.then(|| count.trim().parse::<i64>().ok()).flatten()
-            } else {
-                None
+        Some(head) if worktree_is_dir => match host
+            .call(
+                "git_merge_base",
+                json!({ "dir": main_dir, "a": head, "b": branch }),
+            )
+            .await
+        {
+            Ok(result) if host_ok(&result) => {
+                let base = host_path_field(&result, "merge_base");
+                if base.is_empty() {
+                    None
+                } else {
+                    match host
+                        .call(
+                            "git_count_commits",
+                            json!({ "dir": main_dir, "base": base, "tip": branch }),
+                        )
+                        .await
+                    {
+                        Ok(count) if host_ok(&count) => count.get("count").and_then(Value::as_i64),
+                        _ => None,
+                    }
+                }
             }
-        }
+            _ => None,
+        },
         _ => None,
     };
 
-    let (landing_parent, main_basename) = match (
-        Path::new(&main_dir).parent(),
-        Path::new(&main_dir).file_name(),
-    ) {
-        (Some(parent), Some(basename)) => (
-            parent.to_path_buf(),
-            basename.to_string_lossy().into_owned(),
-        ),
-        _ => (Path::new(&main_dir).to_path_buf(), "main".to_owned()),
-    };
-    let landing_dir = landing_parent
-        .join(".board-landings")
-        .join(format!("{main_basename}-{id8}"))
-        .display()
-        .to_string();
+    let landing_dir = host_path_field(&layout, "landing_dir");
     let working_dir_raw = project_settings
         .landing
         .test_working_directory
         .trim()
         .to_owned();
     let working_dir_resolved =
-        resolve_test_working_directory(&working_dir_raw, &main_dir, &landing_dir);
+        resolve_test_working_directory(&working_dir_raw, main_dir, &landing_dir);
     let settings_json = project_settings.landing.to_api_json();
     let base_common = |values: &mut serde_json::Map<String, Value>| {
         values.insert("read_only".to_owned(), json!(true));
@@ -18187,20 +19888,27 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
         );
     };
 
-    let mut result = match discover_landing(
-        state,
-        &host_ctx,
-        &main_dir,
+    let mut result = match discover_landing_via_host(
+        host,
+        main_dir,
         &worktree,
+        &layout,
         &project_settings,
     )
     .await
     {
-        LandingDiscovery::NeedsInput {
+        Err(err) => {
+            return landing_preview_unavailable(
+                &card_id,
+                &project_id,
+                format!("could not discover landing plan via host operation: {err}"),
+            )
+        }
+        Ok(LandingDiscovery::NeedsInput {
             reason,
             evidence,
             source_path,
-        } => {
+        }) => {
             let mut commands: Vec<String> = Vec::new();
             for field in [
                 project_settings.landing.pre_landing_command.trim(),
@@ -18230,7 +19938,7 @@ async fn build_landing_preview(state: &AppState, row: &sqlx::sqlite::SqliteRow) 
             }
             value
         }
-        LandingDiscovery::Ready(instr) => {
+        Ok(LandingDiscovery::Ready(instr)) => {
             let fallback = instr.test_commands.is_empty();
             let effective_test_commands: Vec<String> = if fallback {
                 vec![state.landing_test_command.clone()]
@@ -18430,23 +20138,16 @@ async fn run_landing(state: AppState, card_id: String) {
         }
     };
     let project_id: String = row.try_get("project_id").unwrap_or_default();
-    let title: String = row.try_get("title").unwrap_or_default();
-    let worktree_dir: Option<String> = row
-        .try_get::<Option<String>, _>("worktree_dir")
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty());
+    if project_id.is_empty() {
+        tracing::error!("landing: card {card_id} has no project_id");
+        return;
+    }
     let card_session_id: Option<String> = row
         .try_get::<Option<String>, _>("session_id")
         .ok()
         .flatten()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    if project_id.is_empty() {
-        tracing::error!("landing: card {card_id} has no project_id");
-        return;
-    }
-
     let main_dir =
         match sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
             .bind(&project_id)
@@ -18475,33 +20176,208 @@ async fn run_landing(state: AppState, card_id: String) {
                 return;
             }
         };
+    let mut host = HostOperationBridge::new(
+        &state,
+        Some(&card_id),
+        &project_id,
+        "landing-git",
+        card_session_id,
+        main_dir.clone(),
+    );
+    run_landing_with_host(&state, &card_id, &row, &main_dir, &mut host).await;
+    host.cleanup().await;
+}
 
+async fn run_landing_with_preset_bridge(
+    state: AppState,
+    card_id: String,
+    mut host: HostOperationBridge,
+) {
+    let _guard = state.landing_lock.lock().await;
+
+    let row = match fetch_card_row(&state.pool, &card_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            tracing::error!("landing: card {card_id} not found");
+            host.cleanup().await;
+            return;
+        }
+        Err(err) => {
+            tracing::error!("landing: failed to load card {card_id}: {err}");
+            host.cleanup().await;
+            return;
+        }
+    };
+    let project_id: String = row.try_get("project_id").unwrap_or_default();
+    if project_id.is_empty() {
+        tracing::error!("landing: card {card_id} has no project_id");
+        host.cleanup().await;
+        return;
+    }
+    let card_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let main_dir =
+        match sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                fail_landing(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    "Landing failed: project not found",
+                )
+                .await;
+                host.cleanup().await;
+                return;
+            }
+            Err(err) => {
+                fail_landing(
+                    &state,
+                    &card_id,
+                    &project_id,
+                    &format!("Landing failed: could not load project: {err}"),
+                )
+                .await;
+                host.cleanup().await;
+                return;
+            }
+        };
+    host.state = state.clone();
+    host.card_id = Some(card_id.clone());
+    host.project_id = project_id.clone();
+    host.purpose = "landing-git";
+    host.session_directory = main_dir.clone();
+    if host.cached_session.is_none() {
+        host.initial_session = card_session_id;
+    }
+    run_landing_with_host(&state, &card_id, &row, &main_dir, &mut host).await;
+    host.cleanup().await;
+}
+
+async fn run_landing_with_host(
+    state: &AppState,
+    card_id: &str,
+    row: &sqlx::sqlite::SqliteRow,
+    main_dir: &str,
+    host: &mut HostOperationBridge,
+) {
+    let project_id: String = row.try_get("project_id").unwrap_or_default();
+    let title: String = row.try_get("title").unwrap_or_default();
+    let worktree_dir: Option<String> = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let card_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let id8 = card_id8(card_id);
+    let layout = match host
+        .call(
+            "landing_layout",
+            json!({
+                "main_dir": main_dir,
+                "worktree": worktree_dir.clone().unwrap_or_default(),
+                "id8": id8,
+            }),
+        )
+        .await
+    {
+        Ok(layout) if host_ok(&layout) => layout,
+        Ok(layout) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "discover-landing-instructions",
+                &format!(
+                    "could not resolve landing layout via host operation: {}",
+                    host_error_text(&layout)
+                ),
+                "ensure the host OpenCode service is reachable and the opencode-board plugin \
+                 with host-operation support is installed, then approve again; landing is \
+                 safely retryable and main was not touched",
+                &[],
+                None,
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "discover-landing-instructions",
+                &format!("could not resolve landing layout via host operation: {err}"),
+                "ensure the host OpenCode service is reachable and the opencode-board plugin \
+                 with host-operation support is installed, then approve again; landing is \
+                 safely retryable and main was not touched",
+                &[],
+                None,
+            )
+            .await;
+            return;
+        }
+    };
     let Some(worktree) = worktree_dir.clone() else {
         fail_landing(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
-            "Landing failed: worktree missing (card has no worktree_dir)",
+            "Landing failed: worktree missing (card has no worktree_dir). \
+             Remedy: dispatch the card (or move it back to Ready so a worktree is \
+             created) and approve again; nothing was merged and landing is retryable.",
         )
         .await;
         return;
     };
-    let host_ctx = HostOperationContext::for_card(
-        &project_id,
-        &card_id,
-        card_session_id.as_deref(),
-        &main_dir,
-    );
-    if !host_bridge::fs_exists(&state, &host_ctx, &worktree).await {
+    let worktree_stat = match host
+        .call("fs_stat", json!({ "path": worktree }))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            fail_landing(
+                state,
+                card_id,
+                &project_id,
+                &format!(
+                    "Landing failed: could not check ticket worktree via host operation: {err}"
+                ),
+            )
+            .await;
+            return;
+        }
+    };
+    if !(host_ok(&worktree_stat)
+        && host_bool_field(&worktree_stat, "exists")
+        && host_bool_field(&worktree_stat, "is_dir"))
+    {
         fail_landing(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
-            "Landing failed: worktree missing (worktree directory does not exist)",
+            "Landing failed: worktree missing (worktree directory does not exist). \
+             Remedy: restore the ticket worktree on the host or move the card back to \
+             Ready to create a fresh worktree, then approve again; nothing was merged \
+             and landing is retryable.",
         )
         .await;
         return;
     }
+    let local_landing_path = host_path_field(&layout, "local_landing");
 
     // First-run landing setup: the first approval in a project with
     // no explicitly configured landing plan/settings and no recorded
@@ -18516,13 +20392,53 @@ async fn run_landing(state: AppState, card_id: String) {
         .ok()
         .flatten()
         .unwrap_or_default();
-    let explicitly_configured = project_settings.landing.is_plan_configured()
-        || explicit_landing_plan_present(&state, &host_ctx, &main_dir, Some(&worktree)).await;
+    let explicit_files = match explicit_landing_plan_present_via_host(host, &layout).await {
+        Ok(present) => present,
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "discover-landing-instructions",
+                &format!("could not check for explicit landing plan via host operation: {err}"),
+                "ensure the host OpenCode service is reachable and the opencode-board plugin \
+                 with host-operation support is installed, then approve again; landing is \
+                 safely retryable and main was not touched",
+                &[],
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+    let explicitly_configured = project_settings.landing.is_plan_configured() || explicit_files;
     if !project_settings.acknowledged && !explicitly_configured {
         let discovery_preview =
-            discover_landing(&state, &host_ctx, &main_dir, &worktree, &project_settings).await;
+            match discover_landing_via_host(host, main_dir, &worktree, &layout, &project_settings)
+                .await
+            {
+                Ok(discovery) => discovery,
+                Err(err) => {
+                    fail_landing_step(
+                        state,
+                        card_id,
+                        &project_id,
+                        "discover-landing-instructions",
+                        &format!(
+                            "could not discover landing instructions via host operation: {err}"
+                        ),
+                        "ensure the host OpenCode service is reachable and the opencode-board \
+                     plugin with host-operation support is installed, then approve again; \
+                     landing is safely retryable and main was not touched",
+                        &[],
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            };
         let body = landing_setup_prompt_body(&project_id, &discovery_preview, &project_settings);
-        post_landing_outcome_comment(&state.pool, &card_id, &body).await;
+        post_landing_outcome_comment(&state.pool, card_id, &body).await;
         let mut acknowledged_settings = project_settings.clone();
         acknowledged_settings.acknowledged = true;
         acknowledged_settings.workflow_acknowledged = true;
@@ -18537,7 +20453,7 @@ async fn run_landing(state: AppState, card_id: String) {
         }
     }
 
-    // Landing follows the discovered plan (see `discover_landing`
+    // Landing follows the discovered plan (see `discover_landing_via_host`
     // for the precedence: saved project landing settings, then local
     // `.opencode/landing.md` in main, then the structured AGENTS.md
     // section, then an inferred plan). The human Approve click and the
@@ -18545,9 +20461,32 @@ async fn run_landing(state: AppState, card_id: String) {
     // only decides *how* an approved card lands. When nothing is
     // confident, ask the user (needs-input) rather than guessing.
     let mut steps: Vec<String> = Vec::new();
-    let instructions =
-        match discover_landing(&state, &host_ctx, &main_dir, &worktree, &project_settings).await {
-        LandingDiscovery::Ready(instructions) => {
+    let instructions = match discover_landing_via_host(
+        host,
+        main_dir,
+        &worktree,
+        &layout,
+        &project_settings,
+    )
+    .await
+    {
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "discover-landing-instructions",
+                &format!("could not discover landing instructions via host operation: {err}"),
+                "ensure the host OpenCode service is reachable and the opencode-board plugin \
+                 with host-operation support is installed, then approve again; landing is \
+                 safely retryable and main was not touched",
+                &steps,
+                None,
+            )
+            .await;
+            return;
+        }
+        Ok(LandingDiscovery::Ready(instructions)) => {
             match instructions.origin {
                 LandingOrigin::ProjectConfig => steps.push(format!(
                     "discover-landing-instructions: project landing settings ({})",
@@ -18579,16 +20518,16 @@ async fn run_landing(state: AppState, card_id: String) {
             }
             instructions
         }
-        LandingDiscovery::NeedsInput {
+        Ok(LandingDiscovery::NeedsInput {
             reason,
             evidence,
             source_path,
-        } => {
+        }) => {
             needs_input_landing(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
-                &main_dir,
+                &local_landing_path,
                 &reason,
                 &evidence,
                 source_path.as_deref(),
@@ -18597,6 +20536,40 @@ async fn run_landing(state: AppState, card_id: String) {
             return;
         }
     };
+
+    // One-time legacy import: if discovery used a main-checkout local
+    // `.opencode/landing.md` and the project has no plan saved in
+    // `projects.settings_json` yet, persist the parsed plan into board
+    // settings (canonical config; project landing settings take precedence
+    // on subsequent approvals). This run still executes the LocalConfig
+    // plan discovered above. Best-effort: a save failure is logged without
+    // aborting landing.
+    if instructions.origin == LandingOrigin::LocalConfig
+        && !project_settings.landing.is_plan_configured()
+    {
+        let mut imported = project_settings.clone();
+        imported.landing.strategy = Some(instructions.strategy);
+        imported.landing.test_commands = instructions.test_commands.clone();
+        imported.landing.conflict_policy = instructions.conflict_policy.clone();
+        if let Some(command) = &instructions.custom_command {
+            match instructions.strategy {
+                LandingStrategy::PrOnly => imported.landing.pr_command = command.clone(),
+                LandingStrategy::Custom => imported.landing.custom_command = command.clone(),
+                _ => {}
+            }
+        }
+        match save_project_settings(&state.pool, &project_id, &imported).await {
+            Ok(()) => steps.push(format!(
+                "import-local-landing: imported legacy local landing config from {} into project landing settings (canonical for future approvals)",
+                instructions.source_path
+            )),
+            Err(err) => {
+                tracing::error!(
+                    "landing: failed to import local landing config into project settings for project {project_id}: {err}"
+                );
+            }
+        }
+    }
 
     // Per-project freeform pre-landing hook (`landing.pre_landing_command`
     // in `projects.settings_json`, human/coordinator-editable board
@@ -18616,10 +20589,10 @@ async fn run_landing(state: AppState, card_id: String) {
     if !pre_landing_command.is_empty() {
         let hook_timeout_secs = state.pre_landing_command_timeout_secs;
         match run_pre_landing_command(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
-            &main_dir,
+            main_dir,
             &worktree,
             &pre_landing_command,
             hook_timeout_secs,
@@ -18661,8 +20634,8 @@ async fn run_landing(state: AppState, card_id: String) {
                     )
                 };
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "pre-landing-command",
                     &detail,
@@ -18678,8 +20651,8 @@ async fn run_landing(state: AppState, card_id: String) {
             }
             Err(err) => {
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "pre-landing-command",
                     &format!(
@@ -18703,16 +20676,34 @@ async fn run_landing(state: AppState, card_id: String) {
     // Preflight: the ticket worktree must be clean. Staged but
     // uncommitted work (OPENCO-31) has no commit for the ticket
     // branch to land — fail naming the files instead of letting the
-    // branch-creation/merge steps fail opaquely further down.
-    let (ok, out) =
-        host_bridge::run_git(&state, &host_ctx, &worktree, &["status", "--porcelain"]).await;
-    if !ok {
+    // branch-creation/merge steps fail opaquely further down. Status is
+    // read through the host git operation bridge.
+    let status_result = match host.call("git_status", json!({ "dir": worktree })).await {
+        Ok(result) => result,
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "preflight-ticket-worktree",
+                &format!("could not determine ticket worktree status: {err}"),
+                "check that the ticket worktree exists and is still a git worktree, \
+                 then approve again",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    if !host_ok(&status_result) {
+        let detail = host_failure_detail(&status_result);
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-ticket-worktree",
-            &format!("could not determine ticket worktree status: {}", out.trim()),
+            &format!("could not determine ticket worktree status: {detail}"),
             "check that the ticket worktree exists and is still a git worktree, \
              then approve again",
             &steps,
@@ -18721,22 +20712,12 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    if !out.trim().is_empty() {
-        let files: Vec<String> = out
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                let path = line.get(3..).unwrap_or(line).trim();
-                match path.rsplit_once(" -> ") {
-                    Some((_, renamed)) => renamed.trim().to_owned(),
-                    None => path.to_owned(),
-                }
-            })
-            .collect();
+    let files = host_string_array(&status_result, "paths");
+    if !files.is_empty() {
         if instructions.require_clean_worktree {
             fail_landing_step(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "preflight-ticket-worktree",
                 &format!(
@@ -18764,20 +20745,34 @@ async fn run_landing(state: AppState, card_id: String) {
 
     // Ticket branch: current worktree branch, or force-create
     // `board/<cardid8>` at the detached worktree HEAD.
-    let (ok, out) = host_bridge::run_git(
-        &state,
-        &host_ctx,
-        &worktree,
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    )
-    .await;
-    if !ok {
+    let branch_result = match host
+        .call("git_branch", json!({ "dir": worktree }))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "ticket-branch",
+                &format!("could not determine worktree branch: {err}"),
+                "check that the ticket worktree is still a git worktree, then approve again",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    if !host_ok(&branch_result) {
+        let detail = host_failure_detail(&branch_result);
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "ticket-branch",
-            &format!("could not determine worktree branch: {}", out.trim()),
+            &format!("could not determine worktree branch: {detail}"),
             "check that the ticket worktree is still a git worktree, then approve again",
             &steps,
             Some(&instructions),
@@ -18785,18 +20780,40 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    let current = out.trim().to_owned();
+    let current = host_path_field(&branch_result, "branch");
     let branch = if current == "HEAD" || current.is_empty() {
-        let desired = format!("board/{}", card_id8(&card_id));
-        let (ok, out) =
-            host_bridge::run_git(&state, &host_ctx, &worktree, &["checkout", "-B", &desired]).await;
-        if !ok {
+        let desired = format!("board/{}", card_id8(card_id));
+        let checkout_result = match host
+            .call(
+                "git_checkout_branch",
+                json!({ "dir": worktree, "branch": desired, "force": true }),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                fail_landing_step(
+                    state,
+                    card_id,
+                    &project_id,
+                    "ticket-branch",
+                    &format!("could not create ticket branch {desired}: {err}"),
+                    "check the ticket worktree state, then approve again",
+                    &steps,
+                    Some(&instructions),
+                )
+                .await;
+                return;
+            }
+        };
+        if !host_ok(&checkout_result) {
+            let detail = host_failure_detail(&checkout_result);
             fail_landing_step(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "ticket-branch",
-                &format!("could not create ticket branch {desired}: {}", out.trim()),
+                &format!("could not create ticket branch {desired}: {detail}"),
                 "check the ticket worktree state, then approve again",
                 &steps,
                 Some(&instructions),
@@ -18814,7 +20831,7 @@ async fn run_landing(state: AppState, card_id: String) {
         sqlx::query("UPDATE cards SET landing_branch = ?, updated_at = ? WHERE id = ?")
             .bind(&branch)
             .bind(&now)
-            .bind(&card_id)
+            .bind(card_id)
             .execute(&state.pool)
             .await
     {
@@ -18826,20 +20843,34 @@ async fn run_landing(state: AppState, card_id: String) {
     // there is deliberately no blanket dirty check here: the merge and
     // tests run in an isolated landing worktree, and git itself refuses
     // the final fast-forward if dirty files in main would be overwritten.
-    let (ok, out) = host_bridge::run_git(
-        &state,
-        &host_ctx,
-        &main_dir,
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    )
-    .await;
-    if !ok {
+    let main_branch_result = match host
+        .call("git_branch", json!({ "dir": main_dir }))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "preflight-main-checkout",
+                &format!("could not determine main checkout branch: {err}"),
+                "check the main checkout exists and is a git checkout, then approve again",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    if !host_ok(&main_branch_result) {
+        let detail = host_failure_detail(&main_branch_result);
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-main-checkout",
-            &format!("could not determine main checkout branch: {}", out.trim()),
+            &format!("could not determine main checkout branch: {detail}"),
             "check the main checkout exists and is a git checkout, then approve again",
             &steps,
             Some(&instructions),
@@ -18847,11 +20878,11 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    let main_branch = out.trim().to_owned();
+    let main_branch = host_path_field(&main_branch_result, "branch");
     if main_branch == "HEAD" || main_branch.is_empty() {
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-main-checkout",
             "main checkout is detached (main checkout must be on a branch)",
@@ -18864,15 +20895,34 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    let (ok, out) =
-        host_bridge::run_git(&state, &host_ctx, &main_dir, &["rev-parse", "HEAD"]).await;
-    if !ok {
+    let main_head_result = match host
+        .call("git_head", json!({ "dir": main_dir }))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "preflight-main-checkout",
+                &format!("could not read main HEAD: {err}"),
+                "check the main checkout is a valid git checkout, then approve again",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    if !host_ok(&main_head_result) {
+        let detail = host_failure_detail(&main_head_result);
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-main-checkout",
-            &format!("could not read main HEAD: {}", out.trim()),
+            &format!("could not read main HEAD: {detail}"),
             "check the main checkout is a valid git checkout, then approve again",
             &steps,
             Some(&instructions),
@@ -18880,11 +20930,11 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    let main_head0 = out.trim().to_owned();
+    let main_head0 = host_path_field(&main_head_result, "commit");
     if main_head0.is_empty() {
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-main-checkout",
             "could not read main HEAD: empty",
@@ -18920,19 +20970,22 @@ async fn run_landing(state: AppState, card_id: String) {
                     .join(", ")
             ));
         }
-        let (ok, out) =
-            host_bridge::run_git(&state, &host_ctx, &worktree, &["rev-parse", "HEAD"]).await;
-        let ticket_head = if ok && !out.trim().is_empty() {
-            Some(out.trim().to_owned())
-        } else {
-            None
+        let ticket_head = match host
+            .call("git_head", json!({ "dir": worktree }))
+            .await
+        {
+            Ok(result) if host_ok(&result) => {
+                let commit = host_path_field(&result, "commit");
+                (!commit.is_empty()).then_some(commit)
+            }
+            _ => None,
         };
         let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
             Ok(Some(id)) => id,
             Ok(None) => {
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "move-to-done",
                     "done list missing",
@@ -18946,8 +20999,8 @@ async fn run_landing(state: AppState, card_id: String) {
             Err(err) => {
                 tracing::error!("landing: failed to find done list for {card_id}: {err:?}");
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "move-to-done",
                     "done list missing",
@@ -18969,14 +21022,14 @@ async fn run_landing(state: AppState, card_id: String) {
         .bind(&branch)
         .bind(&ticket_head)
         .bind(&now)
-        .bind(&card_id)
+        .bind(card_id)
         .execute(&state.pool)
         .await
         {
             tracing::error!("landing: failed to move card {card_id} to done: {err}");
             fail_landing_step(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "move-to-done",
                 "could not move marked-done card to done",
@@ -18987,14 +21040,14 @@ async fn run_landing(state: AppState, card_id: String) {
             .await;
             return;
         }
-        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
         append_post_landing_command_step(
-            &state,
+            state,
             &project_settings,
             &project_id,
-            &main_dir,
+            main_dir,
             &worktree,
-            &card_id,
+            card_id,
             &branch,
             ticket_head.as_deref().unwrap_or(""),
             instructions.strategy.as_str(),
@@ -19003,14 +21056,14 @@ async fn run_landing(state: AppState, card_id: String) {
         )
         .await;
         append_post_landing_agent_step(
-            &state,
-            &row,
-            &card_id,
+            state,
+            row,
+            card_id,
             &project_id,
             &title,
             worktree_dir.as_deref(),
             &project_settings.landing,
-            &main_dir,
+            main_dir,
             &branch,
             ticket_head.as_deref().unwrap_or(""),
             instructions.strategy.as_str(),
@@ -19018,11 +21071,12 @@ async fn run_landing(state: AppState, card_id: String) {
         )
         .await;
         persist_inferred_local_landing(
-            &state,
-            &host_ctx,
-            &main_dir,
+            state,
+            host,
+            main_dir,
+            &local_landing_path,
             &instructions,
-            &card_id,
+            card_id,
             &mut steps,
         )
         .await;
@@ -19032,20 +21086,20 @@ async fn run_landing(state: AppState, card_id: String) {
                  landing strategy for ticket {}; main HEAD unchanged at {}.",
                 short_commit_hash(head),
                 instructions.origin.describe(),
-                card_id8(&card_id),
+                card_id8(card_id),
                 short_commit_hash(&main_head0)
             ),
             None => format!(
                 "Landed {branch}: marked done only per {} landing strategy \
                  for ticket {}; main HEAD unchanged at {}.",
                 instructions.origin.describe(),
-                card_id8(&card_id),
+                card_id8(card_id),
                 short_commit_hash(&main_head0)
             ),
         };
         post_landing_outcome_comment(
             &state.pool,
-            &card_id,
+            card_id,
             &landing_success_body(&first_line, &steps, &instructions),
         )
         .await;
@@ -19053,13 +21107,13 @@ async fn run_landing(state: AppState, card_id: String) {
         if let Err(err) =
             sqlx::query("UPDATE cards SET landing_status = 'landed', updated_at = ? WHERE id = ?")
                 .bind(&now)
-                .bind(&card_id)
+                .bind(card_id)
                 .execute(&state.pool)
                 .await
         {
             tracing::error!("landing: failed to mark card {card_id} landed: {err}");
         }
-        publish_board_changed(&state, &project_id, Some(&card_id));
+        publish_board_changed(state, &project_id, Some(card_id));
         return;
     }
 
@@ -19070,23 +21124,53 @@ async fn run_landing(state: AppState, card_id: String) {
     // the merge commit. Stale bases are fine: merging as-is (no
     // automatic rebase) is this project's documented behaviour,
     // with conflicts surfaced at the merge step below.
-    let (ok, out) = host_bridge::run_git(
-        &state,
-        &host_ctx,
-        &main_dir,
-        &["merge-base", &main_head0, &branch],
-    )
-    .await;
-    if !ok || out.trim().is_empty() {
+    let merge_base_result = match host
+        .call(
+            "git_merge_base",
+            json!({ "dir": main_dir, "a": main_head0, "b": branch }),
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "preflight-ticket-branch",
+                &format!(
+                    "could not determine the merge-base of {branch} and main HEAD {}: {err}",
+                    short_commit_hash(&main_head0)
+                ),
+                "check the ticket branch still exists in the main repository, \
+                 then approve again",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    let merge_base_value = host_path_field(&merge_base_result, "merge_base");
+    if !host_ok(&merge_base_result) || merge_base_value.is_empty() {
+        let out = host_output(&merge_base_result);
+        let detail = if out.is_empty() {
+            if host_ok(&merge_base_result) {
+                String::new()
+            } else {
+                host_error_text(&merge_base_result)
+            }
+        } else {
+            out
+        };
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-ticket-branch",
             &format!(
-                "could not determine the merge-base of {branch} and main HEAD {}: {}",
-                short_commit_hash(&main_head0),
-                out.trim()
+                "could not determine the merge-base of {branch} and main HEAD {}: {detail}",
+                short_commit_hash(&main_head0)
             ),
             "check the ticket branch still exists in the main repository, \
              then approve again",
@@ -19096,25 +21180,39 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    let merge_base = out.trim().to_owned();
-    let ahead_arg = format!("{merge_base}..{branch}");
-    let (ok, out) = host_bridge::run_git(
-        &state,
-        &host_ctx,
-        &main_dir,
-        &["rev-list", "--count", &ahead_arg],
-    )
-    .await;
-    if !ok {
+    let merge_base = merge_base_value;
+    let count_result = match host
+        .call(
+            "git_count_commits",
+            json!({ "dir": main_dir, "base": merge_base, "tip": branch }),
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "preflight-ticket-branch",
+                &format!("could not count commits on {branch} ahead of its merge-base: {err}"),
+                "check the ticket branch still exists in the main repository, \
+                 then approve again",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    if !host_ok(&count_result) {
+        let detail = host_failure_detail(&count_result);
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-ticket-branch",
-            &format!(
-                "could not count commits on {branch} ahead of its merge-base: {}",
-                out.trim()
-            ),
+            &format!("could not count commits on {branch} ahead of its merge-base: {detail}"),
             "check the ticket branch still exists in the main repository, \
              then approve again",
             &steps,
@@ -19123,11 +21221,14 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    let ahead: i64 = out.trim().parse().unwrap_or(0);
+    let ahead: i64 = count_result
+        .get("count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     if ahead == 0 && instructions.require_commits_ahead {
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "preflight-ticket-branch",
             &format!(
@@ -19172,8 +21273,8 @@ async fn run_landing(state: AppState, card_id: String) {
             .filter(|cmd| !cmd.trim().is_empty());
         let Some(command) = command else {
             fail_landing_step(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "custom-landing",
                 &format!(
@@ -19213,36 +21314,41 @@ async fn run_landing(state: AppState, card_id: String) {
                     .join(", ")
             ));
         }
-        let (ok, out) =
-            host_bridge::run_git(&state, &host_ctx, &worktree, &["rev-parse", "HEAD"]).await;
-        let ticket_head = if ok && !out.trim().is_empty() {
-            Some(out.trim().to_owned())
-        } else {
-            None
+        let ticket_head = match host
+            .call("git_head", json!({ "dir": worktree }))
+            .await
+        {
+            Ok(result) if host_ok(&result) => {
+                let commit = host_path_field(&result, "commit");
+                (!commit.is_empty()).then_some(commit)
+            }
+            _ => None,
         };
         let timeout_secs = state.custom_landing_command_timeout_secs;
         let envs = landing_command_env(
-            &card_id,
+            card_id,
             &branch,
-            &main_dir,
+            main_dir,
             &worktree,
             ticket_head.as_deref().unwrap_or(""),
             strategy.as_str(),
         );
         match run_host_workflow_command(
-            &state,
+            state,
             WorkflowCommandRequest {
-                card_id: Some(card_id.clone()),
+                card_id: Some(card_id.to_owned()),
                 project_id: project_id.clone(),
                 purpose: "custom-landing",
                 command: command.clone(),
-                cwd: main_dir.clone(),
+                cwd: main_dir.to_owned(),
                 env: envs,
                 timeout_secs,
-                session_directory: main_dir.clone(),
+                session_directory: main_dir.to_owned(),
                 session_target: WorkflowSessionTarget::ReuseOrNew(
                     card_session_id.clone(),
                 ),
+                retain_ephemeral_session: false,
+                host_operation: None,
             },
         )
         .await
@@ -19266,8 +21372,8 @@ async fn run_landing(state: AppState, card_id: String) {
                     format!("; output tail: {}", outcome.output_tail)
                 };
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "custom-landing",
                     &format!(
@@ -19287,8 +21393,8 @@ async fn run_landing(state: AppState, card_id: String) {
             }
             Err(err) => {
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "custom-landing",
                     &format!(
@@ -19310,8 +21416,8 @@ async fn run_landing(state: AppState, card_id: String) {
             Ok(Some(id)) => id,
             Ok(None) => {
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "move-to-done",
                     "done list missing",
@@ -19325,8 +21431,8 @@ async fn run_landing(state: AppState, card_id: String) {
             Err(err) => {
                 tracing::error!("landing: failed to find done list for {card_id}: {err:?}");
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "move-to-done",
                     "done list missing",
@@ -19348,14 +21454,14 @@ async fn run_landing(state: AppState, card_id: String) {
         .bind(&branch)
         .bind(&ticket_head)
         .bind(&now)
-        .bind(&card_id)
+        .bind(card_id)
         .execute(&state.pool)
         .await
         {
             tracing::error!("landing: failed to move card {card_id} to done: {err}");
             fail_landing_step(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "move-to-done",
                 "could not move custom-landed card to done",
@@ -19366,14 +21472,14 @@ async fn run_landing(state: AppState, card_id: String) {
             .await;
             return;
         }
-        revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+        revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
         append_post_landing_command_step(
-            &state,
+            state,
             &project_settings,
             &project_id,
-            &main_dir,
+            main_dir,
             &worktree,
-            &card_id,
+            card_id,
             &branch,
             ticket_head.as_deref().unwrap_or(""),
             strategy.as_str(),
@@ -19382,14 +21488,14 @@ async fn run_landing(state: AppState, card_id: String) {
         )
         .await;
         append_post_landing_agent_step(
-            &state,
-            &row,
-            &card_id,
+            state,
+            row,
+            card_id,
             &project_id,
             &title,
             worktree_dir.as_deref(),
             &project_settings.landing,
-            &main_dir,
+            main_dir,
             &branch,
             ticket_head.as_deref().unwrap_or(""),
             strategy.as_str(),
@@ -19402,20 +21508,20 @@ async fn run_landing(state: AppState, card_id: String) {
                  (ticket HEAD {head}; main HEAD not advanced by the board, was {}).",
                 short_commit_hash(head),
                 strategy.as_str(),
-                card_id8(&card_id),
+                card_id8(card_id),
                 short_commit_hash(&main_head0)
             ),
             None => format!(
                 "Landed {branch} via {} landing strategy for ticket {} \
                  (main HEAD not advanced by the board, was {}).",
                 strategy.as_str(),
-                card_id8(&card_id),
+                card_id8(card_id),
                 short_commit_hash(&main_head0)
             ),
         };
         post_landing_outcome_comment(
             &state.pool,
-            &card_id,
+            card_id,
             &landing_success_body(&first_line, &steps, &instructions),
         )
         .await;
@@ -19423,13 +21529,13 @@ async fn run_landing(state: AppState, card_id: String) {
         if let Err(err) =
             sqlx::query("UPDATE cards SET landing_status = 'landed', updated_at = ? WHERE id = ?")
                 .bind(&now)
-                .bind(&card_id)
+                .bind(card_id)
                 .execute(&state.pool)
                 .await
         {
             tracing::error!("landing: failed to mark card {card_id} landed: {err}");
         }
-        publish_board_changed(&state, &project_id, Some(&card_id));
+        publish_board_changed(state, &project_id, Some(card_id));
         return;
     }
 
@@ -19458,40 +21564,34 @@ async fn run_landing(state: AppState, card_id: String) {
         vec![state.landing_test_command.clone()]
     };
 
-    // Isolated landing worktree, sibling of the main checkout:
-    // `<parent_of_main>/.board-landings/<main_basename>-<cardid8>`.
-    let id8 = card_id8(&card_id);
-    let main_path = Path::new(&main_dir);
-    let (landing_parent, main_basename) = match (main_path.parent(), main_path.file_name()) {
-        (Some(parent), Some(basename)) => (
-            parent.to_path_buf(),
-            basename.to_string_lossy().into_owned(),
-        ),
-        _ => {
-            fail_landing_step(
-                &state,
-                &card_id,
-                &project_id,
-                "create-landing-worktree",
-                "could not derive landing worktree path from main checkout",
-                "check the main checkout path, then approve again",
-                &steps,
-                Some(&instructions),
-            )
-            .await;
-            return;
-        }
-    };
-    let landing_dir_path = landing_parent
-        .join(".board-landings")
-        .join(format!("{main_basename}-{id8}"));
-    let landing_dir = landing_dir_path.display().to_string();
+    // Isolated landing worktree, sibling of the main checkout, path from
+    // the host landing layout: `<parent>/.board-landings/<name>-<id8>`.
+    let landing_dir = host_path_field(&layout, "landing_dir");
+    if landing_dir.is_empty() {
+        fail_landing_step(
+            state,
+            card_id,
+            &project_id,
+            "create-landing-worktree",
+            "could not derive landing worktree path from main checkout",
+            "check the main checkout path, then approve again",
+            &steps,
+            Some(&instructions),
+        )
+        .await;
+        return;
+    }
     let test_working_dir = resolve_test_working_directory(
         &project_settings.landing.test_working_directory,
-        &main_dir,
+        main_dir,
         &landing_dir,
     );
-    if !project_settings.landing.test_working_directory.trim().is_empty() {
+    if !project_settings
+        .landing
+        .test_working_directory
+        .trim()
+        .is_empty()
+    {
         steps.push(format!(
             "test_working_directory: `{}` resolved to {test_working_dir}",
             project_settings.landing.test_working_directory.trim()
@@ -19499,29 +21599,50 @@ async fn run_landing(state: AppState, card_id: String) {
     }
 
     // Clean up a stale landing worktree/dir from a previous attempt.
-    if host_bridge::fs_exists(&state, &host_ctx, &landing_dir).await {
-        cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
-    }
-    if let Some(parent) = landing_dir_path.parent() {
-        let parent = parent.display().to_string();
-        let _ = host_bridge::fs_make_dirs(&state, &host_ctx, &parent).await;
+    match host
+        .call("fs_stat", json!({ "path": landing_dir }))
+        .await
+    {
+        Ok(stat) if host_ok(&stat) && host_bool_field(&stat, "exists") => {
+            cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+        }
+        _ => {}
     }
 
-    let (ok, out) = host_bridge::run_git(
-        &state,
-        &host_ctx,
-        &main_dir,
-        &["worktree", "add", "--detach", &landing_dir, &main_head0],
-    )
-    .await;
-    if !ok {
-        cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+    let add_result = match host
+        .call(
+            "git_worktree_add_detached",
+            json!({ "main_dir": main_dir, "id8": id8, "head": main_head0 }),
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "create-landing-worktree",
+                &format!("could not create isolated landing worktree: {err}"),
+                "remove any stale landing worktree next to the main checkout, \
+                 then approve again; landing is safely retryable",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    if !host_ok(&add_result) {
+        let detail = host_failure_detail(&add_result);
+        cleanup_landing_worktree(host, main_dir, &landing_dir).await;
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "create-landing-worktree",
-            &format!("could not create isolated landing worktree: {}", out.trim()),
+            &format!("could not create isolated landing worktree: {detail}"),
             "remove any stale landing worktree next to the main checkout, \
              then approve again; landing is safely retryable",
             &steps,
@@ -19530,22 +21651,29 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
+    let landing_dir = {
+        let returned_path = host_path_field(&add_result, "path");
+        if returned_path.is_empty() {
+            landing_dir
+        } else {
+            returned_path
+        }
+    };
 
     // Apply the ticket branch in the landing worktree so the test
     // gate can run without touching main. `merge` stages a merge
     // commit; `squash` stages one squashed commit; `rebase-ff`
     // rebases the ticket commits (detached, so the ticket branch ref
     // in the ticket worktree does not move) onto main HEAD — the
-    // rebased HEAD then fast-forwards main with linear history.
-    let (ok, out) = if instructions.strategy == LandingStrategy::Squash {
+    // rebased HEAD then fast-forwards main with linear history. All git
+    // mutations run through the host operation bridge.
+    let apply_result = if instructions.strategy == LandingStrategy::Squash {
         steps.push(format!(
             "merge: git merge --squash --no-commit {branch} in isolated landing worktree"
         ));
-        host_bridge::run_git(
-            &state,
-            &host_ctx,
-            &landing_dir,
-            &["merge", "--squash", "--no-commit", &branch],
+        host.call(
+            "git_merge_apply",
+            json!({ "dir": landing_dir, "branch": branch, "squash": true }),
         )
         .await
     } else if instructions.strategy == LandingStrategy::RebaseFastForward {
@@ -19553,54 +21681,51 @@ async fn run_landing(state: AppState, card_id: String) {
             "rebase: git rebase {} {branch} in isolated landing worktree (detached; linear history, no merge commit)",
             short_commit_hash(&main_head0)
         ));
-        let (checkout_ok, checkout_out) = host_bridge::run_git(
-            &state,
-            &host_ctx,
-            &landing_dir,
-            &["checkout", "--detach", &branch],
+        host.call(
+            "git_rebase_branch",
+            json!({ "dir": landing_dir, "branch": branch, "onto": main_head0 }),
         )
-        .await;
-        if checkout_ok {
-            host_bridge::run_git(&state, &host_ctx, &landing_dir, &["rebase", &main_head0]).await
-        } else {
-            (false, checkout_out)
-        }
+        .await
     } else {
         steps.push(format!(
             "merge: git merge --no-ff --no-commit {branch} in isolated landing worktree"
         ));
-        host_bridge::run_git(
-            &state,
-            &host_ctx,
-            &landing_dir,
-            &["merge", "--no-ff", "--no-commit", &branch],
+        host.call(
+            "git_merge_apply",
+            json!({ "dir": landing_dir, "branch": branch, "squash": false }),
         )
         .await
     };
-    if !ok {
+    let (applied, out) = match apply_result {
+        Ok(result) => {
+            let ok = host_ok(&result);
+            let out = host_output(&result);
+            if !ok && out.is_empty() {
+                (false, host_error_text(&result))
+            } else {
+                (ok, out)
+            }
+        }
+        Err(err) => (false, err),
+    };
+    if !applied {
         // Name the conflicted files and the project's own conflict
         // policy (OPENCO-33: a trivial additive conflict should be
         // resolvable from the card comment, not an opaque abort).
-        let (conflict_ok, conflict_out) = host_bridge::run_git(
-            &state,
-            &host_ctx,
-            &landing_dir,
-            &["diff", "--name-only", "--diff-filter=U"],
-        )
-        .await;
-        let conflicted_files = if conflict_ok {
-            conflict_out
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            String::new()
+        let conflicted_files = match host
+            .call("git_conflicted_files", json!({ "dir": landing_dir }))
+            .await
+        {
+            Ok(result) if host_ok(&result) => host_string_array(&result, "files").join(", "),
+            _ => String::new(),
         };
-        let _ = host_bridge::run_git(&state, &host_ctx, &landing_dir, &["merge", "--abort"]).await;
-        let _ = host_bridge::run_git(&state, &host_ctx, &landing_dir, &["rebase", "--abort"]).await;
-        cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+        let _ = host
+            .call("git_abort", json!({ "dir": landing_dir, "mode": "merge" }))
+            .await;
+        let _ = host
+            .call("git_abort", json!({ "dir": landing_dir, "mode": "rebase" }))
+            .await;
+        cleanup_landing_worktree(host, main_dir, &landing_dir).await;
         let policy_text = instructions.conflict_policy.clone().unwrap_or_else(|| {
             "no conflict-policy listed in the landing instructions (default hint: for additive \
              changes such as CSS prefer a union/keep-both resolution when safe)"
@@ -19612,8 +21737,8 @@ async fn run_landing(state: AppState, card_id: String) {
             conflicted_files
         };
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "merge",
             &format!(
@@ -19640,21 +21765,26 @@ async fn run_landing(state: AppState, card_id: String) {
     // cannot wedge the serialized landing lock. Each command that runs is
     // a logged step.
     for command in &effective_test_commands {
-        let envs = landing_command_env(&card_id, &branch, &main_dir, &worktree, "", instructions.strategy.as_str());
+        let envs = landing_command_env(card_id, &branch, main_dir, &worktree, "", instructions.strategy.as_str());
+        let shared_host_session = host.cached_session.is_some();
+        let test_session_target = match host.cached_resolved_target() {
+            Some(target) => target,
+            None => WorkflowSessionTarget::ReuseOrNew(card_session_id.clone()),
+        };
         let test_result = run_host_workflow_command(
-            &state,
+            state,
             WorkflowCommandRequest {
-                card_id: Some(card_id.clone()),
+                card_id: Some(card_id.to_owned()),
                 project_id: project_id.clone(),
                 purpose: "landing-test",
                 command: command.clone(),
                 cwd: test_working_dir.clone(),
                 env: envs,
                 timeout_secs: state.landing_test_command_timeout_secs,
-                session_directory: main_dir.clone(),
-                session_target: WorkflowSessionTarget::ReuseOrNew(
-                    card_session_id.clone(),
-                ),
+                session_directory: main_dir.to_owned(),
+                session_target: test_session_target,
+                retain_ephemeral_session: shared_host_session,
+                host_operation: None,
             },
         )
         .await;
@@ -19666,18 +21796,21 @@ async fn run_landing(state: AppState, card_id: String) {
                 ));
             }
             Ok(outcome) => {
-                let _ =
-                    host_bridge::run_git(&state, &host_ctx, &landing_dir, &["merge", "--abort"])
-                        .await;
-                cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+                let _ = host
+                    .call(
+                        "git_abort",
+                        json!({ "dir": landing_dir, "mode": "merge" }),
+                    )
+                    .await;
+                cleanup_landing_worktree(host, main_dir, &landing_dir).await;
                 let detail = if outcome.output_tail.is_empty() {
                     String::new()
                 } else {
                     format!(": {}", outcome.output_tail)
                 };
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "test",
                     &format!(
@@ -19696,13 +21829,16 @@ async fn run_landing(state: AppState, card_id: String) {
                 return;
             }
             Err(err) => {
-                let _ =
-                    host_bridge::run_git(&state, &host_ctx, &landing_dir, &["merge", "--abort"])
-                        .await;
-                cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+                let _ = host
+                    .call(
+                        "git_abort",
+                        json!({ "dir": landing_dir, "mode": "merge" }),
+                    )
+                    .await;
+                cleanup_landing_worktree(host, main_dir, &landing_dir).await;
                 fail_landing_step(
-                    &state,
-                    &card_id,
+                    state,
+                    card_id,
                     &project_id,
                     "test",
                     &format!(
@@ -19731,22 +21867,45 @@ async fn run_landing(state: AppState, card_id: String) {
         format!("merge: land ticket {} '{}'", id8, title)
     };
     if instructions.strategy != LandingStrategy::RebaseFastForward {
-        let (ok, out) =
-            host_bridge::run_git(&state, &host_ctx, &landing_dir, &["commit", "-m", &message])
+        let commit_result = match host
+            .call(
+                "git_commit",
+                json!({ "dir": landing_dir, "message": message }),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                let _ = host
+                    .call("git_abort", json!({ "dir": landing_dir, "mode": "merge" }))
+                    .await;
+                cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+                fail_landing_step(
+                    state,
+                    card_id,
+                    &project_id,
+                    "commit",
+                    &format!("could not complete the landing commit (merge commit): {err}"),
+                    "approve again; landing is safely retryable and main was not touched",
+                    &steps,
+                    Some(&instructions),
+                )
                 .await;
-        if !ok {
-            let _ =
-                host_bridge::run_git(&state, &host_ctx, &landing_dir, &["merge", "--abort"]).await;
-            cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+                return;
+            }
+        };
+        if !host_ok(&commit_result) {
+            let _ = host
+                .call("git_abort", json!({ "dir": landing_dir, "mode": "merge" }))
+                .await;
+            cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+            let detail = host_failure_detail(&commit_result);
             fail_landing_step(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "commit",
-                &format!(
-                    "could not complete the landing commit (merge commit): {}",
-                    out.trim()
-                ),
+                &format!("could not complete the landing commit (merge commit): {detail}"),
                 "approve again; landing is safely retryable and main was not touched",
                 &steps,
                 Some(&instructions),
@@ -19756,16 +21915,46 @@ async fn run_landing(state: AppState, card_id: String) {
         }
     }
 
-    let (ok, out) =
-        host_bridge::run_git(&state, &host_ctx, &landing_dir, &["rev-parse", "HEAD"]).await;
-    if !ok {
-        cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+    let head_result = match host
+        .call("git_head", json!({ "dir": landing_dir }))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+            fail_landing_step(
+                state,
+                card_id,
+                &project_id,
+                "commit",
+                &format!("could not read landing commit: {err}"),
+                "approve again; landing is safely retryable and main was not touched",
+                &steps,
+                Some(&instructions),
+            )
+            .await;
+            return;
+        }
+    };
+    let landing_commit = host_path_field(&head_result, "commit");
+    if !host_ok(&head_result) || landing_commit.is_empty() {
+        let out = host_output(&head_result);
+        let detail = if out.is_empty() {
+            if host_ok(&head_result) {
+                "empty".to_owned()
+            } else {
+                host_error_text(&head_result)
+            }
+        } else {
+            out
+        };
+        cleanup_landing_worktree(host, main_dir, &landing_dir).await;
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "commit",
-            &format!("could not read landing commit: {}", out.trim()),
+            &format!("could not read landing commit: {detail}"),
             "approve again; landing is safely retryable and main was not touched",
             &steps,
             Some(&instructions),
@@ -19773,7 +21962,6 @@ async fn run_landing(state: AppState, card_id: String) {
         .await;
         return;
     }
-    let landing_commit = out.trim().to_owned();
     let short_hash = short_commit_hash(&landing_commit);
     if instructions.strategy == LandingStrategy::RebaseFastForward {
         steps.push(format!(
@@ -19788,30 +21976,38 @@ async fn run_landing(state: AppState, card_id: String) {
     // Fast-forward main, but only if it has not moved since landing
     // started. Git itself protects dirty overlapping files here;
     // unrelated dirty files in main are preserved untouched.
-    let (ok, out) =
-        host_bridge::run_git(&state, &host_ctx, &main_dir, &["rev-parse", "HEAD"]).await;
-    let current_main_head = if ok {
-        out.trim().to_owned()
+    let main_head_result = match host
+        .call("git_head", json!({ "dir": main_dir }))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => json!({ "ok": false, "output": err }),
+    };
+    let main_head_ok = host_ok(&main_head_result);
+    let main_head_out = host_output(&main_head_result);
+    let current_main_head = if main_head_ok {
+        host_path_field(&main_head_result, "commit")
     } else {
         String::new()
     };
-    if !ok || current_main_head != main_head0 {
-        cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+    if !main_head_ok || current_main_head != main_head0 {
+        cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+        let detail = if current_main_head.is_empty() {
+            main_head_out.trim()
+        } else {
+            &current_main_head
+        };
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "fast-forward-main",
             &format!(
                 "main moved since landing started (main HEAD is {}, \
                  expected {}); refusing to fast-forward. {}",
-                if current_main_head.is_empty() {
-                    out.trim()
-                } else {
-                    &current_main_head
-                },
+                detail,
                 main_head0,
-                if ok { "" } else { out.trim() }
+                if main_head_ok { "" } else { main_head_out.trim() }
             ),
             "approve again so landing retries against the new main HEAD; \
              landing is safely retryable",
@@ -19823,21 +22019,20 @@ async fn run_landing(state: AppState, card_id: String) {
     }
 
     if let Err(detail) = prepare_dirty_main_for_fast_forward(
-        &state,
-        &host_ctx,
-        &main_dir,
+        host,
+        main_dir,
         &main_head0,
         &landing_commit,
-        &card_id,
+        card_id,
         project_settings.landing.dirty_main_policy,
         &mut steps,
     )
     .await
     {
-        cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+        cleanup_landing_worktree(host, main_dir, &landing_dir).await;
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "fast-forward-main",
             &format!(
@@ -19861,25 +22056,29 @@ async fn run_landing(state: AppState, card_id: String) {
         return;
     }
 
-    let (ok, out) = host_bridge::run_git(
-        &state,
-        &host_ctx,
-        &main_dir,
-        &["merge", "--ff-only", &landing_commit],
-    )
-    .await;
-    if !ok {
-        cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+    let ff_result = match host
+        .call(
+            "git_merge_ff_only",
+            json!({ "dir": main_dir, "commit": landing_commit }),
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => json!({ "ok": false, "output": err }),
+    };
+    if !host_ok(&ff_result) {
+        cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+        let detail = host_failure_detail(&ff_result);
         fail_landing_step(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "fast-forward-main",
             &format!(
                 "main checkout is dirty or files would be overwritten \
                  by the landing fast-forward (dirty overlapping work); \
                  refusing to land. {}",
-                out.trim()
+                detail.trim()
             ),
             "clear or commit the overlapping dirty files in the main \
              checkout, then approve again (unrelated dirty files in main \
@@ -19897,14 +22096,14 @@ async fn run_landing(state: AppState, card_id: String) {
     ));
 
     // Main now points at the merge commit; the landing worktree is done.
-    cleanup_landing_worktree(&state, &host_ctx, &main_dir, &landing_dir).await;
+    cleanup_landing_worktree(host, main_dir, &landing_dir).await;
 
     let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
         Ok(Some(id)) => id,
         Ok(None) => {
             fail_landing(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "Landing failed: done list missing",
             )
@@ -19914,8 +22113,8 @@ async fn run_landing(state: AppState, card_id: String) {
         Err(err) => {
             tracing::error!("landing: failed to find done list for {card_id}: {err:?}");
             fail_landing(
-                &state,
-                &card_id,
+                state,
+                card_id,
                 &project_id,
                 "Landing failed: done list missing",
             )
@@ -19934,31 +22133,31 @@ async fn run_landing(state: AppState, card_id: String) {
     .bind(&branch)
     .bind(&landing_commit)
     .bind(&now)
-    .bind(&card_id)
+    .bind(card_id)
     .execute(&state.pool)
     .await
     {
         tracing::error!("landing: failed to move card {card_id} to done: {err}");
         fail_landing(
-            &state,
-            &card_id,
+            state,
+            card_id,
             &project_id,
             "Landing failed: could not move landed card to done",
         )
         .await;
         return;
     }
-    revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
+    revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
     // Post-landing steps run after the card is moved to Done and its old
     // card-scoped tokens are revoked, so a freshly minted follow-up token
     // is not immediately revoked by the Done transition.
     append_post_landing_command_step(
-        &state,
+        state,
         &project_settings,
         &project_id,
-        &main_dir,
+        main_dir,
         &worktree,
-        &card_id,
+        card_id,
         &branch,
         &landing_commit,
         instructions.strategy.as_str(),
@@ -19967,14 +22166,14 @@ async fn run_landing(state: AppState, card_id: String) {
     )
     .await;
     append_post_landing_agent_step(
-        &state,
-        &row,
-        &card_id,
+        state,
+        row,
+        card_id,
         &project_id,
         &title,
         worktree_dir.as_deref(),
         &project_settings.landing,
-        &main_dir,
+        main_dir,
         &branch,
         &landing_commit,
         instructions.strategy.as_str(),
@@ -19986,11 +22185,12 @@ async fn run_landing(state: AppState, card_id: String) {
     // commits. (User choices are persisted at choice time; structured
     // plans already live where the board reads them.)
     persist_inferred_local_landing(
-        &state,
-        &host_ctx,
-        &main_dir,
+        state,
+        host,
+        main_dir,
+        &local_landing_path,
         &instructions,
-        &card_id,
+        card_id,
         &mut steps,
     )
     .await;
@@ -20004,11 +22204,11 @@ async fn run_landing(state: AppState, card_id: String) {
     let first_line = format!(
         "Landed {branch} as {short_hash} ({landing_commit}): {commit_kind} \
          for ticket {}.",
-        card_id8(&card_id)
+        card_id8(card_id)
     );
     post_landing_outcome_comment(
         &state.pool,
-        &card_id,
+        card_id,
         &landing_success_body(&first_line, &steps, &instructions),
     )
     .await;
@@ -20016,13 +22216,13 @@ async fn run_landing(state: AppState, card_id: String) {
     if let Err(err) =
         sqlx::query("UPDATE cards SET landing_status = 'landed', updated_at = ? WHERE id = ?")
             .bind(&now)
-            .bind(&card_id)
+            .bind(card_id)
             .execute(&state.pool)
             .await
     {
         tracing::error!("landing: failed to mark card {card_id} landed: {err}");
     }
-    publish_board_changed(&state, &project_id, Some(&card_id));
+    publish_board_changed(state, &project_id, Some(card_id));
 }
 
 /// Start the normal serialized landing job for a card in Review. Shared by
@@ -20060,22 +22260,83 @@ async fn start_landing_for_review_card(
     .fetch_optional(&state.pool)
     .await
     .map_err(internal_error)?;
-    let project_is_git = match project_directory.as_deref() {
-        Some(directory) => {
-            let host_ctx = HostOperationContext::for_project(&project_id, directory);
-            host_bridge::project_probe(state, &host_ctx, directory, &[])
-                .await
-                .map(|probe| probe.is_git)
-                .unwrap_or(false)
-        }
-        None => false,
-    };
+    let project_dir_text = project_directory.as_deref().unwrap_or("");
+    let approval_host_ctx =
+        HostOperationContext::for_project(&project_id, project_dir_text);
+    let container_visible = directory_is_visible(state, &approval_host_ctx, project_dir_text).await;
     let has_worktree = worktree_dir
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let mut project_is_git = false;
+    let mut approval_host: Option<HostOperationBridge> = None;
+    if has_worktree {
+        if let Some(project_directory) = project_directory.as_deref() {
+            if container_visible {
+                // Local/mounted deployment: the project path is visible, so
+                // the host-path git check applies. Opencode mode treats the
+                // path as an opaque host handle and probes it instead.
+                project_is_git =
+                    host_bridge::project_probe(state, &approval_host_ctx, project_directory, &[])
+                        .await
+                        .map(|probe| probe.is_git)
+                        .unwrap_or(false);
+            } else {
+                // Invisible project path: a mountless deployment can still
+                // approve through host operations. Probe the host-operation
+                // bridge with a short bounded timeout; if it is unavailable
+                // or the host path is not a git repo, fail closed below with
+                // the identity-mount remedy instead of taking the Done
+                // shortcut.
+                let initial_session = row
+                    .try_get::<Option<String>, _>("session_id")
+                    .ok()
+                    .flatten()
+                    .map(|session| session.trim().to_owned())
+                    .filter(|session| !session.is_empty());
+                let mut host = HostOperationBridge::new(
+                    state,
+                    Some(&card_id),
+                    &project_id,
+                    "landing-approval",
+                    initial_session,
+                    project_directory.to_owned(),
+                );
+                host.timeout_secs = 5;
+                let git_check = host
+                    .call("git_is_repo", json!({ "dir": project_directory }))
+                    .await;
+                host.timeout_secs = 120;
+                match git_check {
+                    Ok(result) if host_ok(&result) => {
+                        project_is_git = true;
+                        approval_host = Some(host);
+                    }
+                    _ => {
+                        host.cleanup().await;
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": format!(
+                                    "Cannot land card: {}. Refusing to mark the card Done without merging or running tests.",
+                                    project_directory_unavailable_message(project_dir_text)
+                                )
+                            })),
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
+    // A visible project with no worktree (or a non-git project) keeps the
+    // legacy immediate-Done shortcut. The visibility guard above already
+    // ensures an invisible/mountless project path can never reach this
+    // shortcut and mark a card Done without merging/testing.
     if !has_worktree || !project_is_git {
+        if let Some(mut host) = approval_host.take() {
+            host.cleanup().await;
+        }
         let done_id = list_id_for_kind(&state.pool, &project_id, "done")
             .await?
             .ok_or_else(|| internal_error("done list missing"))?;
@@ -20097,11 +22358,14 @@ async fn start_landing_for_review_card(
     }
 
     if landing_status.as_deref() == Some("landing") {
+        if let Some(mut host) = approval_host.take() {
+            host.cleanup().await;
+        }
         return Err(conflict("landing already in progress"));
     }
     let branch = format!("board/{}", card_id8(&card_id));
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
+    if let Err(err) = sqlx::query(
         "UPDATE cards SET landing_status = 'landing', landing_branch = ?, \
          updated_at = ? WHERE id = ?",
     )
@@ -20110,13 +22374,24 @@ async fn start_landing_for_review_card(
         .bind(&card_id)
         .execute(&state.pool)
         .await
-        .map_err(internal_error)?;
+    {
+        if let Some(mut host) = approval_host.take() {
+            host.cleanup().await;
+        }
+        return Err(internal_error(err));
+    }
     publish_board_changed(state, &project_id, Some(&card_id));
     let landing_state = state.clone();
     let landing_card_id = card_id.clone();
-    tokio::spawn(async move {
-        run_landing(landing_state, landing_card_id).await;
-    });
+    if let Some(host) = approval_host.take() {
+        tokio::spawn(async move {
+            run_landing_with_preset_bridge(landing_state, landing_card_id, host).await;
+        });
+    } else {
+        tokio::spawn(async move {
+            run_landing(landing_state, landing_card_id).await;
+        });
+    }
     Ok((
         StatusCode::ACCEPTED,
         json!({ "status": "landing", "card_id": card_id }),
@@ -20130,6 +22405,159 @@ async fn approve_card(
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let (status, body) = start_landing_for_review_card(&state, &card_id).await?;
     Ok((status, Json(body)).into_response())
+}
+
+/// Structured verdict submission from the reviewer session's short-lived
+/// review-scoped token. Records the one-shot verdict for the matching
+/// (card, review round, reviewer session); the review poll loop observes it
+/// and applies the normal review outcome.
+async fn submit_review_verdict(
+    State(state): State<AppState>,
+    user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let Some(scope) = user.api_token.as_ref() else {
+        return Err(forbidden());
+    };
+    if scope.token_kind != "review" {
+        return Err(forbidden());
+    }
+    if scope.card_id.as_deref() != Some(card_id.as_str()) {
+        return Err(forbidden());
+    }
+    let verdict_raw = payload
+        .get("verdict")
+        .or_else(|| payload.get("review_verdict"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(verdict) = normalize_review_verdict_token(verdict_raw) else {
+        return Err(bad_request(
+            "verdict is required (approve, request_changes or needs_human)",
+        ));
+    };
+    let feedback = ["feedback", "reason", "summary"]
+        .iter()
+        .find_map(|key| payload.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim();
+    let feedback = truncate_chars_text(feedback, 4000);
+
+    if let Some(round_value) = payload
+        .get("round")
+        .or_else(|| payload.get("review_round"))
+        .filter(|value| !value.is_null())
+    {
+        let requested_round = round_value.as_i64().or_else(|| {
+            round_value
+                .as_str()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        });
+        if requested_round != scope.review_round {
+            return Err(conflict(
+                "verdict submission review round does not match the active review",
+            ));
+        }
+    }
+    if let Some(session_value) = payload
+        .get("session_id")
+        .or_else(|| payload.get("review_session_id"))
+        .filter(|value| !value.is_null())
+    {
+        if session_value.as_str() != scope.session_id.as_deref() {
+            return Err(conflict(
+                "verdict submission reviewer session does not match the active review",
+            ));
+        }
+    }
+
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let project_id: String = row.get("project_id");
+    user.require_project_scope(&project_id)?;
+    let list_id: String = row.get("list_id");
+    let kind = card_list_kind(&state.pool, &list_id).await?;
+    let review_status: Option<String> = row
+        .try_get::<Option<String>, _>("review_status")
+        .ok()
+        .flatten();
+    let landing_status: Option<String> = row
+        .try_get::<Option<String>, _>("landing_status")
+        .ok()
+        .flatten();
+    if kind.as_deref() != Some("review")
+        || review_status.as_deref() != Some("reviewing")
+        || matches!(
+            landing_status.as_deref(),
+            Some("landing" | "landed" | "needs-input")
+        )
+    {
+        return Err(conflict("card is not currently in AI review"));
+    }
+    let card_round: i64 = row
+        .try_get::<Option<i64>, _>("review_rounds")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let Some(token_round) = scope.review_round else {
+        return Err(conflict("review token is not bound to a review round"));
+    };
+    if token_round != card_round {
+        return Err(conflict("verdict submission is for a stale review round"));
+    }
+    let card_session_id: Option<String> = row
+        .try_get::<Option<String>, _>("review_session_id")
+        .ok()
+        .flatten();
+    let Some(token_session_id) = scope.session_id.as_deref() else {
+        return Err(conflict("review token is not bound to a reviewer session"));
+    };
+    if card_session_id.as_deref() != Some(token_session_id) {
+        return Err(conflict(
+            "verdict submission is for a different reviewer session",
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO review_verdict_submissions \
+         (id, card_id, project_id, review_round, session_id, verdict, feedback, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(card_id, review_round) DO NOTHING",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&card_id)
+    .bind(&project_id)
+    .bind(token_round)
+    .bind(token_session_id)
+    .bind(verdict)
+    .bind(&feedback)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal_error)?;
+    if inserted.rows_affected() == 0 {
+        return Err(conflict("verdict already submitted for this review round"));
+    }
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "recorded": true,
+            "card_id": card_id,
+            "project_id": project_id,
+            "review_round": token_round,
+            "session_id": token_session_id,
+            "verdict": verdict,
+            "feedback": feedback,
+            "created_at": now,
+        })),
+    )
+        .into_response())
 }
 
 /// Read-only preview of the resolved landing plan for a card: the
@@ -20305,8 +22733,68 @@ async fn landing_choice_card(
         .await
         .map_err(internal_error)?
         .unwrap_or_default();
+    let worktree_for_layout: String = row
+        .try_get::<Option<String>, _>("worktree_dir")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let initial_session = row
+        .try_get::<Option<String>, _>("session_id")
+        .ok()
+        .flatten()
+        .map(|session| session.trim().to_owned())
+        .filter(|session| !session.is_empty());
+    let mut host = HostOperationBridge::new(
+        &state,
+        Some(&card_id),
+        &project_id,
+        "landing-choice",
+        initial_session,
+        main_dir.clone(),
+    );
+    let layout = match host
+        .call(
+            "landing_layout",
+            json!({
+                "main_dir": main_dir,
+                "worktree": worktree_for_layout,
+                "id8": card_id8(&card_id),
+            }),
+        )
+        .await
+    {
+        Ok(layout) if host_ok(&layout) => layout,
+        Ok(layout) => {
+            let message = format!(
+                "landing-choice could not resolve landing layout via host operation: {}; \
+                 ensure the host OpenCode service is reachable and the opencode-board plugin \
+                 with host-operation support is installed",
+                host_error_text(&layout)
+            );
+            host.cleanup().await;
+            return Err(internal_error(&message));
+        }
+        Err(err) => {
+            let message = format!(
+                "landing-choice could not resolve landing layout via host operation: {err}; \
+                 ensure the host OpenCode service is reachable and the opencode-board plugin \
+                 with host-operation support is installed"
+            );
+            host.cleanup().await;
+            return Err(internal_error(&message));
+        }
+    };
+    let local_path = host_path_field(&layout, "local_landing");
+    if local_path.is_empty() {
+        host.cleanup().await;
+        return Err(internal_error(
+            "landing-choice could not resolve the local landing path via host operation; \
+             ensure the host OpenCode service is reachable and the opencode-board plugin \
+             with host-operation support is installed",
+        ));
+    }
     let instr = LandingInstructions {
-        source_path: local_landing_path(&main_dir).display().to_string(),
+        source_path: local_path.clone(),
         strategy,
         test_commands: test_commands.clone(),
         conflict_policy: conflict_policy.clone(),
@@ -20323,10 +22811,27 @@ async fn landing_choice_card(
         "chosen by the user via landing-choice for ticket {} at {now}",
         card_id8(&card_id)
     );
-    let host_ctx = HostOperationContext::for_project(&project_id, &main_dir);
-    let written = persist_local_landing(&state, &host_ctx, &main_dir, &instr, &provenance)
-        .await
-        .map_err(|err| internal_error(&err))?;
+    let written = match persist_local_landing(
+        &state,
+        &mut host,
+        &main_dir,
+        &local_path,
+        &instr,
+        &provenance,
+    )
+    .await
+    {
+        Ok(written) => written,
+        Err(err) => {
+            host.cleanup().await;
+            return Err(internal_error(format!(
+                "landing-choice could not write the local landing file: {err}; \
+                 ensure the host OpenCode service is reachable and the opencode-board \
+                 plugin with host-operation support is installed"
+            )));
+        }
+    };
+    host.cleanup().await;
     // Also persist the chosen plan as per-project board settings so the
     // choice is durable in board storage (local file remains for
     // backwards compatibility and file-based tooling).
@@ -20348,11 +22853,10 @@ async fn landing_choice_card(
         &state.pool,
         &card_id,
         &format!(
-            "Landing choice recorded: {} ({}). Saved to {} in the main \
+            "Landing choice recorded: {} ({}). Saved to {written} in the main \
              checkout for future approvals; landing now.",
             instr.describe(),
             instr.origin.describe(),
-            written.display()
         ),
     )
     .await;
@@ -23396,8 +25900,13 @@ async fn apply_project_settings_action(
             .fetch_optional(&state.pool)
             .await
             .map_err(|err| err.to_string())?;
-    let api =
-        project_settings_api_json(state, Some(project_id), main_dir.as_deref(), &updated).await;
+    let api = project_settings_api_json(
+        state,
+        Some(project_id),
+        main_dir.as_deref(),
+        &updated,
+    )
+    .await;
     Ok(json!({
         "op": action_op(action),
         "status": "ok",
@@ -23879,6 +26388,39 @@ fn direct_sync_turn_id(
     format!("{DIRECT_SYNC_TURN_PREFIX}{}", sha256_hex(seed.as_bytes()))
 }
 
+/// First-line prefixes of board-added coordinator context, mirroring
+/// `COORDINATOR_CONTEXT_PREFIX_RE` in `static/app.js`.
+const COORDINATOR_CONTEXT_PREFIXES: &[&str] = &[
+    "You are the board coordinator",
+    "Board changes since your last turn",
+    "Board snapshot",
+    "Transcript divergence detected",
+    "Context note: this coordinator session",
+    "Board CLI token update:",
+    "System note:",
+];
+
+/// The user-authored text of an upstream coordinator prompt. The board
+/// prepends context (instructions on a (re-)prime, delta/snapshot/token
+/// notes on follow-ups) before a trailing `\nUser message: ` marker; when
+/// that prefix is recognisably board context it is stripped so a stored
+/// chat message never renders the internal priming instructions as user
+/// text. Ordinary messages (including text that merely contains the
+/// marker) are returned unchanged.
+fn coordinator_prompt_user_text(raw: &str) -> &str {
+    const MARKER: &str = "\nUser message: ";
+    if let Some(at) = raw.find(MARKER) {
+        let prefix = raw[..at].trim_start();
+        if COORDINATOR_CONTEXT_PREFIXES
+            .iter()
+            .any(|known| prefix.starts_with(known))
+        {
+            return &raw[at + MARKER.len()..];
+        }
+    }
+    raw
+}
+
 fn upstream_user_text_matches_board_message(user_text: &str, body: &str) -> bool {
     let body = body.trim();
     if body.is_empty() {
@@ -24214,7 +26756,10 @@ async fn sync_direct_coordinator_session(
         if exchange_consumed[exchange_index] {
             continue;
         }
-        let user_text = exchange.user_text.trim();
+        // Store and display only the user-authored text: a re-prime prompt's
+        // instructions are internal priming (the upstream transcript keeps
+        // the full prompt). The raw text still keys the stable turn id.
+        let user_text = coordinator_prompt_user_text(&exchange.user_text).trim();
         if user_text.is_empty() {
             continue;
         }
@@ -24268,7 +26813,7 @@ async fn sync_direct_coordinator_session(
         .bind(&user_message_id)
         .bind(project_id)
         .bind(local_session_id)
-        .bind(&exchange.user_text)
+        .bind(user_text)
         .bind(&now)
         .execute(&state.pool)
         .await
@@ -27342,6 +29887,13 @@ async fn post_coordinator_chat(
     let full_prime = created_new_session
         || message_items(&baseline_value).is_empty()
         || priming_lost;
+    // A full prime on an already-existing upstream session is a re-prime:
+    // the instructions are sent upstream for continuity but they are
+    // internal priming, never visible board context. Only a genuinely new
+    // upstream session is a first prime (kept visible), and a new local
+    // session that still has stored board history is treated as a re-prime
+    // too (OPENCO-143).
+    let is_reprime = full_prime && (!created_new_session || !stored_messages.is_empty());
 
     let board_snapshot = fetch_coordinator_board_snapshot(&state, &project_id).await?;
     let previous_snapshot =
@@ -27429,18 +29981,30 @@ async fn post_coordinator_chat(
                  described above. Using both paths for the same outcome posts duplicate comments/cards.\n"
             ));
         }
-        if !stored_messages.is_empty() {
+        if is_reprime {
             // Re-prime after compaction/reset/session switch: say what
             // the board retained and what upstream may have lost, and
-            // surface any stored-vs-upstream divergence.
+            // surface any stored-vs-upstream divergence. The note is also
+            // the visible-transcript anchor that marks this turn's
+            // instructions as internal priming, so it is emitted even when
+            // the board stores no messages for the session.
+            let retained = if stored_messages.is_empty() {
+                "no earlier board chat messages are stored for this session, \
+                 and the snapshot above is the current board state"
+                    .to_owned()
+            } else {
+                format!(
+                    "the board still stores {} earlier chat message(s) for this session, \
+                     and the snapshot above is the current board state",
+                    stored_messages.len()
+                )
+            };
             prompt.push_str(&format!(
                 "Context note: this coordinator session was re-primed with the current board snapshot above \
                  because the upstream context was compacted/reset or its priming turn is no longer in the \
-                 upstream transcript. Retained: the board still stores {} earlier chat message(s) for this \
-                 session, and the snapshot above is the current board state. Lost: earlier upstream-only \
+                 upstream transcript. Retained: {retained}. Lost: earlier upstream-only \
                  context (including the original priming turn) may no longer be available to you upstream; \
-                 do not rely on remembering details that are not in this prompt or the retained transcript.\n",
-                stored_messages.len()
+                 do not rely on remembering details that are not in this prompt or the retained transcript.\n"
             ));
             if !divergence_notes.is_empty() {
                 prompt.push_str(&format!(
@@ -27540,7 +30104,6 @@ async fn post_coordinator_chat(
     // the upstream prompt still carries the full coordinator instructions,
     // but they are internal priming: hide the instructions block from the
     // visible system context, keeping the board snapshot and context note.
-    let is_reprime = full_prime && !stored_messages.is_empty();
     let system_context = match (is_reprime, coordinator_instructions_end) {
         (true, Some(end)) => prompt[end..].trim().to_owned(),
         _ => prompt.trim().to_owned(),
@@ -28317,6 +30880,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         )
         .route("/api/cards/{id}/landing-choice", post(landing_choice_card))
         .route(
+            "/api/cards/{id}/review-verdict",
+            post(submit_review_verdict),
+        )
+        .route(
             "/api/cards/{id}/comments",
             get(list_card_comments).post(create_card_comment),
         )
@@ -28955,8 +31522,9 @@ mod landing_instructions_tests {
     fn this_repos_agents_md_parses_as_merge_with_cargo_test() {
         // The canonical example must stay parseable: board approval
         // landing this very project reads §11 of this file.
+        let path = format!("{}/AGENTS.md", env!("CARGO_MANIFEST_DIR"));
         let content = include_str!("../AGENTS.md");
-        let parsed = parse_landing_instructions(content, "AGENTS.md")
+        let parsed = parse_landing_instructions(content, &path)
             .expect("this repo's AGENTS.md landing section parses");
         assert_eq!(parsed.strategy, LandingStrategy::Merge);
         assert_eq!(parsed.test_commands, ["cargo test"]);

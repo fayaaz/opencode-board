@@ -15,7 +15,11 @@ import {
   type BoardClientResolver,
 } from "./board-client.ts";
 import type { HostOperationContext, WorkflowContext } from "./prompt.ts";
-import { executeHostOperation, type HostOperationOutcome } from "./host-operations.ts";
+import {
+  executeHostOperation,
+  runHostOperation,
+  type HostOperationOutcome,
+} from "./host-operations.ts";
 
 /** The slice of the V2 tool-execution context the tools read. */
 export interface ToolContextLike {
@@ -298,6 +302,25 @@ export function createBoardTools(
       }),
     },
     {
+      name: "board_review_verdict",
+      description:
+        "Submit the reviewer session's structured verdict for a card using the short-lived review-scoped board token (POST /api/cards/{id}/review-verdict). verdict: approve|request_changes|needs_human; feedback is the concise reviewer reasoning. The review token only authorizes this card's verdict endpoint.",
+      input: objectSchema(
+        {
+          card_id: { type: "string" },
+          verdict: { type: "string" },
+          feedback: { type: "string" },
+        },
+        ["card_id", "verdict"],
+      ),
+      execute: run((client, input) =>
+        client.submitReviewVerdict(requireString(input, "card_id"), {
+          verdict: requireString(input, "verdict"),
+          feedback: optionalString(input, "feedback") ?? "",
+        }),
+      ),
+    },
+    {
       name: "board_status",
       description:
         "Check board reachability (GET /healthz) and whether this session's cached token is still valid (GET /api/projects).",
@@ -316,11 +339,82 @@ export function createBoardTools(
           if (workflow.run_id !== runId) {
             throw new BoardError("run_id does not match this session's workflow command");
           }
+          if (workflow.kind === "host-operation") {
+            throw new BoardError(
+              "this session's board-workflow context is a host-operation, not a shell workflow-command; call board_run_host_operation instead",
+            );
+          }
           const result = await runHostShell(workflow);
           await postWorkflowResult(workflow, result);
           return jsonResult(result.public_result);
         } catch (err) {
           if (err instanceof Error) throw new Error(redactToken(err.message));
+          throw err;
+        }
+      },
+    },
+    {
+      name: "board_run_host_operation",
+      description:
+        "Execute the pending fixed deterministic OpenCode Board host operation for this session (operation name and fixed args from the prompt's board-workflow or board-host-operation context) on the host and report the structured JSON result to the board callback. It never runs an arbitrary shell command.",
+      input: objectSchema({ run_id: { type: "string" } }, ["run_id"]),
+      execute: async (input, context) => {
+        let token: string | undefined;
+        try {
+          const runId = requireString(input ?? {}, "run_id");
+          // Two host-operation protocols share this tool: the landing
+          // workflow's `board-workflow` host-operation block (main) and the
+          // host bridge's `board-host-operation` block. Prefer whichever
+          // context the session actually carries.
+          const workflow = await runtime.resolveWorkflowContext?.(String(context.sessionID));
+          if (workflow) {
+            token = workflow.token;
+            if (workflow.run_id !== runId) {
+              throw new BoardError("run_id does not match this session's host operation");
+            }
+            if (workflow.kind !== "host-operation") {
+              throw new BoardError(
+                "this session's board-workflow context is a shell workflow-command, not a host-operation; call board_run_workflow_command for shell commands",
+              );
+            }
+            const operation = workflow.operation ?? "";
+            const args = workflow.args ?? {};
+            const started = Date.now();
+            const result = await runHostOperation(operation, args, {
+              timeoutMs: Math.max(1, workflow.timeout_seconds) * 1000,
+            });
+            const durationMs = Date.now() - started;
+            const exitCode =
+              typeof result === "object" &&
+              result !== null &&
+              (result as Record<string, unknown>).ok === false
+                ? 1
+                : 0;
+            await postHostOperationResult(workflow, {
+              run_id: workflow.run_id,
+              card_id: workflow.card_id,
+              project_id: workflow.project_id,
+              operation,
+              args,
+              exit_code: exitCode,
+              stdout: "",
+              stderr: "",
+              duration_ms: durationMs,
+              timed_out: false,
+              result,
+            });
+            return jsonResult(result);
+          }
+          const hostOperation = await resolveHostOperation(runtime, context);
+          token = hostOperation.token;
+          if (hostOperation.run_id !== runId) {
+            throw new BoardError("run_id does not match this session's host operation");
+          }
+          const outcome = await executeHostOperation(hostOperation);
+          await postBoardHostOperationResult(hostOperation, outcome);
+          return jsonResult(outcome.public_result);
+        } catch (err) {
+          if (err instanceof Error) throw new Error(redactToken(err.message, token));
           throw err;
         }
       },
@@ -374,79 +468,7 @@ export function createBoardTools(
         }
       },
     },
-    {
-      name: "board_run_host_operation",
-      description:
-        "Execute the pending OpenCode Board host operation for this session (the exact operation and params from the prompt's board-host-operation context) on the host without a shell, then report the structured result to the authenticated board callback.",
-      input: objectSchema({ run_id: { type: "string" } }, ["run_id"]),
-      execute: async (input, context) => {
-        const runId = requireString(input ?? {}, "run_id");
-        const hostOperation = await resolveHostOperation(runtime, context);
-        if (hostOperation.run_id !== runId) {
-          throw new BoardError("run_id does not match this session's host operation");
-        }
-        const outcome = await executeHostOperation(hostOperation);
-        await postHostOperationResult(hostOperation, outcome);
-        return jsonResult(outcome.public_result);
-      },
-    },
   ];
-}
-
-async function resolveHostOperation(
-  runtime: BoardToolRuntime,
-  context: ToolContextLike,
-): Promise<HostOperationContext> {
-  const hostOperation = await runtime.resolveHostOperationContext?.(String(context.sessionID));
-  if (!hostOperation) {
-    throw new BoardError(
-      "no host operation context for this session (no board-host-operation prompt block seen)",
-    );
-  }
-  return hostOperation;
-}
-
-async function postHostOperationResult(
-  hostOperation: HostOperationContext,
-  outcome: HostOperationOutcome,
-): Promise<void> {
-  const payload: Record<string, unknown> = {
-    run_id: hostOperation.run_id,
-    card_id: hostOperation.card_id,
-    project_id: hostOperation.project_id,
-    operation: hostOperation.operation,
-    ok: outcome.ok,
-    result: outcome.result,
-    error: outcome.error,
-    duration_ms: outcome.duration_ms,
-    timed_out: outcome.timed_out,
-  };
-  let response: Response;
-  try {
-    response = await fetch(hostOperation.callback_url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${hostOperation.token}`,
-      },
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new BoardError(
-      redactToken(`could not reach board host operation callback: ${reason}`, hostOperation.token),
-    );
-  }
-  if (!response.ok) {
-    const raw = await response.text().catch(() => "");
-    throw new BoardError(
-      redactToken(
-        `host operation callback failed (HTTP ${response.status}): ${raw || "request failed"}`,
-        hostOperation.token,
-      ),
-      response.status,
-    );
-  }
 }
 
 async function resolveWorkflow(runtime: BoardToolRuntime, context: ToolContextLike): Promise<WorkflowContext> {
@@ -582,6 +604,102 @@ ${message}` : message,
   });
 }
 
+async function postWorkflowCallback(
+  workflow: WorkflowContext,
+  payload: Record<string, unknown>,
+  label: string,
+): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(workflow.callback_url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${workflow.token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new BoardError(
+      redactToken(`could not reach board ${label} callback: ${reason}`, workflow.token),
+    );
+  }
+  if (!response.ok) {
+    const raw = await response.text().catch(() => "");
+    throw new BoardError(
+      redactToken(
+        `${label} callback failed (HTTP ${response.status}): ${raw || "request failed"}`,
+        workflow.token,
+      ),
+      response.status,
+    );
+  }
+}
+
+async function postHostOperationResult(
+  workflow: WorkflowContext,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  await postWorkflowCallback(workflow, payload, "host-operation");
+}
+
+async function resolveHostOperation(
+  runtime: BoardToolRuntime,
+  context: ToolContextLike,
+): Promise<HostOperationContext> {
+  const hostOperation = await runtime.resolveHostOperationContext?.(String(context.sessionID));
+  if (!hostOperation) {
+    throw new BoardError(
+      "no host operation context for this session (no board-host-operation prompt block seen)",
+    );
+  }
+  return hostOperation;
+}
+
+async function postBoardHostOperationResult(
+  hostOperation: HostOperationContext,
+  outcome: HostOperationOutcome,
+): Promise<void> {
+  const payload: Record<string, unknown> = {
+    run_id: hostOperation.run_id,
+    card_id: hostOperation.card_id,
+    project_id: hostOperation.project_id,
+    operation: hostOperation.operation,
+    ok: outcome.ok,
+    result: outcome.result,
+    error: outcome.error,
+    duration_ms: outcome.duration_ms,
+    timed_out: outcome.timed_out,
+  };
+  let response: Response;
+  try {
+    response = await fetch(hostOperation.callback_url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${hostOperation.token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new BoardError(
+      redactToken(`could not reach board host operation callback: ${reason}`, hostOperation.token),
+    );
+  }
+  if (!response.ok) {
+    const raw = await response.text().catch(() => "");
+    throw new BoardError(
+      redactToken(
+        `host operation callback failed (HTTP ${response.status}): ${raw || "request failed"}`,
+        hostOperation.token,
+      ),
+      response.status,
+    );
+  }
+}
+
 async function postWorkflowResult(
   workflow: WorkflowContext,
   result: {
@@ -604,25 +722,5 @@ async function postWorkflowResult(
     duration_ms: result.duration_ms,
     timed_out: result.timed_out,
   };
-  let response: Response;
-  try {
-    response = await fetch(workflow.callback_url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${workflow.token}`,
-      },
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new BoardError(redactToken(`could not reach board workflow callback: ${reason}`, workflow.token));
-  }
-  if (!response.ok) {
-    const raw = await response.text().catch(() => "");
-    throw new BoardError(
-      redactToken(`workflow callback failed (HTTP ${response.status}): ${raw || "request failed"}`, workflow.token),
-      response.status,
-    );
-  }
+  await postWorkflowCallback(workflow, payload, "workflow");
 }

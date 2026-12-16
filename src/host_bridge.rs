@@ -295,6 +295,7 @@ pub async fn fs_exists(state: &AppState, ctx: &HostOperationContext, path: &str)
     }
 }
 
+#[allow(dead_code)]
 pub async fn fs_is_file(state: &AppState, ctx: &HostOperationContext, path: &str) -> bool {
     match state.host_bridge {
         HostBridgeMode::Local => Path::new(path).is_file(),
@@ -409,6 +410,7 @@ pub async fn fs_list_dir(
     }
 }
 
+#[allow(dead_code)]
 pub async fn fs_write_file(
     state: &AppState,
     ctx: &HostOperationContext,
@@ -432,6 +434,7 @@ pub async fn fs_write_file(
     }
 }
 
+#[allow(dead_code)]
 pub async fn fs_make_dirs(
     state: &AppState,
     ctx: &HostOperationContext,
@@ -450,6 +453,7 @@ pub async fn fs_make_dirs(
     }
 }
 
+#[allow(dead_code)]
 pub async fn fs_remove_path(
     state: &AppState,
     ctx: &HostOperationContext,

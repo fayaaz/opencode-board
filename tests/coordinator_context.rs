@@ -137,7 +137,11 @@ async fn fake_session_messages(
                 "time": { "created": 1000.0 + index as f64 },
             });
             if role == "assistant" {
-                item["finish"] = json!(if index + 1 == total { "stop" } else { "tool-calls" });
+                item["finish"] = json!(if index + 1 == total {
+                    "stop"
+                } else {
+                    "tool-calls"
+                });
             }
             item
         })
@@ -333,7 +337,10 @@ async fn external_changes_visible_on_followup_as_compact_delta() {
     let landing = create_card_ok(&s, "Landing card").await;
     let landing_id = id_of(&landing);
 
-    queue_replies(&s.fake, vec!["first reply".to_owned(), "second reply".to_owned()]);
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
     let (status, body) = post_chat(&s, "first turn").await;
     assert_eq!(status, StatusCode::OK, "first turn: {body}");
 
@@ -350,7 +357,13 @@ async fn external_changes_visible_on_followup_as_compact_delta() {
     let agents_dir = s.dir.join(".opencode").join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir");
     std::fs::write(agents_dir.join("brand-new-agent.md"), "---\ndescription: New\nmodel: opencode-go/deepseek-v4.1-flash\nmax_concurrent: 1\n---\n\nNew agent.\n").expect("agent file");
-    let (status, _h, sync) = post_json(s.app.clone(), &format!("/api/projects/{}/agents/sync", s.project_id), &json!({}), Some(&s.cookie)).await;
+    let (status, _h, sync) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/agents/sync", s.project_id),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "sync agents: {sync}");
 
     let (status, body) = post_chat(&s, "what changed?").await;
@@ -364,14 +377,38 @@ async fn external_changes_visible_on_followup_as_compact_delta() {
         lower.contains("delta") || lower.contains("since your last turn"),
         "turn 2 should be framed as a delta since the last turn, got:\n{turn2}"
     );
-    assert!(turn2.contains("External new card"), "turn 2 should name the externally created card, got:\n{turn2}");
-    assert!(turn2.contains(&external_id), "turn 2 should carry the new card id, got:\n{turn2}");
-    assert!(turn2.contains(&moving_id), "turn 2 should carry the moved card id, got:\n{turn2}");
-    assert!(lower.contains("moved") || turn2.contains("ready"), "turn 2 should say the card moved / is ready, got:\n{turn2}");
-    assert!(turn2.contains(&landing_id), "turn 2 should carry the landing-changed card, got:\n{turn2}");
-    assert!(lower.contains("landing"), "turn 2 should mention the landing change, got:\n{turn2}");
-    assert!(turn2.contains("brand-new-agent"), "turn 2 should name the new agent, got:\n{turn2}");
-    assert!(turn2.contains("what changed?"), "turn 2 carries the user message, got:\n{turn2}");
+    assert!(
+        turn2.contains("External new card"),
+        "turn 2 should name the externally created card, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains(&external_id),
+        "turn 2 should carry the new card id, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains(&moving_id),
+        "turn 2 should carry the moved card id, got:\n{turn2}"
+    );
+    assert!(
+        lower.contains("moved") || turn2.contains("ready"),
+        "turn 2 should say the card moved / is ready, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains(&landing_id),
+        "turn 2 should carry the landing-changed card, got:\n{turn2}"
+    );
+    assert!(
+        lower.contains("landing"),
+        "turn 2 should mention the landing change, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("brand-new-agent"),
+        "turn 2 should name the new agent, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("what changed?"),
+        "turn 2 carries the user message, got:\n{turn2}"
+    );
     // Compact: no full system prompt resend, no unchanged seed card.
     assert!(
         !turn2.contains("You are the board coordinator"),
@@ -392,7 +429,10 @@ async fn external_changes_visible_on_followup_as_compact_delta() {
 #[tokio::test]
 async fn expired_token_reprimes_credentials_on_followup() {
     let s = setup().await;
-    queue_replies(&s.fake, vec!["first reply".to_owned(), "second reply".to_owned()]);
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
     let (status, body) = post_chat(&s, "first turn").await;
     assert_eq!(status, StatusCode::OK, "first turn: {body}");
 
@@ -419,9 +459,13 @@ async fn expired_token_reprimes_credentials_on_followup() {
         lower.contains("expired") || lower.contains("rotat") || lower.contains("no longer"),
         "turn 2 should tell the coordinator its token expired/rotated, got:\n{turn2}"
     );
-    let second_token = extract_board_token(turn2)
-        .unwrap_or_else(|| panic!("turn 2 after expiry should carry a fresh BOARD_TOKEN=, got:\n{turn2}"));
-    assert_ne!(second_token, first_token, "turn 2 token must be freshly minted, got:\n{turn2}");
+    let second_token = extract_board_token(turn2).unwrap_or_else(|| {
+        panic!("turn 2 after expiry should carry a fresh BOARD_TOKEN=, got:\n{turn2}")
+    });
+    assert_ne!(
+        second_token, first_token,
+        "turn 2 token must be freshly minted, got:\n{turn2}"
+    );
     assert!(
         !turn2.contains("You are the board coordinator"),
         "token re-prime must not resend the full system prompt, got:\n{turn2}"
@@ -433,7 +477,10 @@ async fn upstream_compaction_triggers_full_reprime_with_retained_lost() {
     let s = setup().await;
     let card = create_card_ok(&s, "Surviving card").await;
     let card_id = id_of(&card);
-    queue_replies(&s.fake, vec!["first reply".to_owned(), "second reply".to_owned()]);
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
     let (status, body) = post_chat(&s, "first turn").await;
     assert_eq!(status, StatusCode::OK, "first turn: {body}");
 
@@ -451,12 +498,18 @@ async fn upstream_compaction_triggers_full_reprime_with_retained_lost() {
         turn2.contains("You are the board coordinator"),
         "after compaction the coordinator must be re-primed with instructions, got:\n{turn2}"
     );
-    assert!(turn2.contains(&card_id), "re-prime carries current board state, got:\n{turn2}");
+    assert!(
+        turn2.contains(&card_id),
+        "re-prime carries current board state, got:\n{turn2}"
+    );
     assert!(
         lower.contains("retain") && lower.contains("lost"),
         "re-prime should say what was retained vs lost, got:\n{turn2}"
     );
-    assert!(turn2.contains("BOARD_TOKEN="), "re-prime carries fresh credentials, got:\n{turn2}");
+    assert!(
+        turn2.contains("BOARD_TOKEN="),
+        "re-prime carries fresh credentials, got:\n{turn2}"
+    );
 }
 
 #[tokio::test]
@@ -464,22 +517,29 @@ async fn upstream_compaction_reprime_hides_instructions_from_visible_system_cont
     let s = setup().await;
     let card = create_card_ok(&s, "Surviving card").await;
     let card_id = id_of(&card);
-    queue_replies(&s.fake, vec!["first reply".to_owned(), "second reply".to_owned()]);
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
     let (status, first_body) = post_chat(&s, "first turn").await;
     assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
 
     // First priming is unchanged: upstream gets the full instructions and
     // the visible system_context still carries them.
     let prompts_after_first = fake_prompt_texts(&s.fake);
-    assert_eq!(prompts_after_first.len(), 1, "prompts: {prompts_after_first:?}");
+    assert_eq!(
+        prompts_after_first.len(),
+        1,
+        "prompts: {prompts_after_first:?}"
+    );
     assert!(
         prompts_after_first[0].contains("You are the board coordinator"),
         "first (new-session) priming must send full instructions upstream, got:\n{}",
         prompts_after_first[0]
     );
-    let first_context = first_body["system_context"]
-        .as_str()
-        .unwrap_or_else(|| panic!("first response should include string system_context: {first_body}"));
+    let first_context = first_body["system_context"].as_str().unwrap_or_else(|| {
+        panic!("first response should include string system_context: {first_body}")
+    });
     assert!(
         first_context.contains("You are the board coordinator"),
         "first-turn system_context must still contain the coordinator instructions, got:\n{first_context}"
@@ -553,7 +613,10 @@ async fn no_change_followup_stays_compact_token_budget() {
         create_card_ok(&s, &title).await;
         titles.push(title);
     }
-    queue_replies(&s.fake, vec!["first reply".to_owned(), "second reply".to_owned()]);
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
     let (status, body) = post_chat(&s, "first turn").await;
     assert_eq!(status, StatusCode::OK, "first turn: {body}");
     let (status, body) = post_chat(&s, "second turn").await;
@@ -600,7 +663,10 @@ async fn primed_snapshot_jsons(s: &Setup) -> Vec<String> {
     .expect("primed snapshots load");
     pool.close().await;
     rows.iter()
-        .map(|row| row.get::<Option<String>, _>("primed_snapshot_json").unwrap_or_default())
+        .map(|row| {
+            row.get::<Option<String>, _>("primed_snapshot_json")
+                .unwrap_or_default()
+        })
         .collect()
 }
 
@@ -661,7 +727,10 @@ async fn priming_snapshot_omits_done_cards_with_count_summary() {
 
     // The persisted primed snapshot must not grow with done cards either.
     let snapshots = primed_snapshot_jsons(&s).await;
-    assert!(!snapshots.is_empty(), "a primed snapshot should be persisted");
+    assert!(
+        !snapshots.is_empty(),
+        "a primed snapshot should be persisted"
+    );
     for snapshot in &snapshots {
         assert!(
             !snapshot.contains(&done_one_id) && !snapshot.contains("First finished priming card"),
@@ -837,14 +906,16 @@ async fn missing_stored_reply_is_detected_as_divergence_and_reconciled() {
     let pool = sqlx::SqlitePool::connect(&s.db_url)
         .await
         .expect("test pool connects");
-    let deleted = sqlx::query(
-        "DELETE FROM chat_messages WHERE project_id = ? AND role = 'coordinator'",
-    )
-    .bind(&s.project_id)
-    .execute(&pool)
-    .await
-    .expect("deleting stored coordinator reply succeeds");
-    assert!(deleted.rows_affected() > 0, "a stored coordinator reply existed");
+    let deleted =
+        sqlx::query("DELETE FROM chat_messages WHERE project_id = ? AND role = 'coordinator'")
+            .bind(&s.project_id)
+            .execute(&pool)
+            .await
+            .expect("deleting stored coordinator reply succeeds");
+    assert!(
+        deleted.rows_affected() > 0,
+        "a stored coordinator reply existed"
+    );
     pool.close().await;
 
     let (status, body) = post_chat(&s, "second turn").await;
@@ -987,5 +1058,200 @@ async fn changed_settings_followup_surfaces_project_settings_delta() {
         turn2.matches("\"workflow_prompted\"").count() <= 1,
         "changed-settings follow-up should surface the settings delta at most \
          once, not as repeated full Project settings blocks, got:\n{turn2}"
+    );
+}
+
+#[tokio::test]
+async fn upstream_compaction_without_stored_messages_hides_instructions() {
+    // Recurrence of OPENCO-143: a coordinator session can point at an
+    // upstream session with history while the board stores no chat messages
+    // for it (session switch/import, archived transcript, recovered turn).
+    // After upstream compaction this is still a re-prime: upstream must
+    // receive the full instructions for continuity, but they are internal
+    // priming and must never be rendered as visible board context.
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, first_body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
+
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool connects");
+    sqlx::query("DELETE FROM chat_messages")
+        .execute(&pool)
+        .await
+        .expect("clearing stored messages succeeds");
+    pool.close().await;
+
+    // Upstream compaction/reset: the transcript loses the priming turn.
+    s.fake.lock().expect("fake lock").messages.clear();
+
+    let (status, body) = post_chat(&s, "second turn").await;
+    assert_eq!(status, StatusCode::OK, "second turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts: {prompts:?}");
+    let turn2 = &prompts[1];
+    assert!(
+        turn2.contains("You are the board coordinator"),
+        "the coordinator contract must still be sent upstream after compaction, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("Context note: this coordinator session was re-primed"),
+        "a re-prime without stored messages must carry the re-prime context note \
+         (the visible-transcript anchor), got:\n{turn2}"
+    );
+
+    let context = body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("second response should include string system_context: {body}"));
+    assert!(
+        !context.contains("You are the board coordinator"),
+        "re-prime system_context must NOT contain the coordinator instructions, got:\n{context}"
+    );
+    assert!(
+        !context.contains("Valid list_kind values"),
+        "re-prime system_context must NOT contain the instructions tail (Valid list_kind values), got:\n{context}"
+    );
+    assert!(
+        context.contains("Project:"),
+        "re-prime system_context should start at the Project: line with visible board context, got:\n{context}"
+    );
+    assert!(
+        context.contains("Context note: this coordinator session was re-primed"),
+        "re-prime system_context must keep the visible re-prime context note, got:\n{context}"
+    );
+}
+
+#[tokio::test]
+async fn first_prime_of_a_new_local_session_keeps_instructions_visible() {
+    // Guard for the re-prime rule above: a brand-new local coordinator
+    // session (new upstream session) is a first prime, not a re-prime.
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, first_body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
+
+    let (status, _h, created) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat/sessions", s.project_id),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "new coordinator session: {created}"
+    );
+    let new_local_id = created["id"]
+        .as_str()
+        .or_else(|| created["session"]["id"].as_str())
+        .unwrap_or_else(|| panic!("new session response should name its id: {created}"))
+        .to_owned();
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat", s.project_id),
+        &json!({ "message": "hello new session", "coordinator_session_id": new_local_id }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "new-session turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    let turn = prompts.last().expect("a prompt was sent");
+    assert!(
+        turn.contains("You are the board coordinator"),
+        "a new upstream session still receives the full priming prompt, got:\n{turn}"
+    );
+    assert!(
+        !turn.contains("Context note: this coordinator session was re-primed"),
+        "a genuinely new session is a first prime, not a re-prime, got:\n{turn}"
+    );
+    let context = body["system_context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("response should include string system_context: {body}"));
+    assert!(
+        context.contains("You are the board coordinator"),
+        "first-prime system_context keeps the instructions visible (unchanged behaviour), got:\n{context}"
+    );
+}
+
+#[tokio::test]
+async fn session_switch_reprime_hides_instructions_from_visible_system_context() {
+    // A session switch activates a local coordinator session that points at
+    // an existing upstream session but stores no messages of its own. After
+    // compaction, the full instructions still go upstream (continuity) but
+    // must not become visible board context (OPENCO-143 recurrence).
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec!["first reply".to_owned(), "second reply".to_owned()],
+    );
+    let (status, first_body) = post_chat(&s, "first turn").await;
+    assert_eq!(status, StatusCode::OK, "first turn: {first_body}");
+    let upstream_id = first_body["session_id"]
+        .as_str()
+        .expect("first response should name the upstream session")
+        .to_owned();
+
+    let pool = sqlx::SqlitePool::connect(&s.db_url)
+        .await
+        .expect("test pool connects");
+    sqlx::query(
+        "INSERT INTO coordinator_chat_sessions \
+         (id, project_id, session_id, title, is_active, created_at, updated_at) \
+         VALUES ('switched-session', ?, ?, NULL, 0, ?, ?)",
+    )
+    .bind(&s.project_id)
+    .bind(&upstream_id)
+    .bind("2026-01-01T00:00:00+00:00")
+    .bind("2026-01-01T00:00:00+00:00")
+    .execute(&pool)
+    .await
+    .expect("seeding a switched coordinator session succeeds");
+    pool.close().await;
+
+    // Upstream compaction/reset after the switch.
+    s.fake.lock().expect("fake lock").messages.clear();
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/coordinator-chat", s.project_id),
+        &json!({ "message": "after switch", "coordinator_session_id": "switched-session" }),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "switched turn: {body}");
+
+    let prompts = fake_prompt_texts(&s.fake);
+    assert_eq!(prompts.len(), 2, "prompts: {prompts:?}");
+    let turn2 = &prompts[1];
+    assert!(
+        turn2.contains("You are the board coordinator"),
+        "the switched session must still be re-primed upstream, got:\n{turn2}"
+    );
+    assert!(
+        turn2.contains("Context note: this coordinator session was re-primed"),
+        "the switched re-prime must carry the visible-transcript anchor note, got:\n{turn2}"
+    );
+
+    let context = body["system_context"].as_str().unwrap_or_else(|| {
+        panic!("switched response should include string system_context: {body}")
+    });
+    assert!(
+        !context.contains("You are the board coordinator"),
+        "switched re-prime system_context must NOT contain the coordinator instructions, got:\n{context}"
+    );
+    assert!(
+        context.contains("Project:"),
+        "switched re-prime system_context should keep the board snapshot, got:\n{context}"
     );
 }

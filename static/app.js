@@ -3647,6 +3647,7 @@ function handleSessionStreamEvent(data) {
         data,
         coordinatorStreamState
       );
+      noteCoordinatorLiveTurnMessage(chatStreamPartIds(data).messageId);
       renderSessionTranscript(
         coordinatorTranscriptMessages,
         $("coordinator-chat-messages"),
@@ -3858,19 +3859,26 @@ function renderCoordinatorChatMessage(message) {
   el.appendChild(meta);
   const body = document.createElement("div");
   body.className = "coordinator-chat-body";
+  const isUser = message.role === "user";
+  // A stored user body may be the raw upstream coordinator prompt (the
+  // direct-sync import or a recovered turn): show only the user's own text,
+  // never the board-added priming instructions, and use the same text for
+  // Edit/Retry.
+  const parsedPrompt = isUser ? parseCoordinatorUserPrompt(message.body || "") : null;
+  const displayText = parsedPrompt ? parsedPrompt.userText : (message.body || "");
   // Stored turns carry their full upstream parts: render them through
   // the shared session message renderer (tool/reasoning/step parts)
   // so the fallback history matches the live transcript even when
   // the upstream transcript fetch fails.
   const storedParts = Array.isArray(message.parts) ? message.parts : null;
-  if (storedParts && storedParts.length && message.role !== "user") {
+  if (storedParts && storedParts.length && !isUser) {
     const rendered = sessionMessageElement(
       { type: "assistant", content: storedParts },
       null
     );
-    body.innerHTML = rendered ? rendered.innerHTML : chatMessageHtml(message.body || "");
+    body.innerHTML = rendered ? rendered.innerHTML : chatMessageHtml(displayText);
   } else {
-    body.innerHTML = chatMessageHtml(message.body || "");
+    body.innerHTML = chatMessageHtml(displayText);
     // Stored user turns keep metadata-only file parts: render them so the
     // fallback history still shows attachments when the upstream
     // transcript fetch is unavailable.
@@ -3878,7 +3886,7 @@ function renderCoordinatorChatMessage(message) {
     if (files.length) body.insertAdjacentHTML("beforeend", sessionFilesHtml(files));
   }
   el.appendChild(body);
-  if (message.role === "user") {
+  if (isUser) {
     const contextHtml = systemContextNoteHtml(
       message.system_context || message.systemContext || ""
     );
@@ -3889,13 +3897,13 @@ function renderCoordinatorChatMessage(message) {
       if (contextEl) el.appendChild(contextEl);
     }
   }
-  if (message.role === "user") {
+  if (isUser) {
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "coordinator-chat-edit-btn chat-message-edit-btn";
     editBtn.textContent = "Edit";
     editBtn.addEventListener("click", () => {
-      editChatMessage("coordinator", message.body || "");
+      editChatMessage("coordinator", displayText);
     });
     el.appendChild(editBtn);
     const retryBtn = document.createElement("button");
@@ -3903,7 +3911,7 @@ function renderCoordinatorChatMessage(message) {
     retryBtn.className = "coordinator-chat-retry-btn chat-message-retry-btn";
     retryBtn.textContent = "Retry";
     retryBtn.addEventListener("click", () => {
-      resendChatMessage(message.body || "");
+      resendChatMessage(displayText);
     });
     el.appendChild(retryBtn);
   }
@@ -4034,6 +4042,7 @@ function appendOptimisticChatMessage(messageText, key) {
   listEl.appendChild(el);
   fadeInNewChatMessages(listEl, ".coordinator-chat-message-user");
   const typing = showCoordinatorChatTyping("Coordinator is thinking…");
+  positionCoordinatorOptimisticBubble(listEl);
   if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
   return typing;
 }
@@ -4060,6 +4069,7 @@ function removeCoordinatorChatOptimistic(key) {
 
 function clearCoordinatorChatProvisional() {
   const listEl = $("coordinator-chat-messages");
+  clearCoordinatorLiveTurnMessages();
   if (!listEl) return;
   listEl
     .querySelectorAll(".coordinator-chat-typing, .coordinator-chat-optimistic, .coordinator-chat-live-transcript")
@@ -4076,6 +4086,105 @@ function clearCoordinatorChatLiveHolders(listEl) {
   if (!el) return;
   el.querySelectorAll(":scope > .coordinator-chat-live-transcript")
     .forEach((holder) => holder.remove());
+}
+
+// Messages that streamed into the coordinator transcript during the pending
+// turn (per-part session events and live partials). They belong to the
+// assistant side of the turn, i.e. BELOW the optimistic user bubble.
+const coordinatorLiveTurnMessageKeys = new Set();
+
+function noteCoordinatorLiveTurnMessage(messageId) {
+  const id = String(messageId || "");
+  if (id) coordinatorLiveTurnMessageKeys.add("s:" + id);
+}
+
+function clearCoordinatorLiveTurnMessages() {
+  coordinatorLiveTurnMessageKeys.clear();
+}
+
+// Content fingerprint of a live/durable transcript message: type + text +
+// tool lifecycle fields only, so the same upstream progress compares equal
+// across the two delivery channels (chat_partial items vs merged session
+// events) even though their raw JSON shape differs.
+function chatLiveContentFingerprint(message) {
+  const parts = Array.isArray(message && message.content)
+    ? message.content
+    : Array.isArray(message && message.parts) ? message.parts : null;
+  if (!parts) return chatSigOf(sessionTextOf(message));
+  return parts
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (!part || typeof part !== "object") return String(part || "");
+      const state = part.state && typeof part.state === "object" ? part.state : {};
+      const type = String(part.type || "");
+      // Reasoning's transient "thinking" marker is a render hint, not
+      // content: the live item and the merged event copy differ only there.
+      const status = type === "tool" ? String(state.status || part.status || "") : "";
+      return [
+        type,
+        String(part.text || ""),
+        String(part.tool || part.name || ""),
+        status,
+        typeof state.input === "string" ? state.input : chatSigOf(state.input),
+        typeof state.output === "string" ? state.output : chatSigOf(state.output),
+      ].join("\u0001");
+    })
+    .join("\u0002");
+}
+
+// Is this live item already rendered in the main coordinator transcript with
+// the same content? Rendering it again in the live holder would duplicate the
+// assistant rows and then flash them away on the next session event.
+function chatLiveItemRepresented(item) {
+  const key = sessionMessageKey(item);
+  if (!key) return false;
+  const fingerprint = chatLiveContentFingerprint(item);
+  return (coordinatorTranscriptMessages || []).some(
+    (message) =>
+      sessionMessageKey(message) === key &&
+      chatLiveContentFingerprint(message) === fingerprint
+  );
+}
+
+// Keep the pending turn's optimistic user bubble above every row that belongs
+// to the assistant/progress side of that turn: streamed live messages, the
+// live-transcript holder, the typing row and the coordinator turn status.
+// The existing node is only moved (never re-created), so its DOM identity is
+// preserved and no enter animation can replay; nothing moves when the order
+// is already right.
+function positionCoordinatorOptimisticBubble(listEl) {
+  const el = listEl || $("coordinator-chat-messages");
+  if (!el || !el.children) return;
+  const optimisticNodes = Array.from(
+    el.querySelectorAll(":scope > .coordinator-chat-optimistic")
+  );
+  if (!optimisticNodes.length) return;
+  let anchor = null;
+  for (const child of Array.from(el.children)) {
+    if (!child || optimisticNodes.indexOf(child) >= 0) continue;
+    const cls = child.classList;
+    if (
+      cls &&
+      (cls.contains("coordinator-chat-live-transcript") ||
+        cls.contains("coordinator-chat-typing") ||
+        cls.contains("coordinator-chat-turn"))
+    ) {
+      anchor = child;
+      break;
+    }
+    const key = child.dataset ? String(child.dataset.chatKey || "") : "";
+    if (key && coordinatorLiveTurnMessageKeys.has(key)) {
+      anchor = child;
+      break;
+    }
+  }
+  if (!anchor) return;
+  const children = Array.from(el.children);
+  for (const optimistic of optimisticNodes) {
+    if (children.indexOf(anchor) < children.indexOf(optimistic)) {
+      el.insertBefore(optimistic, anchor);
+    }
+  }
 }
 
 // Attach the board-added system context returned by the coordinator-chat
@@ -4190,6 +4299,7 @@ async function sendCoordinatorChatMessage(message, files, target) {
   if (isCurrentTarget()) {
     setCoordinatorChatInterruptVisible(true);
     setCoordinatorChatStatus(true);
+    clearCoordinatorLiveTurnMessages();
     appendOptimisticChatMessage(message, optimisticKey);
   }
   let turnId = "";
@@ -4538,6 +4648,9 @@ function handleCoordinatorChatPartial(data) {
   const liveItems = Array.isArray(data.messages) && data.messages.length ? data.messages : null;
   const liveParts = Array.isArray(data.parts) && data.parts.length ? data.parts : null;
   if (liveItems || liveParts) {
+    if (liveItems) {
+      liveItems.forEach((item) => noteCoordinatorLiveTurnMessage(item && item.id));
+    }
     const stickToBottom = updateChatNearBottom(listEl);
     listEl
       .querySelectorAll(":scope > .coordinator-chat-typing")
@@ -4550,13 +4663,26 @@ function handleCoordinatorChatPartial(data) {
       liveEl.dataset.liveCoordinatorTranscript = "true";
       listEl.appendChild(liveEl);
     }
-    const items = liveItems || [{ id: "live-partial", type: "assistant", content: liveParts }];
+    let items = liveItems || [{ id: "live-partial", type: "assistant", content: liveParts }];
+    if (liveItems) {
+      items = liveItems.filter((item) => !chatLiveItemRepresented(item));
+      if (!items.length) {
+        // Everything the partial carries is already on screen in the main
+        // transcript: keep the holder out instead of duplicating it for one
+        // frame and yanking it away on the next event.
+        listEl
+          .querySelectorAll(":scope > .coordinator-chat-live-transcript")
+          .forEach((holder) => holder.remove());
+        return;
+      }
+    }
     renderChatMessages(items, liveEl, { surface: "coordinator" });
     const liveActivityParts = [];
     items.forEach((item) => {
       (transcriptMessageParts(item) || []).forEach((part) => liveActivityParts.push(part));
     });
     setCoordinatorChatStatus(true, chatActivityLabelFromParts(liveActivityParts));
+    positionCoordinatorOptimisticBubble(listEl);
     if (stickToBottom) listEl.scrollTop = listEl.scrollHeight;
     return;
   }
@@ -4593,6 +4719,7 @@ function handleCoordinatorChatMessageEvent(data) {
       coordinatorChatPendingTurn = false;
       coordinatorChatSendInFlight = false;
       coordinatorChatPendingTurnId = null;
+      clearCoordinatorLiveTurnMessages();
     }
     await loadCoordinatorChat(pid).catch(() => {});
     if (wasPending) {
@@ -4625,6 +4752,7 @@ function restoreCoordinatorChatTurnState(turns, userTexts) {
   if (!pending.length) {
     // No durable pending turn: only clear state this function owns (never
     // a live in-flight POST, whose finally handler settles it).
+    clearCoordinatorLiveTurnMessages();
     if (!coordinatorChatSendInFlight) {
       coordinatorChatPendingTurn = false;
       coordinatorChatPendingTurnId = null;
@@ -4652,6 +4780,7 @@ function restoreCoordinatorChatTurnState(turns, userTexts) {
   // The stored/transcript echo may already represent this text: drop the
   // restored bubble in that case (same rule as a live optimistic node).
   dropCoordinatorChatOptimisticIfRepresented($("coordinator-chat-messages"), userTexts || []);
+  positionCoordinatorOptimisticBubble($("coordinator-chat-messages"));
 }
 
 // Render the additive `turns` array returned by the messages endpoint:
@@ -4713,6 +4842,7 @@ function renderCoordinatorChatTurns(listEl, pid, turns) {
     if (anchor) listEl.insertBefore(el, anchor);
     else listEl.appendChild(el);
   }
+  positionCoordinatorOptimisticBubble(listEl);
 }
 
 function coordinatorInboxActiveItems() {
@@ -5239,6 +5369,7 @@ async function loadCoordinatorChat(projectId) {
         jumpButtonId: "coordinator-chat-jump-latest",
         enterClass: "chat-enter",
       });
+      positionCoordinatorOptimisticBubble(listEl);
     }
   }
   if (!isCurrent()) return;
@@ -6837,6 +6968,237 @@ function renderBoard(data) {
   renderBoardSortControls();
 }
 
+// BEGIN quick-view-pure
+// Pure, DOM-free quick-view helpers. tests/quick_view_pure.rs extracts this
+// block and executes it with node/gjs, so keep it self-contained: no DOM and
+// no other app.js helpers.
+function qvString() {
+  for (let i = 0; i < arguments.length; i += 1) {
+    const value = arguments[i];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function quickViewTicketKey(card) {
+  if (!card || typeof card !== "object") return "";
+  return qvString(card.ticket_key, card.ticketKey, card.key, card.slug);
+}
+
+// Local, maintainable model-logo registry: provider id -> badge identity and
+// a tiny inline mark. Never an external image URL, so a missing network or a
+// renamed provider can never break the quick view; unknown providers fall
+// back to initials.
+const MODEL_LOGO_INFO = {
+  anthropic: { label: "Anthropic", initials: "A", color: "#d97757", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 14.5 14h-3.2L8 6.7 4.7 14H1.5Z" fill="currentColor"/></svg>' },
+  openai: { label: "OpenAI", initials: "O", color: "#10a37f", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2 14 4.6v6.8L8 14.8 2 11.4V4.6Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>' },
+  google: { label: "Google", initials: "G", color: "#4285f4", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h5" stroke="currentColor" stroke-width="1.6"/></svg>' },
+  openrouter: { label: "OpenRouter", initials: "OR", color: "#6467f2", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12M8 2v12" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2.4" fill="currentColor"/></svg>' },
+  deepseek: { label: "DeepSeek", initials: "DS", color: "#4d6bfe", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 10c2-5 8-7 12-4-2 0-3 1-4 2 1 1 2 2 2 4-3 1-7 0-10-2Z" fill="currentColor"/></svg>' },
+  meta: { label: "Meta", initials: "M", color: "#0866ff", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 9c1-4 3-5 5-4 1 0 2 2 3 4 1-2 2-4 3-4 2-1 3 0 3 4 0 3-2 4-3 3-1 0-2-2-3-4-1 2-2 4-3 4-2 1-3 0-3-3Z" fill="currentColor"/></svg>' },
+  mistral: { label: "Mistral", initials: "Mi", color: "#ff7000", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 13V5l2-2h2v3h4V3h2l2 2v8Z" fill="currentColor"/></svg>' },
+  qwen: { label: "Qwen", initials: "Q", color: "#615ced", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 9l3 3" stroke="currentColor" stroke-width="1.8"/></svg>' },
+  xai: { label: "xAI", initials: "X", color: "#cbd5e1", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13" stroke="currentColor" stroke-width="1.8"/></svg>' },
+  subq: { label: "SubQ", initials: "S", color: "#0ea5e9", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 5c-1-1-2.5-1.4-4-1-2 .6-3 2-2.4 4 .5 1.6 2 2.4 4 2.4 1.6 0 3-.6 3.6-1.8" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>' },
+};
+
+function modelLogoInfo(providerId, modelId) {
+  const provider = String(providerId || "").trim().toLowerCase();
+  const model = String(modelId || "").trim();
+  const known = MODEL_LOGO_INFO[provider];
+  if (known) {
+    return {
+      key: provider,
+      label: known.label,
+      initials: known.initials,
+      color: known.color,
+      svg: known.svg,
+      fallback: false,
+    };
+  }
+  const initials = ((provider ? provider[0] : "?") + (model ? model[0] : "")).toUpperCase();
+  return {
+    key: provider || "unknown",
+    label: provider ? provider + (model ? " · " + model : "") : (model || "unknown model"),
+    initials: initials || "?",
+    color: "#6b7280",
+    svg: "",
+    fallback: true,
+  };
+}
+
+function quickViewRoleLabel(role) {
+  if (role === "implementer") return "Implementer";
+  if (role === "reviewer") return "Reviewer";
+  if (role === "subagent") return "Subagent";
+  return "Agent";
+}
+
+const QUICK_VIEW_RUNNING_STATUSES = ["running", "active", "in_progress", "reviewing", "pending"];
+
+function quickViewNodeRunning(node) {
+  if (!node) return false;
+  if (node.running === true) return true;
+  if (node.running === false) return false;
+  const status = typeof node.status === "string" ? node.status.toLowerCase() : "";
+  return QUICK_VIEW_RUNNING_STATUSES.indexOf(status) !== -1;
+}
+
+function quickViewMotionClass(running, reducedMotion) {
+  if (!running) return "";
+  return reducedMotion ? "running reduced-motion" : "running";
+}
+
+function qvModelLabel(node) {
+  if (!node || !node.model_id) return "default model";
+  const base = node.provider_id ? node.provider_id + "/" + node.model_id : node.model_id;
+  return node.variant ? base + "#" + node.variant : base;
+}
+
+function qvNormalizeNode(raw, role, parentId) {
+  const node = raw && typeof raw === "object" ? raw : {};
+  const id = qvString(node.id, node.session_id, node.sessionId);
+  return {
+    id: id,
+    parent_id: qvString(node.parent_id, node.parentID, node.parentId) || parentId || "",
+    role: qvString(node.role) || role || "subagent",
+    agent: qvString(node.agent, node.agent_slug, node.agentSlug),
+    provider_id: qvString(node.provider_id, node.providerID, node.providerId),
+    model_id: qvString(node.model_id, node.modelID, node.modelId),
+    variant: qvString(node.variant),
+    status: qvString(node.status),
+    round: typeof node.round === "number" ? node.round : null,
+    running: quickViewNodeRunning(node),
+    children: [],
+  };
+}
+
+function qvDecorateNode(node) {
+  node.logo = modelLogoInfo(node.provider_id, node.model_id);
+  node.role_label = quickViewRoleLabel(node.role);
+  node.model_label = qvModelLabel(node);
+  return node;
+}
+
+// Implementer and reviewer roots plus the nested subagent tree. Prefers the
+// backend `quick_view` payload and degrades to flat card fields / live child
+// ids, so old cards and old board responses still render.
+function quickViewTree(card) {
+  if (!card || typeof card !== "object") return [];
+  const qv = card.quick_view && typeof card.quick_view === "object" ? card.quick_view : {};
+  const implementerRaw = qv.implementer || {
+    id: card.session_id,
+    role: "implementer",
+    agent: card.agent_slug,
+    provider_id: card.agent_provider_id,
+    model_id: card.agent_model_id,
+    variant: card.agent_variant,
+    running: card.session_running === true,
+  };
+  const implementer = qvDecorateNode(qvNormalizeNode(implementerRaw, "implementer", ""));
+  implementer.running = quickViewNodeRunning(implementerRaw);
+
+  let reviewerRaw = qv.reviewer || null;
+  if (!reviewerRaw) {
+    const reviewSession = card.review_session && typeof card.review_session === "object" ? card.review_session : {};
+    const sessionId = qvString(card.review_session_id, card.reviewer_session_id, reviewSession.id, reviewSession.session_id);
+    const agent = qvString(card.review_agent, card.reviewer_agent, reviewSession.agent);
+    const status = qvString(card.review_status, reviewSession.status);
+    if (sessionId || agent || status) {
+      reviewerRaw = {
+        id: sessionId,
+        role: "reviewer",
+        agent: agent,
+        provider_id: qvString(card.review_provider_id, card.reviewer_provider_id, reviewSession.provider_id),
+        model_id: qvString(card.review_model, card.reviewer_model, reviewSession.model),
+        variant: qvString(card.review_variant, card.reviewer_variant, reviewSession.variant),
+        status: status,
+        round: typeof card.review_round === "number" ? card.review_round : (reviewSession.round || null),
+        running: status === "reviewing",
+      };
+    }
+  }
+  let reviewer = null;
+  if (reviewerRaw) {
+    reviewer = qvDecorateNode(qvNormalizeNode(reviewerRaw, "reviewer", ""));
+    reviewer.running = quickViewNodeRunning(reviewerRaw);
+  }
+
+  // Flatten subagent nodes (backend nested tree, flat live tree, or ids).
+  const flat = [];
+  function collect(nodes, parentId) {
+    (Array.isArray(nodes) ? nodes : []).forEach((raw) => {
+      const role = qvString(raw && raw.role) || "subagent";
+      const id = qvString(raw && raw.id, raw && raw.session_id);
+      if (role === "implementer") {
+        collect(raw && raw.children, id || parentId);
+        return;
+      }
+      if (role === "reviewer") return;
+      flat.push(qvNormalizeNode(raw, "subagent", parentId || implementer.id));
+      collect(raw && raw.children, id || parentId);
+    });
+  }
+  collect(qv.tree, implementer.id);
+  if (flat.length === 0) collect(card.live_session_tree, implementer.id);
+  if (flat.length === 0 && Array.isArray(card.live_child_session_ids)) {
+    card.live_child_session_ids.forEach((id) => {
+      if (typeof id === "string" && id) {
+        flat.push(qvNormalizeNode({ id: id, running: true }, "subagent", implementer.id));
+      }
+    });
+  }
+  const byId = {};
+  flat.forEach((node) => { if (node.id) byId[node.id] = node; });
+  flat.forEach((node) => {
+    const parent = (node.parent_id && byId[node.parent_id]) || implementer;
+    parent.children.push(qvDecorateNode(node));
+  });
+  return reviewer ? [implementer, reviewer] : [implementer];
+}
+
+function quickViewTreeRunning(nodes) {
+  return (Array.isArray(nodes) ? nodes : []).some((node) => {
+    if (!node) return false;
+    return node.running === true || quickViewTreeRunning(node.children);
+  });
+}
+// END quick-view-pure
+
+function nowAgentNodeHtml(node, reducedMotion) {
+  if (!node) return "";
+  const logo = node.logo || modelLogoInfo(node.provider_id, node.model_id);
+  const classes = ["now-agent-node"];
+  const motion = quickViewMotionClass(node.running, reducedMotion);
+  if (motion) classes.push.apply(classes, motion.split(" "));
+  const label = (node.role_label || quickViewRoleLabel(node.role)) + ": " +
+    (node.agent || "agent") + " · " + (node.model_label || "default model") +
+    (node.running ? " · running" : " · idle");
+  let html = '<span class="' + classes.join(" ") + '" data-role="' + escapeHtml(node.role || "agent") +
+    '" data-session-id="' + escapeHtml(node.id || "") + '" title="' + escapeHtml(label) +
+    '" aria-label="' + escapeHtml(label) + '">' +
+    '<span class="now-agent-connector" aria-hidden="true"></span>' +
+    '<span class="model-logo' + (logo.fallback ? " model-logo-fallback" : "") +
+    '" style="--model-logo-color:' + escapeHtml(logo.color) + '" title="' + escapeHtml(logo.label) +
+    '" aria-label="' + escapeHtml(logo.label) + '">' +
+    (logo.svg || escapeHtml(logo.initials)) +
+    "</span>" +
+    '<span class="now-agent-meta">' +
+    '<span class="now-agent-role">' + escapeHtml(node.role_label || quickViewRoleLabel(node.role)) + "</span>" +
+    '<span class="now-agent-name">' + escapeHtml(node.agent || "agent") + "</span>" +
+    '<span class="now-agent-model">' + escapeHtml(node.model_label || "default model") + "</span>" +
+    (node.round ? '<span class="now-agent-round">round ' + escapeHtml(String(node.round)) + "</span>" : "") +
+    "</span>" +
+    (node.running ? '<span class="now-agent-running-dot" aria-label="running"></span>' : "") +
+    "</span>";
+  if (node.children && node.children.length) {
+    html += '<span class="now-agent-children">' +
+      node.children.map((child) => nowAgentNodeHtml(child, reducedMotion)).join("") +
+      "</span>";
+  }
+  return html;
+}
+
 function renderBoardNowStrip(board) {
   const strip = $("board-now-strip");
   if (!strip) return;
@@ -6870,25 +7232,27 @@ function renderBoardNowStrip(board) {
     if (groupCards.length === 0) {
       html += '<span class="board-now-strip-empty now-strip-empty muted">none</span>';
     } else {
+      const reducedMotion = typeof window !== "undefined" && window.matchMedia
+        ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        : false;
       for (const card of groupCards) {
         const title = String(card.title || "(untitled)").trim() || "(untitled)";
-        const slug = card.agent_slug || card.pinned_agent_slug || card.pinned_slug || "";
-        const hasAgent = !!(slug || card.agent_id || card.pinned_agent_id ||
-          card.agent_provider_id || card.agent_model_id || card.model_id || card.pinned_model_id);
-        let agentLabel;
-        if (!hasAgent) {
-          agentLabel = "unassigned";
-        } else {
-          const displaySlug = slug ||
-            (card.pinned_agent_id ? "pinned agent" : card.agent_id || "agent");
-          agentLabel = displaySlug + " · " + cardModelLabel(card);
-        }
-        if (group.kind === "ready" && card.session_id) {
-          agentLabel += " · starting…";
-        }
-        html += '<button type="button" class="now-chip" data-card-id="' + escapeHtml(card.id) + '">' +
+        const ticket = quickViewTicketKey(card);
+        const tree = quickViewTree(card);
+        const running = quickViewTreeRunning(tree);
+        const chipClasses = ["now-chip"];
+        if (running) chipClasses.push("running");
+        const starting = group.kind === "ready" && card.session_id ? " · starting…" : "";
+        html += '<button type="button" class="' + chipClasses.join(" ") +
+          '" data-card-id="' + escapeHtml(card.id) + '" data-running="' + (running ? "true" : "false") + '">' +
+          '<span class="now-chip-head">' +
+          (ticket ? '<span class="now-chip-ticket">' + escapeHtml(ticket) + "</span>" : "") +
           '<span class="now-chip-title">' + escapeHtml(title) + "</span>" +
-          '<span class="now-chip-agent">' + escapeHtml(agentLabel) + "</span>" +
+          (starting ? '<span class="now-chip-starting">' + escapeHtml(starting.trim()) + "</span>" : "") +
+          "</span>" +
+          '<span class="now-agent-tree">' +
+          tree.map((node) => nowAgentNodeHtml(node, reducedMotion)).join("") +
+          "</span>" +
           "</button>";
       }
     }
@@ -10844,6 +11208,9 @@ function renderSessionTranscript(messages, container, card) {
   for (const child of patched.changed) rebindChatCopy(child);
   restoreChatFind(el, findSnapshot);
   restoreOpenDetails(el, openDetails);
+  if (isCoordinator && !isLiveCoordinatorHolder) {
+    positionCoordinatorOptimisticBubble(el);
+  }
 }
 
 function sessionMessagesRunning(messages) {

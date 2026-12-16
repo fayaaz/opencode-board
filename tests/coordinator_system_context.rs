@@ -178,6 +178,23 @@ __try("OPTIMISTIC_REPRIME_RAW", () => {
   });
   return el && el.innerHTML;
 });
+__try("STORED_REPRIME_RENDER", () => {
+  // A stored user message whose body is the raw upstream re-prime prompt
+  // (direct-sync import / recovered turn): the stored-history fallback must
+  // render the user's text, never the internal priming instructions.
+  const el = renderCoordinatorChatMessage({
+    role: "user", author_name: "Admin", body: REPRIME_PROMPT,
+  });
+  return el && el.innerHTML;
+});
+const EMPTY_STORED_REPRIME_CONTEXT = "Project: Alpha (/tmp/alpha)\nLists/cards:\n- [backlog] ALPHA-1 CARD-1 \"Surviving card\"\nBoard URL: http://127.0.0.1:8787/ — share this link with the user when they ask for a link to the board.\nContext note: this coordinator session was re-primed with the current board snapshot above because the upstream context was compacted/reset or its priming turn is no longer in the upstream transcript. Retained: no earlier board chat messages are stored for this session, and the snapshot above is the current board state. Lost: earlier upstream-only context (including the original priming turn) may no longer be available to you upstream; do not rely on remembering details that are not in this prompt or the retained transcript.";
+__try("OPTIMISTIC_EMPTY_STORED_REPRIME", () => {
+  const el = renderCoordinatorChatMessage({
+    role: "user", author_name: "Admin", body: "second turn",
+    system_context: EMPTY_STORED_REPRIME_CONTEXT,
+  });
+  return el && el.innerHTML;
+});
 "##;
 
 fn run_harness_once() -> Option<String> {
@@ -237,9 +254,9 @@ static HARNESS_OUTPUT: OnceLock<Option<String>> = OnceLock::new();
 fn harness_section(label: &str) -> Option<String> {
     let output = HARNESS_OUTPUT.get_or_init(run_harness_once).as_deref()?;
     let start_marker = format!("===SECTION:{label}===");
-    let start = output.find(&start_marker).unwrap_or_else(|| {
-        panic!("harness output should contain section {label}, got:\n{output}")
-    });
+    let start = output
+        .find(&start_marker)
+        .unwrap_or_else(|| panic!("harness output should contain section {label}, got:\n{output}"));
     let rest = &output[start + start_marker.len()..];
     let end = rest.find("===END:").unwrap_or(rest.len());
     Some(rest[..end].trim().to_owned())
@@ -300,11 +317,7 @@ async fn delta_prompt_renders_clean_user_bubble_and_separate_system_context_note
             "moved card CARD-1 from backlog to ready",
         ],
     );
-    assert_lacks(
-        &html,
-        "delta prompt render",
-        &["User message: Redeploy"],
-    );
+    assert_lacks(&html, "delta prompt render", &["User message: Redeploy"]);
     let bubble = user_bubble_html(&html);
     assert_contains_all(
         bubble,
@@ -331,7 +344,11 @@ async fn delta_prompt_renders_clean_user_bubble_and_separate_system_context_note
                 "moved card CARD-1 from backlog to ready",
             ],
         );
-        assert_lacks(&parsed, "parseCoordinatorUserPrompt(delta)", &["User message: Redeploy"]);
+        assert_lacks(
+            &parsed,
+            "parseCoordinatorUserPrompt(delta)",
+            &["User message: Redeploy"],
+        );
     }
 }
 
@@ -360,7 +377,10 @@ async fn snapshot_and_system_note_prompts_render_as_separate_system_context() {
     assert_lacks(
         snapshot_bubble,
         "snapshot prompt user bubble",
-        &["Board snapshot (no stored snapshot", "CARD-1 [ready] Fix login"],
+        &[
+            "Board snapshot (no stored snapshot",
+            "CARD-1 [ready] Fix login",
+        ],
     );
 
     let Some(note_html) = harness_section("SYSTEM_NOTE_RENDER") else {
@@ -413,7 +433,11 @@ async fn clean_followup_and_ordinary_messages_render_unchanged_without_context_n
     assert_lacks(
         &clean_html,
         "clean follow-up render",
-        &["sv-system-context", "System added board context", "User message:"],
+        &[
+            "sv-system-context",
+            "System added board context",
+            "User message:",
+        ],
     );
 
     let Some(card_html) = harness_section("ORDINARY_CARD_RENDER") else {
@@ -422,7 +446,10 @@ async fn clean_followup_and_ordinary_messages_render_unchanged_without_context_n
     assert_contains_all(
         &card_html,
         "ordinary card-session user render",
-        &["Please review this patch", "It touches the parser and tests"],
+        &[
+            "Please review this patch",
+            "It touches the parser and tests",
+        ],
     );
     assert_lacks(
         &card_html,
@@ -441,7 +468,10 @@ async fn clean_followup_and_ordinary_messages_render_unchanged_without_context_n
     assert_contains_all(
         &marker_html,
         "ordinary message containing marker-like text renders unchanged",
-        &["Here is the log you asked for:", "User message: hello world"],
+        &[
+            "Here is the log you asked for:",
+            "User message: hello world",
+        ],
     );
     assert_lacks(
         &marker_html,
@@ -570,7 +600,9 @@ async fn reprime_prompt_hides_coordinator_instructions_from_visible_system_conte
     // the backend stripped it) must also render without the instructions.
     if let Some(optimistic) = harness_section("OPTIMISTIC_REPRIME_RAW") {
         if optimistic.starts_with("__ERROR__") {
-            panic!("renderCoordinatorChatMessage threw on raw re-prime system_context: {optimistic}");
+            panic!(
+                "renderCoordinatorChatMessage threw on raw re-prime system_context: {optimistic}"
+            );
         }
         assert_contains_all(
             &optimistic,
@@ -676,6 +708,59 @@ async fn send_and_message_event_attach_system_context_to_optimistic_bubble() {
     assert_contains_all(
         helper_region,
         "attachCoordinatorChatOptimisticSystemContext",
-        &["coordinator-chat-optimistic", "sv-system-context", "systemContextNoteHtml"],
+        &[
+            "coordinator-chat-optimistic",
+            "sv-system-context",
+            "systemContextNoteHtml",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn stored_reprime_message_body_never_renders_coordinator_instructions() {
+    // Stored-history fallback (and the restored pending-turn bubble): a
+    // stored user body may be the raw upstream re-prime prompt when the
+    // exchange was imported by direct sync or recovered after a capture
+    // timeout. Rendering it verbatim put the full instructions block back in
+    // the visible coordinator chat (OPENCO-143 recurrence).
+    let Some(html) = harness_section("STORED_REPRIME_RENDER") else {
+        return;
+    };
+    if html.starts_with("__ERROR__") {
+        panic!("renderCoordinatorChatMessage threw on stored re-prime body: {html}");
+    }
+    assert_contains_all(&html, "stored re-prime render", &["second turn"]);
+    assert_lacks(
+        &html,
+        "stored re-prime render",
+        &[
+            "You are the board coordinator",
+            "Valid list_kind values",
+            "User message: second turn",
+        ],
+    );
+
+    // The re-prime context produced when the board stores no messages must
+    // still render its snapshot/context note (no instructions to hide).
+    let Some(optimistic) = harness_section("OPTIMISTIC_EMPTY_STORED_REPRIME") else {
+        return;
+    };
+    if optimistic.starts_with("__ERROR__") {
+        panic!("renderCoordinatorChatMessage threw on empty-stored re-prime context: {optimistic}");
+    }
+    assert_contains_all(
+        &optimistic,
+        "empty-stored re-prime context render",
+        &[
+            "second turn",
+            "sv-system-context",
+            "Project: Alpha",
+            "Context note: this coordinator session was re-primed",
+        ],
+    );
+    assert_lacks(
+        &optimistic,
+        "empty-stored re-prime context render",
+        &["You are the board coordinator", "Valid list_kind values"],
     );
 }

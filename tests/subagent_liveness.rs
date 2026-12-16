@@ -690,6 +690,67 @@ async fn parent_idle_child_active_stays_in_progress() {
     assert_eq!(live, vec!["ses_child"], "card: {card}");
 }
 
+/// Live child sessions are persisted with the agent/model identity the
+/// session list exposes, so the quick view can render the subagent tree
+/// (parent -> child -> grandchild) without an upstream call on the board path.
+#[tokio::test]
+async fn live_child_metadata_is_persisted_for_quick_view() {
+    let s = setup().await;
+    let (card_id, session_id) = dispatch_and_accept(&s).await;
+
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.active.remove(&session_id);
+        st.active.insert("ses_child".to_owned());
+        st.active.insert("ses_grand".to_owned());
+        st.session_list = json!({ "data": [
+            { "id": session_id, "projectID": "oc-1" },
+            { "id": "ses_child", "projectID": "oc-1", "parentID": session_id,
+              "agent": "tdd-tester",
+              "model": { "providerID": "deepseek", "id": "deepseek-v4" } },
+            { "id": "ses_grand", "projectID": "oc-1", "parentID": "ses_child",
+              "agent": "free-flint",
+              "model": { "providerID": "qwen", "id": "qwen3" } }
+        ]});
+    }
+
+    tick_ok(&s).await;
+    tick_ok(&s).await;
+
+    let card = fetch_card_ok(&s, &card_id).await;
+    let nodes = card["live_session_tree"]
+        .as_array()
+        .unwrap_or_else(|| panic!("live_session_tree should be an array: {card}"));
+    assert_eq!(nodes.len(), 2, "card: {card}");
+    let child = nodes
+        .iter()
+        .find(|node| node["id"] == json!("ses_child"))
+        .unwrap_or_else(|| panic!("child node missing: {card}"));
+    assert_eq!(child["parent_id"], json!(session_id));
+    assert_eq!(child["agent"], json!("tdd-tester"));
+    assert_eq!(child["provider_id"], json!("deepseek"));
+    assert_eq!(child["model_id"], json!("deepseek-v4"));
+    assert_eq!(child["running"], json!(true));
+    let grand = nodes
+        .iter()
+        .find(|node| node["id"] == json!("ses_grand"))
+        .unwrap_or_else(|| panic!("grandchild node missing: {card}"));
+    assert_eq!(grand["parent_id"], json!("ses_child"));
+    assert_eq!(grand["agent"], json!("free-flint"));
+    // The quick view nests the same flat nodes under the implementer.
+    let root = &card["quick_view"]["tree"][0];
+    assert_eq!(
+        root["children"][0]["id"],
+        json!("ses_child"),
+        "card: {card}"
+    );
+    assert_eq!(
+        root["children"][0]["children"][0]["id"],
+        json!("ses_grand"),
+        "card: {card}"
+    );
+}
+
 /// Parent idle, no active children, but the latest transcript still
 /// has a running tool part: stay in_progress.
 #[tokio::test]
