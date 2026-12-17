@@ -13,8 +13,13 @@
 //! Implementer-facing contract pinned here:
 //! - `static/index.html` contains `id="drawer-landing-row"` (drawer landing
 //!   status row, hidden by default).
-//! - `static/app.js` contains ALL of: `"landing_status"`,
-//!   `"Landing in progress"`, `"landing-badge"`.
+//! - `static/app.js` keeps internal identifiers `"landing_status"` /
+//!   `"landing-badge"`, but uses user-facing "merging" wording
+//!   (`"Merging in progress"`, `"Merging…"`, `"Merge failed"`, …) and no
+//!   longer contains the old `"Landing in progress"` / `"Landing failed"` /
+//!   `"Pre-landing hook:"` / `"Post-landing hook:"` strings.
+//! - `static/index.html` uses "merging" wording (`"<h3>Merging</h3>"`,
+//!   `"Merge strategy"`, `"Block merging (default, safest)"`, …).
 //! - `static/style.css` contains `".landing-badge"`.
 //! - app.js approve flow: on a 202 landing response the drawer STAYS open
 //!   showing landing progress (implementer choice of internal functions;
@@ -90,6 +95,22 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
     );
 }
 
+/// Assert `body` contains none of the needles, reporting every stale one
+/// (so a RED failure lists exactly which old user-facing strings remain).
+fn assert_contains_none(body: &str, uri: &str, needles: &[&str]) {
+    let present: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|needle| body.contains(needle))
+        .collect();
+    assert!(
+        present.is_empty(),
+        "{uri} should contain none of {needles:?}; still present: {present:?} \
+         (body is {} chars)",
+        body.chars().count()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 1. index.html has the drawer landing status row
 // ---------------------------------------------------------------------------
@@ -102,17 +123,73 @@ async fn index_has_landing_row() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. app.js surfaces landing status / progress / badge
+// 2. app.js surfaces merging status / progress / badge with user-facing
+//    "merge" wording, while keeping the internal landing identifiers intact.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn app_js_landing_feedback() {
     let app = test_app().await;
     let body = get_ok_text(app, "/app.js").await;
+    // Internal API/CSS identifiers stay compatible (card 74a599f0).
+    assert_contains_all(&body, "GET /app.js", &["landing_status", "landing-badge"]);
+    // New user-facing terminology.
     assert_contains_all(
         &body,
         "GET /app.js",
-        &["landing_status", "Landing in progress", "landing-badge"],
+        &[
+            "Merging in progress",
+            "Merge failed",
+            "Merging…",
+            "Merge needs your decision",
+            "Merged ",
+            "Merge needs input",
+            "Pre-merge hook:",
+            "Post-merge hook:",
+            "Post-merge agent:",
+            "Merge command:",
+            "no confident merge plan",
+        ],
+    );
+    // Old user-facing "Landing" wording is gone. Internal identifiers,
+    // function names, comments and `.opencode/landing.md` are intentionally
+    // not part of this assertion.
+    assert_contains_none(
+        &body,
+        "GET /app.js",
+        &[
+            "Landing in progress",
+            "Landing failed",
+            "Landing needs your decision",
+            "Landing needs input",
+            "Pre-landing hook:",
+            "Post-landing hook:",
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2b. index.html uses the new user-facing "merging" terminology in the
+//     drawer/status and project settings sections (card 74a599f0).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn index_html_merging_terminology() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/").await;
+    assert_contains_all(
+        &body,
+        "GET /",
+        &[
+            "<h3>Merging</h3>",
+            "Merge strategy",
+            "Pre-merge command",
+            "Post-merge command",
+            "Post-merge agent follow-up prompt",
+            "Require clean ticket worktree before merging",
+            "Send merge failures back to the card agent automatically",
+            "Block merging (default, safest)",
+        ],
     );
 }
 
@@ -205,16 +282,13 @@ async fn landing_send_to_agent_on_failure_settings_are_exposed_in_ui() {
         &html,
         "GET /",
         &[
-            // Project settings form checkbox.
+            // Project settings form checkbox (the single home for this setting).
             r#"id="project-landing-send-on-failure""#,
-            // First-approval landing setup modal checkbox.
-            r#"id="landing-setup-send-on-failure""#,
         ],
     );
+    // The separate first-approval landing-setup modal is gone: its checkbox
+    // must not survive as a duplicate/conflicting control (card 74a599f0).
+    assert_contains_none(&html, "GET /", &[r#"id="landing-setup-send-on-failure""#]);
     let js = get_ok_text(app, "/app.js").await;
-    assert_contains_all(
-        &js,
-        "GET /app.js",
-        &["send_to_agent_on_failure"],
-    );
+    assert_contains_all(&js, "GET /app.js", &["send_to_agent_on_failure"]);
 }

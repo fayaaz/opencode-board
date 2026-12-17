@@ -159,8 +159,12 @@ async fn checkbox_labels_are_inline_rows() {
         "checkbox and text should be vertically centred; rule: {label}"
     );
     assert!(
-        css.contains(".landing-setup-dialog label:not(.checkbox-label)"),
-        "the landing dialog's stacked-label rule must not override checkbox rows"
+        css.contains(".project-settings-dialog label:not(.checkbox-label)"),
+        "the project settings dialog's stacked-label rule must not override checkbox rows"
+    );
+    assert!(
+        !css.contains(".landing-setup-dialog"),
+        "the standalone landing-setup dialog is gone; its CSS hooks must not survive"
     );
 }
 
@@ -238,14 +242,14 @@ async fn card_and_drawer_action_rows_line_up() {
          rule: {note}"
     );
 
-    let landing = css_rule(&css, ".landing-setup-actions");
+    let settings = css_rule(&css, ".settings-actions");
     assert!(
-        has_declaration(landing, "justify-content", "flex-end"),
-        "modal footer actions should align to the right edge; rule: {landing}"
+        has_declaration(settings, "justify-content", "flex-end"),
+        "modal footer actions should align to the right edge; rule: {settings}"
     );
     assert!(
-        has_declaration(landing, "align-items", "center"),
-        "modal footer actions should share one vertical centre; rule: {landing}"
+        has_declaration(settings, "align-items", "center"),
+        "modal footer actions should share one vertical centre; rule: {settings}"
     );
 }
 
@@ -266,14 +270,15 @@ async fn html_marks_checkbox_and_chat_control_variants() {
             r#"id="drawer-delete-btn" class="danger""#,
             r#"class="drawer-actions drawer-actions-status""#,
             r#"class="drawer-actions drawer-actions-manage""#,
-            r#"id="landing-setup-save-btn" class="primary""#,
+            r#"id="project-settings-save-btn" class="primary""#,
             r#"class="settings-actions""#,
         ],
     );
     assert_eq!(
         html.matches(r#"class="checkbox-label""#).count(),
-        7,
-        "every checkbox label in the settings forms should opt into the inline row style"
+        4,
+        "every checkbox label in the settings forms should opt into the inline row style \
+         (the 3 landing-setup checkboxes are gone)"
     );
 }
 

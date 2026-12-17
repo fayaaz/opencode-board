@@ -101,55 +101,14 @@
         <h2 id="board-title">Board</h2>
         <div class="board-toolbar-actions">
           <button id="project-settings-cog-btn" type="button" aria-label="Project settings" title="Project settings">⚙</button>
-          <button id="project-landing-settings-btn" type="button">Landing settings</button>
           <button id="toggle-agents-btn" type="button">Agents</button>
         </div>
       </div>
       <div id="workflow-setup-banner" class="workflow-setup-banner" role="status" hidden>
-        <p id="workflow-setup-banner-text">This project's ticket workflow isn't configured yet — choose how tickets should start (worktree/branch/commit behavior), how they should be reviewed (human review by default, or AI/hybrid review), and how they should land (strategy, test command(s), conflict policy).</p>
+        <p id="workflow-setup-banner-text">This project's ticket workflow isn't configured yet — choose how tickets should start (worktree/branch/commit behavior), how they should be reviewed (human review by default, or AI/hybrid review), and how they should be merged (strategy, test command(s), conflict policy).</p>
         <div class="workflow-setup-banner-actions">
           <button id="workflow-setup-configure-btn" class="primary" type="button">Configure workflow</button>
           <button id="workflow-setup-defaults-btn" type="button">Use defaults</button>
-        </div>
-      </div>
-      <div id="landing-setup-modal" class="landing-setup-modal" hidden>
-        <div class="landing-setup-dialog" role="dialog" aria-modal="true" aria-labelledby="landing-setup-title">
-          <h3 id="landing-setup-title">Project landing settings</h3>
-          <p id="landing-setup-prompt-text" class="muted"></p>
-          <label>Strategy
-            <select id="landing-setup-strategy">
-              <option value="">Use discovered/inferred plan</option>
-              <option value="merge">Merge commit</option>
-              <option value="squash">Squash</option>
-              <option value="rebase-ff">Rebase + fast-forward</option>
-              <option value="mark-done-only">Mark done only (no merge, no tests)</option>
-              <option value="custom">Custom command sequence (no merge)</option>
-              <option value="pr-only">PR only (push + create PR, no merge)</option>
-            </select>
-          </label>
-          <label>Test command(s) <input id="landing-setup-test-commands" type="text" placeholder="e.g. cargo test (comma-separated)"></label>
-          <label>Test working directory <input id="landing-setup-test-workdir" type="text" placeholder="blank = landing worktree, main, or path"></label>
-          <label>Conflict policy <input id="landing-setup-conflict-policy" type="text" placeholder="e.g. additive changes resolve as a union"></label>
-          <label>Pre-landing command <textarea id="landing-setup-pre-command" rows="2" placeholder="optional; e.g. git pull --ff-only"></textarea></label>
-          <label>Post-landing command <textarea id="landing-setup-post-command" rows="2" placeholder="optional; runs after a successful landing"></textarea></label>
-          <label>Custom command <textarea id="landing-setup-custom-command" rows="2" placeholder="optional; for custom strategy"></textarea></label>
-          <label>PR command <textarea id="landing-setup-pr-command" rows="2" placeholder="optional; for pr-only strategy"></textarea></label>
-          <label>Dirty main policy
-            <select id="landing-setup-dirty-policy">
-              <option value="block">Block (default)</option>
-              <option value="stash">Auto-stash overlapping dirty files</option>
-              <option value="clean">Auto-clean overlapping dirty files</option>
-            </select>
-          </label>
-          <label class="checkbox-label"><input id="landing-setup-require-clean" type="checkbox" checked> Require a clean ticket worktree before landing</label>
-          <label class="checkbox-label"><input id="landing-setup-require-commits" type="checkbox" checked> Require at least one commit ahead of main</label>
-          <label class="checkbox-label"><input id="landing-setup-send-on-failure" type="checkbox"> Send landing failures back to the card agent automatically (default off)</label>
-          <p id="landing-setup-discovered" class="muted"></p>
-          <div class="landing-setup-actions">
-            <button id="landing-setup-save-btn" class="primary" type="button">Save settings</button>
-            <button id="landing-setup-defaults-btn" type="button">Use discovered defaults</button>
-            <button id="landing-setup-cancel-btn" type="button">Cancel</button>
-          </div>
         </div>
       </div>
       <div id="project-settings-modal" class="project-settings-modal" hidden>
@@ -159,7 +118,8 @@
             <h2 id="project-settings-title" tabindex="-1">Project settings</h2>
             <button id="project-settings-close-btn" type="button" aria-label="Close project settings">×</button>
           </div>
-          <p class="muted">Per-project ticket start, review, and landing behavior. Defaults are permissive: no forced branch/commit workflow or automatic git changes, and human review gates every finished ticket.</p>
+          <p class="muted">Per-project ticket start, review, and merging behavior. Defaults are permissive: no forced branch/commit workflow or automatic git changes, and human review gates every finished ticket.</p>
+          <p id="project-settings-first-approval-note" class="muted" hidden></p>
           <form id="project-settings-form">
             <h3>Ticket start</h3>
             <label>Worktree
@@ -200,7 +160,7 @@
             <label>Pre-worktree command (runs in main checkout before dispatch)
               <textarea id="project-ticket-pre-worktree-command" rows="2" placeholder="e.g. git pull --ff-only"></textarea>
             </label>
-            <h3>Landing</h3>
+            <h3>Merging</h3>
             <label>Strategy
               <select id="project-landing-strategy">
                 <option value="">Discover from files (default)</option>
@@ -215,43 +175,43 @@
             <label>Test commands (one per line)
               <textarea id="project-landing-test-commands" rows="2" placeholder="cargo test"></textarea>
             </label>
-            <label>Test/check working directory (optional; blank = isolated landing worktree, <code>main</code> = main checkout)
-              <input id="project-landing-test-workdir" type="text" placeholder="landing (default) or main or relative/path">
+            <label>Test/check working directory (optional; blank = isolated merge worktree, <code>main</code> = main checkout)
+              <input id="project-landing-test-workdir" type="text" placeholder="merge worktree (default) or main or relative/path">
             </label>
             <label>Conflict policy
               <input id="project-landing-conflict-policy" type="text" placeholder="e.g. union for additive changes">
             </label>
-            <label>Pre-landing command (optional, runs in the main checkout on approval before landing)
+            <label>Pre-merge command (optional, runs in the main checkout on approval before merging)
               <textarea id="project-landing-pre-command" rows="2" placeholder="git pull --ff-only"></textarea>
             </label>
-            <label>Post-landing command (optional, runs in the main checkout after a successful landing)
+            <label>Post-merge command (optional, runs in the main checkout after a successful merge)
               <textarea id="project-landing-post-command" rows="2" placeholder="e.g. deploy or notify"></textarea>
             </label>
-            <label>Post-landing agent follow-up prompt (optional; sent via the host OpenCode service after a successful landing)
+            <label>Post-merge agent follow-up prompt (optional; sent via the host OpenCode service after a successful merge)
               <textarea id="project-landing-post-prompt" rows="2" placeholder="e.g. run the release follow-up (create the GitHub release, post the changelog)"></textarea>
             </label>
-            <label>Post-landing agent session
+            <label>Post-merge agent session
               <select id="project-landing-post-session">
                 <option value="existing">Continue the implementation agent's existing session (default)</option>
                 <option value="fresh">Explicitly start a fresh OpenCode session</option>
               </select>
             </label>
-            <label>Custom landing command (used by custom strategy)
-              <textarea id="project-landing-custom-command" rows="2" placeholder="e.g. ./scripts/custom-landing.sh"></textarea>
+            <label>Custom merge command (used by custom strategy)
+              <textarea id="project-landing-custom-command" rows="2" placeholder="e.g. ./scripts/custom-merge.sh"></textarea>
             </label>
             <label>PR command (used by pr-only strategy; blank = default git push + gh pr create)
               <textarea id="project-landing-pr-command" rows="2" placeholder="git push -u origin &quot;$BOARD_LANDING_BRANCH&quot; &amp;&amp; gh pr create --fill"></textarea>
             </label>
             <label>Dirty main checkout policy (overlapping dirty files before fast-forward)
               <select id="project-landing-dirty-policy">
-                <option value="block">Block landing (default, safest)</option>
+                <option value="block">Block merging (default, safest)</option>
                 <option value="stash">Auto-stash overlapping dirty files</option>
                 <option value="clean">Auto-clean (discard) overlapping dirty files</option>
               </select>
             </label>
-            <label class="checkbox-label"><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before landing</label>
-            <label class="checkbox-label"><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before landing</label>
-            <label class="checkbox-label"><input id="project-landing-send-on-failure" type="checkbox"> Send landing failures back to the card agent automatically (default off)</label>
+            <label class="checkbox-label"><input id="project-landing-require-clean" type="checkbox" checked> Require clean ticket worktree before merging</label>
+            <label class="checkbox-label"><input id="project-landing-require-ahead" type="checkbox" checked> Require commits ahead of merge-base before merging</label>
+            <label class="checkbox-label"><input id="project-landing-send-on-failure" type="checkbox"> Send merge failures back to the card agent automatically (default off)</label>
             <h3>Review workflow</h3>
             <p class="muted">Default is the human review gate. AI modes run a reviewer when a card reaches Review; human approval, Request changes and Interrupt always remain available.</p>
             <label>Review mode
@@ -291,9 +251,9 @@
             <label>Max review rounds
               <input id="project-review-max-rounds" type="number" min="0" max="100" step="1" value="3">
             </label>
-            <label class="checkbox-label"><input id="project-review-auto-approve" type="checkbox" checked> AI approve starts landing automatically (AI mode; hybrid always waits for human)</label>
+            <label class="checkbox-label"><input id="project-review-auto-approve" type="checkbox" checked> AI approve starts merging automatically (AI mode; hybrid always waits for human)</label>
             <div class="settings-actions">
-              <button type="submit">Save project settings</button>
+              <button id="project-settings-save-btn" class="primary" type="submit">Save project settings</button>
               <button id="project-settings-defaults-btn" type="button">Use defaults</button>
             </div>
           </form>
@@ -566,13 +526,13 @@
       <div id="drawer-error-row" hidden><dt>Last error</dt><dd id="drawer-last-error"></dd></div>
       <div id="drawer-warning-row" hidden><dt>Warning</dt><dd id="drawer-warning"></dd></div>
       <div id="drawer-permission-row" hidden><dt>Permission</dt><dd id="drawer-permission"></dd></div>
-      <div id="drawer-landing-row" hidden><dt>Landing</dt><dd><span id="drawer-landing-text"></span></dd></div>
-      <div id="drawer-landing-preview-row" hidden><dt>Landing plan preview</dt><dd><pre id="drawer-landing-preview-text" class="drawer-landing-preview"></pre></dd></div>
+      <div id="drawer-landing-row" hidden><dt>Merging</dt><dd><span id="drawer-landing-text"></span></dd></div>
+      <div id="drawer-landing-preview-row" hidden><dt>Merge plan preview</dt><dd><pre id="drawer-landing-preview-text" class="drawer-landing-preview"></pre></dd></div>
       <div id="drawer-review-row" hidden><dt>Review</dt><dd><span id="drawer-review-text"></span><button id="drawer-review-session-btn" type="button" hidden>Jump into reviewer session</button></dd></div>
     </dl>
 
     <div id="drawer-landing-choice" hidden>
-      <label>Landing strategy
+      <label>Merge strategy
         <select id="drawer-landing-strategy">
           <option value="merge">Merge commit</option>
           <option value="squash">Squash</option>
@@ -584,9 +544,9 @@
       </label>
       <label>Test command <input id="drawer-landing-test-command" type="text" placeholder="e.g. cargo test (blank = board fallback)"></label>
       <label>Custom / PR command <textarea id="drawer-landing-custom-command" rows="2" placeholder="optional; required for custom, default PR command for pr-only"></textarea></label>
-      <button id="drawer-landing-choice-btn" class="primary" type="button">Land with this choice</button>
-      <button id="drawer-landing-cancel-btn" type="button">Cancel landing</button>
-      <p class="muted">The board could not confidently infer how to land this card (see the landing comment). Your choice is saved to <code>.opencode/landing.md</code> in the main checkout — local board state, not committed — so future approvals are deterministic.</p>
+      <button id="drawer-landing-choice-btn" class="primary" type="button">Merge with this choice</button>
+      <button id="drawer-landing-cancel-btn" type="button">Cancel merging</button>
+      <p class="muted">The board could not confidently infer how to merge this card (see the merge comment). Your choice is saved to <code>.opencode/landing.md</code> in the main checkout — local board state, not committed — so future approvals are deterministic.</p>
     </div>
 
     <div class="drawer-actions drawer-actions-status">

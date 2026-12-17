@@ -12,7 +12,7 @@ to approve it (→ **Done**) or request changes.
 
 *An example board at desktop width, populated with sample cards (no real
 projects, users or tokens). The same layout serves every project: columns
-left to right, project settings in the sidebar, filters above the board.*
+left to right, project settings in the cog modal, filters above the board.*
 
 ## Architecture
 
@@ -227,7 +227,7 @@ on any other host.
 | `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — | Development/`cargo run` alternatives to the compose env: a JSON `{"password": …}` file path (wins) or a raw password value, used for HTTP Basic auth to OpenCode. Production Compose passes `OPENCODE_PASSWORD`; no password file is mounted into the container. |
 | `APP_UID` / `APP_GID` | `1002` / `1002` | Build args for the container user (`appuser`). The board only writes the `board-data` volume (`/data`), so these should match the owner expected for that volume; host project files are never touched by the container. Changing these requires a rebuild (`docker compose up --build`). |
 | `RUST_LOG` | `info` | `tracing` log filter, e.g. `debug`. |
-| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved canonical project landing settings in `projects.settings_json`, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd)); landing guidance is read/written through the host OpenCode V2 file API, not container-side file reads. Optional per-project landing settings are editable from project settings (`GET/PUT /api/projects/{id}/settings` or the board's Landing settings button). Test commands run via a host OpenCode session, not in the board container. |
+| `LANDING_TEST_COMMAND` | `cargo test` | Fallback landing test gate only, used when the discovered landing plan (saved canonical project landing settings in `projects.settings_json`, local `.opencode/landing.md`, AGENTS.md `## Landing`, or a user choice) lists no `test-command:`. Landing normally follows the discovered plan (see [Landing follows the project's settings and AGENTS.md](#landing-follows-the-projects-settings-and-agentsmd)); landing guidance is read/written through the host OpenCode V2 file API, not container-side file reads. Optional per-project merging settings are editable from project settings via `GET/PUT /api/projects/{id}/settings` or the board's project settings cog (Merging section). Test commands run via a host OpenCode session, not in the board container. |
 | `PRE_WORKTREE_COMMAND_TIMEOUT_SECS` / `PRE_LANDING_COMMAND_TIMEOUT_SECS` / `POST_LANDING_COMMAND_TIMEOUT_SECS` / `CUSTOM_LANDING_COMMAND_TIMEOUT_SECS` / `LANDING_TEST_COMMAND_TIMEOUT_SECS` | `300` / `120` / `120` / `300` / `1800` | Per-run shell timeouts (seconds) for workflow commands executed through the host OpenCode session shell API (`POST /api/session/{sessionID}/shell`) (`WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS` etc. are accepted aliases). A timeout cleans up short-lived sessions, interrupts a reused session and releases the landing lock; post-landing timeout is logged but non-fatal. |
 | `REVIEW_TIMEOUT_SECS` / `REVIEW_POLL_INTERVAL_MS` | `300` / `200` | AI review reviewer-session idle/no-progress timeout and poll interval: it resets whenever the reviewer transcript makes progress (assistant texts, message parts, tool call status or completion timestamps), up to an overall cap of 10× the idle timeout from prompt start (per-project review workflows; mode `human` never starts a reviewer). |
 | `BOARD_HOST_BRIDGE` | `opencode` | Where host git, filesystem, project-probe and agent-file access runs. `opencode` executes fixed deterministic operations through the OpenCode session shell API (`POST /api/session/{id}/shell`) as `board host-op <operation> --args-json <json>` from the host `board` CLI (`tools/board` must be installed with `host-op` support on the host PATH) and parses the structured JSON output; no model prompt or callback token is used. The board container stays a pure control plane with no project bind mounts. `local` runs git in-process for development where the board shares the host filesystem; `Config::for_test` always uses local so the test suite keeps running against real temp directories. |
@@ -648,7 +648,7 @@ or `reset: ["all"]` resets sections).
 }
 ```
 
-In the board UI, the **Project settings** form edits the same fields and
+In the board UI, the **Project settings** cog opens a modal form that edits the same fields and
 includes a **Default agent** picker (`build (built-in default)` plus the
 project's agents) for `ticket_start.default_agent`. The new-card drawer
 preselects that project default as the card's pinned agent (built-in `build`
@@ -764,7 +764,7 @@ then uses. It runs for every executing strategy, including
 its outcome and a truncated output tail are recorded in the card's
 landing outcome comment; a non-zero exit or the 120s timeout aborts
 landing before anything is merged (`landing_status="failed"`, card stays
-in Review, safely retryable). Like the other landing settings it is
+in Review, safely retryable). Like the other merging settings it is
 trusted local content stored outside ticket worktrees and cannot be set
 by card-scoped API tokens.
 
@@ -881,7 +881,7 @@ host-side via OpenCode where host `gh`/SSH credentials are available). A
 `custom` strategy with no command fails clearly at the `custom-landing`
 step.
 
-**Landing plan preview (read-only):** `GET /api/cards/{id}/landing-preview`
+**Merging plan preview (read-only):** `GET /api/cards/{id}/landing-preview`
 (alias `/api/cards/{id}/landing-plan`) lazily resolves the same plan Approve
 will execute — strategy, branch, worktree requirements/state, pre/post hooks,
 effective test command(s) and working directory, custom/PR command,
@@ -891,7 +891,7 @@ mutation) using a dedicated short-lived bounded host session (never the card's
 implementer session, cleaned up afterwards). Card/list JSON carries an
 additive `landing_preview` field that is always null and never computes the
 preview inline; the card drawer fetches the lazy preview endpoint for Review
-cards before Approve. Like the other landing settings these fields are trusted local
+cards before Approve. Like the other merging settings these fields are trusted local
 content stored outside ticket worktrees and cannot be set by card-scoped
 API tokens. The same coordinator action accepts partial updates and common
 field aliases, for example:
@@ -1013,10 +1013,12 @@ approval is not stuck. The project settings API also exposes
 `GET /api/projects/{id}/landing-setup` (prompt state, acknowledgement and
 discovered defaults) and `POST /api/projects/{id}/landing-setup` with
 `{"use_defaults":true}` to record "use discovered defaults" directly. The
-board UI shows the same prompt before the first Approve and offers
-**Save settings & approve** or **Use discovered defaults & approve**.
+board UI routes the first Approve into the project settings modal (with a
+first-approval note, including the Merging section), where **Save project
+settings** approves the card or **Use defaults** proceeds with the
+discovered defaults.
 Acknowledgement persists once per project; later approvals do not
-re-prompt, and settings stay editable from project settings.
+re-prompt, and settings stay editable from the project settings cog.
 
 **First-run workflow setup (first Ready ticket):** the first time a ticket
 in a project goes **Ready** (before dispatch/agent start), if any workflow
@@ -1028,7 +1030,7 @@ should start … land …, and be reviewed (…)") plus a visible banner in the
 board UI. The prompt covers ticket start, landing, and review mode
 (`human` by default, with AI/hybrid review options: reviewer agent/model,
 request-changes behavior, auto-approve, human final gate). The banner
-links to the project settings UI (ticket start + review + landing), and
+links to the project settings UI (ticket start + review + merging), and
 both the banner and prompt offer an explicit **Use defaults** choice —
 choosing defaults records human review as the acknowledged default, while
 choosing AI/hybrid review configures the `review` project settings.
@@ -1069,14 +1071,14 @@ showing the prompt never auto-approves anything.
 ### Landing follows the project's settings and AGENTS.md
 
 Approving a card with a worktree does not run a hardcoded board recipe.
-The serialized landing job first resolves **per-project landing settings in
+The serialized landing job first resolves **per-project merging settings in
 the board** (`projects.settings_json`, edited via the API/UI or the
 coordinator action above) — these are canonical and take precedence over
 files, are stored outside the ticket worktree, and cannot be rewritten by a
 ticket branch. Otherwise it discovers the landing plan in this precedence
 order:
 
-1. **Per-project landing settings in the board** (`projects.settings_json`,
+1. **Per-project merging settings in the board** (`projects.settings_json`,
    the canonical config; see above).
 2. **Local `.opencode/landing.md` in the main checkout** — landing is a
    local board workflow, so the board keeps it as local state in the
@@ -1086,7 +1088,7 @@ order:
    part of a landed branch (consider gitignoring it). You, the
    coordinator, or the board itself (below) can create/update it. On
    first approval, a legacy main-checkout `.opencode/landing.md` is
-   imported one-time into `projects.settings_json` landing settings
+   imported one-time into `projects.settings_json` merging settings
    (settings remain canonical; the importing run still executes the
    discovered local plan).
 3. **Structured `## Landing` section in AGENTS.md** (behaviour unchanged
@@ -1133,8 +1135,9 @@ V2 file API), no valid structured AGENTS.md `## Landing` section and no
 recorded acknowledgement posts a landing setup prompt once (not sent to the
 agent) showing the discovered defaults/options and proceeding with them so
 approval is not stuck. The
-board UI shows the same prompt before the first Approve and offers
-"Save settings & approve" or "Use discovered defaults & approve";
+board UI routes the first Approve into the project settings modal (with a
+first-approval note), where "Save project settings" approves the card or
+"Use defaults" proceeds with the discovered defaults;
 `POST /api/projects/{id}/landing-setup` with `{"use_defaults":true}`
 records the acknowledgement directly. The acknowledgement persists once
 per project, later approvals do not re-prompt, and settings stay editable
@@ -1270,7 +1273,7 @@ Automatic landing can fail (merge conflict, dirty overlapping files in
 main, a failing landing test, main moving underneath it) while the work
 still ends up in main through another commit — merged or cherry-picked
 by hand, or fixed up and landed directly. The card then sits in Review
-with a red **Landing failed** pill even though it is done.
+with a red **Merge failed** pill even though it is done.
 
 The coordinator (orchestrator) chat can correct the pill:
 `mark_landed{card_id, landing_commit?, landing_branch?, reason?}` — or

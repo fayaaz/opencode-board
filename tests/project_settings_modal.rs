@@ -358,13 +358,13 @@ async fn project_settings_modal_ui_contract() {
         );
     }
 
-    // --- (4) preserved landing-setup / first-run flows ---------------------
+    // --- (4) merged landing entry point + preserved first-run flows -------
+    // The standalone landing settings button/modal is folded into the project
+    // settings cog modal (card 74a599f0): its html/js hooks must be gone.
     collect_missing(
         &html,
         "GET /",
         &[
-            r#"id="landing-setup-modal""#,
-            r#"id="landing-setup-title""#,
             r#"id="workflow-setup-banner""#,
             r#"id="workflow-setup-configure-btn""#,
         ],
@@ -374,12 +374,6 @@ async fn project_settings_modal_ui_contract() {
         &js,
         "GET /app.js",
         &[
-            "openLandingSetupModal",
-            "closeLandingSetupModal",
-            "landingSetupPayload",
-            "project-landing-settings-btn",
-            "landing-setup-save-btn",
-            "landing-setup-cancel-btn",
             "/landing-setup",
             "/workflow-setup",
             "useWorkflowDefaults",
@@ -390,6 +384,99 @@ async fn project_settings_modal_ui_contract() {
         ],
         &mut missing,
     );
+    // Forbidden: the old standalone landing settings entry point/modal must
+    // not linger as duplicate/conflicting controls.
+    for needle in [
+        r#"id="project-landing-settings-btn""#,
+        r#"id="landing-setup-modal""#,
+    ] {
+        if html.contains(needle) {
+            unexpected.push(format!(
+                "GET / still contains standalone landing entry {needle:?}"
+            ));
+        }
+    }
+    for needle in [
+        "project-landing-settings-btn",
+        "landing-setup-modal",
+        "openLandingSetupModal",
+        "landingSetupPayload",
+    ] {
+        if js.contains(needle) {
+            unexpected.push(format!(
+                "GET /app.js still contains standalone landing hook {needle:?}"
+            ));
+        }
+    }
+
+    // Every merging/landing control lives exactly once, inside the cog modal.
+    let modal_pos = html.find(r#"id="project-settings-modal""#);
+    for id in [
+        "project-landing-strategy",
+        "project-landing-test-commands",
+        "project-landing-test-workdir",
+        "project-landing-conflict-policy",
+        "project-landing-pre-command",
+        "project-landing-post-command",
+        "project-landing-post-prompt",
+        "project-landing-post-session",
+        "project-landing-custom-command",
+        "project-landing-pr-command",
+        "project-landing-dirty-policy",
+        "project-landing-require-clean",
+        "project-landing-require-ahead",
+        "project-landing-send-on-failure",
+    ] {
+        let needle = format!(r#"id="{id}""#);
+        let occurrences = html.matches(&needle).count();
+        if occurrences != 1 {
+            missing.push(format!(
+                "GET / {needle:?} must appear exactly once, found {occurrences}"
+            ));
+        }
+        if let (Some(modal), Some(pos)) = (modal_pos, html.find(&needle)) {
+            if pos < modal {
+                missing.push(format!(
+                    "GET / {needle:?} must sit inside #project-settings-modal \
+                     (modal={modal}, control={pos})"
+                ));
+            }
+        }
+    }
+
+    // First approval routes into the project settings modal, not a standalone
+    // landing-setup modal: the note lives inside the cog modal and the Approve
+    // handler offers both the workflow route and openProjectSettingsModal.
+    collect_missing(
+        &html,
+        "GET /",
+        &[r#"id="project-settings-first-approval-note""#],
+        &mut missing,
+    );
+    if let (Some(modal), Some(note)) = (
+        html.find(r#"id="project-settings-modal""#),
+        html.find(r#"id="project-settings-first-approval-note""#),
+    ) {
+        if note < modal {
+            missing.push(format!(
+                "GET / #project-settings-first-approval-note must live inside \
+                 #project-settings-modal (modal={modal}, note={note})"
+            ));
+        }
+    }
+    if !any_forward_window_contains(
+        &js,
+        "drawer-approve-btn",
+        &["/landing-setup", "openProjectSettingsModal"],
+        1600,
+    ) {
+        missing.push(
+            "GET /app.js first approval must route through #project-settings-modal \
+             (a forward window from 'drawer-approve-btn' must contain both \
+             '/landing-setup' and 'openProjectSettingsModal')"
+                .into(),
+        );
+    }
 
     // --- styling hooks for the modal + backdrop ----------------------------
     collect_missing(
