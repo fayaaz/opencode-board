@@ -478,6 +478,103 @@ async fn project_settings_modal_ui_contract() {
         );
     }
 
+    // --- (5) first-approval setup works in the All-projects view ------------
+    // Regression (card 74a599f0, round 1): in the All-projects board view,
+    // approving a card that needs first-approval setup dead-ended because the
+    // approve handler called openProjectSettingsModal('approve', cardId), but
+    // that function bailed out with "Select a project first." (it guarded on
+    // !currentProjectId || isAllProjectsView), and saveProjectSettings also
+    // bailed out there (otherwise writing settings to currentProjectId). The
+    // removed openLandingSetupModal used activeLandingProjectId() (the card's
+    // own project), so this flow used to work. The settings modal must capture
+    // that project id for approve mode and use it for both load and save, and
+    // must clear it when the modal closes.
+
+    // (a) a captured save target for approve mode exists in app.js.
+    collect_missing(
+        &js,
+        "GET /app.js",
+        &["projectSettingsApprovalProjectId"],
+        &mut missing,
+    );
+
+    // (b) openProjectSettingsModal resolves the card's project via
+    // activeLandingProjectId(), is aware of isAllProjectsView, and force-loads
+    // that project's settings so a subsequent save does not clobber other
+    // sections (ticket-start/review).
+    if !any_forward_window_contains(
+        &js,
+        "function openProjectSettingsModal",
+        &[
+            "activeLandingProjectId",
+            "loadProjectSettings(",
+            "isAllProjectsView",
+        ],
+        1800,
+    ) {
+        missing.push(
+            "GET /app.js openProjectSettingsModal must resolve the card's project via \
+             activeLandingProjectId(), handle isAllProjectsView, and loadProjectSettings(...) \
+             for that project (forward window from 'function openProjectSettingsModal', \
+             1800 chars, must contain all three)"
+                .into(),
+        );
+    }
+
+    // (c) the old unconditional All-projects guard must be gone from the
+    // openProjectSettingsModal body (approve mode has a valid card project).
+    if let Some(pos) = js.find("function openProjectSettingsModal") {
+        let open_window = window_from(&js, pos, 1800);
+        if open_window.contains("if (!currentProjectId || isAllProjectsView)") {
+            unexpected.push(
+                "GET /app.js openProjectSettingsModal still contains the old unconditional \
+                 guard 'if (!currentProjectId || isAllProjectsView)' — it dead-ends first-approval \
+                 in the All-projects view"
+                    .into(),
+            );
+        }
+    }
+
+    // (d) saveProjectSettings writes to the captured approval project id.
+    if !any_forward_window_contains(
+        &js,
+        "function saveProjectSettings",
+        &["projectSettingsApprovalProjectId"],
+        1200,
+    ) {
+        missing.push(
+            "GET /app.js saveProjectSettings must use projectSettingsApprovalProjectId \
+             (forward window from 'function saveProjectSettings', 1200 chars)"
+                .into(),
+        );
+    }
+
+    // (e) closeProjectSettingsModal clears the captured approval project id.
+    if !any_forward_window_contains(
+        &js,
+        "function closeProjectSettingsModal",
+        &["projectSettingsApprovalProjectId"],
+        600,
+    ) {
+        missing.push(
+            "GET /app.js closeProjectSettingsModal must clear projectSettingsApprovalProjectId \
+             (forward window from 'function closeProjectSettingsModal', 600 chars)"
+                .into(),
+        );
+    }
+
+    // (f) loadProjectSettings accepts a `force` flag so the approve path can
+    // load the card's project settings even in the All-projects view (otherwise
+    // saving would clobber the ticket-start/review sections).
+    if !any_forward_window_contains(&js, "function loadProjectSettings", &["force"], 900) {
+        missing.push(
+            "GET /app.js loadProjectSettings must accept a `force` flag so the approve path \
+             can load the card's project settings in the All-projects view \
+             (forward window from 'function loadProjectSettings', 900 chars)"
+                .into(),
+        );
+    }
+
     // --- styling hooks for the modal + backdrop ----------------------------
     collect_missing(
         &css,

@@ -2483,9 +2483,10 @@ function populateProjectDefaultAgentSelect(agents, selected) {
   select.value = matched || "build";
 }
 
-async function loadProjectSettings(projectId) {
+async function loadProjectSettings(projectId, options = {}) {
+  const force = options && options.force === true;
   const pid = projectId || currentProjectId;
-  if (!pid || isAllProjectsView) return;
+  if (!pid || (isAllProjectsView && !force)) return;
   let settings;
   try {
     settings = await fetchJson(`/api/projects/${pid}/settings`);
@@ -2495,9 +2496,9 @@ async function loadProjectSettings(projectId) {
     }
     return;
   }
-  if (String(currentProjectId || "") !== String(pid) || isAllProjectsView) return;
+  if (!force && (String(currentProjectId || "") !== String(pid) || isAllProjectsView)) return;
   const agentsForDefault = await loadProjectAgentsForSettings(pid);
-  if (String(currentProjectId || "") !== String(pid) || isAllProjectsView) return;
+  if (!force && (String(currentProjectId || "") !== String(pid) || isAllProjectsView)) return;
   const ticket = (settings && (settings.ticket_start || (settings.settings && settings.settings.ticket_start))) || {};
   const landing = (settings && (settings.landing || (settings.settings && settings.settings.landing))) || {};
   const review = (settings && (settings.review || (settings.settings && settings.settings.review))) || {};
@@ -2542,12 +2543,14 @@ async function loadProjectSettings(projectId) {
   setValue("project-review-max-rounds", review.max_rounds == null ? 3 : review.max_rounds);
   const reviewAutoApprove = $("project-review-auto-approve");
   if (reviewAutoApprove) reviewAutoApprove.checked = review.auto_approve !== false;
-  const workflowSetup = (settings && settings.workflow_setup) || {};
-  const workflowBanner = $("workflow-setup-banner");
-  if (workflowBanner) {
-    const showWorkflowPrompt = workflowSetup.needs_setup === true || workflowSetup.review_prompt_required === true;
-    workflowBanner.hidden = !showWorkflowPrompt;
-    workflowBanner.dataset.projectId = pid;
+  if (!force) {
+    const workflowSetup = (settings && settings.workflow_setup) || {};
+    const workflowBanner = $("workflow-setup-banner");
+    if (workflowBanner) {
+      const showWorkflowPrompt = workflowSetup.needs_setup === true || workflowSetup.review_prompt_required === true;
+      workflowBanner.hidden = !showWorkflowPrompt;
+      workflowBanner.dataset.projectId = pid;
+    }
   }
   setProjectSettingsStatus("");
 }
@@ -2568,8 +2571,9 @@ async function useWorkflowDefaults() {
 
 async function saveProjectSettings(event) {
   event.preventDefault();
-  const pid = currentProjectId;
-  if (!pid || isAllProjectsView) return;
+  const approvalProjectId = projectSettingsApprovalProjectId;
+  const pid = approvalProjectId || currentProjectId;
+  if (!pid || (isAllProjectsView && !approvalProjectId)) return;
   const approvalCardId = projectSettingsApprovalCardId;
   const testCommands = ($("project-landing-test-commands")?.value || "")
     .split("\n")
@@ -2621,7 +2625,7 @@ async function saveProjectSettings(event) {
   };
   try {
     await fetchJson(`/api/projects/${pid}/settings`, jsonOptions("PUT", payload));
-    await loadProjectSettings(pid);
+    await loadProjectSettings(pid, approvalProjectId ? { force: true } : {});
     setProjectSettingsStatus("Project settings saved.");
   } catch (e) {
     setProjectSettingsStatus("Failed to save project settings: " + e.message);
@@ -2629,6 +2633,7 @@ async function saveProjectSettings(event) {
   }
   if (approvalCardId) {
     projectSettingsApprovalCardId = null;
+    projectSettingsApprovalProjectId = null;
     closeProjectSettingsModal();
     await startCardApproval(approvalCardId);
   }
@@ -2638,7 +2643,7 @@ async function useProjectSettingsDefaults() {
   if (!projectSettingsApprovalCardId) {
     return useWorkflowDefaults();
   }
-  const pid = activeLandingProjectId() || currentProjectId;
+  const pid = projectSettingsApprovalProjectId || activeLandingProjectId() || currentProjectId;
   const cardId = projectSettingsApprovalCardId;
   if (!pid) return;
   try {
@@ -2649,6 +2654,7 @@ async function useProjectSettingsDefaults() {
     return;
   }
   projectSettingsApprovalCardId = null;
+  projectSettingsApprovalProjectId = null;
   closeProjectSettingsModal();
   await startCardApproval(cardId);
 }
@@ -2657,11 +2663,15 @@ async function openProjectSettingsModal(mode = "settings", cardId = null) {
   if (typeof mode !== "string") mode = "settings";
   const modal = $("project-settings-modal");
   if (!modal) return;
-  if (!currentProjectId || isAllProjectsView) {
+  const isApprove = mode === "approve";
+  const pid = isApprove ? activeLandingProjectId() : currentProjectId;
+  if (!pid || (isAllProjectsView && !isApprove)) {
     setMessage("Select a project first.");
     return;
   }
-  projectSettingsApprovalCardId = mode === "approve" ? cardId : null;
+  projectSettingsApprovalCardId = isApprove ? cardId : null;
+  projectSettingsApprovalProjectId = isApprove ? pid : null;
+  if (isApprove) await loadProjectSettings(pid, { force: true });
   modal.hidden = false;
   const firstField = $("project-ticket-worktree");
   const title = $("project-settings-title");
@@ -2669,7 +2679,7 @@ async function openProjectSettingsModal(mode = "settings", cardId = null) {
   else if (title) title.focus();
   const note = $("project-settings-first-approval-note");
   if (note) {
-    if (mode === "approve") {
+    if (isApprove) {
       note.hidden = false;
       note.textContent =
         "This is the first approval in this project and no merging configuration or acknowledgement was saved yet. " +
@@ -2679,59 +2689,56 @@ async function openProjectSettingsModal(mode = "settings", cardId = null) {
       note.textContent = "";
     }
   }
-  if (mode === "approve") {
-    const pid = activeLandingProjectId();
-    if (pid) {
-      try {
-        const data = await fetchJson(`/api/projects/${pid}/landing-setup`);
-        const landing = (data && data.landing) || {};
-        const setup = (data && data.landing_setup) || {};
-        const discovered = (setup && setup.discovered) || {};
-        const setValue = (id, value) => {
-          const el = $(id);
-          if (el) el.value = value == null ? "" : String(value);
-        };
-        setValue(
-          "project-landing-strategy",
-          landing.strategy || (discovered.available && discovered.strategy ? discovered.strategy : "")
-        );
-        const tests =
-          Array.isArray(landing.test_commands) && landing.test_commands.length
-            ? landing.test_commands
-            : discovered.available && Array.isArray(discovered.test_commands)
-              ? discovered.test_commands
-              : [];
-        setValue("project-landing-test-commands", tests.join("\n"));
-        setValue(
-          "project-landing-conflict-policy",
-          landing.conflict_policy ||
-            (discovered.available && discovered.conflict_policy ? discovered.conflict_policy : "")
-        );
-        setValue("project-landing-pre-command", landing.pre_landing_command || "");
-        setValue("project-landing-post-command", landing.post_landing_command || "");
-        setValue("project-landing-post-prompt", landing.post_landing_prompt || "");
-        setValue("project-landing-post-session", landing.post_landing_session || "existing");
-        setValue("project-landing-test-workdir", landing.test_working_directory || "");
-        setValue("project-landing-custom-command", landing.custom_command || "");
-        setValue("project-landing-pr-command", landing.pr_command || "");
-        setValue("project-landing-dirty-policy", landing.dirty_main_policy || "block");
-        const cleanEl = $("project-landing-require-clean");
-        if (cleanEl) {
-          cleanEl.checked =
-            landing.require_clean_worktree !== undefined ? !!landing.require_clean_worktree : true;
-        }
-        const aheadEl = $("project-landing-require-ahead");
-        if (aheadEl) {
-          aheadEl.checked =
-            landing.require_commits_ahead !== undefined ? !!landing.require_commits_ahead : true;
-        }
-        const sendOnFailureEl = $("project-landing-send-on-failure");
-        if (sendOnFailureEl) {
-          sendOnFailureEl.checked = landing.send_to_agent_on_failure === true;
-        }
-      } catch (e) {
-        // Keep the saved settings already loaded; approval still works with them.
+  if (isApprove) {
+    try {
+      const data = await fetchJson(`/api/projects/${pid}/landing-setup`);
+      const landing = (data && data.landing) || {};
+      const setup = (data && data.landing_setup) || {};
+      const discovered = (setup && setup.discovered) || {};
+      const setValue = (id, value) => {
+        const el = $(id);
+        if (el) el.value = value == null ? "" : String(value);
+      };
+      setValue(
+        "project-landing-strategy",
+        landing.strategy || (discovered.available && discovered.strategy ? discovered.strategy : "")
+      );
+      const tests =
+        Array.isArray(landing.test_commands) && landing.test_commands.length
+          ? landing.test_commands
+          : discovered.available && Array.isArray(discovered.test_commands)
+            ? discovered.test_commands
+            : [];
+      setValue("project-landing-test-commands", tests.join("\n"));
+      setValue(
+        "project-landing-conflict-policy",
+        landing.conflict_policy ||
+          (discovered.available && discovered.conflict_policy ? discovered.conflict_policy : "")
+      );
+      setValue("project-landing-pre-command", landing.pre_landing_command || "");
+      setValue("project-landing-post-command", landing.post_landing_command || "");
+      setValue("project-landing-post-prompt", landing.post_landing_prompt || "");
+      setValue("project-landing-post-session", landing.post_landing_session || "existing");
+      setValue("project-landing-test-workdir", landing.test_working_directory || "");
+      setValue("project-landing-custom-command", landing.custom_command || "");
+      setValue("project-landing-pr-command", landing.pr_command || "");
+      setValue("project-landing-dirty-policy", landing.dirty_main_policy || "block");
+      const cleanEl = $("project-landing-require-clean");
+      if (cleanEl) {
+        cleanEl.checked =
+          landing.require_clean_worktree !== undefined ? !!landing.require_clean_worktree : true;
       }
+      const aheadEl = $("project-landing-require-ahead");
+      if (aheadEl) {
+        aheadEl.checked =
+          landing.require_commits_ahead !== undefined ? !!landing.require_commits_ahead : true;
+      }
+      const sendOnFailureEl = $("project-landing-send-on-failure");
+      if (sendOnFailureEl) {
+        sendOnFailureEl.checked = landing.send_to_agent_on_failure === true;
+      }
+    } catch (e) {
+      // Keep the saved settings already loaded; approval still works with them.
     }
   }
 }
@@ -2748,6 +2755,7 @@ function closeProjectSettingsModal() {
     }
   }
   projectSettingsApprovalCardId = null;
+  projectSettingsApprovalProjectId = null;
   const note = $("project-settings-first-approval-note");
   if (note) note.hidden = true;
   if (wasOpen) {
@@ -13620,6 +13628,7 @@ async function loadUsers() {
 // ---------------------------------------------------------------- first-run landing setup / project settings
 
 let projectSettingsApprovalCardId = null;
+let projectSettingsApprovalProjectId = null;
 
 function activeLandingProjectId() {
   if (currentCard && currentCard.project_id) return currentCard.project_id;
