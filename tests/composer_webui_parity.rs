@@ -84,7 +84,10 @@ fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     if got == EXPECTED_AUTH {
         Ok(())
     } else {
-        Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))))
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
     }
 }
 
@@ -147,7 +150,11 @@ async fn fake_revert_stage(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    state.lock().expect("fake state lock").revert_stages.push(value);
+    state
+        .lock()
+        .expect("fake state lock")
+        .revert_stages
+        .push(value);
     Ok(Json(json!({ "data": {} })))
 }
 
@@ -244,7 +251,9 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake opencode should bind");
-    let addr = listener.local_addr().expect("fake opencode should have a local addr");
+    let addr = listener
+        .local_addr()
+        .expect("fake opencode should have a local addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -293,7 +302,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(serde_json::to_string(payload).expect("payload should serialize")),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -302,7 +313,12 @@ async fn request_json(
     (status, headers, value)
 }
 
-async fn post_json(app: Router, uri: &str, payload: &Value, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
@@ -311,7 +327,11 @@ async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, 
 }
 
 async fn get_text_no_auth(app: Router, uri: &str) -> (StatusCode, String) {
-    let request = Request::builder().method("GET").uri(uri).body(Body::empty()).expect("request should build");
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request should build");
     let (status, _headers, bytes) = send(app, request).await;
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -346,7 +366,11 @@ async fn setup() -> Setup {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "bootstrap should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
     let cookie = session_cookie_pair(&headers);
 
     let (status, _h, project) = post_json(
@@ -356,10 +380,19 @@ async fn setup() -> Setup {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create project should succeed, got: {project}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project should succeed, got: {project}"
+    );
     let project_id = project["id"].as_str().expect("project id").to_owned();
 
-    let (status, _h, board) = get_json(app.clone(), &format!("/api/projects/{project_id}/board"), Some(&cookie)).await;
+    let (status, _h, board) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/board"),
+        Some(&cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "board should load, got: {board}");
     let in_progress_list = board["lists"]
         .as_array()
@@ -432,8 +465,13 @@ fn fake_snapshot(fake: &Arc<Mutex<FakeState>>) -> FakeState {
 #[tokio::test]
 async fn commands_endpoint_merges_builtins_with_upstream() {
     let s = setup().await;
-    let (status, _h, body) = get_json(s.app.clone(), "/api/opencode/commands", Some(&s.cookie)).await;
-    assert_eq!(status, StatusCode::OK, "GET /api/opencode/commands should be 200, got {status}: {body}");
+    let (status, _h, body) =
+        get_json(s.app.clone(), "/api/opencode/commands", Some(&s.cookie)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /api/opencode/commands should be 200, got {status}: {body}"
+    );
     let names: Vec<String> = body["commands"]
         .as_array()
         .unwrap_or_else(|| panic!("response should carry a commands array, got: {body}"))
@@ -441,7 +479,10 @@ async fn commands_endpoint_merges_builtins_with_upstream() {
         .filter_map(|c| c["name"].as_str().map(str::to_owned))
         .collect();
     for expected in ["compact", "undo", "redo", "help", "tddfree", "review"] {
-        assert!(names.iter().any(|n| n == expected), "commands should include {expected}, got: {names:?}");
+        assert!(
+            names.iter().any(|n| n == expected),
+            "commands should include {expected}, got: {names:?}"
+        );
     }
 }
 
@@ -455,12 +496,35 @@ async fn session_command_forwards_custom_command_upstream() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "custom slash command should succeed, got {status}: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "custom slash command should succeed, got {status}: {body}"
+    );
     let snap = fake_snapshot(&s.fake);
-    assert_eq!(snap.commands.len(), 1, "exactly one upstream command expected: {:?}", snap.commands);
-    assert_eq!(snap.commands[0]["name"], json!("tddfree"), "upstream command name: {:?}", snap.commands);
-    assert_eq!(snap.commands[0]["text"], json!("fix the flaky test"), "upstream command text: {:?}", snap.commands);
-    assert!(snap.prompts.is_empty(), "a command must not also be sent as a plain prompt: {:?}", snap.prompts);
+    assert_eq!(
+        snap.commands.len(),
+        1,
+        "exactly one upstream command expected: {:?}",
+        snap.commands
+    );
+    assert_eq!(
+        snap.commands[0]["name"],
+        json!("tddfree"),
+        "upstream command name: {:?}",
+        snap.commands
+    );
+    assert_eq!(
+        snap.commands[0]["text"],
+        json!("fix the flaky test"),
+        "upstream command text: {:?}",
+        snap.commands
+    );
+    assert!(
+        snap.prompts.is_empty(),
+        "a command must not also be sent as a plain prompt: {:?}",
+        snap.prompts
+    );
 }
 
 #[tokio::test]
@@ -473,13 +537,31 @@ async fn session_command_unknown_is_explained_not_sent() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown slash command should be 400, got {status}: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "unknown slash command should be 400, got {status}: {body}"
+    );
     let err = body["error"].as_str().unwrap_or_default();
-    assert!(err.contains("definitely-not-a-command"), "error should name the unknown command, got: {err}");
-    assert!(err.contains("compact") || err.contains("tddfree"), "error should list available commands, got: {err}");
+    assert!(
+        err.contains("definitely-not-a-command"),
+        "error should name the unknown command, got: {err}"
+    );
+    assert!(
+        err.contains("compact") || err.contains("tddfree"),
+        "error should list available commands, got: {err}"
+    );
     let snap = fake_snapshot(&s.fake);
-    assert!(snap.commands.is_empty(), "unknown command must not reach upstream: {:?}", snap.commands);
-    assert!(snap.prompts.is_empty(), "unknown command must not be sent as a prompt: {:?}", snap.prompts);
+    assert!(
+        snap.commands.is_empty(),
+        "unknown command must not reach upstream: {:?}",
+        snap.commands
+    );
+    assert!(
+        snap.prompts.is_empty(),
+        "unknown command must not be sent as a prompt: {:?}",
+        snap.prompts
+    );
 }
 
 #[tokio::test]
@@ -493,8 +575,16 @@ async fn session_command_builtins_compact_undo_redo_help() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "/compact should succeed, got {status}: {body}");
-    assert_eq!(fake_snapshot(&s.fake).compacts, 1, "/compact should call upstream compact once");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "/compact should succeed, got {status}: {body}"
+    );
+    assert_eq!(
+        fake_snapshot(&s.fake).compacts,
+        1,
+        "/compact should call upstream compact once"
+    );
 
     // /undo reverts the last user message (stage + commit).
     let (status, _h, body) = post_json(
@@ -504,11 +594,28 @@ async fn session_command_builtins_compact_undo_redo_help() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "/undo should succeed, got {status}: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "/undo should succeed, got {status}: {body}"
+    );
     let snap = fake_snapshot(&s.fake);
-    assert_eq!(snap.revert_stages.len(), 1, "/undo should stage one revert: {:?}", snap.revert_stages);
-    assert_eq!(snap.revert_stages[0]["messageID"], json!("msg_last_user"), "undo should target the last user message: {:?}", snap.revert_stages);
-    assert_eq!(snap.revert_commits, 1, "/undo should commit the staged revert");
+    assert_eq!(
+        snap.revert_stages.len(),
+        1,
+        "/undo should stage one revert: {:?}",
+        snap.revert_stages
+    );
+    assert_eq!(
+        snap.revert_stages[0]["messageID"],
+        json!("msg_last_user"),
+        "undo should target the last user message: {:?}",
+        snap.revert_stages
+    );
+    assert_eq!(
+        snap.revert_commits, 1,
+        "/undo should commit the staged revert"
+    );
 
     // /redo clears the staged revert upstream.
     let (status, _h, body) = post_json(
@@ -518,8 +625,16 @@ async fn session_command_builtins_compact_undo_redo_help() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "/redo should succeed, got {status}: {body}");
-    assert_eq!(fake_snapshot(&s.fake).revert_clears, 1, "/redo should clear the upstream revert");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "/redo should succeed, got {status}: {body}"
+    );
+    assert_eq!(
+        fake_snapshot(&s.fake).revert_clears,
+        1,
+        "/redo should clear the upstream revert"
+    );
 
     // /help explains locally without touching upstream.
     let before = fake_snapshot(&s.fake);
@@ -530,12 +645,27 @@ async fn session_command_builtins_compact_undo_redo_help() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "/help should succeed, got {status}: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "/help should succeed, got {status}: {body}"
+    );
     let help = body["help"].as_str().unwrap_or_default();
-    assert!(help.contains("/compact"), "/help should explain the built-ins, got: {help}");
+    assert!(
+        help.contains("/compact"),
+        "/help should explain the built-ins, got: {help}"
+    );
     let after = fake_snapshot(&s.fake);
-    assert_eq!(after.commands.len(), before.commands.len(), "/help must not send an upstream command");
-    assert_eq!(after.prompts.len(), before.prompts.len(), "/help must not send an upstream prompt");
+    assert_eq!(
+        after.commands.len(),
+        before.commands.len(),
+        "/help must not send an upstream command"
+    );
+    assert_eq!(
+        after.prompts.len(),
+        before.prompts.len(),
+        "/help must not send an upstream prompt"
+    );
     assert_eq!(after.compacts, before.compacts, "/help must not compact");
 }
 
@@ -549,10 +679,24 @@ async fn coordinator_command_forwards_and_validates() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "coordinator slash command should succeed, got {status}: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator slash command should succeed, got {status}: {body}"
+    );
     let snap = fake_snapshot(&s.fake);
-    assert_eq!(snap.commands.len(), 1, "one upstream command expected: {:?}", snap.commands);
-    assert_eq!(snap.commands[0]["name"], json!("review"), "upstream command name: {:?}", snap.commands);
+    assert_eq!(
+        snap.commands.len(),
+        1,
+        "one upstream command expected: {:?}",
+        snap.commands
+    );
+    assert_eq!(
+        snap.commands[0]["name"],
+        json!("review"),
+        "upstream command name: {:?}",
+        snap.commands
+    );
 
     let (status, _h, body) = post_json(
         s.app.clone(),
@@ -561,8 +705,16 @@ async fn coordinator_command_forwards_and_validates() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown coordinator command should be 400, got {status}: {body}");
-    assert_eq!(fake_snapshot(&s.fake).commands.len(), 1, "unknown command must not reach upstream");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "unknown coordinator command should be 400, got {status}: {body}"
+    );
+    assert_eq!(
+        fake_snapshot(&s.fake).commands.len(),
+        1,
+        "unknown command must not reach upstream"
+    );
 }
 
 #[tokio::test]
@@ -575,10 +727,24 @@ async fn session_prompt_forwards_queue_delivery_and_rejects_bogus() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "queued prompt should succeed, got {status}: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "queued prompt should succeed, got {status}: {body}"
+    );
     let snap = fake_snapshot(&s.fake);
-    assert_eq!(snap.prompts.len(), 1, "one upstream prompt expected: {:?}", snap.prompts);
-    assert_eq!(snap.prompts[0]["delivery"], json!("queue"), "delivery should be forwarded upstream: {:?}", snap.prompts);
+    assert_eq!(
+        snap.prompts.len(),
+        1,
+        "one upstream prompt expected: {:?}",
+        snap.prompts
+    );
+    assert_eq!(
+        snap.prompts[0]["delivery"],
+        json!("queue"),
+        "delivery should be forwarded upstream: {:?}",
+        snap.prompts
+    );
 
     let (status, _h, body) = post_json(
         s.app.clone(),
@@ -587,8 +753,16 @@ async fn session_prompt_forwards_queue_delivery_and_rejects_bogus() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "bogus delivery should be 400, got {status}: {body}");
-    assert_eq!(fake_snapshot(&s.fake).prompts.len(), 1, "bogus delivery must not prompt upstream");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "bogus delivery should be 400, got {status}: {body}"
+    );
+    assert_eq!(
+        fake_snapshot(&s.fake).prompts.len(),
+        1,
+        "bogus delivery must not prompt upstream"
+    );
 }
 
 #[tokio::test]
@@ -604,10 +778,21 @@ async fn session_prompt_forwards_non_image_attachments() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "non-image attachment prompt should succeed, got {status}: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "non-image attachment prompt should succeed, got {status}: {body}"
+    );
     let snap = fake_snapshot(&s.fake);
-    assert_eq!(snap.prompts.len(), 1, "one upstream prompt expected: {:?}", snap.prompts);
-    let files = snap.prompts[0]["files"].as_array().expect("upstream prompt should carry files");
+    assert_eq!(
+        snap.prompts.len(),
+        1,
+        "one upstream prompt expected: {:?}",
+        snap.prompts
+    );
+    let files = snap.prompts[0]["files"]
+        .as_array()
+        .expect("upstream prompt should carry files");
     assert_eq!(files.len(), 1, "one file part expected: {files:?}");
     assert_eq!(files[0]["name"], json!("build.log"), "file name: {files:?}");
     assert_eq!(
@@ -615,8 +800,14 @@ async fn session_prompt_forwards_non_image_attachments() {
         json!("data:text/plain;base64,aGVsbG8="),
         "file uri should be a data URL: {files:?}"
     );
-    assert!(files[0].get("data").is_none(), "file must not carry data key: {files:?}");
-    assert!(files[0].get("mime").is_none(), "file must not carry mime key: {files:?}");
+    assert!(
+        files[0].get("data").is_none(),
+        "file must not carry data key: {files:?}"
+    );
+    assert!(
+        files[0].get("mime").is_none(),
+        "file must not carry mime key: {files:?}"
+    );
 }
 
 #[tokio::test]
@@ -628,8 +819,15 @@ async fn project_files_endpoint_proxies_upstream_find() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "files proxy should succeed, got {status}: {body}");
-    assert!(body.to_string().contains("src/lib.rs"), "files proxy should return upstream hits, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "files proxy should succeed, got {status}: {body}"
+    );
+    assert!(
+        body.to_string().contains("src/lib.rs"),
+        "files proxy should return upstream hits, got: {body}"
+    );
     assert_eq!(
         fake_snapshot(&s.fake).find_queries,
         vec!["lib".to_owned()],
@@ -651,7 +849,11 @@ async fn frontend_composer_parity_hooks() {
         "chat-shell-composer-menu",
         "chat-shell-queue",
     ] {
-        assert!(index.contains(needle), "index.html should contain {needle}, got {} chars", index.chars().count());
+        assert!(
+            index.contains(needle),
+            "index.html should contain {needle}, got {} chars",
+            index.chars().count()
+        );
     }
 
     let (status, js) = get_text_no_auth(s.app.clone(), "/app.js").await;
@@ -683,7 +885,11 @@ async fn frontend_composer_parity_hooks() {
         "editChatMessage",
         "retrySessionChatMessage",
     ] {
-        assert!(js.contains(needle), "app.js should contain {needle}, got {} chars", js.chars().count());
+        assert!(
+            js.contains(needle),
+            "app.js should contain {needle}, got {} chars",
+            js.chars().count()
+        );
     }
 
     let (status, css) = get_text_no_auth(s.app.clone(), "/style.css").await;
@@ -695,6 +901,10 @@ async fn frontend_composer_parity_hooks() {
         ".chat-queued-chip",
         ".chat-composer-drop-ready",
     ] {
-        assert!(css.contains(needle), "style.css should contain {needle}, got {} chars", css.chars().count());
+        assert!(
+            css.contains(needle),
+            "style.css should contain {needle}, got {} chars",
+            css.chars().count()
+        );
     }
 }

@@ -412,11 +412,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -587,12 +583,7 @@ async fn board_titles(s: &Setup) -> Vec<String> {
     let mut titles = Vec::new();
     for list in board["lists"].as_array().expect("board.lists") {
         for card in list["cards"].as_array().expect("list.cards") {
-            titles.push(
-                card["title"]
-                    .as_str()
-                    .expect("card title")
-                    .to_owned(),
-            );
+            titles.push(card["title"].as_str().expect("card title").to_owned());
         }
     }
     titles
@@ -664,10 +655,7 @@ fn messages_with<'a>(history: &'a Value, role: &str, body_part: &str) -> Vec<&'a
         .iter()
         .filter(|m| {
             m["role"].as_str() == Some(role)
-                && m["body"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains(body_part)
+                && m["body"].as_str().unwrap_or_default().contains(body_part)
         })
         .collect()
 }
@@ -685,7 +673,9 @@ fn retry_indicators(history: &Value) -> Vec<String> {
         let body = message["body"].as_str().unwrap_or_default();
         let lowered = body.to_lowercase();
         if role == "system"
-            && (lowered.contains("retry") || lowered.contains("re-emit") || lowered.contains("retries"))
+            && (lowered.contains("retry")
+                || lowered.contains("re-emit")
+                || lowered.contains("retries"))
         {
             out.push(format!("system note: {body}"));
         }
@@ -720,11 +710,7 @@ async fn wait_for_prompts(s: &Setup, expected: usize, what: &str) {
 }
 
 /// Wait until `predicate` matches the chat transcript.
-async fn wait_for_messages(
-    s: &Setup,
-    predicate: impl Fn(&Value) -> bool,
-    what: &str,
-) -> Value {
+async fn wait_for_messages(s: &Setup, predicate: impl Fn(&Value) -> bool, what: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let history = get_messages(s).await;
@@ -770,7 +756,10 @@ fn assert_correction_prompt(text: &str, context: &str) {
 #[tokio::test]
 async fn blocking_chat_auto_retries_parse_error_and_applies_correction_once() {
     let s = setup().await;
-    queue_reply(&s.fake, &malformed_reply("First attempt: please create a card."));
+    queue_reply(
+        &s.fake,
+        &malformed_reply("First attempt: please create a card."),
+    );
     queue_reply(
         &s.fake,
         &corrected_reply("Corrected attempt.", "Retry-corrected card", "ready"),
@@ -860,8 +849,7 @@ async fn blocking_chat_auto_retries_parse_error_and_applies_correction_once() {
         .filter(|m| m["role"].as_str() == Some("user"))
         .count();
     assert_eq!(
-        user_bubbles,
-        1,
+        user_bubbles, 1,
         "the synthetic retry must not create a duplicate user bubble, transcript: {history}"
     );
     let _ = &s.dir;
@@ -1062,8 +1050,7 @@ async fn direct_sync_auto_retries_parse_error_once_without_duplicating_actions()
         .filter(|m| m["role"].as_str() == Some("user"))
         .count();
     assert_eq!(
-        user_bubbles,
-        1,
+        user_bubbles, 1,
         "the synthetic retry must not create a duplicate user bubble, transcript: {history_after}"
     );
 }

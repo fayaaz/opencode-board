@@ -266,7 +266,7 @@ async fn fake_session_shell(
             } else if obj
                 .get("command")
                 .and_then(Value::as_str)
-                .map_or(true, str::is_empty)
+                .is_none_or(str::is_empty)
             {
                 body_error =
                     Some("InvalidRequestError: required property `command` is missing".to_owned());
@@ -1731,7 +1731,7 @@ async fn run_fallback_scenario(kind: &str) -> (Vec<ShellCall>, Vec<String>, Vec<
     let prompts = shell_calls(&s.fake);
     let comments = comments_text(&s, &card_id).await;
     let st = s.fake.lock().expect("fake lock");
-    let created_sessions = st.sessions as usize;
+    let created_sessions = st.sessions;
     let deleted = st.deleted.clone();
     let interrupted = st.interrupted.clone();
     assert!(

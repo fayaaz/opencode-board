@@ -270,7 +270,11 @@ async fn host_operation_callback_rows_are_rejected_but_legacy_shell_callbacks_st
         StatusCode::OK,
         "legacy shell workflow callback: {response}"
     );
-    assert_eq!(response["ok"], json!(true), "legacy shell callback body: {response}");
+    assert_eq!(
+        response["ok"],
+        json!(true),
+        "legacy shell callback body: {response}"
+    );
     assert_eq!(
         response["status"],
         json!("completed"),

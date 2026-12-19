@@ -374,10 +374,7 @@ fn set_fake_card_id(fake: &Arc<Mutex<FakeState>>, card_id: &str) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -438,11 +435,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -710,12 +703,14 @@ async fn coordinator_turn_persists_full_parts_and_survives_restart() {
     let mut config2 = Config::for_test(&s.db_url);
     config2.opencode_url = "http://127.0.0.1:1".to_owned();
     config2.opencode_password = Some("testpw".to_owned());
-    let app2 = build_app(config2).await.expect("restarted app should build");
+    let app2 = build_app(config2)
+        .await
+        .expect("restarted app should build");
     let history2 = chat_history(app2.clone(), &s.cookie, &s.project_id).await;
     let stored2 = coordinator_message(&history2);
-    let parts2 = stored2["parts"].as_array().unwrap_or_else(|| {
-        panic!("stored parts should survive a board restart, got: {stored2}")
-    });
+    let parts2 = stored2["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("stored parts should survive a board restart, got: {stored2}"));
     assert_parts_carry_tool_history(parts2, "stored after board restart");
 }
 
@@ -735,9 +730,7 @@ async fn timed_out_turn_persists_tool_parts() {
     let history = chat_history(s.app.clone(), &s.cookie, &s.project_id).await;
     let stored = coordinator_message(&history);
     let parts = stored["parts"].as_array().unwrap_or_else(|| {
-        panic!(
-            "timed-out turn should persist its captured parts, got stored message: {stored}"
-        )
+        panic!("timed-out turn should persist its captured parts, got stored message: {stored}")
     });
     // The final text step never arrived in stall mode, so only the
     // reasoning + shell tool history is asserted here.
@@ -767,7 +760,10 @@ fn function_body<'a>(js: &'a str, signature: &str) -> &'a str {
         .find(signature)
         .unwrap_or_else(|| panic!("app.js should contain {signature:?}"));
     let rest = &js[start + signature.len()..];
-    let end = rest.find("\nfunction ").map(|i| start + signature.len() + i).unwrap_or(js.len());
+    let end = rest
+        .find("\nfunction ")
+        .map(|i| start + signature.len() + i)
+        .unwrap_or(js.len());
     &js[start..end]
 }
 
@@ -867,7 +863,8 @@ async fn ws_chat_partial_streams_tool_parts_before_reply() {
         .await
         .expect("board server should bind");
     let addr = listener
-        .local_addr().expect("board server should have a local addr");
+        .local_addr()
+        .expect("board server should have a local addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -903,7 +900,11 @@ async fn ws_chat_partial_streams_tool_parts_before_reply() {
         .send()
         .await
         .expect("create project request should be sent");
-    assert_eq!(response.status().as_u16(), 201, "create project should succeed");
+    assert_eq!(
+        response.status().as_u16(),
+        201,
+        "create project should succeed"
+    );
     let project: Value = response.json().await.expect("project body should parse");
     let project_id = project["id"].as_str().expect("project id").to_owned();
 
@@ -915,7 +916,11 @@ async fn ws_chat_partial_streams_tool_parts_before_reply() {
         .send()
         .await
         .expect("create card request should be sent");
-    assert_eq!(response.status().as_u16(), 201, "create card should succeed");
+    assert_eq!(
+        response.status().as_u16(),
+        201,
+        "create card should succeed"
+    );
     let card: Value = response.json().await.expect("card body should parse");
     set_fake_card_id(
         &fake,
@@ -957,7 +962,9 @@ async fn ws_chat_partial_streams_tool_parts_before_reply() {
         let next = tokio::time::timeout(remaining, ws.next()).await;
         let frame = match next {
             Err(_) => break,
-            Ok(None) => panic!("{context}: WS stream ended while waiting for tool chat_partial; seen: {seen:?}"),
+            Ok(None) => panic!(
+                "{context}: WS stream ended while waiting for tool chat_partial; seen: {seen:?}"
+            ),
             Ok(Some(Err(err))) => panic!("{context}: WS stream error: {err:?}; seen: {seen:?}"),
             Ok(Some(Ok(frame))) => frame,
         };
@@ -996,10 +1003,12 @@ async fn ws_chat_partial_streams_tool_parts_before_reply() {
     let value: Value = serde_json::from_str(&partial)
         .unwrap_or_else(|err| panic!("chat_partial should be JSON ({err}): {partial}"));
     assert!(
-        value["parts"].as_array().is_some_and(|p| p.iter().any(|part| {
-            part.get("type").and_then(Value::as_str) == Some("tool")
-                && part.get("name").and_then(Value::as_str) == Some("shell")
-        })),
+        value["parts"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|part| {
+                part.get("type").and_then(Value::as_str) == Some("tool")
+                    && part.get("name").and_then(Value::as_str) == Some("shell")
+            })),
         "{context}: chat_partial should carry parts including the shell tool part, got: {partial}"
     );
     assert!(

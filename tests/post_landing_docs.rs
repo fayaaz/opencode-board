@@ -122,12 +122,7 @@ fn docs_document_auto_send_to_agent_on_landing_failure() {
         assert_mentions_all(
             &content,
             doc,
-            &[
-                "send_to_agent_on_failure",
-                "default",
-                "false",
-                "human",
-            ],
+            &["send_to_agent_on_failure", "default", "false", "human"],
         );
     }
 }

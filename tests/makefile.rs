@@ -111,7 +111,10 @@ fn makefile_exposes_the_documented_targets() {
             ".PHONY must declare `{target}`"
         );
     }
-    let tab_lines = content.lines().filter(|line| line.starts_with('\t')).count();
+    let tab_lines = content
+        .lines()
+        .filter(|line| line.starts_with('\t'))
+        .count();
     assert!(
         tab_lines >= 10,
         "Makefile recipes must be tab-indented (found {tab_lines} tab-indented lines)"

@@ -31,10 +31,8 @@ fn temp_database_url() -> String {
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-checklist-root-{}",
-        Uuid::new_v4()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("opencode-board-checklist-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -77,11 +75,7 @@ async fn fake_prompt(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    state
-        .lock()
-        .expect("fake state lock")
-        .prompts
-        .push(text);
+    state.lock().expect("fake state lock").prompts.push(text);
     Json(json!({}))
 }
 
@@ -115,10 +109,7 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -159,9 +150,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(
-            serde_json::to_string(payload).expect("payload should serialize"),
-        ),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -179,11 +170,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -258,8 +245,12 @@ async fn create_card_ok(s: &Setup, title: &str, description: &str) -> Value {
 }
 
 async fn get_card_ok(s: &Setup, card_id: &str) -> Value {
-    let (status, _h, body) =
-        get_json(s.app.clone(), &format!("/api/cards/{card_id}"), Some(&s.cookie)).await;
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "get card: {body}");
     body
 }
@@ -378,7 +369,10 @@ async fn toggle_checklist_item_persists_back_into_markdown() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "toggle on: {body}");
-    assert_eq!(body["description"], "- [x] first\n- [ ] second\n- [x] third");
+    assert_eq!(
+        body["description"],
+        "- [x] first\n- [ ] second\n- [x] third"
+    );
     assert_eq!(body["checklist_done"], json!(2));
     assert_eq!(body["checklist_total"], json!(3));
 
@@ -391,7 +385,10 @@ async fn toggle_checklist_item_persists_back_into_markdown() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "toggle off: {body}");
-    assert_eq!(body["description"], "- [x] first\n- [ ] second\n- [ ] third");
+    assert_eq!(
+        body["description"],
+        "- [x] first\n- [ ] second\n- [ ] third"
+    );
 
     // Omitting `checked` flips the current state.
     let (status, _h, body) = post_json(
@@ -402,7 +399,10 @@ async fn toggle_checklist_item_persists_back_into_markdown() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "toggle flip: {body}");
-    assert_eq!(body["description"], "- [x] first\n- [x] second\n- [ ] third");
+    assert_eq!(
+        body["description"],
+        "- [x] first\n- [x] second\n- [ ] third"
+    );
     assert_eq!(body["checklist_done"], json!(2));
 
     // Persisted in the stored Markdown, not just the response.

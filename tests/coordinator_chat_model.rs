@@ -246,10 +246,7 @@ fn fake_events(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -319,11 +316,7 @@ async fn put_json(
     request_json(app, "PUT", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -418,13 +411,8 @@ fn settings_payload(provider_id: Value, model_id: Value, variant: Value) -> Valu
     })
 }
 
-async fn get_settings(
-    s: &Setup,
-    project_id: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
-    let (status, _h, body) =
-        get_json(s.app.clone(), &settings_uri(project_id), cookie).await;
+async fn get_settings(s: &Setup, project_id: &str, cookie: Option<&str>) -> (StatusCode, Value) {
+    let (status, _h, body) = get_json(s.app.clone(), &settings_uri(project_id), cookie).await;
     (status, body)
 }
 
@@ -449,11 +437,7 @@ async fn put_settings_ok(s: &Setup, project_id: &str, payload: &Value) -> Value 
     body
 }
 
-async fn post_chat(
-    s: &Setup,
-    project_id: &str,
-    message: &str,
-) -> (StatusCode, Value) {
+async fn post_chat(s: &Setup, project_id: &str, message: &str) -> (StatusCode, Value) {
     let (status, _h, body) = post_json(
         s.app.clone(),
         &format!("/api/projects/{project_id}/coordinator-chat"),
@@ -711,7 +695,8 @@ async fn clear_settings_stops_model_switch() {
     let _ = post_chat_ok(&s, &s.project_id, "Chat with model").await;
     let count_after_first_chat = fake_model_bodies(&s.fake).len();
     assert_eq!(
-        count_after_first_chat, 1,
+        count_after_first_chat,
+        1,
         "first chat should apply the saved model once, got: {:?}",
         fake_model_bodies(&s.fake)
     );

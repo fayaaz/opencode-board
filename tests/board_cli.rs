@@ -47,10 +47,8 @@ fn temp_database_url() -> String {
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-board-cli-root-{}",
-        Uuid::new_v4()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("opencode-board-board-cli-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -79,7 +77,10 @@ fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     if got == EXPECTED_AUTH {
         Ok(())
     } else {
-        Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))))
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
     }
 }
 
@@ -207,7 +208,9 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake opencode should bind");
-    let addr = listener.local_addr().expect("fake should have a local addr");
+    let addr = listener
+        .local_addr()
+        .expect("fake should have a local addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -242,7 +245,10 @@ fn extract_token(prompt: &str) -> String {
         .find(marker)
         .unwrap_or_else(|| panic!("prompt should contain BOARD_TOKEN=, got: {prompt}"));
     let rest = &prompt[start + marker.len()..];
-    rest.split_whitespace().next().expect("token first word").to_owned()
+    rest.split_whitespace()
+        .next()
+        .expect("token first word")
+        .to_owned()
 }
 
 /// Parse the fenced ```board-context JSON block from a prompt.
@@ -256,8 +262,9 @@ fn extract_board_context(prompt: &str) -> Value {
     let end = rest
         .find("```")
         .unwrap_or_else(|| panic!("board-context block should be fenced closed, got:\n{prompt}"));
-    serde_json::from_str(rest[..end].trim())
-        .unwrap_or_else(|err| panic!("board-context block should be valid JSON ({err}), got:\n{prompt}"))
+    serde_json::from_str(rest[..end].trim()).unwrap_or_else(|err| {
+        panic!("board-context block should be valid JSON ({err}), got:\n{prompt}")
+    })
 }
 
 fn extract_url(prompt: &str) -> String {
@@ -266,7 +273,10 @@ fn extract_url(prompt: &str) -> String {
         .find(marker)
         .unwrap_or_else(|| panic!("prompt should contain BOARD_URL=, got: {prompt}"));
     let rest = &prompt[start + marker.len()..];
-    rest.split_whitespace().next().expect("url first word").to_owned()
+    rest.split_whitespace()
+        .next()
+        .expect("url first word")
+        .to_owned()
 }
 
 fn token_for_card(fake: &Arc<Mutex<FakeState>>, card_id: &str) -> String {
@@ -276,7 +286,10 @@ fn token_for_card(fake: &Arc<Mutex<FakeState>>, card_id: &str) -> String {
             return extract_token(&prompt);
         }
     }
-    panic!("no prompt mentioning card {card_id}; prompts: {:?}", prompt_texts(fake));
+    panic!(
+        "no prompt mentioning card {card_id}; prompts: {:?}",
+        prompt_texts(fake)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -329,7 +342,9 @@ async fn request_json(
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
     let body = match payload {
-        Some(payload) => Body::from(serde_json::to_string(payload).expect("payload should serialize")),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -338,13 +353,23 @@ async fn request_json(
     (status, headers, value)
 }
 
-async fn post_json(app: Router, uri: &str, payload: &Value, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "POST", uri, cookie, None, Some(payload)).await
 }
 async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None, None).await
 }
-async fn patch_json(app: Router, uri: &str, payload: &Value, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PATCH", uri, cookie, None, Some(payload)).await
 }
 async fn get_token(app: Router, uri: &str, token: &str) -> (StatusCode, Value) {
@@ -352,7 +377,8 @@ async fn get_token(app: Router, uri: &str, token: &str) -> (StatusCode, Value) {
     (status, body)
 }
 async fn patch_token(app: Router, uri: &str, token: &str, payload: &Value) -> (StatusCode, Value) {
-    let (status, _h, body) = request_json(app, "PATCH", uri, None, Some(token), Some(payload)).await;
+    let (status, _h, body) =
+        request_json(app, "PATCH", uri, None, Some(token), Some(payload)).await;
     (status, body)
 }
 async fn post_token(app: Router, uri: &str, token: &str, payload: &Value) -> (StatusCode, Value) {
@@ -426,9 +452,17 @@ async fn setup_internal(listener: Option<tokio::net::TcpListener>) -> Setup {
     let agents_dir = dir.join(".opencode").join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir");
     std::fs::write(agents_dir.join("fast-coder.md"), "---\ndescription: Fast coder\nmodel: opencode-go/deepseek-v4.1-flash#high\nmax_concurrent: 4\n---\n\nShip fast.\n").expect("agent file");
-    let (status, _h, listed) = get_json(app.clone(), &format!("/api/projects/{project_id}/agents"), Some(&cookie)).await;
+    let (status, _h, listed) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "list agents: {listed}");
-    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
+    let agent_id = listed["agents"][0]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_owned();
     let (status, _h, body) = request_json(
         app.clone(),
         "PUT",
@@ -444,7 +478,17 @@ async fn setup_internal(listener: Option<tokio::net::TcpListener>) -> Setup {
         "setting the project default agent should succeed, got: {body}"
     );
 
-    Setup { app, cookie, root, dir, project_id, agent_id, fake, db_url, board_url }
+    Setup {
+        app,
+        cookie,
+        root,
+        dir,
+        project_id,
+        agent_id,
+        fake,
+        db_url,
+        board_url,
+    }
 }
 
 async fn setup() -> Setup {
@@ -469,12 +513,7 @@ fn sha256_hex(text: &str) -> String {
 /// Insert a Bearer API token directly into `api_tokens` (the coordinator
 /// session's token is project-scoped with `card_id NULL` + a session id;
 /// card-scoped tokens are obtained through dispatch elsewhere in this file).
-async fn insert_api_token(
-    s: &Setup,
-    token: &str,
-    card_id: Option<&str>,
-    session_id: Option<&str>,
-) {
+async fn insert_api_token(s: &Setup, token: &str, card_id: Option<&str>, session_id: Option<&str>) {
     let pool = sqlx::SqlitePool::connect(&s.db_url)
         .await
         .expect("test pool should connect to the board db");
@@ -498,7 +537,12 @@ async fn insert_api_token(
 }
 
 async fn get_board_ok(app: Router, cookie: &str, project_id: &str) -> Value {
-    let (status, _h, body) = get_json(app, &format!("/api/projects/{project_id}/board"), Some(cookie)).await;
+    let (status, _h, body) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/board"),
+        Some(cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "get board: {body}");
     body
 }
@@ -550,7 +594,13 @@ async fn create_ready_card(s: &Setup, title: &str) -> String {
 }
 
 async fn tick_ok(s: &Setup) -> Value {
-    let (status, _h, body) = post_json(s.app.clone(), "/api/coordinator/tick", &json!({}), Some(&s.cookie)).await;
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/coordinator/tick",
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "tick: {body}");
     body
 }
@@ -559,7 +609,11 @@ async fn tick_ok(s: &Setup) -> Value {
 async fn dispatch_one(s: &Setup, title: &str) -> (String, String) {
     let card_id = create_ready_card(s, title).await;
     let body = tick_ok(s).await;
-    assert_eq!(body["dispatched"], json!(1), "tick should dispatch 1: {body}");
+    assert_eq!(
+        body["dispatched"],
+        json!(1),
+        "tick should dispatch 1: {body}"
+    );
     let token = token_for_card(&s.fake, &card_id);
     (card_id, token)
 }
@@ -575,7 +629,11 @@ async fn drive_to_review(s: &Setup, card_id: &str) {
     }
     tick_ok(s).await; // session gone -> Review
     let card = fetch_card_ok(s.app.clone(), &s.cookie, card_id).await;
-    assert_eq!(card["list_kind"], json!("review"), "card should be in review: {card}");
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card should be in review: {card}"
+    );
 }
 
 async fn move_card_to_kind_cookie(s: &Setup, project_id: &str, card_id: &str, kind: &str) {
@@ -615,7 +673,10 @@ async fn dispatch_prompt_carries_token_and_instructions_and_token_works() {
         "board wait",
         &card_id,
     ] {
-        assert!(prompt.contains(needle), "dispatch prompt should contain {needle:?}, got:\n{prompt}");
+        assert!(
+            prompt.contains(needle),
+            "dispatch prompt should contain {needle:?}, got:\n{prompt}"
+        );
     }
     assert!(!token.is_empty());
     assert_eq!(extract_token(&prompt), token);
@@ -623,10 +684,26 @@ async fn dispatch_prompt_carries_token_and_instructions_and_token_works() {
     // The fenced JSON board-context block carries the same credentials
     // (plus card/project ids) for the plugin, alongside the CLI prefix.
     let context = extract_board_context(&prompt);
-    assert_eq!(context["token"], json!(token), "board-context token: {context}");
-    assert_eq!(context["url"], json!(extract_url(&prompt)), "board-context url: {context}");
-    assert_eq!(context["card_id"], json!(card_id), "board-context card_id: {context}");
-    assert_eq!(context["project_id"], json!(s.project_id), "board-context project_id: {context}");
+    assert_eq!(
+        context["token"],
+        json!(token),
+        "board-context token: {context}"
+    );
+    assert_eq!(
+        context["url"],
+        json!(extract_url(&prompt)),
+        "board-context url: {context}"
+    );
+    assert_eq!(
+        context["card_id"],
+        json!(card_id),
+        "board-context card_id: {context}"
+    );
+    assert_eq!(
+        context["project_id"],
+        json!(s.project_id),
+        "board-context project_id: {context}"
+    );
 
     // Token works on its own project's card/board endpoints.
     let (status, body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &token).await;
@@ -646,7 +723,11 @@ async fn dispatch_prompt_carries_token_and_instructions_and_token_works() {
     let (status, body) = get_token(s.app.clone(), "/api/projects", &token).await;
     assert_eq!(status, StatusCode::OK, "token list projects: {body}");
     let projects = body.as_array().expect("projects array");
-    assert_eq!(projects.len(), 1, "token should see exactly its project: {body}");
+    assert_eq!(
+        projects.len(),
+        1,
+        "token should see exactly its project: {body}"
+    );
     assert_eq!(projects[0]["id"], json!(s.project_id));
 
     // Comment as the agent: attributed to the agent slug, no user id.
@@ -660,7 +741,10 @@ async fn dispatch_prompt_carries_token_and_instructions_and_token_works() {
     assert_eq!(status, StatusCode::CREATED, "token comment: {body}");
     assert_eq!(body["body"], json!("agent outcome note"));
     assert_eq!(body["author_name"], json!("fast-coder"));
-    assert!(body["author_id"].is_null(), "token comment author_id should be null: {body}");
+    assert!(
+        body["author_id"].is_null(),
+        "token comment author_id should be null: {body}"
+    );
 
     // Move to review by kind via the token; token stays usable in review.
     let (status, body) = patch_token(
@@ -696,16 +780,53 @@ async fn cross_project_token_use_is_403() {
     let card_b_id = card_b["id"].as_str().expect("beta card id").to_owned();
 
     let cases: Vec<(StatusCode, Value)> = vec![
-        get_token(s.app.clone(), &format!("/api/projects/{project_b_id}/board"), &token_a).await,
+        get_token(
+            s.app.clone(),
+            &format!("/api/projects/{project_b_id}/board"),
+            &token_a,
+        )
+        .await,
         get_token(s.app.clone(), &format!("/api/cards/{card_b_id}"), &token_a).await,
-        patch_token(s.app.clone(), &format!("/api/cards/{card_b_id}"), &token_a, &json!({ "title": "hijack" })).await,
-        post_token(s.app.clone(), &format!("/api/cards/{card_b_id}/comments"), &token_a, &json!({ "body": "hijack" })).await,
-        get_token(s.app.clone(), &format!("/api/cards/{card_b_id}/comments"), &token_a).await,
-        post_token(s.app.clone(), "/api/cards", &token_a, &json!({ "project_id": project_b_id, "title": "hijack" })).await,
-        get_token(s.app.clone(), &format!("/api/projects/{project_b_id}/agents"), &token_a).await,
+        patch_token(
+            s.app.clone(),
+            &format!("/api/cards/{card_b_id}"),
+            &token_a,
+            &json!({ "title": "hijack" }),
+        )
+        .await,
+        post_token(
+            s.app.clone(),
+            &format!("/api/cards/{card_b_id}/comments"),
+            &token_a,
+            &json!({ "body": "hijack" }),
+        )
+        .await,
+        get_token(
+            s.app.clone(),
+            &format!("/api/cards/{card_b_id}/comments"),
+            &token_a,
+        )
+        .await,
+        post_token(
+            s.app.clone(),
+            "/api/cards",
+            &token_a,
+            &json!({ "project_id": project_b_id, "title": "hijack" }),
+        )
+        .await,
+        get_token(
+            s.app.clone(),
+            &format!("/api/projects/{project_b_id}/agents"),
+            &token_a,
+        )
+        .await,
     ];
     for (status, body) in cases {
-        assert_eq!(status, StatusCode::FORBIDDEN, "cross-project token use should be 403, got body: {body}");
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "cross-project token use should be 403, got body: {body}"
+        );
     }
 
     // Beta card untouched.
@@ -713,8 +834,18 @@ async fn cross_project_token_use_is_403() {
     assert_eq!(fetched_b["title"], json!("Beta card"));
 
     // Omitting project_id creates in the token's own project.
-    let (status, body) = post_token(s.app.clone(), "/api/cards", &token_a, &json!({ "title": "Token child" })).await;
-    assert_eq!(status, StatusCode::CREATED, "token create without project: {body}");
+    let (status, body) = post_token(
+        s.app.clone(),
+        "/api/cards",
+        &token_a,
+        &json!({ "title": "Token child" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "token create without project: {body}"
+    );
     assert_eq!(body["project_id"], json!(s.project_id));
 
     // Hat tip: token still fine on its own card.
@@ -737,16 +868,35 @@ async fn token_revoked_on_done_and_blocked_and_bad_tokens_401() {
     let card_b = _card_b.clone();
 
     // Unknown/garbage token and no auth -> 401 on board endpoints.
-    let (status, _body) = get_token(s.app.clone(), &format!("/api/cards/{card_a}"), "deadbeef-not-a-token").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "garbage token should be 401");
+    let (status, _body) = get_token(
+        s.app.clone(),
+        &format!("/api/cards/{card_a}"),
+        "deadbeef-not-a-token",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "garbage token should be 401"
+    );
     let (status, _h, _body) = get_json(s.app.clone(), &format!("/api/cards/{card_a}"), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "no auth should be 401");
 
     move_card_to_kind_cookie(&s, &s.project_id, &card_a, "review").await;
-    let (status, _h, body) = post_json(s.app.clone(), &format!("/api/cards/{card_a}/approve"), &json!({}), Some(&s.cookie)).await;
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_a}/approve"),
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "approve: {body}");
     let (status, _body) = get_token(s.app.clone(), &format!("/api/cards/{card_a}"), &token_a).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "token revoked on Done should be 401");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "token revoked on Done should be 401"
+    );
 
     // Card B: token itself moves it to blocked, then its token is dead.
     let (status, body) = patch_token(
@@ -759,7 +909,11 @@ async fn token_revoked_on_done_and_blocked_and_bad_tokens_401() {
     assert_eq!(status, StatusCode::OK, "token move to blocked: {body}");
     assert_eq!(body["list_kind"], json!("blocked"));
     let (status, _body) = get_token(s.app.clone(), &format!("/api/cards/{card_b}"), &token_b).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "token revoked on Blocked should be 401");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "token revoked on Blocked should be 401"
+    );
 }
 
 #[tokio::test]
@@ -779,7 +933,11 @@ async fn expired_token_is_401() {
     pool.close().await;
 
     let (status, _body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}"), &token).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "expired token should be 401");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "expired token should be 401"
+    );
 }
 
 #[tokio::test]
@@ -787,11 +945,33 @@ async fn token_has_no_delete_or_privileged_surfaces() {
     let s = setup().await;
     let (card_id, token) = dispatch_one(&s, "Guarded card").await;
 
-    let (status, _h, _body) = request_json(s.app.clone(), "DELETE", &format!("/api/cards/{card_id}"), None, Some(&token), None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "token DELETE card should be 403");
+    let (status, _h, _body) = request_json(
+        s.app.clone(),
+        "DELETE",
+        &format!("/api/cards/{card_id}"),
+        None,
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "token DELETE card should be 403"
+    );
 
-    let (status, body) = post_token(s.app.clone(), "/api/projects", &token, &json!({ "name": "Nope", "directory": s.dir.display().to_string() })).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "token create project should be 403: {body}");
+    let (status, body) = post_token(
+        s.app.clone(),
+        "/api/projects",
+        &token,
+        &json!({ "name": "Nope", "directory": s.dir.display().to_string() }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "token create project should be 403: {body}"
+    );
 
     let (status, _h, body) = request_json(
         s.app.clone(),
@@ -802,16 +982,38 @@ async fn token_has_no_delete_or_privileged_surfaces() {
         Some(&json!({"ticket_start": {"pre_worktree_command": "echo hi"}})),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "token PUT project settings should be 403: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "token PUT project settings should be 403: {body}"
+    );
 
-    let (status, body) = post_token(s.app.clone(), "/api/coordinator/tick", &token, &json!({})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "token coordinator tick should be 403: {body}");
+    let (status, body) =
+        post_token(s.app.clone(), "/api/coordinator/tick", &token, &json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "token coordinator tick should be 403: {body}"
+    );
 
-    let (status, _body) = get_token(s.app.clone(), &format!("/api/cards/{card_id}/messages"), &token).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "token session messages should be 403");
+    let (status, _body) = get_token(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/messages"),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "token session messages should be 403"
+    );
 
     let (status, _body) = get_token(s.app.clone(), "/api/users", &token).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "token users list should be 403");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "token users list should be 403"
+    );
 
     // Card still there for the cookie user.
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
@@ -835,7 +1037,10 @@ async fn follow_up_reuses_valid_token() {
     assert_eq!(status, StatusCode::OK, "request-changes: {body}");
 
     let prompts = prompt_texts(&s.fake);
-    assert!(prompts.len() > prompts_before, "a follow-up prompt should have been sent");
+    assert!(
+        prompts.len() > prompts_before,
+        "a follow-up prompt should have been sent"
+    );
     let follow_prompt = prompts.last().expect("follow-up prompt").clone();
     assert!(
         follow_prompt.contains("please fix the edge case"),
@@ -864,7 +1069,9 @@ async fn follow_up_reuses_valid_token() {
 // ---------------------------------------------------------------------------
 
 fn board_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools").join("board")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("board")
 }
 
 async fn run_cli(args: &[&str], token: &str, board_url: &str) -> (i32, String, String) {
@@ -915,7 +1122,11 @@ async fn cli_against_spawned_server() {
 
     // The dispatch prompt advertises the spawned server's real URL.
     let prompt = last_prompt_text(&s.fake);
-    assert_eq!(extract_url(&prompt), board_url, "prompt BOARD_URL should be the spawned server: {prompt}");
+    assert_eq!(
+        extract_url(&prompt),
+        board_url,
+        "prompt BOARD_URL should be the spawned server: {prompt}"
+    );
 
     // get (via the installed-script shebang/direct exec once).
     let (code, stdout, stderr) = run_cli_direct(&["get", &card_id], &token, &board_url).await;
@@ -929,14 +1140,23 @@ async fn cli_against_spawned_server() {
     assert_eq!(code, 0, "board list: {stderr}");
     let cards = cli_json_stdout(&stdout);
     assert!(
-        cards.as_array().expect("list array").iter().any(|c| c["id"] == json!(card_id)),
+        cards
+            .as_array()
+            .expect("list array")
+            .iter()
+            .any(|c| c["id"] == json!(card_id)),
         "list should contain the dispatched card: {stdout}"
     );
-    let (code, stdout, stderr) = run_cli(&["list", "--list-kind", "backlog"], &token, &board_url).await;
+    let (code, stdout, stderr) =
+        run_cli(&["list", "--list-kind", "backlog"], &token, &board_url).await;
     assert_eq!(code, 0, "board list --list-kind: {stderr}");
     let backlog = cli_json_stdout(&stdout);
     assert!(
-        !backlog.as_array().expect("list array").iter().any(|c| c["id"] == json!(card_id)),
+        !backlog
+            .as_array()
+            .expect("list array")
+            .iter()
+            .any(|c| c["id"] == json!(card_id)),
         "backlog filter should exclude the ready card: {stdout}"
     );
 
@@ -944,11 +1164,17 @@ async fn cli_against_spawned_server() {
     let (code, stdout, stderr) = run_cli(
         &[
             "create",
-            "--title", "Subtask",
-            "--list-kind", "backlog",
-            "--priority", "high",
-            "--labels", "cli", "agents",
-            "--description", "child card",
+            "--title",
+            "Subtask",
+            "--list-kind",
+            "backlog",
+            "--priority",
+            "high",
+            "--labels",
+            "cli",
+            "agents",
+            "--description",
+            "child card",
         ],
         &token,
         &board_url,
@@ -965,7 +1191,14 @@ async fn cli_against_spawned_server() {
 
     // update.
     let (code, stdout, stderr) = run_cli(
-        &["update", &created_id, "--title", "Subtask v2", "--priority", "low"],
+        &[
+            "update",
+            &created_id,
+            "--title",
+            "Subtask v2",
+            "--priority",
+            "low",
+        ],
         &token,
         &board_url,
     )
@@ -976,13 +1209,19 @@ async fn cli_against_spawned_server() {
     assert_eq!(updated["priority"], json!("low"));
 
     // assign by slug.
-    let (code, stdout, stderr) = run_cli(&["assign", &created_id, "fast-coder"], &token, &board_url).await;
+    let (code, stdout, stderr) =
+        run_cli(&["assign", &created_id, "fast-coder"], &token, &board_url).await;
     assert_eq!(code, 0, "board assign: {stderr}");
     let assigned = cli_json_stdout(&stdout);
-    assert_eq!(assigned["pinned_agent_id"], json!(s.agent_id), "assign should pin fast-coder: {stdout}");
+    assert_eq!(
+        assigned["pinned_agent_id"],
+        json!(s.agent_id),
+        "assign should pin fast-coder: {stdout}"
+    );
 
     // comment.
-    let (code, stdout, stderr) = run_cli(&["comment", &card_id, "working on it"], &token, &board_url).await;
+    let (code, stdout, stderr) =
+        run_cli(&["comment", &card_id, "working on it"], &token, &board_url).await;
     assert_eq!(code, 0, "board comment: {stderr}");
     let comment = cli_json_stdout(&stdout);
     assert_eq!(comment["body"], json!("working on it"));
@@ -1011,7 +1250,10 @@ async fn cli_against_spawned_server() {
             .expect("wait child should spawn");
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         move_card_to_kind_cookie(&s, &s.project_id, &created_id, "done").await;
-        let output = child.wait_with_output().await.expect("wait child should finish");
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("wait child should finish");
         (
             output.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1029,7 +1271,10 @@ async fn cli_against_spawned_server() {
     )
     .await;
     assert_eq!(code, 0, "create dep: {stderr}");
-    let dep2_id = cli_json_stdout(&stdout)["id"].as_str().expect("dep2 id").to_owned();
+    let dep2_id = cli_json_stdout(&stdout)["id"]
+        .as_str()
+        .expect("dep2 id")
+        .to_owned();
     let (code, stdout, stderr) = {
         let child = tokio::process::Command::new("python3")
             .arg(board_script())
@@ -1043,7 +1288,10 @@ async fn cli_against_spawned_server() {
             .expect("wait child should spawn");
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         move_card_to_kind_cookie(&s, &s.project_id, &dep2_id, "blocked").await;
-        let output = child.wait_with_output().await.expect("wait child should finish");
+        let output = child
+            .wait_with_output()
+            .await
+            .expect("wait child should finish");
         (
             output.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1057,7 +1305,8 @@ async fn cli_against_spawned_server() {
     let (code, stdout, stderr) = run_cli(&["move", &card_id, "review"], &token, &board_url).await;
     assert_eq!(code, 0, "board move: {stderr}");
     assert_eq!(cli_json_stdout(&stdout)["list_kind"], json!("review"));
-    let (code, stdout, stderr) = run_cli(&["wait", &card_id, "--timeout", "5"], &token, &board_url).await;
+    let (code, stdout, stderr) =
+        run_cli(&["wait", &card_id, "--timeout", "5"], &token, &board_url).await;
     assert_eq!(code, 0, "wait review should exit 0, stderr: {stderr}");
     assert_eq!(cli_json_stdout(&stdout)["list_kind"], json!("review"));
 
@@ -1077,7 +1326,10 @@ async fn cli_against_spawned_server() {
 
     let (code, _stdout, stderr) = run_cli(&["get", &card_b_id], &token, &board_url).await;
     assert_eq!(code, 1, "cross-project get should fail");
-    assert!(stderr.contains("403"), "cross-project get stderr should mention 403: {stderr}");
+    assert!(
+        stderr.contains("403"),
+        "cross-project get stderr should mention 403: {stderr}"
+    );
 
     let (code, _stdout, stderr) = run_cli(
         &["create", "--title", "Nope", "--project", &project_b_id],
@@ -1086,7 +1338,10 @@ async fn cli_against_spawned_server() {
     )
     .await;
     assert_eq!(code, 1, "cross-project create should fail");
-    assert!(stderr.contains("403"), "cross-project create stderr should mention 403: {stderr}");
+    assert!(
+        stderr.contains("403"),
+        "cross-project create stderr should mention 403: {stderr}"
+    );
 
     let (code, _stdout, _stderr) = run_cli(&["delete", &card_id], &token, &board_url).await;
     assert_ne!(code, 0, "board delete should not exist in v1");
@@ -1102,7 +1357,10 @@ async fn cli_against_spawned_server() {
     assert_eq!(status, StatusCode::OK, "approve main card: {body}");
     let (code, _stdout, stderr) = run_cli(&["get", &card_id], &token, &board_url).await;
     assert_eq!(code, 1, "revoked token CLI use should fail");
-    assert!(stderr.contains("401"), "revoked token stderr should mention 401: {stderr}");
+    assert!(
+        stderr.contains("401"),
+        "revoked token stderr should mention 401: {stderr}"
+    );
 
     let _ = &s.dir;
 
@@ -1138,10 +1396,15 @@ async fn cli_against_spawned_server() {
     let agent_file = s.dir.join(".opencode").join("agents").join("cli-coder.md");
     let (code, _stdout, stderr) = run_cli(
         &[
-            "agent", "create", "cli-coder",
-            "--description", "From the CLI",
-            "--model", "opencode-go/deepseek-v4.1-flash#high",
-            "--system", "Be brief.",
+            "agent",
+            "create",
+            "cli-coder",
+            "--description",
+            "From the CLI",
+            "--model",
+            "opencode-go/deepseek-v4.1-flash#high",
+            "--system",
+            "Be brief.",
         ],
         coordinator_token,
         &board_url,
@@ -1152,7 +1415,10 @@ async fn cli_against_spawned_server() {
         stderr.contains(".opencode/agents"),
         "create refusal should point at the agent files: {stderr}"
     );
-    assert!(!agent_file.exists(), "CLI create stub must not write an agent file");
+    assert!(
+        !agent_file.exists(),
+        "CLI create stub must not write an agent file"
+    );
 
     // JSON-definition sync and --from-opencode import are removed too.
     let defs = s.root.join("agent-definitions.json");
@@ -1166,11 +1432,21 @@ async fn cli_against_spawned_server() {
         vec!["agent", "sync", "--from-opencode"],
     ] {
         let (code, _stdout, stderr) = run_cli(&args, coordinator_token, &board_url).await;
-        assert_eq!(code, 2, "board agent sync {args:?} should be refused: {stderr}");
-        assert!(stderr.contains(".opencode/agents"), "sync refusal: {stderr}");
+        assert_eq!(
+            code, 2,
+            "board agent sync {args:?} should be refused: {stderr}"
+        );
+        assert!(
+            stderr.contains(".opencode/agents"),
+            "sync refusal: {stderr}"
+        );
     }
     assert!(
-        !s.dir.join(".opencode").join("agents").join("synced-one.md").exists(),
+        !s.dir
+            .join(".opencode")
+            .join("agents")
+            .join("synced-one.md")
+            .exists(),
         "refused sync must not write agent files"
     );
 
@@ -1186,7 +1462,10 @@ async fn cli_against_spawned_server() {
     let (code, stdout, stderr) = run_cli(&["agent", "sync"], coordinator_token, &board_url).await;
     assert_eq!(code, 0, "board agent sync (ingestion): {stderr}");
     let report = cli_json_stdout(&stdout);
-    assert!(report["created"].as_i64().unwrap_or(0) >= 1, "sync report: {stdout}");
+    assert!(
+        report["created"].as_i64().unwrap_or(0) >= 1,
+        "sync report: {stdout}"
+    );
     assert_eq!(
         std::fs::read_to_string(&agent_file).expect("agent file"),
         before,
@@ -1196,15 +1475,26 @@ async fn cli_against_spawned_server() {
     assert_eq!(code, 0, "board agent list after sync: {stderr}");
     let listing = cli_json_stdout(&stdout);
     assert!(
-        listing["agents"].as_array().expect("agents array").iter().any(|a| a["slug"] == json!("cli-coder")),
+        listing["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .any(|a| a["slug"] == json!("cli-coder")),
         "file-defined cli-coder should be listed after sync: {stdout}"
     );
 
     // A card-scoped token cannot use the agent management commands.
     let (_card_id, card_token) = dispatch_one(&s, "CLI agent guard").await;
-    let (code, _stdout, stderr) = run_cli(&["agent", "create", "nope"], &card_token, &board_url).await;
-    assert_eq!(code, 2, "card token agent create should be refused: {stderr}");
-    assert!(stderr.contains(".opencode/agents"), "card token agent create stderr should explain the removal: {stderr}");
+    let (code, _stdout, stderr) =
+        run_cli(&["agent", "create", "nope"], &card_token, &board_url).await;
+    assert_eq!(
+        code, 2,
+        "card token agent create should be refused: {stderr}"
+    );
+    assert!(
+        stderr.contains(".opencode/agents"),
+        "card token agent create stderr should explain the removal: {stderr}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,14 +1539,26 @@ async fn agent_writes_are_forbidden_for_tokens_and_gone_for_humans() {
             Some(&s.cookie),
         )
         .await;
-        assert_eq!(status, StatusCode::GONE, "human POST {uri} should be 410: {body}");
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "human POST {uri} should be 410: {body}"
+        );
     }
     assert!(
-        !s.dir.join(".opencode").join("agents").join("human-made.md").exists(),
+        !s.dir
+            .join(".opencode")
+            .join("agents")
+            .join("human-made.md")
+            .exists(),
         "410 stub must not write agent files"
     );
     assert!(
-        !s.dir.join(".opencode").join("agents").join("token-made-agent.md").exists(),
+        !s.dir
+            .join(".opencode")
+            .join("agents")
+            .join("token-made-agent.md")
+            .exists(),
         "forbidden token writes must not write agent files"
     );
 
@@ -1274,11 +1576,15 @@ async fn agent_writes_are_forbidden_for_tokens_and_gone_for_humans() {
     let (status, body) = post_token(
         s.app.clone(),
         &format!("/api/projects/{other_id}/agents"),
-        &coordinator_token,
+        coordinator_token,
         &json!({ "slug": "cross-project" }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "cross-project coordinator create: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cross-project coordinator create: {body}"
+    );
 
     // Deletion: tokens 403 (never allowlisted), humans 410 (removed).
     let agent_id = s.agent_id.clone();
@@ -1292,7 +1598,11 @@ async fn agent_writes_are_forbidden_for_tokens_and_gone_for_humans() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "coordinator token delete agent should be 403: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "coordinator token delete agent should be 403: {body}"
+    );
 
     let (status, _h, body) = request_json(
         s.app.clone(),
@@ -1303,9 +1613,17 @@ async fn agent_writes_are_forbidden_for_tokens_and_gone_for_humans() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::GONE, "human delete agent should be 410: {body}");
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "human delete agent should be 410: {body}"
+    );
     assert!(
-        s.dir.join(".opencode").join("agents").join("fast-coder.md").exists(),
+        s.dir
+            .join(".opencode")
+            .join("agents")
+            .join("fast-coder.md")
+            .exists(),
         "410 delete stub must not remove the agent file"
     );
 }

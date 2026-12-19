@@ -105,10 +105,7 @@ async fn spawn_fake_opencode() -> String {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -149,9 +146,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(
-            serde_json::to_string(payload).expect("payload should serialize"),
-        ),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -169,11 +166,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -254,12 +247,7 @@ fn list_by_kind<'a>(board: &'a Value, kind: &str) -> &'a Value {
 fn board_kinds_in_order(board: &Value) -> Vec<String> {
     lists_of(board)
         .iter()
-        .map(|list| {
-            list["kind"]
-                .as_str()
-                .expect("list kind")
-                .to_owned()
-        })
+        .map(|list| list["kind"].as_str().expect("list kind").to_owned())
         .collect()
 }
 
@@ -319,7 +307,14 @@ async fn rename_list_changes_display_name_only_kind_unchanged() {
     assert_eq!(renamed["id"], json!(ready_id));
     assert_eq!(
         board_kinds_in_order(&board),
-        ["backlog", "ready", "in_progress", "review", "done", "blocked"]
+        [
+            "backlog",
+            "ready",
+            "in_progress",
+            "review",
+            "done",
+            "blocked"
+        ]
     );
 
     // The grouped All-projects board also surfaces the renamed display name.
@@ -331,7 +326,11 @@ async fn rename_list_changes_display_name_only_kind_unchanged() {
         .iter()
         .find(|list| list["kind"] == "ready")
         .expect("ready group");
-    assert_eq!(ready_group["name"], json!("Queued"), "grouped: {ready_group}");
+    assert_eq!(
+        ready_group["name"],
+        json!("Queued"),
+        "grouped: {ready_group}"
+    );
 
     // Coordinator semantics key on kind: a card moved to the renamed list
     // still resolves by kind `ready`.
@@ -430,7 +429,14 @@ async fn reorder_list_via_position_changes_display_order() {
     let board = get_board_ok(&s).await;
     assert_eq!(
         board_kinds_in_order(&board),
-        ["ready", "in_progress", "backlog", "review", "done", "blocked"],
+        [
+            "ready",
+            "in_progress",
+            "backlog",
+            "review",
+            "done",
+            "blocked"
+        ],
         "board order should follow list position"
     );
     assert_eq!(list_by_kind(&board, "backlog")["position"], json!(2.5));
@@ -478,7 +484,11 @@ async fn card_json_session_running_tracks_in_progress_session() {
     assert_eq!(body["dispatched"], json!(1), "tick should dispatch: {body}");
 
     let pending = get_card_ok(&s, &card_id).await;
-    assert_eq!(pending["session_id"], json!("ses_1"), "dispatched: {pending}");
+    assert_eq!(
+        pending["session_id"],
+        json!("ses_1"),
+        "dispatched: {pending}"
+    );
     assert_eq!(
         pending["session_running"],
         json!(false),
@@ -497,7 +507,11 @@ async fn card_json_session_running_tracks_in_progress_session() {
     assert_eq!(status, StatusCode::OK, "tick accept: {body}");
 
     let running = get_card_ok(&s, &card_id).await;
-    assert_eq!(running["list_kind"], json!("in_progress"), "accepted: {running}");
+    assert_eq!(
+        running["list_kind"],
+        json!("in_progress"),
+        "accepted: {running}"
+    );
     assert_eq!(
         running["session_running"],
         json!(true),
@@ -511,7 +525,11 @@ async fn card_json_session_running_tracks_in_progress_session() {
         .flat_map(|list| list["cards"].as_array().cloned().unwrap_or_default())
         .find(|c| c["id"] == card_id)
         .expect("card on board");
-    assert_eq!(on_board["session_running"], json!(true), "on board: {on_board}");
+    assert_eq!(
+        on_board["session_running"],
+        json!(true),
+        "on board: {on_board}"
+    );
 
     // Once the card leaves In Progress (session finished -> Review), the
     // running flag clears even though session_id is still recorded.
@@ -525,7 +543,11 @@ async fn card_json_session_running_tracks_in_progress_session() {
     assert_eq!(status, StatusCode::OK, "move to Review: {body}");
     assert_eq!(body["session_running"], json!(false), "review: {body}");
     let fetched = get_card_ok(&s, &card_id).await;
-    assert_eq!(fetched["session_running"], json!(false), "fetched: {fetched}");
+    assert_eq!(
+        fetched["session_running"],
+        json!(false),
+        "fetched: {fetched}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +626,11 @@ async fn static_assets_have_column_controls_preview_and_running_card() {
     assert_contains_all(
         "GET /app.js (preview)",
         &js,
-        &["setDescriptionEditorMode", "renderDescriptionPreview", "markdownLite"],
+        &[
+            "setDescriptionEditorMode",
+            "renderDescriptionPreview",
+            "markdownLite",
+        ],
     );
 
     // CSS: collapsed rail + animated running border, disabled (static

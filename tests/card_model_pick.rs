@@ -112,22 +112,16 @@ async fn fake_session_prompt(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Json<Value> {
-    state
-        .lock()
-        .expect("fake state lock")
-        .calls
-        .push(format!("POST /api/session/{id}/prompt {}", body_text(&body)));
+    state.lock().expect("fake state lock").calls.push(format!(
+        "POST /api/session/{id}/prompt {}",
+        body_text(&body)
+    ));
     Json(json!({ "data": {} }))
 }
 
 async fn fake_session_active(State(state): State<Arc<Mutex<FakeState>>>) -> Json<Value> {
     let mut map = serde_json::Map::new();
-    for id in state
-        .lock()
-        .expect("fake state lock")
-        .active
-        .iter()
-    {
+    for id in state.lock().expect("fake state lock").active.iter() {
         map.insert(id.clone(), json!({ "type": "running" }));
     }
     Json(json!({ "data": Value::Object(map) }))
@@ -159,10 +153,7 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -203,28 +194,36 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(serde_json::to_string(payload).expect("payload should serialize")),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
-    let (status, headers, bytes) = send(app, builder.body(body).expect("request should build")).await;
+    let (status, headers, bytes) =
+        send(app, builder.body(body).expect("request should build")).await;
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, headers, value)
 }
 
-async fn request_text(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, String) {
+async fn request_text(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, String) {
     let mut builder = Request::builder().method("GET").uri(uri);
     if let Some(cookie) = cookie {
         builder = builder.header(header::COOKIE, cookie);
     }
-    let (status, _h, bytes) = send(app, builder.body(Body::empty()).expect("request should build")).await;
+    let (status, _h, bytes) = send(
+        app,
+        builder.body(Body::empty()).expect("request should build"),
+    )
+    .await;
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-async fn post_json(app: Router, uri: &str, payload: &Value, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
@@ -232,7 +231,12 @@ async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, 
     request_json(app, "GET", uri, cookie, None).await
 }
 
-async fn patch_json(app: Router, uri: &str, payload: &Value, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PATCH", uri, cookie, Some(payload)).await
 }
 
@@ -262,7 +266,11 @@ async fn setup() -> Setup {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "bootstrap should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
     let cookie = session_cookie_pair(&headers);
 
     let (status, _h, project) = post_json(
@@ -272,13 +280,23 @@ async fn setup() -> Setup {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create project should succeed, got: {project}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project should succeed, got: {project}"
+    );
     let project_id = project["id"]
         .as_str()
         .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
         .to_owned();
 
-    Setup { app, cookie, project_id, dir, fake }
+    Setup {
+        app,
+        cookie,
+        project_id,
+        dir,
+        fake,
+    }
 }
 
 async fn create_agent(s: &Setup, slug: &str, provider: &str, model: &str) -> String {
@@ -296,7 +314,11 @@ async fn create_agent(s: &Setup, slug: &str, provider: &str, model: &str) -> Str
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -311,39 +333,69 @@ async fn create_card(s: &Setup, payload: &Value) -> (StatusCode, Value) {
     let mut full = payload.as_object().cloned().unwrap_or_default();
     full.insert("project_id".to_owned(), json!(s.project_id));
     let payload = Value::Object(full);
-    let (status, _h, body) = post_json(s.app.clone(), "/api/cards", &payload, Some(&s.cookie)).await;
+    let (status, _h, body) =
+        post_json(s.app.clone(), "/api/cards", &payload, Some(&s.cookie)).await;
     (status, body)
 }
 
 async fn create_card_ok(s: &Setup, payload: &Value) -> Value {
     let (status, body) = create_card(s, payload).await;
-    assert_eq!(status, StatusCode::CREATED, "create card should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create card should succeed, got: {body}"
+    );
     body
 }
 
 async fn patch_card(s: &Setup, card_id: &str, payload: &Value) -> (StatusCode, Value) {
-    let (status, _h, body) =
-        patch_json(s.app.clone(), &format!("/api/cards/{card_id}"), payload, Some(&s.cookie)).await;
+    let (status, _h, body) = patch_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        payload,
+        Some(&s.cookie),
+    )
+    .await;
     (status, body)
 }
 
 async fn patch_card_ok(s: &Setup, card_id: &str, payload: &Value) -> Value {
     let (status, body) = patch_card(s, card_id, payload).await;
-    assert_eq!(status, StatusCode::OK, "patch card should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "patch card should succeed, got: {body}"
+    );
     body
 }
 
 async fn get_card_ok(s: &Setup, card_id: &str) -> Value {
-    let (status, _h, body) =
-        get_json(s.app.clone(), &format!("/api/cards/{card_id}"), Some(&s.cookie)).await;
-    assert_eq!(status, StatusCode::OK, "get card should succeed, got: {body}");
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get card should succeed, got: {body}"
+    );
     body
 }
 
 async fn move_to_ready(s: &Setup, card_id: &str) {
-    let (status, _h, board) =
-        get_json(s.app.clone(), &format!("/api/projects/{}/board", s.project_id), Some(&s.cookie)).await;
-    assert_eq!(status, StatusCode::OK, "get board should succeed, got: {board}");
+    let (status, _h, board) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/board", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get board should succeed, got: {board}"
+    );
     let ready_id = board["lists"]
         .as_array()
         .expect("board.lists should be an array")
@@ -357,9 +409,18 @@ async fn move_to_ready(s: &Setup, card_id: &str) {
 }
 
 async fn tick_ok(s: &Setup) -> Value {
-    let (status, _h, body) =
-        post_json(s.app.clone(), "/api/coordinator/tick", &json!({}), Some(&s.cookie)).await;
-    assert_eq!(status, StatusCode::OK, "tick should succeed, got {status}: {body}");
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/coordinator/tick",
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "tick should succeed, got {status}: {body}"
+    );
     body
 }
 
@@ -392,28 +453,76 @@ async fn ticket_model_create_patch_and_clear() {
         }),
     )
     .await;
-    assert_eq!(card["model_provider_id"], json!("ticket-provider"), "card: {card}");
+    assert_eq!(
+        card["model_provider_id"],
+        json!("ticket-provider"),
+        "card: {card}"
+    );
     assert_eq!(card["model_id"], json!("ticket-model"), "card: {card}");
     assert_eq!(card["model_variant"], json!("high"), "card: {card}");
-    assert_eq!(card["provider_id"], json!("ticket-provider"), "card: {card}");
-    assert_eq!(card["pinned_model_id"], json!("ticket-model"), "card: {card}");
+    assert_eq!(
+        card["provider_id"],
+        json!("ticket-provider"),
+        "card: {card}"
+    );
+    assert_eq!(
+        card["pinned_model_id"],
+        json!("ticket-model"),
+        "card: {card}"
+    );
     // Effective model is the ticket pick, mirrored into agent_*.
-    assert_eq!(card["effective_provider_id"], json!("ticket-provider"), "card: {card}");
-    assert_eq!(card["effective_model_id"], json!("ticket-model"), "card: {card}");
+    assert_eq!(
+        card["effective_provider_id"],
+        json!("ticket-provider"),
+        "card: {card}"
+    );
+    assert_eq!(
+        card["effective_model_id"],
+        json!("ticket-model"),
+        "card: {card}"
+    );
     assert_eq!(card["effective_variant"], json!("high"), "card: {card}");
-    assert_eq!(card["agent_provider_id"], json!("ticket-provider"), "card: {card}");
-    assert_eq!(card["agent_model_id"], json!("ticket-model"), "card: {card}");
+    assert_eq!(
+        card["agent_provider_id"],
+        json!("ticket-provider"),
+        "card: {card}"
+    );
+    assert_eq!(
+        card["agent_model_id"],
+        json!("ticket-model"),
+        "card: {card}"
+    );
     // The pinned agent's own model stays available under its own keys.
-    assert_eq!(card["pinned_agent_provider_id"], json!("agent-provider"), "card: {card}");
-    assert_eq!(card["pinned_agent_model_id"], json!("agent-model"), "card: {card}");
+    assert_eq!(
+        card["pinned_agent_provider_id"],
+        json!("agent-provider"),
+        "card: {card}"
+    );
+    assert_eq!(
+        card["pinned_agent_model_id"],
+        json!("agent-model"),
+        "card: {card}"
+    );
 
     let card_id = card["id"].as_str().expect("card id").to_owned();
 
     // PATCH merging: changing only model_id keeps the stored provider/variant.
     let patched = patch_card_ok(&s, &card_id, &json!({ "model_id": "ticket-model-2" })).await;
-    assert_eq!(patched["model_provider_id"], json!("ticket-provider"), "patched: {patched}");
-    assert_eq!(patched["model_id"], json!("ticket-model-2"), "patched: {patched}");
-    assert_eq!(patched["model_variant"], json!("high"), "patched: {patched}");
+    assert_eq!(
+        patched["model_provider_id"],
+        json!("ticket-provider"),
+        "patched: {patched}"
+    );
+    assert_eq!(
+        patched["model_id"],
+        json!("ticket-model-2"),
+        "patched: {patched}"
+    );
+    assert_eq!(
+        patched["model_variant"],
+        json!("high"),
+        "patched: {patched}"
+    );
 
     // Clearing both (explicit nulls) removes the pick; the effective
     // model falls back to the pinned agent's model.
@@ -425,14 +534,34 @@ async fn ticket_model_create_patch_and_clear() {
     .await;
     assert!(cleared["model_provider_id"].is_null(), "cleared: {cleared}");
     assert!(cleared["model_id"].is_null(), "cleared: {cleared}");
-    assert_eq!(cleared["agent_provider_id"], json!("agent-provider"), "cleared: {cleared}");
-    assert_eq!(cleared["agent_model_id"], json!("agent-model"), "cleared: {cleared}");
+    assert_eq!(
+        cleared["agent_provider_id"],
+        json!("agent-provider"),
+        "cleared: {cleared}"
+    );
+    assert_eq!(
+        cleared["agent_model_id"],
+        json!("agent-model"),
+        "cleared: {cleared}"
+    );
 
     // Combined string form on PATCH.
     let combined = patch_card_ok(&s, &card_id, &json!({ "model": "anthropic/claude-x#low" })).await;
-    assert_eq!(combined["model_provider_id"], json!("anthropic"), "combined: {combined}");
-    assert_eq!(combined["model_id"], json!("claude-x"), "combined: {combined}");
-    assert_eq!(combined["model_variant"], json!("low"), "combined: {combined}");
+    assert_eq!(
+        combined["model_provider_id"],
+        json!("anthropic"),
+        "combined: {combined}"
+    );
+    assert_eq!(
+        combined["model_id"],
+        json!("claude-x"),
+        "combined: {combined}"
+    );
+    assert_eq!(
+        combined["model_variant"],
+        json!("low"),
+        "combined: {combined}"
+    );
 }
 
 #[tokio::test]
@@ -441,15 +570,27 @@ async fn ticket_model_validation() {
 
     // Only a provider on create -> 400.
     let (status, body) = create_card(&s, &json!({ "title": "Bad", "provider_id": "p" })).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "provider-only create should be 400, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "provider-only create should be 400, got: {body}"
+    );
 
     // Only a model on create -> 400.
     let (status, body) = create_card(&s, &json!({ "title": "Bad", "model_id": "m" })).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "model-only create should be 400, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "model-only create should be 400, got: {body}"
+    );
 
     // A lone variant -> 400.
     let (status, body) = create_card(&s, &json!({ "title": "Bad", "variant": "high" })).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "variant-only create should be 400, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "variant-only create should be 400, got: {body}"
+    );
 
     // PATCH that would leave only a provider -> 400, pick unchanged.
     let card = create_card_ok(
@@ -463,9 +604,17 @@ async fn ticket_model_validation() {
     .await;
     let card_id = card["id"].as_str().expect("card id").to_owned();
     let (status, body) = patch_card(&s, &card_id, &json!({ "model_provider_id": null })).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "clearing only provider should be 400, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "clearing only provider should be 400, got: {body}"
+    );
     let after = get_card_ok(&s, &card_id).await;
-    assert_eq!(after["model_provider_id"], json!("ticket-provider"), "card: {after}");
+    assert_eq!(
+        after["model_provider_id"],
+        json!("ticket-provider"),
+        "card: {after}"
+    );
     assert_eq!(after["model_id"], json!("ticket-model"), "card: {after}");
 }
 
@@ -496,19 +645,48 @@ async fn dispatch_applies_ticket_model_over_agent_model() {
     // ticket-picked model (not the agent's).
     let calls = fake_calls(&s.fake);
     assert!(
-        calls.iter().any(|c| c.contains("/agent") && c.contains("slow-coder")),
+        calls
+            .iter()
+            .any(|c| c.contains("/agent") && c.contains("slow-coder")),
         "agent endpoint should receive slow-coder, calls: {calls:?}"
     );
     let models = fake_model_bodies(&s.fake);
-    assert_eq!(models.len(), 1, "exactly one model switch, calls: {calls:?}");
-    assert_eq!(models[0]["model"]["providerID"], json!("ticket-provider"), "model body: {}", models[0]);
-    assert_eq!(models[0]["model"]["id"], json!("ticket-model"), "model body: {}", models[0]);
-    assert_eq!(models[0]["model"]["variant"], json!("high"), "model body: {}", models[0]);
+    assert_eq!(
+        models.len(),
+        1,
+        "exactly one model switch, calls: {calls:?}"
+    );
+    assert_eq!(
+        models[0]["model"]["providerID"],
+        json!("ticket-provider"),
+        "model body: {}",
+        models[0]
+    );
+    assert_eq!(
+        models[0]["model"]["id"],
+        json!("ticket-model"),
+        "model body: {}",
+        models[0]
+    );
+    assert_eq!(
+        models[0]["model"]["variant"],
+        json!("high"),
+        "model body: {}",
+        models[0]
+    );
 
     // And the card reports the ticket model as effective after dispatch.
     let after = get_card_ok(&s, &card_id).await;
-    assert_eq!(after["agent_model_id"], json!("ticket-model"), "card: {after}");
-    assert_eq!(after["effective_model_id"], json!("ticket-model"), "card: {after}");
+    assert_eq!(
+        after["agent_model_id"],
+        json!("ticket-model"),
+        "card: {after}"
+    );
+    assert_eq!(
+        after["effective_model_id"],
+        json!("ticket-model"),
+        "card: {after}"
+    );
 }
 
 #[tokio::test]
@@ -534,14 +712,34 @@ async fn dispatch_applies_ticket_model_with_builtin_agent() {
 
     let calls = fake_calls(&s.fake);
     assert!(
-        calls.iter().any(|c| c.contains("/agent") && c.contains("build")),
+        calls
+            .iter()
+            .any(|c| c.contains("/agent") && c.contains("build")),
         "agent endpoint should receive build, calls: {calls:?}"
     );
     let models = fake_model_bodies(&s.fake);
-    assert_eq!(models.len(), 1, "ticket model should be applied for the builtin agent, calls: {calls:?}");
-    assert_eq!(models[0]["model"]["providerID"], json!("ticket-provider"), "model body: {}", models[0]);
-    assert_eq!(models[0]["model"]["id"], json!("ticket-model"), "model body: {}", models[0]);
-    assert!(models[0]["model"].get("variant").is_none(), "model body: {}", models[0]);
+    assert_eq!(
+        models.len(),
+        1,
+        "ticket model should be applied for the builtin agent, calls: {calls:?}"
+    );
+    assert_eq!(
+        models[0]["model"]["providerID"],
+        json!("ticket-provider"),
+        "model body: {}",
+        models[0]
+    );
+    assert_eq!(
+        models[0]["model"]["id"],
+        json!("ticket-model"),
+        "model body: {}",
+        models[0]
+    );
+    assert!(
+        models[0]["model"].get("variant").is_none(),
+        "model body: {}",
+        models[0]
+    );
 }
 
 #[tokio::test]
@@ -550,8 +748,15 @@ async fn frontend_ticket_model_picker_hooks() {
 
     let (status, html) = request_text(s.app.clone(), "/", Some(&s.cookie)).await;
     assert_eq!(status, StatusCode::OK, "GET / should be 200");
-    for needle in ["drawer-model-select", "drawer-provider-select", "drawer-model-variant"] {
-        assert!(html.contains(needle), "index.html should contain {needle:?}");
+    for needle in [
+        "drawer-model-select",
+        "drawer-provider-select",
+        "drawer-model-variant",
+    ] {
+        assert!(
+            html.contains(needle),
+            "index.html should contain {needle:?}"
+        );
     }
 
     let (status, js) = request_text(s.app.clone(), "/app.js", Some(&s.cookie)).await;

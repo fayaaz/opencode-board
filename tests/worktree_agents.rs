@@ -601,7 +601,7 @@ async fn fake_session_shell(
             } else if obj
                 .get("command")
                 .and_then(Value::as_str)
-                .map_or(true, str::is_empty)
+                .is_none_or(str::is_empty)
             {
                 body_error =
                     Some("InvalidRequestError: required property `command` is missing".to_owned());
@@ -875,7 +875,7 @@ async fn fake_session_messages(
         }
         return Ok(Json(json!({ "data": shell_messages })));
     }
-    if params.get("type").is_some() {
+    if params.contains_key("type") {
         return Ok(Json(json!({ "data": [] })));
     }
     let mut data = vec![json!({
@@ -1546,22 +1546,6 @@ fn agent_payload(slug: &str, max_concurrent: i64) -> Value {
     })
 }
 
-async fn import_ok(s: &Setup, project_id: &str, slug: &str) -> Value {
-    let (status, _h, body) = post_json(
-        s.app.clone(),
-        &format!("/api/projects/{project_id}/agents/from-opencode"),
-        &json!({ "slug": slug }),
-        Some(&s.cookie),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "import of {slug:?} should be 201, got status {status} body: {body}"
-    );
-    body
-}
-
 async fn tick_ok(app: Router, cookie: &str) -> Value {
     let (status, _h, body) =
         post_json(app, "/api/coordinator/tick", &json!({}), Some(cookie)).await;
@@ -1767,7 +1751,7 @@ async fn agent_file_copied_into_worktree() {
         .unwrap_or_else(|| panic!("agent should have a slug, got: {agent}"))
         .to_owned();
 
-    let card_id = create_ready_card(
+    let _card_id = create_ready_card(
         s.app.clone(),
         &s.cookie,
         &project_id,
@@ -2349,35 +2333,6 @@ async fn drive_real_git_to_in_progress_with_settings(
     accept_pending(s, &project_id, &card_id).await;
     let worktree = PathBuf::from(&s.worktree_dir);
     (project_id, card_id, session_id, worktree)
-}
-
-async fn assert_blocked_with(
-    s: &Setup,
-    project_id: &str,
-    card_id: &str,
-    needles: &[&str],
-) -> String {
-    assert_eq!(
-        card_kind(s.app.clone(), &s.cookie, project_id, card_id).await,
-        "blocked",
-        "card should be Blocked (not Review) when a git-evidence gate fails"
-    );
-    let card = fetch_card_ok(s.app.clone(), &s.cookie, card_id).await;
-    let last_error = card["last_error"]
-        .as_str()
-        .unwrap_or_else(|| panic!("blocked card should have last_error, got: {card}"))
-        .to_owned();
-    for needle in needles {
-        assert!(
-            last_error.contains(needle),
-            "last_error should contain {needle:?}, got: {last_error:?} (card: {card})"
-        );
-    }
-    let comments = list_comments_ok(s, card_id).await;
-    let _comment = find_coordinator_comment(&comments, needles).unwrap_or_else(|| {
-        panic!("expected a Coordinator comment containing {needles:?}, got: {comments:?}")
-    });
-    last_error
 }
 
 #[tokio::test]

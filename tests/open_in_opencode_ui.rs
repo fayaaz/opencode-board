@@ -47,10 +47,7 @@ async fn get_ok_text(app: Router, uri: &str) -> String {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     assert_eq!(response.status(), StatusCode::OK, "GET {uri} should be 200");
     let bytes = response
         .into_body()
@@ -87,9 +84,9 @@ fn extract_pure_block(source: &str) -> String {
         )
     });
     let body_start = begin + BEGIN_MARKER.len();
-    let end = source[body_start..].find(END_MARKER).unwrap_or_else(|| {
-        panic!("static/app.js has `{BEGIN_MARKER}` but no `{END_MARKER}`")
-    });
+    let end = source[body_start..]
+        .find(END_MARKER)
+        .unwrap_or_else(|| panic!("static/app.js has `{BEGIN_MARKER}` but no `{END_MARKER}`"));
     source[body_start..body_start + end].to_string()
 }
 
@@ -118,21 +115,20 @@ fn open_in_opencode_builders_contract() {
 
     let output = match Command::new("node").arg(&harness_path).output() {
         Ok(output) => output,
-        Err(e) if e.kind() == ErrorKind::NotFound => match Command::new("gjs")
-            .arg(&harness_path)
-            .output()
-        {
-            Ok(output) => output,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!(
-                    "skipping open_in_opencode_builders_contract: neither `node` nor \
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match Command::new("gjs").arg(&harness_path).output() {
+                Ok(output) => output,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    eprintln!(
+                        "skipping open_in_opencode_builders_contract: neither `node` nor \
                      `gjs` found in PATH"
-                );
-                let _ = std::fs::remove_file(&harness_path);
-                return;
+                    );
+                    let _ = std::fs::remove_file(&harness_path);
+                    return;
+                }
+                Err(e) => panic!("failed to spawn `gjs`: {e}"),
             }
-            Err(e) => panic!("failed to spawn `gjs`: {e}"),
-        },
+        }
         Err(e) => panic!("failed to spawn `node`: {e}"),
     };
 

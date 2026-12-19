@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 fn repo_file(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
-    std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{} should be readable: {err}", path.display()))
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("{} should be readable: {err}", path.display()))
 }
 
 #[test]

@@ -16,10 +16,7 @@ const USER_NAME: &str = "Regular User";
 const USER_PASSWORD: &str = "user-password-123";
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-users-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("opencode-board-users-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
@@ -29,10 +26,7 @@ async fn test_app() -> Router {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -74,9 +68,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(
-            serde_json::to_string(payload).expect("payload should serialize"),
-        ),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -113,7 +107,11 @@ async fn bootstrap_admin(app: Router) -> (String, Value) {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "bootstrap should succeed, got body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got body: {body}"
+    );
     (session_cookie_pair(&headers), body)
 }
 
@@ -147,7 +145,11 @@ async fn login_ok(app: Router, email: &str, password: &str) -> (String, Value) {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "login should succeed, got body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "login should succeed, got body: {body}"
+    );
     (session_cookie_pair(&headers), body)
 }
 
@@ -172,7 +174,10 @@ async fn admin_create_user_returns_201_and_new_user_can_login_and_me() {
     assert_eq!(body["email"], USER_EMAIL);
     assert_eq!(body["name"], USER_NAME);
     assert_eq!(body["is_admin"], false);
-    assert!(body.get("password").is_none(), "created user must not expose password, got: {body}");
+    assert!(
+        body.get("password").is_none(),
+        "created user must not expose password, got: {body}"
+    );
     assert!(
         body.get("password_hash").is_none(),
         "created user must not expose password_hash, got: {body}"
@@ -196,8 +201,14 @@ async fn admin_create_user_returns_201_and_new_user_can_login_and_me() {
 async fn non_admin_create_user_returns_403() {
     let app = test_app().await;
     let (admin_cookie, _admin) = bootstrap_admin(app.clone()).await;
-    let _created =
-        create_user_ok(app.clone(), &admin_cookie, USER_EMAIL, USER_NAME, USER_PASSWORD).await;
+    let _created = create_user_ok(
+        app.clone(),
+        &admin_cookie,
+        USER_EMAIL,
+        USER_NAME,
+        USER_PASSWORD,
+    )
+    .await;
     let (user_cookie, _login) = login_ok(app.clone(), USER_EMAIL, USER_PASSWORD).await;
 
     let (status, _h, _body) = post_json(
@@ -233,8 +244,14 @@ async fn unauthenticated_create_user_returns_401() {
 async fn create_user_duplicate_email_returns_409() {
     let app = test_app().await;
     let (admin_cookie, _admin) = bootstrap_admin(app.clone()).await;
-    let _created =
-        create_user_ok(app.clone(), &admin_cookie, USER_EMAIL, USER_NAME, USER_PASSWORD).await;
+    let _created = create_user_ok(
+        app.clone(),
+        &admin_cookie,
+        USER_EMAIL,
+        USER_NAME,
+        USER_PASSWORD,
+    )
+    .await;
 
     let (status, _h, _body) = post_json(
         app,
@@ -269,13 +286,21 @@ async fn create_user_short_password_returns_400() {
 async fn list_users_as_admin_includes_admin_and_created_user_without_password_fields() {
     let app = test_app().await;
     let (admin_cookie, admin) = bootstrap_admin(app.clone()).await;
-    let created =
-        create_user_ok(app.clone(), &admin_cookie, USER_EMAIL, USER_NAME, USER_PASSWORD).await;
+    let created = create_user_ok(
+        app.clone(),
+        &admin_cookie,
+        USER_EMAIL,
+        USER_NAME,
+        USER_PASSWORD,
+    )
+    .await;
 
     let (status, _h, body, bytes) = get_raw(app, "/api/users", Some(&admin_cookie)).await;
 
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    let users = body.as_array().expect("GET /api/users should return an array");
+    let users = body
+        .as_array()
+        .expect("GET /api/users should return an array");
 
     let admin_entry = users
         .iter()

@@ -434,19 +434,15 @@ async fn connect_ws_ok(ws_url: &str, cookie: &str, context: &str) -> WsStream {
 async fn next_ws_text(ws: &mut WsStream, context: &str, seen: &[String]) -> Option<String> {
     match ws.next().await {
         None => None,
-        Some(Err(err)) => panic!(
-            "{context}: WS stream error: {err:?}; seen so far: {seen:?}"
-        ),
+        Some(Err(err)) => panic!("{context}: WS stream error: {err:?}; seen so far: {seen:?}"),
         Some(Ok(Message::Text(text))) => Some(text.as_str().to_owned()),
-        Some(Ok(Message::Binary(bytes))) => {
-            Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(Ok(Message::Binary(bytes))) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
+            Some(String::new())
         }
-        Some(Ok(Message::Ping(_)))
-        | Some(Ok(Message::Pong(_)))
-        | Some(Ok(Message::Frame(_))) => Some(String::new()),
-        Some(Ok(Message::Close(frame))) => panic!(
-            "{context}: WS closed: {frame:?}; seen so far: {seen:?}"
-        ),
+        Some(Ok(Message::Close(frame))) => {
+            panic!("{context}: WS closed: {frame:?}; seen so far: {seen:?}")
+        }
     }
 }
 
@@ -521,10 +517,7 @@ async fn ws_receives_chat_partial_before_reply() {
     // its response completes so we can prove the partial arrived first.
     let chat_completed = Arc::new(AtomicBool::new(false));
     let chat_completed_in_task = chat_completed.clone();
-    let post_url = format!(
-        "{}/api/projects/{project_id}/coordinator-chat",
-        h.base_url
-    );
+    let post_url = format!("{}/api/projects/{project_id}/coordinator-chat", h.base_url);
     let cookie = h.cookie.clone();
     let chat_handle = tokio::spawn(async move {
         let client = reqwest::Client::new();
@@ -557,16 +550,12 @@ async fn ws_receives_chat_partial_before_reply() {
         if remaining.is_zero() {
             break;
         }
-        let next = tokio::time::timeout(
-            remaining,
-            next_ws_text(&mut ws, context, &seen),
-        )
-        .await;
+        let next = tokio::time::timeout(remaining, next_ws_text(&mut ws, context, &seen)).await;
         let text = match next {
             Err(_) => break,
-            Ok(None) => panic!(
-                "{context}: WS stream ended while waiting for chat_partial; seen: {seen:?}"
-            ),
+            Ok(None) => {
+                panic!("{context}: WS stream ended while waiting for chat_partial; seen: {seen:?}")
+            }
             Ok(Some(text)) => text,
         };
         if text.is_empty() {
@@ -669,12 +658,7 @@ async fn ws_receives_chat_message_event() {
     let project_id = create_project_ok(&h).await;
 
     // Connect FIRST so the persisted-message events land on this socket.
-    let mut ws = connect_ws_ok(
-        &h.ws_url,
-        &h.cookie,
-        "ws_receives_chat_message_event",
-    )
-    .await;
+    let mut ws = connect_ws_ok(&h.ws_url, &h.cookie, "ws_receives_chat_message_event").await;
 
     let (status, body) = tokio::time::timeout(
         POST_WAIT_TIMEOUT,
@@ -698,9 +682,7 @@ async fn ws_receives_chat_message_event() {
         "coordinator-chat POST should succeed (200), got status {status} body: {body}"
     );
     assert!(
-        body["session_id"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()),
+        body["session_id"].as_str().is_some_and(|s| !s.is_empty()),
         "coordinator-chat response should carry a session_id, got: {body}"
     );
     let session_id = body["session_id"]

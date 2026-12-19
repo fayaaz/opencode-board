@@ -155,8 +155,9 @@ fn plugin_layout_is_complete_and_not_a_cargo_member() {
 
     // The Rust board must not grow a Cargo workspace around the plugin:
     // plugin/ is a standalone package installed by OpenCode, not cargo.
-    let cargo_toml = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("Cargo.toml must be readable");
+    let cargo_toml =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .expect("Cargo.toml must be readable");
     assert!(
         !cargo_toml.contains("[workspace]"),
         "plugin/ must not be a Cargo workspace member"

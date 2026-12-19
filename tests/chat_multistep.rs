@@ -200,10 +200,7 @@ async fn fake_session_active(
     };
     if mode == FakeMode::LegacyNoActive {
         // Legacy upstream without the active endpoint at all.
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not found" })),
-        ));
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))));
     }
     let mut map = serde_json::Map::new();
     for id in ids {
@@ -364,10 +361,7 @@ fn set_fake_card_id(fake: &Arc<Mutex<FakeState>>, card_id: &str) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -428,11 +422,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -576,11 +566,7 @@ fn id_of(value: &Value, what: &str) -> String {
 // Coordinator-chat helpers
 // ---------------------------------------------------------------------------
 
-async fn post_chat(
-    s: &Setup,
-    project_id: &str,
-    message: &str,
-) -> (StatusCode, Value) {
+async fn post_chat(s: &Setup, project_id: &str, message: &str) -> (StatusCode, Value) {
     let (status, _h, body) = post_json(
         s.app.clone(),
         &format!("/api/projects/{project_id}/coordinator-chat"),
@@ -655,7 +641,11 @@ async fn long_tool_gap_still_collects_final_reply() {
     // The bare actions object lives in the final step: parsing the
     // JOINED reply must find it, apply the move, and report it ok.
     let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 1, "actions_applied: {applied:?} body: {body}");
+    assert_eq!(
+        applied.len(),
+        1,
+        "actions_applied: {applied:?} body: {body}"
+    );
     assert_eq!(applied[0]["op"], json!("move_card"), "body: {body}");
     assert_eq!(applied[0]["status"], json!("ok"), "body: {body}");
 

@@ -210,8 +210,7 @@ async fn fake_session_agent(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
         st.agent_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -230,8 +229,7 @@ async fn fake_session_model(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/model {raw}"));
         st.model_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -323,8 +321,7 @@ async fn fake_session_messages(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/message "));
+        st.calls.push(format!("GET /api/session/{id}/message "));
     }
     Ok(Json(json!({
         "data": [
@@ -403,10 +400,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -467,11 +461,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -704,7 +694,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -713,7 +707,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -753,16 +750,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -817,7 +821,11 @@ fn any_prompt_contains(fake: &Arc<Mutex<FakeState>>, needle: &str) -> bool {
 /// Returns the session id.
 async fn dispatch_pending(s: &Setup, card_id: &str) -> String {
     let body = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(body["dispatched"], json!(1), "tick1 should dispatch 1: {body}");
+    assert_eq!(
+        body["dispatched"],
+        json!(1),
+        "tick1 should dispatch 1: {body}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, card_id).await,
         "ready",
@@ -860,14 +868,8 @@ async fn finish_to_review(s: &Setup, card_id: &str, session_id: &str) {
 /// Drive a fresh Ready card to in_progress; returns (card_id, session_id).
 async fn drive_to_in_progress(s: &Setup, title: &str, description: &str) -> (String, String) {
     let _agent_id = create_fast_coder(s).await;
-    let card_id = create_ready_card(
-        s.app.clone(),
-        &s.cookie,
-        &s.project_id,
-        title,
-        description,
-    )
-    .await;
+    let card_id =
+        create_ready_card(s.app.clone(), &s.cookie, &s.project_id, title, description).await;
     let session_id = dispatch_pending(s, &card_id).await;
     let session_id = accept_pending(s, &card_id, &session_id).await;
     (card_id, session_id)
@@ -939,7 +941,9 @@ async fn manual_session_prompt_sent_verbatim_without_board_context() {
                 .unwrap_or_default()
         })
         .find(|text| text.contains("BOARD_TOKEN="))
-        .unwrap_or_else(|| panic!("dispatch prompt should carry BOARD_TOKEN=, got: {dispatch_bodies:?}"));
+        .unwrap_or_else(|| {
+            panic!("dispatch prompt should carry BOARD_TOKEN=, got: {dispatch_bodies:?}")
+        });
     let dispatch_token = dispatch_text
         .split("BOARD_TOKEN=")
         .nth(1)
@@ -1132,8 +1136,12 @@ async fn prompt_guards() {
 #[tokio::test]
 async fn prompt_done_card_closed() {
     let s = setup().await;
-    let (card_id, _session_id) =
-        drive_to_review(&s, "Prompt done card", "approve then prompt should be closed").await;
+    let (card_id, _session_id) = drive_to_review(
+        &s,
+        "Prompt done card",
+        "approve then prompt should be closed",
+    )
+    .await;
 
     let (status, _h, body) = post_json(
         s.app.clone(),

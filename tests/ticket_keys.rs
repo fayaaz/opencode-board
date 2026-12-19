@@ -181,7 +181,10 @@ fn queue_replies(fake: &Arc<Mutex<FakeState>>, replies: Vec<String>) {
 }
 
 fn fake_last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
-    fake.lock().expect("fake state lock").last_prompt_text.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .last_prompt_text
+        .clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -189,10 +192,7 @@ fn fake_last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -233,9 +233,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(
-            serde_json::to_string(payload).expect("payload should serialize"),
-        ),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -253,11 +253,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -395,12 +391,7 @@ fn find_card_in_kind(board: &Value, kind: &str, card_id: &str) -> Option<Value> 
         .find(|card| card["id"].as_str() == Some(card_id))
 }
 
-async fn create_card_ok(
-    app: Router,
-    cookie: &str,
-    project_id: &str,
-    title: &str,
-) -> Value {
+async fn create_card_ok(app: Router, cookie: &str, project_id: &str, title: &str) -> Value {
     let (status, _h, body) = post_json(
         app,
         "/api/cards",
@@ -503,14 +494,17 @@ async fn prefix_derivation_and_independent_sequence() {
         "support should derive prefix SUPPOR (upper, alnum, truncate 6), got: {support}"
     );
     let support_id = id_of(&support, "support project");
-    let support_card =
-        create_card_ok(s.app.clone(), &s.cookie, &support_id, "Support card").await;
+    let support_card = create_card_ok(s.app.clone(), &s.cookie, &support_id, "Support card").await;
     assert_eq!(
         support_card["ticket_key"],
         json!("SUPPOR-1"),
         "support first card: {support_card}"
     );
-    assert_eq!(support_card["ticket_seq"], json!(1), "support card: {support_card}");
+    assert_eq!(
+        support_card["ticket_seq"],
+        json!(1),
+        "support card: {support_card}"
+    );
 
     let ocb = create_project_ok(&s, "opencode-board", "opencode-board").await;
     assert_eq!(
@@ -519,8 +513,7 @@ async fn prefix_derivation_and_independent_sequence() {
         "opencode-board should derive prefix OPENCO, got: {ocb}"
     );
     let ocb_id = id_of(&ocb, "opencode-board project");
-    let ocb_card =
-        create_card_ok(s.app.clone(), &s.cookie, &ocb_id, "OpenCode card").await;
+    let ocb_card = create_card_ok(s.app.clone(), &s.cookie, &ocb_id, "OpenCode card").await;
     assert_eq!(
         ocb_card["ticket_key"],
         json!("OPENCO-1"),
@@ -542,8 +535,7 @@ async fn get_by_key_case_insensitive() {
     let card2 = create_card_ok(s.app.clone(), &s.cookie, &project_id, "Second").await;
     let card2_id = id_of(&card2, "card2");
 
-    let (status, _h, body) =
-        get_json(s.app.clone(), "/api/cards/MODV-2", Some(&s.cookie)).await;
+    let (status, _h, body) = get_json(s.app.clone(), "/api/cards/MODV-2", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -552,8 +544,7 @@ async fn get_by_key_case_insensitive() {
     assert_eq!(body["id"], json!(card2_id), "body: {body}");
     assert_eq!(body["ticket_key"], json!("MODV-2"), "body: {body}");
 
-    let (status, _h, body) =
-        get_json(s.app.clone(), "/api/cards/modv-2", Some(&s.cookie)).await;
+    let (status, _h, body) = get_json(s.app.clone(), "/api/cards/modv-2", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -561,8 +552,7 @@ async fn get_by_key_case_insensitive() {
     );
     assert_eq!(body["id"], json!(card2_id), "body: {body}");
 
-    let (status, _h, _body) =
-        get_json(s.app.clone(), "/api/cards/MODV-999", Some(&s.cookie)).await;
+    let (status, _h, _body) = get_json(s.app.clone(), "/api/cards/MODV-999", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,
@@ -643,7 +633,11 @@ async fn chat_context_and_actions_use_keys() {
         "coordinator-chat should succeed, got status {status} body: {body}"
     );
     let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 1, "actions_applied: {applied:?} body: {body}");
+    assert_eq!(
+        applied.len(),
+        1,
+        "actions_applied: {applied:?} body: {body}"
+    );
     assert_eq!(applied[0]["op"], json!("move_card"), "body: {body}");
     assert_eq!(
         applied[0]["status"],
@@ -694,7 +688,11 @@ async fn create_via_chat_gets_next_key() {
         "coordinator-chat should succeed, got status {status} body: {body}"
     );
     let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 1, "actions_applied: {applied:?} body: {body}");
+    assert_eq!(
+        applied.len(),
+        1,
+        "actions_applied: {applied:?} body: {body}"
+    );
     assert_eq!(applied[0]["op"], json!("create_card"), "body: {body}");
     assert_eq!(
         applied[0]["status"],
@@ -720,8 +718,7 @@ async fn create_via_chat_gets_next_key() {
     );
     assert_eq!(created["ticket_seq"], json!(3), "created: {created}");
 
-    let (status, _h, by_key) =
-        get_json(s.app.clone(), "/api/cards/MODV-3", Some(&s.cookie)).await;
+    let (status, _h, by_key) = get_json(s.app.clone(), "/api/cards/MODV-3", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,

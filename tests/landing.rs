@@ -29,13 +29,13 @@
 //!   outcome comment lists the AGENTS.md steps followed and commands
 //!   run; every failure names the failing step and remedy:
 //!   0. Discover the plan (§9 precedence): local `.opencode/landing.md`
-//!      in main, structured AGENTS.md `## Landing` section (main copy
-//!      authoritative, ticket-worktree copy only as fallback), inferred
-//!      plan, or ask (`landing_status="needs-input"`, card comment,
-//!      `POST /api/cards/{id}/landing-choice`): parse strategy
-//!      (merge|squash|rebase-ff|mark-done-only), repeatable
-//!      test-command(s), conflict-policy. Unconfident discovery asks
-//!      rather than hard-failing or guessing.
+//!   in main, structured AGENTS.md `## Landing` section (main copy
+//!   authoritative, ticket-worktree copy only as fallback), inferred
+//!   plan, or ask (`landing_status="needs-input"`, card comment,
+//!   `POST /api/cards/{id}/landing-choice`): parse strategy
+//!   (merge|squash|rebase-ff|mark-done-only), repeatable
+//!   test-command(s), conflict-policy. Unconfident discovery asks
+//!   rather than hard-failing or guessing.
 //!   1. Preflight: ticket worktree clean (`git status --porcelain`
 //!      empty, else fail naming files + "commit" remedy); ticket
 //!      branch = worktree branch or force-created
@@ -653,7 +653,7 @@ async fn fake_session_shell(
             } else if obj
                 .get("command")
                 .and_then(Value::as_str)
-                .map_or(true, str::is_empty)
+                .is_none_or(str::is_empty)
             {
                 body_error =
                     Some("InvalidRequestError: required property `command` is missing".to_owned());
@@ -903,7 +903,7 @@ async fn fake_session_messages(
         }
         return Ok(Json(json!({ "data": shell_messages })));
     }
-    if params.get("type").is_some() {
+    if params.contains_key("type") {
         return Ok(Json(json!({ "data": [] })));
     }
     let mut data = vec![json!({
@@ -3918,7 +3918,7 @@ async fn repeated_approve_with_unchanged_needs_input_posts_once_and_is_not_sent_
     write_and_commit(&env.worktree, "feature.txt", "hello\n", "add feature");
     let main_head_before = git_head(&env.main_dir);
 
-    fn needs_input_comments<'a>(comments: &'a [Value]) -> Vec<&'a Value> {
+    fn needs_input_comments(comments: &[Value]) -> Vec<&Value> {
         coordinator_comments(comments)
             .into_iter()
             .filter(|c| {
@@ -6343,6 +6343,7 @@ async fn request_bearer_json(
 
 /// Assert the follow-up prompt carries every required context element and
 /// return the board token from its board-context block.
+#[allow(clippy::too_many_arguments)]
 fn assert_post_landing_prompt_context(
     text: &str,
     card_id: &str,
@@ -7509,7 +7510,8 @@ async fn landing_send_to_agent_on_failure_settings_round_trip_and_aliases() {
     assert_eq!(
         saved["landing"]["send_to_agent_on_failure"],
         json!(true),
-        "PUT should persist send_to_agent_on_failure=true, got landing: {}", saved["landing"]
+        "PUT should persist send_to_agent_on_failure=true, got landing: {}",
+        saved["landing"]
     );
 
     let (status, _h, fetched) = get_json(s.app.clone(), &uri, Some(&s.cookie)).await;
@@ -7517,7 +7519,8 @@ async fn landing_send_to_agent_on_failure_settings_round_trip_and_aliases() {
     assert_eq!(
         fetched["landing"]["send_to_agent_on_failure"],
         json!(true),
-        "GET settings should round-trip the setting, got landing: {}", fetched["landing"]
+        "GET settings should round-trip the setting, got landing: {}",
+        fetched["landing"]
     );
 
     // Kebab-case alias is accepted (same convention as the other landing
@@ -7534,7 +7537,8 @@ async fn landing_send_to_agent_on_failure_settings_round_trip_and_aliases() {
         aliased["landing"]["send_to_agent_on_failure"],
         json!(false),
         "KEBAB-CASE alias send-to-agent-on-failure should set the canonical \
-         field to false, got landing: {}", aliased["landing"]
+         field to false, got landing: {}",
+        aliased["landing"]
     );
 
     // Patching an unrelated landing field must preserve the value.
@@ -7545,11 +7549,16 @@ async fn landing_send_to_agent_on_failure_settings_round_trip_and_aliases() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "PATCH unrelated landing field: {preserved}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PATCH unrelated landing field: {preserved}"
+    );
     assert_eq!(
         preserved["landing"]["send_to_agent_on_failure"],
         json!(false),
-        "PATCH of an unrelated landing field must preserve the setting, got landing: {}", preserved["landing"]
+        "PATCH of an unrelated landing field must preserve the setting, got landing: {}",
+        preserved["landing"]
     );
 
     let _ = patch_json(
@@ -7614,7 +7623,8 @@ async fn landing_send_to_agent_on_failure_default_off_keeps_failure_comment_unse
     assert_eq!(
         settings["landing"]["send_to_agent_on_failure"],
         json!(false),
-        "the default must keep landing failures human-facing, got landing: {}", settings["landing"]
+        "the default must keep landing failures human-facing, got landing: {}",
+        settings["landing"]
     );
 
     let card_id = create_ready_card(
@@ -7640,7 +7650,11 @@ async fn landing_send_to_agent_on_failure_default_off_keeps_failure_comment_unse
 
     let comments = list_comments_ok(s, &card_id).await;
     let failures = landing_failure_comments(&comments);
-    assert_eq!(failures.len(), 1, "one human-facing failure comment, got: {failures:?}");
+    assert_eq!(
+        failures.len(),
+        1,
+        "one human-facing failure comment, got: {failures:?}"
+    );
     assert_eq!(
         failures[0]["sent_to_agent"],
         json!(false),
@@ -7682,7 +7696,8 @@ async fn landing_send_to_agent_on_failure_enabled_sends_failure_to_card_session(
     assert_eq!(
         saved["landing"]["send_to_agent_on_failure"],
         json!(true),
-        "project setting should be enabled, got landing: {}", saved["landing"]
+        "project setting should be enabled, got landing: {}",
+        saved["landing"]
     );
 
     let card_id = create_ready_card(
@@ -7730,15 +7745,20 @@ async fn landing_send_to_agent_on_failure_enabled_sends_failure_to_card_session(
         sends[0].1
     );
     assert!(
-        sends[0].1.contains("You can also manage this board yourself with the `board` CLI"),
+        sends[0]
+            .1
+            .contains("You can also manage this board yourself with the `board` CLI"),
         "the failure prompt must include a fresh board CLI section, got:\n{}",
         sends[0].1
     );
     let context = extract_board_context(&sends[0].1);
-    let token = context["token"]
-        .as_str()
-        .unwrap_or_else(|| panic!("failure prompt should mint a card-scoped token, got: {context}"));
-    assert!(!token.is_empty(), "minted board CLI token must be non-empty");
+    let token = context["token"].as_str().unwrap_or_else(|| {
+        panic!("failure prompt should mint a card-scoped token, got: {context}")
+    });
+    assert!(
+        !token.is_empty(),
+        "minted board CLI token must be non-empty"
+    );
 
     // Exactly one failure comment, now marked as delivered.
     let comments = list_comments_ok(s, &card_id).await;
@@ -7755,7 +7775,9 @@ async fn landing_send_to_agent_on_failure_enabled_sends_failure_to_card_session(
         failures[0]
     );
     assert!(
-        failures[0]["sent_at"].as_str().is_some_and(|at| !at.is_empty()),
+        failures[0]["sent_at"]
+            .as_str()
+            .is_some_and(|at| !at.is_empty()),
         "auto-sent failure comment must carry sent_at, got: {}",
         failures[0]
     );
@@ -7843,28 +7865,26 @@ async fn landing_send_to_agent_on_failure_enabled_without_session_stays_review_f
     // test gate, so require an actionable note that explicitly ties the
     // missing card session to the skipped auto-send (rather than matching
     // incidental "session" text in the steps block / review setup prompt).
-    let actionable = coordinator_comments(&comments)
-        .into_iter()
-        .find(|comment| {
-            let body = comment["body"].as_str().unwrap_or("").to_lowercase();
-            body.contains("landing")
-                && body.contains("session")
-                && [
-                    "no session",
-                    "no usable session",
-                    "missing",
-                    "cannot",
-                    "could not",
-                    "unable",
-                    "unsent",
-                    "not sent",
-                    "not delivered",
-                    "skipped",
-                    "manual",
-                ]
-                .iter()
-                .any(|phrase| body.contains(phrase))
-        });
+    let actionable = coordinator_comments(&comments).into_iter().find(|comment| {
+        let body = comment["body"].as_str().unwrap_or("").to_lowercase();
+        body.contains("landing")
+            && body.contains("session")
+            && [
+                "no session",
+                "no usable session",
+                "missing",
+                "cannot",
+                "could not",
+                "unable",
+                "unsent",
+                "not sent",
+                "not delivered",
+                "skipped",
+                "manual",
+            ]
+            .iter()
+            .any(|phrase| body.contains(phrase))
+    });
     assert!(
         actionable.is_some(),
         "there must be an actionable note explaining the missing card session \
@@ -7893,7 +7913,8 @@ async fn landing_send_to_agent_on_failure_enabled_does_not_send_for_needs_input(
     assert_eq!(
         saved["landing"]["send_to_agent_on_failure"],
         json!(true),
-        "the setting must be persisted for this test to be meaningful, got landing: {}", saved["landing"]
+        "the setting must be persisted for this test to be meaningful, got landing: {}",
+        saved["landing"]
     );
 
     let card_id = create_ready_card(

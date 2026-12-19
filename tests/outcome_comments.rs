@@ -218,8 +218,7 @@ async fn fake_session_agent(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
         st.agent_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -238,8 +237,7 @@ async fn fake_session_model(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/model {raw}"));
         st.model_bodies.push(raw.clone());
     }
     match parse_body(&raw) {
@@ -327,8 +325,7 @@ async fn fake_session_messages(
     require_auth(&headers)?;
     let fail = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/message "));
+        st.calls.push(format!("GET /api/session/{id}/message "));
         st.fail_messages
     };
     if fail {
@@ -415,10 +412,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -479,11 +473,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -721,7 +711,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -730,7 +724,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -770,16 +767,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -883,7 +887,11 @@ fn last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
 /// Returns (card_id, session_id).
 async fn dispatch_pending(s: &Setup, card_id: &str) -> String {
     let body = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(body["dispatched"], json!(1), "tick1 should dispatch 1: {body}");
+    assert_eq!(
+        body["dispatched"],
+        json!(1),
+        "tick1 should dispatch 1: {body}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, card_id).await,
         "ready",
@@ -962,7 +970,8 @@ async fn acceptance_comment() {
             "expected a Coordinator comment containing \"accepted\", \"fast-coder\" and session id {session_id}, got: {comments:?}"
         ));
     assert_eq!(
-        comment["sent_to_agent"], json!(true),
+        comment["sent_to_agent"],
+        json!(true),
         "outcome comment should be sent_to_agent:true, got: {comment}"
     );
     assert!(
@@ -972,7 +981,10 @@ async fn acceptance_comment() {
     let sent_at = comment["sent_at"]
         .as_str()
         .unwrap_or_else(|| panic!("outcome comment should have a string sent_at, got: {comment}"));
-    assert!(!sent_at.is_empty(), "sent_at should be non-empty, got: {comment}");
+    assert!(
+        !sent_at.is_empty(),
+        "sent_at should be non-empty, got: {comment}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,10 +1116,9 @@ async fn never_started_comment() {
     );
 
     let comments = list_comments_ok(&s, &card_id).await;
-    let comment = find_coordinator_comment(&comments, &["never started"])
-        .unwrap_or_else(|| panic!(
-            "expected a Coordinator comment containing \"never started\", got: {comments:?}"
-        ));
+    let comment = find_coordinator_comment(&comments, &["never started"]).unwrap_or_else(|| {
+        panic!("expected a Coordinator comment containing \"never started\", got: {comments:?}")
+    });
     assert_eq!(comment["sent_to_agent"], json!(true), "comment: {comment}");
 }
 
@@ -1271,7 +1282,11 @@ async fn frontend_hooks() {
     let s = setup().await;
 
     let (status, _headers, body) = get_text_no_auth(s.app.clone(), "/app.js").await;
-    assert_eq!(status, StatusCode::OK, "GET /app.js should be 200, body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /app.js should be 200, body: {body}"
+    );
     assert!(
         body.contains("Coordinator"),
         "app.js should contain \"Coordinator\" (outcome comments UI), got {} chars",

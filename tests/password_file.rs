@@ -11,10 +11,7 @@ fn json_password_is_extracted() {
 #[test]
 fn json_with_extra_keys_and_whitespace_extracts_password() {
     let content = "{\n \"password\": \"abc\", \"url\":\"http://x\"}";
-    assert_eq!(
-        parse_opencode_password(content),
-        Some("abc".to_owned())
-    );
+    assert_eq!(parse_opencode_password(content), Some("abc".to_owned()));
 }
 
 #[test]

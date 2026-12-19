@@ -22,9 +22,10 @@
 //! `GET /api/session/{id}/message` controlled by `state.transcript_mode`:
 //! - "output":         user + assistant with text "all done"
 //! - "emptyassistant": user + assistant with only empty reasoning part
-//!                     {"type":"reasoning","text":""}
+//!   {"type":"reasoning","text":""}
 //! - "useronly":       only user item
 //! - "fail":           500
+//!
 //! Sessions are never activated in fake (`activate_on_create=false` for all
 //! these tests) and `acceptance_timeout_secs` is the default 900 via `setup`,
 //! so no transition below may be attributed to the never-started timeout.
@@ -161,10 +162,8 @@ async fn fake_session_agent(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/agent {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -178,10 +177,8 @@ async fn fake_session_model(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/model {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/model {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -196,9 +193,8 @@ async fn fake_session_prompt(
     let raw = body_text(&body);
     let fail = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/prompt {raw}"
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/prompt {raw}"));
         st.prompt_bodies.push(raw);
         st.fail_prompt
     };
@@ -261,8 +257,7 @@ async fn fake_session_messages(
     require_auth(&headers)?;
     let mode = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/message "));
+        st.calls.push(format!("GET /api/session/{id}/message "));
         st.transcript_mode.clone()
     };
     let user = json!({
@@ -365,10 +360,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -429,11 +421,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -653,7 +641,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -662,7 +654,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -702,16 +697,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -761,14 +763,7 @@ async fn setup_ready_card(s: &Setup, mode: &str, title: &str, description: &str)
         &agent_payload("fast-coder", 2),
     )
     .await;
-    create_ready_card(
-        s.app.clone(),
-        &s.cookie,
-        &s.project_id,
-        title,
-        description,
-    )
-    .await
+    create_ready_card(s.app.clone(), &s.cookie, &s.project_id, title, description).await
 }
 
 /// Tick 1: dispatch. Card stays Ready-pending with a session the fake never
@@ -794,7 +789,13 @@ async fn tick1_dispatch(s: &Setup, card_id: &str) {
 #[tokio::test]
 async fn fast_finish_with_output_accepts_then_reviews() {
     let s = setup().await;
-    let card_id = setup_ready_card(&s, "output", "Fast finish", "Starts and finishes between ticks").await;
+    let card_id = setup_ready_card(
+        &s,
+        "output",
+        "Fast finish",
+        "Starts and finishes between ticks",
+    )
+    .await;
 
     // Tick 1: dispatch; session never activated in fake.
     tick1_dispatch(&s, &card_id).await;

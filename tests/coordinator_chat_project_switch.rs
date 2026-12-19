@@ -60,10 +60,7 @@ async fn get_ok_text(app: Router, uri: &str) -> String {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -214,7 +211,9 @@ async fn load_coordinator_chat_drops_stale_results_after_every_await() {
 
     // Settings loading gets the same pid+generation guard after its awaits.
     let settings = function_body(&js, "async function loadCoordinatorChatSettings(");
-    let settings_guards = settings.matches("coordinatorChatIsCurrent(pid, generation)").count();
+    let settings_guards = settings
+        .matches("coordinatorChatIsCurrent(pid, generation)")
+        .count();
     assert!(
         settings_guards >= 2,
         "loadCoordinatorChatSettings should re-check currency after the \

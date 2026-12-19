@@ -220,8 +220,9 @@ fn extract_board_context(prompt: &str) -> serde_json::Value {
     let end = rest
         .find("```")
         .unwrap_or_else(|| panic!("board-context block should be fenced closed, got:\n{prompt}"));
-    serde_json::from_str(rest[..end].trim())
-        .unwrap_or_else(|err| panic!("board-context block should be valid JSON ({err}), got:\n{prompt}"))
+    serde_json::from_str(rest[..end].trim()).unwrap_or_else(|err| {
+        panic!("board-context block should be valid JSON ({err}), got:\n{prompt}")
+    })
 }
 
 /// Extract the token after the first `BOARD_TOKEN=` in a prompt: split on
@@ -253,10 +254,7 @@ fn extract_token(prompt: &str) -> String {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -321,11 +319,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, None, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None, None).await
 }
 
@@ -334,13 +328,9 @@ async fn get_token(app: Router, uri: &str, token: &str) -> (StatusCode, Value) {
     (status, body)
 }
 
-async fn patch_token(
-    app: Router,
-    uri: &str,
-    token: &str,
-    payload: &Value,
-) -> (StatusCode, Value) {
-    let (status, _h, body) = request_json(app, "PATCH", uri, None, Some(token), Some(payload)).await;
+async fn patch_token(app: Router, uri: &str, token: &str, payload: &Value) -> (StatusCode, Value) {
+    let (status, _h, body) =
+        request_json(app, "PATCH", uri, None, Some(token), Some(payload)).await;
     (status, body)
 }
 
@@ -557,14 +547,25 @@ async fn chat_prompt_contains_board_token_and_url() {
     // with the same credentials and the project id (no card: the
     // coordinator token is project-scoped).
     let context = extract_board_context(&prompt);
-    assert_eq!(context["token"], json!(token), "board-context token: {context}");
+    assert_eq!(
+        context["token"],
+        json!(token),
+        "board-context token: {context}"
+    );
     assert_eq!(
         context["url"],
         json!("http://127.0.0.1:8787"),
         "board-context url: {context}"
     );
-    assert_eq!(context["project_id"], json!(s.project_id), "board-context project_id: {context}");
-    assert!(context.get("card_id").is_none(), "coordinator context should have no card_id: {context}");
+    assert_eq!(
+        context["project_id"],
+        json!(s.project_id),
+        "board-context project_id: {context}"
+    );
+    assert!(
+        context.get("card_id").is_none(),
+        "coordinator context should have no card_id: {context}"
+    );
 
     let _ = NAME;
 }

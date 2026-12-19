@@ -63,18 +63,14 @@ const REAL_SESSION_ID: &str = "ses_real_1";
 // ---------------------------------------------------------------------------
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-comments-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("opencode-board-comments-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-comments-root-{}",
-        Uuid::new_v4()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("opencode-board-comments-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -202,8 +198,7 @@ async fn fake_session_agent(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
     }
     match parse_body(&raw) {
         Some(value) if is_valid_agent_body(&value) => Ok(Json(json!({ "data": {} }))),
@@ -221,8 +216,7 @@ async fn fake_session_model(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/model {raw}"));
     }
     match parse_body(&raw) {
         Some(value) if is_valid_model_body(&value) => Ok(Json(json!({ "data": {} }))),
@@ -363,10 +357,7 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -427,11 +418,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -690,7 +677,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -699,7 +690,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -739,16 +733,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -792,7 +793,11 @@ async fn tick_ok(app: Router, cookie: &str) -> Value {
 /// further tick sees its session active.
 async fn dispatch_ok(s: &Setup, card_id: &str) {
     let body = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(body["dispatched"], json!(1), "tick should dispatch 1: {body}");
+    assert_eq!(
+        body["dispatched"],
+        json!(1),
+        "tick should dispatch 1: {body}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, card_id).await,
         "ready",
@@ -817,7 +822,8 @@ async fn drive_to_review(s: &Setup, card_id: &str) {
     );
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(
-        body["completed"], json!(0),
+        body["completed"],
+        json!(0),
         "tick while session active should complete nothing, got: {body}"
     );
     assert_eq!(
@@ -831,7 +837,8 @@ async fn drive_to_review(s: &Setup, card_id: &str) {
     }
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(
-        body["completed"], json!(1),
+        body["completed"],
+        json!(1),
         "tick after session disappears should complete 1, got: {body}"
     );
     assert_eq!(
@@ -907,12 +914,8 @@ async fn create_comment_ok_setup(s: &Setup, card_id: &str, body_text: &str) -> V
 }
 
 async fn list_comments_ok(app: Router, cookie: &str, card_id: &str) -> Vec<Value> {
-    let (status, _h, body) = get_json(
-        app,
-        &format!("/api/cards/{card_id}/comments"),
-        Some(cookie),
-    )
-    .await;
+    let (status, _h, body) =
+        get_json(app, &format!("/api/cards/{card_id}/comments"), Some(cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -929,7 +932,8 @@ async fn list_comments_ok_setup(s: &Setup, card_id: &str) -> Vec<Value> {
 
 fn assert_comment_unsent(comment: &Value) {
     assert_eq!(
-        comment["sent_to_agent"], json!(false),
+        comment["sent_to_agent"],
+        json!(false),
         "comment should be unsent, got: {comment}"
     );
     assert!(
@@ -940,13 +944,17 @@ fn assert_comment_unsent(comment: &Value) {
 
 fn assert_comment_sent(comment: &Value) {
     assert_eq!(
-        comment["sent_to_agent"], json!(true),
+        comment["sent_to_agent"],
+        json!(true),
         "comment should be sent_to_agent:true, got: {comment}"
     );
     let sent_at = comment["sent_at"]
         .as_str()
         .unwrap_or_else(|| panic!("sent comment should have a string sent_at, got: {comment}"));
-    assert!(!sent_at.is_empty(), "sent_at should be non-empty, got: {comment}");
+    assert!(
+        !sent_at.is_empty(),
+        "sent_at should be non-empty, got: {comment}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,7 +1042,9 @@ async fn create_and_list_comments_in_order() {
         );
         assert_eq!(comment["card_id"], json!(card_id), "comment: {comment}");
         assert!(
-            comment["author_id"].as_str().is_some_and(|id| !id.is_empty()),
+            comment["author_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
             "comment should have a non-empty string author_id, got: {comment}"
         );
         assert_eq!(
@@ -1045,7 +1055,9 @@ async fn create_and_list_comments_in_order() {
         assert_eq!(comment["body"], json!(expected_body), "comment: {comment}");
         assert_comment_unsent(comment);
         assert!(
-            comment["created_at"].as_str().is_some_and(|ts| !ts.is_empty()),
+            comment["created_at"]
+                .as_str()
+                .is_some_and(|ts| !ts.is_empty()),
             "comment should have a non-empty created_at, got: {comment}"
         );
     }
@@ -1058,9 +1070,17 @@ async fn create_and_list_comments_in_order() {
     let listed = list_comments_ok_setup(&s, &card_id).await;
     assert_eq!(listed.len(), 2, "listed comments: {listed:?}");
     assert_eq!(listed[0]["id"], first["id"], "listed: {listed:?}");
-    assert_eq!(listed[0]["body"], json!("first comment"), "listed: {listed:?}");
+    assert_eq!(
+        listed[0]["body"],
+        json!("first comment"),
+        "listed: {listed:?}"
+    );
     assert_eq!(listed[1]["id"], second["id"], "listed: {listed:?}");
-    assert_eq!(listed[1]["body"], json!("second comment"), "listed: {listed:?}");
+    assert_eq!(
+        listed[1]["body"],
+        json!("second comment"),
+        "listed: {listed:?}"
+    );
     for comment in &listed {
         assert_comment_unsent(comment);
     }
@@ -1134,7 +1154,11 @@ async fn delete_permissions() {
 
     // Comment still there.
     let listed = list_comments_ok_setup(&s, &card_id).await;
-    assert_eq!(listed.len(), 1, "comment should survive failed delete: {listed:?}");
+    assert_eq!(
+        listed.len(),
+        1,
+        "comment should survive failed delete: {listed:?}"
+    );
 
     // Admin deletes own comment -> 200 {"status":"ok"}.
     let (status, _h, body) = delete_json(
@@ -1151,7 +1175,10 @@ async fn delete_permissions() {
     assert_eq!(body["status"], json!("ok"), "delete body: {body}");
 
     let listed = list_comments_ok_setup(&s, &card_id).await;
-    assert!(listed.is_empty(), "list should be empty after delete: {listed:?}");
+    assert!(
+        listed.is_empty(),
+        "list should be empty after delete: {listed:?}"
+    );
 
     // Deleting again -> 404.
     let (status, _h, body) = delete_json(
@@ -1584,7 +1611,11 @@ async fn frontend_drawer_hooks() {
 
     // GET /app.js without any auth cookie (get_text_no_auth sends none).
     let (status, _headers, body) = get_text_no_auth(s.app.clone(), "/app.js").await;
-    assert_eq!(status, StatusCode::OK, "GET /app.js should be 200, body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /app.js should be 200, body: {body}"
+    );
     assert!(
         body.contains("/comments"),
         "app.js should contain \"/comments\" (drawer comments UI fetch), got {} chars",

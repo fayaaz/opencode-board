@@ -180,7 +180,7 @@ async fn fake_session_messages(
     let st = state.lock().expect("fake state lock");
     // Real OpenCode lists messages NEWEST-FIRST (descending time.created).
     let mut items: Vec<&(String, i64, String)> = st.messages.iter().collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1));
+    items.sort_by_key(|a| std::cmp::Reverse(a.1));
     let data: Vec<Value> = items
         .iter()
         .map(|(kind, created, text)| {
@@ -261,10 +261,7 @@ fn seed_prior_exchange(fake: &Arc<Mutex<FakeState>>) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -325,11 +322,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -475,11 +468,7 @@ async fn create_card_ok(
 // Coordinator-chat helper
 // ---------------------------------------------------------------------------
 
-async fn post_chat(
-    s: &Setup,
-    project_id: &str,
-    message: &str,
-) -> (StatusCode, Value) {
+async fn post_chat(s: &Setup, project_id: &str, message: &str) -> (StatusCode, Value) {
     let (status, _h, body) = post_json(
         s.app.clone(),
         &format!("/api/projects/{project_id}/coordinator-chat"),

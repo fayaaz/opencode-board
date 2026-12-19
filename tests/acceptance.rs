@@ -50,10 +50,8 @@ fn temp_database_url() -> String {
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-acceptance-root-{}",
-        Uuid::new_v4()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("opencode-board-acceptance-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -147,10 +145,8 @@ async fn fake_session_agent(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/agent {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -164,10 +160,8 @@ async fn fake_session_model(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/model {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/model {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -182,9 +176,8 @@ async fn fake_session_prompt(
     let raw = body_text(&body);
     let fail = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/prompt {raw}"
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/prompt {raw}"));
         st.prompt_bodies.push(raw);
         st.fail_prompt
     };
@@ -299,10 +292,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -363,11 +353,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -383,11 +369,8 @@ async fn patch_json(
 struct Setup {
     app: Router,
     cookie: String,
-    root: PathBuf,
-    dir: PathBuf,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
-    worktree_dir: String,
 }
 
 async fn setup_with_timeout(acceptance_timeout_secs: u64) -> Setup {
@@ -436,11 +419,8 @@ async fn setup_with_timeout(acceptance_timeout_secs: u64) -> Setup {
     Setup {
         app,
         cookie,
-        root,
-        dir,
         project_id,
         fake,
-        worktree_dir,
     }
 }
 
@@ -585,7 +565,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -594,7 +578,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -634,16 +621,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -876,10 +870,19 @@ async fn interrupt_pending_clears_and_redispatches() {
         StatusCode::OK,
         "interrupt of Ready-pending card should succeed, got body: {body}"
     );
-    assert!(body["session_id"].is_null(), "interrupt body session_id should be null: {body}");
+    assert!(
+        body["session_id"].is_null(),
+        "interrupt body session_id should be null: {body}"
+    );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert!(card["session_id"].is_null(), "card session_id should be cleared: {card}");
-    assert!(card["agent_id"].is_null(), "card agent_id should be cleared: {card}");
+    assert!(
+        card["session_id"].is_null(),
+        "card session_id should be cleared: {card}"
+    );
+    assert!(
+        card["agent_id"].is_null(),
+        "card agent_id should be cleared: {card}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
         "ready",
@@ -895,7 +898,11 @@ async fn interrupt_pending_clears_and_redispatches() {
     let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(tick2["dispatched"], json!(1), "tick2: {tick2}");
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert_eq!(card["session_id"], json!("ses_2"), "card after redispatch: {card}");
+    assert_eq!(
+        card["session_id"],
+        json!("ses_2"),
+        "card after redispatch: {card}"
+    );
     assert_eq!(card["attempts"], json!(2), "card after redispatch: {card}");
     assert_eq!(
         prompt_count(&s.fake),

@@ -430,8 +430,10 @@ fn run_harness_once() -> Option<String> {
         .replace("\nwireEvents();\n", "\n")
         .replace("\nboot();\n", "\n");
     let script = format!("{HARNESS_STUB}\n{stripped}\n{HARNESS_DRIVER}\n");
-    let path: PathBuf =
-        std::env::temp_dir().join(format!("opencode-board-chat-queue-scoping-{}.js", Uuid::new_v4()));
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "opencode-board-chat-queue-scoping-{}.js",
+        Uuid::new_v4()
+    ));
     std::fs::write(&path, &script).expect("harness script should be writable");
 
     let run = |program: &str| -> Result<std::process::Output, std::io::Error> {
@@ -460,7 +462,9 @@ fn run_harness_once() -> Option<String> {
                 Some(format!("{stdout}\n{stderr}"))
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!("skipping JS queue-scoping harness: neither `node` nor `gjs` found in PATH");
+                eprintln!(
+                    "skipping JS queue-scoping harness: neither `node` nor `gjs` found in PATH"
+                );
                 None
             }
             Err(e) => panic!("failed to spawn `gjs` for the queue-scoping harness: {e}"),
@@ -487,8 +491,9 @@ fn harness_json(label: &str) -> Option<serde_json::Value> {
         "queue-scoping harness scenario {label} reported an error:\n{section}\nfull output:\n{output}"
     );
     Some(
-        serde_json::from_str(&section)
-            .unwrap_or_else(|e| panic!("harness section {label} should emit JSON ({e}):\n{section}")),
+        serde_json::from_str(&section).unwrap_or_else(|e| {
+            panic!("harness section {label} should emit JSON ({e}):\n{section}")
+        }),
     )
 }
 
@@ -544,26 +549,58 @@ fn coordinator_queue_chips_are_scoped_to_current_project_and_session() {
         eprintln!("skipping: neither node nor gjs available");
         return;
     };
-    assert_true(&v, "a1ShowsA1", "project A/session A1 must show its own queued chip");
-    assert_false(&v, "a1ShowsA2", "project A/session A1 must not show session A2's chip");
+    assert_true(
+        &v,
+        "a1ShowsA1",
+        "project A/session A1 must show its own queued chip",
+    );
+    assert_false(
+        &v,
+        "a1ShowsA2",
+        "project A/session A1 must not show session A2's chip",
+    );
     assert_false(&v, "a1ShowsB", "project A must not show project B's chip");
-    assert_true(&v, "a1ShowsInbox", "the inbox fetched for A1 must show in A1");
-    assert_false(&v, "bShowsA1", "after switching to project B, A's chip must be hidden");
-    assert_false(&v, "bShowsInbox", "after switching to project B, A's inbox chip must be hidden");
+    assert_true(
+        &v,
+        "a1ShowsInbox",
+        "the inbox fetched for A1 must show in A1",
+    );
+    assert_false(
+        &v,
+        "bShowsA1",
+        "after switching to project B, A's chip must be hidden",
+    );
+    assert_false(
+        &v,
+        "bShowsInbox",
+        "after switching to project B, A's inbox chip must be hidden",
+    );
     assert_true(&v, "bShowsB", "project B must show its own queued chip");
     assert_eq!(
         string_array(&v, "queueAfterB"),
         vec!["q-a1".to_string(), "q-a2".to_string(), "q-b1".to_string()],
         "rendering in another project must keep other targets' entries queued, not delete them: {v}"
     );
-    assert_true(&v, "a2ShowsA2", "project A/session A2 must show its own queued chip");
-    assert_false(&v, "a2ShowsA1", "session A2 must not show session A1's chip");
+    assert_true(
+        &v,
+        "a2ShowsA2",
+        "project A/session A2 must show its own queued chip",
+    );
+    assert_false(
+        &v,
+        "a2ShowsA1",
+        "session A2 must not show session A1's chip",
+    );
     assert_false(
         &v,
         "a2ShowsInbox",
         "inbox chips fetched for session A1 must stay scoped to A1 after a session switch",
     );
-    assert_true(&v, "clicked", "the visible A1 chip must have a working remove button");
+    assert_true(
+        &v,
+        "clicked",
+        "the visible A1 chip must have a working remove button",
+    );
     assert_eq!(
         string_array(&v, "queueAfterRemove"),
         vec!["q-a2".to_string(), "q-b1".to_string()],
@@ -581,30 +618,66 @@ fn session_queue_persists_and_restores_keyed_by_card() {
         eprintln!("skipping: neither node nor gjs available");
         return;
     };
-    assert_true(&v, "storedHasCard1", "queueing for card1 must persist it to localStorage");
-    assert_true(&v, "storedHasCard2", "queueing for card2 must persist it to localStorage");
+    assert_true(
+        &v,
+        "storedHasCard1",
+        "queueing for card1 must persist it to localStorage",
+    );
+    assert_true(
+        &v,
+        "storedHasCard2",
+        "queueing for card2 must persist it to localStorage",
+    );
     assert_eq!(
         v.get("lenAfterQueue").and_then(|x| x.as_i64()),
         Some(2),
         "both queued follow-ups must be in the in-memory queue: {v}"
     );
-    assert_true(&v, "card1ShowsCard1Before", "card1's session must show its own chip");
-    assert_false(&v, "card1ShowsCard2Before", "card1's session must not show card2's chip");
-    assert_true(&v, "hasRestore", "app.js must define restoreSessionChatQueue for reload restore");
+    assert_true(
+        &v,
+        "card1ShowsCard1Before",
+        "card1's session must show its own chip",
+    );
+    assert_false(
+        &v,
+        "card1ShowsCard2Before",
+        "card1's session must not show card2's chip",
+    );
+    assert_true(
+        &v,
+        "hasRestore",
+        "app.js must define restoreSessionChatQueue for reload restore",
+    );
     assert_eq!(
         v.get("lenAfterRestore").and_then(|x| x.as_i64()),
         Some(2),
         "after a reload both cards' queued follow-ups must be restored: {v}"
     );
-    assert_true(&v, "card2ShowsCard2After", "after reload card2 must show its restored chip");
-    assert_false(&v, "card2ShowsCard1After", "after reload card2 must not show card1's chip");
+    assert_true(
+        &v,
+        "card2ShowsCard2After",
+        "after reload card2 must show its restored chip",
+    );
+    assert_false(
+        &v,
+        "card2ShowsCard1After",
+        "after reload card2 must not show card1's chip",
+    );
     assert_eq!(
         v.get("lenAfterSecondRestore").and_then(|x| x.as_i64()),
         Some(2),
         "restoring twice must not duplicate restored entries: {v}"
     );
-    assert_true(&v, "card1ShowsCard1After", "after reload card1 must show its restored chip again");
-    assert_false(&v, "card1ShowsCard2After", "after reload card1 must not show card2's chip");
+    assert_true(
+        &v,
+        "card1ShowsCard1After",
+        "after reload card1 must show its restored chip again",
+    );
+    assert_false(
+        &v,
+        "card1ShowsCard2After",
+        "after reload card1 must not show card2's chip",
+    );
 }
 
 #[test]
@@ -623,8 +696,14 @@ fn session_queue_flushes_only_to_matching_card() {
         1,
         "flush with card2 open must deliver exactly card2's queued entry: {v}"
     );
-    assert_eq!(sent[0].get("text").and_then(|t| t.as_str()), Some("CARD2 SECOND"));
-    assert_eq!(sent[0].get("cardId").and_then(|t| t.as_str()), Some("card2"));
+    assert_eq!(
+        sent[0].get("text").and_then(|t| t.as_str()),
+        Some("CARD2 SECOND")
+    );
+    assert_eq!(
+        sent[0].get("cardId").and_then(|t| t.as_str()),
+        Some("card2")
+    );
     assert_eq!(
         string_array(&v, "remaining"),
         vec!["CARD1 FIRST".to_string()],
@@ -653,7 +732,11 @@ async fn served_app_js() -> String {
         .body(Body::empty())
         .expect("request should build");
     let response = app.oneshot(request).await.expect("service should respond");
-    assert_eq!(response.status(), StatusCode::OK, "GET /app.js should be 200");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "GET /app.js should be 200"
+    );
     let bytes = response
         .into_body()
         .collect()

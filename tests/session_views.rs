@@ -102,10 +102,8 @@ async fn fake_session_agent(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/agent {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {}", body_text(&body)));
     }
     Ok(Json(json!({})))
 }
@@ -119,10 +117,8 @@ async fn fake_session_model(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/model {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/model {}", body_text(&body)));
     }
     Ok(Json(json!({})))
 }
@@ -167,8 +163,7 @@ async fn fake_session_message(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/message "));
+        st.calls.push(format!("GET /api/session/{id}/message "));
     }
     Ok(Json(json!([
         { "id": "m1", "role": "assistant", "content": "hello from session" }
@@ -183,8 +178,7 @@ async fn fake_session_diff(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/diff "));
+        st.calls.push(format!("GET /api/session/{id}/diff "));
     }
     Ok(Json(json!([
         { "file": "src/a.rs", "additions": 3 }
@@ -260,10 +254,7 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -324,11 +315,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -344,8 +331,6 @@ async fn patch_json(
 struct Setup {
     app: Router,
     cookie: String,
-    root: PathBuf,
-    dir: PathBuf,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
 }
@@ -399,8 +384,6 @@ async fn setup_with_coordinator(
     Setup {
         app,
         cookie,
-        root,
-        dir,
         project_id,
         fake,
     }
@@ -447,21 +430,6 @@ fn list_id_by_kind(board: &Value, kind: &str) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("{kind} list should have a string id, got: {board}"))
         .to_owned()
-}
-
-fn card_ids_in_kind(board: &Value, kind: &str) -> Vec<String> {
-    let list = list_by_kind(board, kind);
-    list["cards"]
-        .as_array()
-        .expect("list.cards should be an array")
-        .iter()
-        .map(|card| {
-            card.as_str()
-                .map(str::to_owned)
-                .or_else(|| card["id"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| panic!("board card should have an id, got: {card}"))
-        })
-        .collect()
 }
 
 fn board_kind_of(board: &Value, card_id: &str) -> Option<String> {
@@ -559,7 +527,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -568,7 +540,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -608,16 +583,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -676,14 +658,8 @@ async fn dispatch_one(s: &Setup, title: &str, description: &str) -> (String, Str
         &agent_payload("fast-coder", 2),
     )
     .await;
-    let card_id = create_ready_card(
-        s.app.clone(),
-        &s.cookie,
-        &s.project_id,
-        title,
-        description,
-    )
-    .await;
+    let card_id =
+        create_ready_card(s.app.clone(), &s.cookie, &s.project_id, title, description).await;
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "tick body: {body}");
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
@@ -712,7 +688,8 @@ async fn status_counts_and_auth() {
     );
 
     // Authenticated, no cards yet -> all counts 0, enabled false.
-    let (status, _h, body) = get_json(s.app.clone(), "/api/coordinator/status", Some(&s.cookie)).await;
+    let (status, _h, body) =
+        get_json(s.app.clone(), "/api/coordinator/status", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -734,7 +711,8 @@ async fn status_counts_and_auth() {
     )
     .await;
 
-    let (status, _h, body) = get_json(s.app.clone(), "/api/coordinator/status", Some(&s.cookie)).await;
+    let (status, _h, body) =
+        get_json(s.app.clone(), "/api/coordinator/status", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -801,9 +779,9 @@ async fn background_loop_dispatches_without_manual_tick() {
     );
 
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    let session_id = card["session_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("background-dispatched card should have a session_id, got: {card}"));
+    let session_id = card["session_id"].as_str().unwrap_or_else(|| {
+        panic!("background-dispatched card should have a session_id, got: {card}")
+    });
     assert!(
         !session_id.is_empty(),
         "session_id should be set after background dispatch, got: {card}"
@@ -888,7 +866,11 @@ async fn messages_passthrough_after_dispatch() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown card messages should be 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown card messages should be 404"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -916,7 +898,10 @@ async fn session_diff_passthrough() {
         "session-diff body should contain fake diff file, got: {body}"
     );
     assert!(
-        any_call_contains(&s.fake, &["GET", &format!("/api/session/{session_id}/diff")]),
+        any_call_contains(
+            &s.fake,
+            &["GET", &format!("/api/session/{session_id}/diff")]
+        ),
         "fake should have seen GET /api/session/{session_id}/diff, calls: {:?}",
         fake_calls(&s.fake)
     );
@@ -930,7 +915,8 @@ async fn session_diff_passthrough() {
 async fn permissions_list_and_reply() {
     let s = setup().await;
 
-    let (status, _h, body) = get_json(s.app.clone(), "/api/opencode/permissions", Some(&s.cookie)).await;
+    let (status, _h, body) =
+        get_json(s.app.clone(), "/api/opencode/permissions", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,

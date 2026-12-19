@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::protocol::Message;
 use uuid::Uuid;
 
 const EMAIL: &str = "admin@example.com";
@@ -36,23 +36,91 @@ fn frame(id: &str, ty: &str, data: &str) -> String {
 
 fn sse_events() -> Vec<String> {
     vec![
-        frame("evt_1", "session.step.started", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","agent":"build","model":{"providerID":"p","modelID":"m"},"started":1}"#),
-        frame("evt_2", "session.reasoning.started", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0}"#),
-        frame("evt_3", "session.reasoning.delta", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"think "}"#),
-        frame("evt_4", "session.reasoning.delta", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"more"}"#),
-        frame("evt_5", "session.reasoning.ended", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"text":"think more"}"#),
-        frame("evt_6", "session.text.started", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0}"#),
-        frame("evt_7", "session.text.delta", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"Hel"}"#),
-        frame("evt_8", "session.text.delta", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"lo"}"#),
-        frame("evt_9", "session.text.ended", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"text":"Hello"}"#),
-        frame("evt_10", "session.tool.input.started", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","name":"bash"}"#),
-        frame("evt_11", "session.tool.input.delta", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","delta":"{\"command\":\"ls\"}"}"#),
-        frame("evt_12", "session.tool.input.ended", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","text":"{\"command\":\"ls\"}"}"#),
-        frame("evt_13", "session.tool.called", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","input":{"command":"ls"},"executed":true}"#),
-        frame("evt_14", "session.tool.progress", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","metadata":{"title":"ls"}}"#),
-        frame("evt_15", "session.tool.success", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","content":[{"type":"text","text":"ok"}],"executed":true}"#),
-        frame("evt_16", "session.step.ended", r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","finish":"stop","cost":0,"tokens":{"total":1}}"#),
-        frame("evt_17", "session.execution.succeeded", r#"{"sessionID":"ses_v2"}"#),
+        frame(
+            "evt_1",
+            "session.step.started",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","agent":"build","model":{"providerID":"p","modelID":"m"},"started":1}"#,
+        ),
+        frame(
+            "evt_2",
+            "session.reasoning.started",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0}"#,
+        ),
+        frame(
+            "evt_3",
+            "session.reasoning.delta",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"think "}"#,
+        ),
+        frame(
+            "evt_4",
+            "session.reasoning.delta",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"more"}"#,
+        ),
+        frame(
+            "evt_5",
+            "session.reasoning.ended",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"text":"think more"}"#,
+        ),
+        frame(
+            "evt_6",
+            "session.text.started",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0}"#,
+        ),
+        frame(
+            "evt_7",
+            "session.text.delta",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"Hel"}"#,
+        ),
+        frame(
+            "evt_8",
+            "session.text.delta",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"delta":"lo"}"#,
+        ),
+        frame(
+            "evt_9",
+            "session.text.ended",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","ordinal":0,"text":"Hello"}"#,
+        ),
+        frame(
+            "evt_10",
+            "session.tool.input.started",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","name":"bash"}"#,
+        ),
+        frame(
+            "evt_11",
+            "session.tool.input.delta",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","delta":"{\"command\":\"ls\"}"}"#,
+        ),
+        frame(
+            "evt_12",
+            "session.tool.input.ended",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","text":"{\"command\":\"ls\"}"}"#,
+        ),
+        frame(
+            "evt_13",
+            "session.tool.called",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","input":{"command":"ls"},"executed":true}"#,
+        ),
+        frame(
+            "evt_14",
+            "session.tool.progress",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","metadata":{"title":"ls"}}"#,
+        ),
+        frame(
+            "evt_15",
+            "session.tool.success",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","id":"tool_v2","content":[{"type":"text","text":"ok"}],"executed":true}"#,
+        ),
+        frame(
+            "evt_16",
+            "session.step.ended",
+            r#"{"sessionID":"ses_v2","assistantMessageID":"msg_v2","finish":"stop","cost":0,"tokens":{"total":1}}"#,
+        ),
+        frame(
+            "evt_17",
+            "session.execution.succeeded",
+            r#"{"sessionID":"ses_v2"}"#,
+        ),
     ]
 }
 

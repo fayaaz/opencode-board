@@ -216,7 +216,11 @@ async fn fake_session_messages(
                 "time": { "created": 1000.0 + index as f64 },
             });
             if role == "assistant" {
-                item["finish"] = json!(if index + 1 == total { "stop" } else { "tool-calls" });
+                item["finish"] = json!(if index + 1 == total {
+                    "stop"
+                } else {
+                    "tool-calls"
+                });
             }
             item
         })
@@ -248,7 +252,10 @@ async fn fake_session_list(headers: HeaderMap) -> Result<Json<Value>, (StatusCod
 async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let state = Arc::new(Mutex::new(FakeState::default()));
     let app = Router::new()
-        .route("/api/session", post(fake_create_session).get(fake_session_list))
+        .route(
+            "/api/session",
+            post(fake_create_session).get(fake_session_list),
+        )
         .route("/api/session/active", get(fake_active))
         .route("/api/session/{id}/agent", post(fake_ok))
         .route("/api/session/{id}/model", post(fake_ok))
@@ -339,15 +346,30 @@ async fn get_json(app: Router, uri: &str, cookie: &str) -> (StatusCode, HeaderMa
     request_json(app, "GET", uri, Some(cookie), None).await
 }
 
-async fn post_json(app: Router, uri: &str, payload: &Value, cookie: &str) -> (StatusCode, HeaderMap, Value) {
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: &str,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "POST", uri, Some(cookie), Some(payload)).await
 }
 
-async fn put_json(app: Router, uri: &str, payload: &Value, cookie: &str) -> (StatusCode, HeaderMap, Value) {
+async fn put_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: &str,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PUT", uri, Some(cookie), Some(payload)).await
 }
 
-async fn patch_json(app: Router, uri: &str, payload: &Value, cookie: &str) -> (StatusCode, HeaderMap, Value) {
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: &str,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PATCH", uri, Some(cookie), Some(payload)).await
 }
 
@@ -455,7 +477,8 @@ async fn tick(s: &Setup) {
 }
 
 async fn fetch_card(s: &Setup, card_id: &str) -> Value {
-    let (status, _h, body) = get_json(s.app.clone(), &format!("/api/cards/{card_id}"), &s.cookie).await;
+    let (status, _h, body) =
+        get_json(s.app.clone(), &format!("/api/cards/{card_id}"), &s.cookie).await;
     assert_eq!(status, StatusCode::OK, "get card: {body}");
     body
 }
@@ -574,14 +597,34 @@ async fn successful_ai_review_exposes_review_session_object() {
     .await;
 
     // Existing top-level + alias + nested fields (already present).
-    assert_eq!(card["review_session_id"], json!("rev_ses_1"), "card: {card}");
-    assert_eq!(card["reviewer_session_id"], json!("rev_ses_1"), "card: {card}");
+    assert_eq!(
+        card["review_session_id"],
+        json!("rev_ses_1"),
+        "card: {card}"
+    );
+    assert_eq!(
+        card["reviewer_session_id"],
+        json!("rev_ses_1"),
+        "card: {card}"
+    );
     assert_eq!(card["review_rounds"], json!(1), "card: {card}");
     assert_eq!(card["review_agent"], json!("reviewer"), "card: {card}");
-    assert_eq!(card["review_provider_id"], json!("anthropic"), "card: {card}");
-    assert_eq!(card["review_model"], json!("claude-sonnet-5"), "card: {card}");
+    assert_eq!(
+        card["review_provider_id"],
+        json!("anthropic"),
+        "card: {card}"
+    );
+    assert_eq!(
+        card["review_model"],
+        json!("claude-sonnet-5"),
+        "card: {card}"
+    );
     assert_eq!(card["review_variant"], json!("high"), "card: {card}");
-    assert_eq!(card["review"]["session_id"], json!("rev_ses_1"), "card: {card}");
+    assert_eq!(
+        card["review"]["session_id"],
+        json!("rev_ses_1"),
+        "card: {card}"
+    );
     assert_eq!(card["review"]["status"], json!("approved"), "card: {card}");
 
     // NEW additive top-level `review_session` object.
@@ -602,8 +645,16 @@ async fn successful_ai_review_exposes_review_session_object() {
         "review_session.feedback should carry the reviewer feedback; review_session: {rs}"
     );
     assert_eq!(rs["agent"], json!("reviewer"), "review_session: {rs}");
-    assert_eq!(rs["provider_id"], json!("anthropic"), "review_session: {rs}");
-    assert_eq!(rs["model"], json!("claude-sonnet-5"), "review_session: {rs}");
+    assert_eq!(
+        rs["provider_id"],
+        json!("anthropic"),
+        "review_session: {rs}"
+    );
+    assert_eq!(
+        rs["model"],
+        json!("claude-sonnet-5"),
+        "review_session: {rs}"
+    );
     assert_eq!(rs["variant"], json!("high"), "review_session: {rs}");
     assert_eq!(rs["round"], json!(1), "review_session: {rs}");
     assert_eq!(rs["rounds"], json!(1), "review_session: {rs}");
@@ -653,7 +704,11 @@ async fn failed_timed_out_ai_review_exposes_reviewer_session_and_transcript() {
     )
     .await;
 
-    assert_eq!(card["review_session_id"], json!("rev_ses_1"), "card: {card}");
+    assert_eq!(
+        card["review_session_id"],
+        json!("rev_ses_1"),
+        "card: {card}"
+    );
     assert_eq!(card["review_verdict"], json!("needs_human"), "card: {card}");
     let rs = &card["review_session"];
     assert!(
@@ -678,7 +733,11 @@ async fn failed_timed_out_ai_review_exposes_reviewer_session_and_transcript() {
         format!("/api/cards/{card_id}/sessions/rev_ses_1/messages"),
     ] {
         let (status, _h, body) = get_json(s.app.clone(), &uri, &s.cookie).await;
-        assert_eq!(status, StatusCode::OK, "GET {uri} should be 200; body: {body}");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "GET {uri} should be 200; body: {body}"
+        );
         let rendered = serde_json::to_string(&body).expect("body serializes");
         assert!(
             rendered.contains("still reviewing progress"),
@@ -714,7 +773,10 @@ async fn expired_reviewer_session_maps_upstream_404_to_friendly_404() {
             json!(true),
             "GET {uri} must set expired:true; body: {body}"
         );
-        let error = body["error"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let error = body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         assert!(
             error.contains("not found") || error.contains("expired"),
             "GET {uri} error must mention not found/expired; body: {body}"
@@ -760,11 +822,7 @@ async fn card_scoped_token_stays_forbidden_on_human_only_reviewer_routes() {
             format!("/api/cards/{card_id}/landing-choice"),
             Some(json!({ "strategy": "merge" })),
         ),
-        (
-            "GET",
-            "/api/session/rev_ses_1/messages".to_owned(),
-            None,
-        ),
+        ("GET", "/api/session/rev_ses_1/messages".to_owned(), None),
         (
             "GET",
             format!("/api/cards/{card_id}/sessions/rev_ses_1/messages"),
@@ -794,7 +852,11 @@ async fn card_scoped_token_stays_forbidden_on_human_only_reviewer_routes() {
         format!("/api/cards/{card_id}/sessions/rev_ses_1/messages"),
     ] {
         let (status, _h, body) = get_json(s.app.clone(), &uri, &s.cookie).await;
-        assert_eq!(status, StatusCode::OK, "human GET {uri} should be 200; body: {body}");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "human GET {uri} should be 200; body: {body}"
+        );
         let rendered = serde_json::to_string(&body).expect("body serializes");
         assert!(
             rendered.contains("reviewer transcript for security test"),
@@ -896,7 +958,11 @@ async fn served_ui_wires_reviewer_session_jump_into_shared_session_viewer() {
     assert_contains_all(
         &js,
         "GET /app.js (existing session viewer preserved)",
-        &["Jump into session", "function openSessionById", "session-viewer"],
+        &[
+            "Jump into session",
+            "function openSessionById",
+            "session-viewer",
+        ],
     );
 
     // Live updates: when the open drawer card changes, the review row (and
@@ -1299,10 +1365,7 @@ fn run_js_script(prefix: &str, script: &str, expected_marker: &str) -> bool {
 
 #[test]
 fn drawer_reviewer_session_button_and_open_flow_in_shared_viewer() {
-    let script = format!(
-        "{HARNESS_STUB}\n{}\n{HARNESS_DRIVER}\n",
-        app_js_stripped()
-    );
+    let script = format!("{HARNESS_STUB}\n{}\n{HARNESS_DRIVER}\n", app_js_stripped());
     if !run_js_script(
         "opencode-board-reviewer-session-jump",
         &script,

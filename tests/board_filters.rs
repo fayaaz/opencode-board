@@ -51,10 +51,7 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -95,7 +92,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(serde_json::to_string(payload).expect("payload should serialize")),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -113,11 +112,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -157,12 +152,7 @@ async fn setup() -> (Router, String, PathBuf) {
     (app, cookie, root)
 }
 
-async fn create_project_ok(
-    app: Router,
-    cookie: &str,
-    name: &str,
-    directory: &Path,
-) -> String {
+async fn create_project_ok(app: Router, cookie: &str, name: &str, directory: &Path) -> String {
     let (status, _h, body) = post_json(
         app,
         "/api/projects",
@@ -170,19 +160,31 @@ async fn create_project_ok(
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create project should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project should succeed, got: {body}"
+    );
     body["id"].as_str().expect("project id").to_owned()
 }
 
 async fn get_board_ok(app: Router, cookie: &str, uri: &str) -> Value {
     let (status, _h, body) = get_json(app, uri, Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "GET {uri} should succeed, got body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET {uri} should succeed, got body: {body}"
+    );
     body
 }
 
 async fn create_card_ok(app: Router, cookie: &str, payload: &Value) -> Value {
     let (status, _h, body) = post_json(app, "/api/cards", payload, Some(cookie)).await;
-    assert_eq!(status, StatusCode::CREATED, "create card should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create card should succeed, got: {body}"
+    );
     body
 }
 
@@ -203,7 +205,12 @@ fn card_by_id<'a>(board: &'a Value, card_id: &str) -> &'a Value {
         .as_array()
         .expect("lists should be an array")
         .iter()
-        .flat_map(|list| list["cards"].as_array().expect("cards should be an array").iter())
+        .flat_map(|list| {
+            list["cards"]
+                .as_array()
+                .expect("cards should be an array")
+                .iter()
+        })
         .find(|card| card["id"].as_str() == Some(card_id))
         .unwrap_or_else(|| panic!("card {card_id} should be on the board, got: {board}"))
 }
@@ -318,8 +325,10 @@ async fn css_styles_filter_and_all_projects_controls() {
 #[tokio::test]
 async fn all_projects_board_aggregates_cards_across_projects() {
     let (app, cookie, root) = setup().await;
-    let alpha_id = create_project_ok(app.clone(), &cookie, "Alpha", &project_dir(&root, "alpha")).await;
-    let beta_id = create_project_ok(app.clone(), &cookie, "Beta", &project_dir(&root, "beta")).await;
+    let alpha_id =
+        create_project_ok(app.clone(), &cookie, "Alpha", &project_dir(&root, "alpha")).await;
+    let beta_id =
+        create_project_ok(app.clone(), &cookie, "Beta", &project_dir(&root, "beta")).await;
 
     let alpha_card = create_card_ok(
         app.clone(),
@@ -340,35 +349,79 @@ async fn all_projects_board_aggregates_cards_across_projects() {
     assert_eq!(board["all_projects"], json!(true), "board: {board}");
 
     let lists = board["lists"].as_array().expect("lists should be an array");
-    assert_eq!(lists.len(), 6, "aggregated board should have the 6 canonical lists, got: {board}");
-    let kinds: Vec<&str> = lists.iter().filter_map(|list| list["kind"].as_str()).collect();
+    assert_eq!(
+        lists.len(),
+        6,
+        "aggregated board should have the 6 canonical lists, got: {board}"
+    );
+    let kinds: Vec<&str> = lists
+        .iter()
+        .filter_map(|list| list["kind"].as_str())
+        .collect();
     assert_eq!(
         kinds,
-        vec!["backlog", "ready", "in_progress", "review", "done", "blocked"],
+        vec![
+            "backlog",
+            "ready",
+            "in_progress",
+            "review",
+            "done",
+            "blocked"
+        ],
         "board: {board}"
     );
 
     let ids = all_card_ids(&board);
-    assert!(ids.contains(&alpha_card_id), "Alpha card should be aggregated, got: {board}");
-    assert!(ids.contains(&beta_card_id), "Beta card should be aggregated, got: {board}");
+    assert!(
+        ids.contains(&alpha_card_id),
+        "Alpha card should be aggregated, got: {board}"
+    );
+    assert!(
+        ids.contains(&beta_card_id),
+        "Beta card should be aggregated, got: {board}"
+    );
 
     // Every aggregated card carries its project, with the project name added.
     let alpha_on_board = card_by_id(&board, &alpha_card_id);
-    assert_eq!(alpha_on_board["project_id"], alpha_id, "card: {alpha_on_board}");
-    assert_eq!(alpha_on_board["project_name"], "Alpha", "card: {alpha_on_board}");
+    assert_eq!(
+        alpha_on_board["project_id"], alpha_id,
+        "card: {alpha_on_board}"
+    );
+    assert_eq!(
+        alpha_on_board["project_name"], "Alpha",
+        "card: {alpha_on_board}"
+    );
     let beta_on_board = card_by_id(&board, &beta_card_id);
-    assert_eq!(beta_on_board["project_id"], beta_id, "card: {beta_on_board}");
-    assert_eq!(beta_on_board["project_name"], "Beta", "card: {beta_on_board}");
+    assert_eq!(
+        beta_on_board["project_id"], beta_id,
+        "card: {beta_on_board}"
+    );
+    assert_eq!(
+        beta_on_board["project_name"], "Beta",
+        "card: {beta_on_board}"
+    );
 
     // Flat cards + per-project boards mirrors are present too.
-    let flat = board["cards"].as_array().expect("flat cards should be an array");
+    let flat = board["cards"]
+        .as_array()
+        .expect("flat cards should be an array");
     assert_eq!(flat.len(), 2, "board: {board}");
-    assert_eq!(board["boards"].as_array().expect("boards").len(), 2, "board: {board}");
+    assert_eq!(
+        board["boards"].as_array().expect("boards").len(),
+        2,
+        "board: {board}"
+    );
 
     // The /api/projects/all/board sentinel returns the same aggregation.
     let via_sentinel = get_board_ok(app.clone(), &cookie, "/api/projects/all/board").await;
-    assert!(all_card_ids(&via_sentinel).contains(&alpha_card_id), "sentinel board: {via_sentinel}");
-    assert!(all_card_ids(&via_sentinel).contains(&beta_card_id), "sentinel board: {via_sentinel}");
+    assert!(
+        all_card_ids(&via_sentinel).contains(&alpha_card_id),
+        "sentinel board: {via_sentinel}"
+    );
+    assert!(
+        all_card_ids(&via_sentinel).contains(&beta_card_id),
+        "sentinel board: {via_sentinel}"
+    );
 }
 
 #[tokio::test]
@@ -385,7 +438,11 @@ async fn all_projects_board_with_no_projects_has_six_empty_lists() {
     let lists = board["lists"].as_array().expect("lists should be an array");
     assert_eq!(lists.len(), 6, "board: {board}");
     for list in lists {
-        assert_eq!(list["cards"], json!([]), "list should be empty, got: {list}");
+        assert_eq!(
+            list["cards"],
+            json!([]),
+            "list should be empty, got: {list}"
+        );
     }
 }
 
@@ -396,7 +453,8 @@ async fn all_projects_board_with_no_projects_has_six_empty_lists() {
 #[tokio::test]
 async fn board_search_query_matches_title_description_and_labels() {
     let (app, cookie, root) = setup().await;
-    let project_id = create_project_ok(app.clone(), &cookie, "Alpha", &project_dir(&root, "alpha")).await;
+    let project_id =
+        create_project_ok(app.clone(), &cookie, "Alpha", &project_dir(&root, "alpha")).await;
 
     let by_title = create_card_ok(
         app.clone(),
@@ -425,7 +483,10 @@ async fn board_search_query_matches_title_description_and_labels() {
     let title_id = by_title["id"].as_str().expect("title card id").to_owned();
     let desc_id = by_desc["id"].as_str().expect("desc card id").to_owned();
     let label_id = by_label["id"].as_str().expect("label card id").to_owned();
-    let unrelated_id = unrelated["id"].as_str().expect("unrelated card id").to_owned();
+    let unrelated_id = unrelated["id"]
+        .as_str()
+        .expect("unrelated card id")
+        .to_owned();
 
     let board = get_board_ok(
         app.clone(),
@@ -434,30 +495,63 @@ async fn board_search_query_matches_title_description_and_labels() {
     )
     .await;
     let ids = all_card_ids(&board);
-    assert!(ids.contains(&title_id), "title match should be included, got: {ids:?}");
-    assert!(ids.contains(&desc_id), "description match should be included, got: {ids:?}");
-    assert!(ids.contains(&label_id), "label match should be included, got: {ids:?}");
-    assert!(!ids.contains(&unrelated_id), "unrelated card should be filtered out, got: {ids:?}");
+    assert!(
+        ids.contains(&title_id),
+        "title match should be included, got: {ids:?}"
+    );
+    assert!(
+        ids.contains(&desc_id),
+        "description match should be included, got: {ids:?}"
+    );
+    assert!(
+        ids.contains(&label_id),
+        "label match should be included, got: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&unrelated_id),
+        "unrelated card should be filtered out, got: {ids:?}"
+    );
 
     // The aggregated board applies the same search across projects.
     let all = get_board_ok(app, &cookie, "/api/board?q=Unrelated").await;
     let ids = all_card_ids(&all);
-    assert_eq!(ids.len(), 1, "only the unrelated-titled card matches, got: {ids:?}");
+    assert_eq!(
+        ids.len(),
+        1,
+        "only the unrelated-titled card matches, got: {ids:?}"
+    );
     assert!(ids.contains(&unrelated_id), "got: {ids:?}");
 }
 
 #[tokio::test]
 async fn board_label_and_agent_query_filters() {
     let (app, cookie, root) = setup().await;
-    let project_id = create_project_ok(app.clone(), &cookie, "Alpha", &project_dir(&root, "alpha")).await;
+    let project_id =
+        create_project_ok(app.clone(), &cookie, "Alpha", &project_dir(&root, "alpha")).await;
 
     let dir = project_dir(&root, "alpha");
     let agents_dir = dir.join(".opencode").join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir");
-    std::fs::write(agents_dir.join("fast-coder.md"), "---\ndescription: Fast coder\n---\n\nShip fast.\n").expect("agent file");
-    let (status, _h, listed) = get_json(app.clone(), &format!("/api/projects/{project_id}/agents"), Some(&cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {listed}");
-    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
+    std::fs::write(
+        agents_dir.join("fast-coder.md"),
+        "---\ndescription: Fast coder\n---\n\nShip fast.\n",
+    )
+    .expect("agent file");
+    let (status, _h, listed) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {listed}"
+    );
+    let agent_id = listed["agents"][0]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_owned();
 
     let bug_card = create_card_ok(
         app.clone(),
@@ -491,7 +585,10 @@ async fn board_label_and_agent_query_filters() {
     )
     .await;
     let ids = all_card_ids(&board);
-    assert!(ids.contains(&bug_id) && !ids.contains(&plain_id), "label=bug ids: {ids:?}");
+    assert!(
+        ids.contains(&bug_id) && !ids.contains(&plain_id),
+        "label=bug ids: {ids:?}"
+    );
 
     let board = get_board_ok(
         app.clone(),
@@ -499,7 +596,11 @@ async fn board_label_and_agent_query_filters() {
         &format!("/api/projects/{project_id}/board?labels=bug,ui"),
     )
     .await;
-    assert!(all_card_ids(&board).contains(&bug_id), "labels=bug,ui ids: {:?}", all_card_ids(&board));
+    assert!(
+        all_card_ids(&board).contains(&bug_id),
+        "labels=bug,ui ids: {:?}",
+        all_card_ids(&board)
+    );
 
     let board = get_board_ok(
         app.clone(),
@@ -507,7 +608,10 @@ async fn board_label_and_agent_query_filters() {
         &format!("/api/projects/{project_id}/board?labels=bug,missing"),
     )
     .await;
-    assert!(all_card_ids(&board).is_empty(), "every requested label must match, got: {board}");
+    assert!(
+        all_card_ids(&board).is_empty(),
+        "every requested label must match, got: {board}"
+    );
 
     // Assigned-agent filter by id, and the unassigned sentinel.
     let board = get_board_ok(
@@ -517,7 +621,10 @@ async fn board_label_and_agent_query_filters() {
     )
     .await;
     let ids = all_card_ids(&board);
-    assert!(ids.contains(&bug_id) && !ids.contains(&plain_id), "agent_id ids: {ids:?}");
+    assert!(
+        ids.contains(&bug_id) && !ids.contains(&plain_id),
+        "agent_id ids: {ids:?}"
+    );
 
     let board = get_board_ok(
         app.clone(),
@@ -526,5 +633,8 @@ async fn board_label_and_agent_query_filters() {
     )
     .await;
     let ids = all_card_ids(&board);
-    assert!(ids.contains(&plain_id) && !ids.contains(&bug_id), "unassigned ids: {ids:?}");
+    assert!(
+        ids.contains(&plain_id) && !ids.contains(&bug_id),
+        "unassigned ids: {ids:?}"
+    );
 }

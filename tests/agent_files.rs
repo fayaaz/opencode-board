@@ -637,7 +637,10 @@ this never closes
     let good = find_agent(agents, "good-agent").unwrap_or_else(|| {
         panic!("good-agent should be present despite other malformed files, got: {body}")
     });
-    assert!(good.get("source").is_none(), "good-agent should have no source, got: {body}");
+    assert!(
+        good.get("source").is_none(),
+        "good-agent should have no source, got: {body}"
+    );
     assert_eq!(
         good["description"], "Good agent",
         "good-agent description, got: {body}"
@@ -755,7 +758,10 @@ Late body.
         .unwrap_or_else(|| panic!("agents should be an array, got: {listed}"));
     let late = find_agent(agents, "late-agent")
         .unwrap_or_else(|| panic!("late-agent should be listed after sync, got: {listed}"));
-    assert!(late.get("source").is_none(), "late-agent should have no source, got: {listed}");
+    assert!(
+        late.get("source").is_none(),
+        "late-agent should have no source, got: {listed}"
+    );
     assert_eq!(
         late["description"], "Added later",
         "late-agent description, got: {listed}"
@@ -846,7 +852,10 @@ async fn board_agent_write_endpoints_are_gone_and_never_touch_files() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "list: {listed}");
-    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
+    let agent_id = listed["agents"][0]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_owned();
 
     for (method, uri, payload) in [
         (
@@ -870,7 +879,8 @@ async fn board_agent_write_endpoints_are_gone_and_never_touch_files() {
             json!({ "description": "changed" }),
         ),
     ] {
-        let (status, _h, body) = request_json(app.clone(), method, &uri, Some(&cookie), Some(&payload)).await;
+        let (status, _h, body) =
+            request_json(app.clone(), method, &uri, Some(&cookie), Some(&payload)).await;
         assert_eq!(
             status,
             StatusCode::GONE,
@@ -885,7 +895,11 @@ async fn board_agent_write_endpoints_are_gone_and_never_touch_files() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::GONE, "DELETE agent should be 410, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "DELETE agent should be 410, got: {body}"
+    );
 
     assert_eq!(
         std::fs::read_to_string(&path).expect("agent file readable"),

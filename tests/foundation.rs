@@ -21,10 +21,7 @@ async fn test_app() -> Router {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -44,8 +41,12 @@ async fn get_json(app: Router, uri: &str) -> (StatusCode, HeaderMap, Value) {
         .body(Body::empty())
         .expect("request should build");
     let (status, headers, bytes) = send(app, request).await;
-    let value: Value = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| panic!("response for {uri} should be JSON, got: {}", String::from_utf8_lossy(&bytes)));
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        panic!(
+            "response for {uri} should be JSON, got: {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
     (status, headers, value)
 }
 

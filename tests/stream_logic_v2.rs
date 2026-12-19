@@ -44,15 +44,17 @@ fn chat_stream_pure_reducer_handles_v2_events() {
 
     let output = match Command::new("node").arg(&harness_path).output() {
         Ok(output) => output,
-        Err(e) if e.kind() == ErrorKind::NotFound => match Command::new("gjs").arg(&harness_path).output() {
-            Ok(output) => output,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!("skipping: neither node nor gjs found in PATH");
-                let _ = std::fs::remove_file(&harness_path);
-                return;
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match Command::new("gjs").arg(&harness_path).output() {
+                Ok(output) => output,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    eprintln!("skipping: neither node nor gjs found in PATH");
+                    let _ = std::fs::remove_file(&harness_path);
+                    return;
+                }
+                Err(e) => panic!("failed to spawn gjs: {e}"),
             }
-            Err(e) => panic!("failed to spawn gjs: {e}"),
-        },
+        }
         Err(e) => panic!("failed to spawn node: {e}"),
     };
     let stdout = String::from_utf8_lossy(&output.stdout);

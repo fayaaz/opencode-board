@@ -166,7 +166,11 @@ const HARNESS_JS: &str = r##"
 #[test]
 fn comment_markdown_rendering_and_sanitization_harness() {
     let source = app_js();
-    let markdown_block = marked_block(&source, "// chat-pure:markdown:start", "// chat-pure:markdown:end");
+    let markdown_block = marked_block(
+        &source,
+        "// chat-pure:markdown:start",
+        "// chat-pure:markdown:end",
+    );
     let harness = format!("{ESCAPE_HTML_STUB_JS}\n{markdown_block}\n{HARNESS_JS}\n");
     let path = std::env::temp_dir().join(format!(
         "opencode-board-comment-markdown-{}.js",
@@ -176,15 +180,19 @@ fn comment_markdown_rendering_and_sanitization_harness() {
 
     let output = match Command::new("node").arg(&path).output() {
         Ok(output) => output,
-        Err(e) if e.kind() == ErrorKind::NotFound => match Command::new("gjs").arg(&path).output() {
-            Ok(output) => output,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!("skipping comment_markdown_rendering_and_sanitization_harness: no node/gjs");
-                let _ = std::fs::remove_file(&path);
-                return;
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match Command::new("gjs").arg(&path).output() {
+                Ok(output) => output,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    eprintln!(
+                        "skipping comment_markdown_rendering_and_sanitization_harness: no node/gjs"
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                Err(e) => panic!("failed to spawn gjs: {e}"),
             }
-            Err(e) => panic!("failed to spawn gjs: {e}"),
-        },
+        }
         Err(e) => panic!("failed to spawn node: {e}"),
     };
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

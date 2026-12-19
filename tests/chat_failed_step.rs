@@ -20,8 +20,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::protocol::Message;
 use uuid::Uuid;
 
 const EMAIL: &str = "admin@example.com";
@@ -32,8 +32,7 @@ const FIXTURE: &str = "tests/fixtures/opencode_v2_event_stream.json";
 
 fn repo_file(relative: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{} should read: {e}", path.display()))
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} should read: {e}", path.display()))
 }
 
 fn temp_database_url() -> String {
@@ -119,10 +118,16 @@ async fn fake_event(State(state): State<Arc<FakeStreamState>>, headers: HeaderMa
 fn run_js_script(label: &str, script: &str, expected_marker: &str) {
     let harness_path = unique_harness_path();
     std::fs::write(&harness_path, script).expect("JS harness should be written");
-    let output = match std::process::Command::new("node").arg(&harness_path).output() {
+    let output = match std::process::Command::new("node")
+        .arg(&harness_path)
+        .output()
+    {
         Ok(output) => output,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            match std::process::Command::new("gjs").arg(&harness_path).output() {
+            match std::process::Command::new("gjs")
+                .arg(&harness_path)
+                .output()
+            {
                 Ok(output) => output,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     eprintln!("skipping {label}: neither node nor gjs found in PATH");
@@ -293,11 +298,7 @@ async fn fixture_failed_step_event_has_error_transition_label_and_idle_state() {
         .expect("app.js should contain the chat-stream-pure end marker");
     let block = &source[start..start + end];
     let script = format!("{block}\nconst EVENTS = {parity_json};\n{HARNESS_JS}\n");
-    run_js_script(
-        "opencode-board-chat-failed-step",
-        &script,
-        "FAILED_STEP_OK",
-    );
+    run_js_script("opencode-board-chat-failed-step", &script, "FAILED_STEP_OK");
 }
 
 const HARNESS_JS: &str = r#"

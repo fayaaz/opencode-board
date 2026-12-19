@@ -203,7 +203,10 @@ fn queue_replies(fake: &Arc<Mutex<FakeState>>, replies: Vec<String>) {
 }
 
 fn fake_last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
-    fake.lock().expect("fake state lock").last_prompt_text.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .last_prompt_text
+        .clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -211,10 +214,7 @@ fn fake_last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response

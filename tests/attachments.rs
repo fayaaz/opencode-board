@@ -212,7 +212,9 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake opencode should bind");
-    let addr = listener.local_addr().expect("fake should have a local addr");
+    let addr = listener
+        .local_addr()
+        .expect("fake should have a local addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -317,7 +319,9 @@ async fn request_bytes(
     if let Some(token) = bearer {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
-    let request = builder.body(Body::from(body)).expect("request should build");
+    let request = builder
+        .body(Body::from(body))
+        .expect("request should build");
     send(app, request).await
 }
 
@@ -340,7 +344,9 @@ async fn request_json(
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
     let body = match payload {
-        Some(payload) => Body::from(serde_json::to_string(payload).expect("payload should serialize")),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -349,25 +355,47 @@ async fn request_json(
     (status, headers, value)
 }
 
-async fn post_json(app: Router, uri: &str, payload: &Value, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn post_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "POST", uri, cookie, None, Some(payload)).await
 }
 async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None, None).await
 }
-async fn patch_json(app: Router, uri: &str, payload: &Value, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn patch_json(
+    app: Router,
+    uri: &str,
+    payload: &Value,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "PATCH", uri, cookie, None, Some(payload)).await
 }
-async fn delete_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+async fn delete_json(
+    app: Router,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "DELETE", uri, cookie, None, None).await
 }
 async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
     let (status, headers, bytes) = send(
         app,
-        Request::builder().method("GET").uri(uri).body(Body::empty()).expect("request builds"),
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request builds"),
     )
     .await;
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 async fn post_token(app: Router, uri: &str, token: &str, payload: &Value) -> (StatusCode, Value) {
     let (status, _h, body) = request_json(app, "POST", uri, None, Some(token), Some(payload)).await;
@@ -445,9 +473,17 @@ async fn setup_internal(listener: Option<tokio::net::TcpListener>) -> Setup {
     let agents_dir = dir.join(".opencode").join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir");
     std::fs::write(agents_dir.join("fast-coder.md"), "---\ndescription: Fast coder\nmodel: opencode-go/deepseek-v4.1-flash#high\nmax_concurrent: 4\n---\n\nShip fast.\n").expect("agent file");
-    let (status, _h, listed) = get_json(app.clone(), &format!("/api/projects/{project_id}/agents"), Some(&cookie)).await;
+    let (status, _h, listed) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "list agents: {listed}");
-    let agent_id = listed["agents"][0]["id"].as_str().expect("agent id").to_owned();
+    let agent_id = listed["agents"][0]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_owned();
     let (status, _h, body) = request_json(
         app.clone(),
         "PUT",
@@ -488,7 +524,12 @@ async fn setup_spawned() -> Setup {
 }
 
 async fn get_board_ok(app: Router, cookie: &str, project_id: &str) -> Value {
-    let (status, _h, body) = get_json(app, &format!("/api/projects/{project_id}/board"), Some(cookie)).await;
+    let (status, _h, body) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/board"),
+        Some(cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "get board: {body}");
     body
 }
@@ -525,7 +566,12 @@ fn id_of(value: &Value, what: &str) -> String {
 }
 
 async fn fetch_card_ok(s: &Setup, card_id: &str) -> Value {
-    let (status, _h, body) = get_json(s.app.clone(), &format!("/api/cards/{card_id}"), Some(&s.cookie)).await;
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}"),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "get card: {body}");
     body
 }
@@ -544,7 +590,13 @@ async fn move_to_ready(s: &Setup, card_id: &str) {
 }
 
 async fn tick_ok(s: &Setup) -> Value {
-    let (status, _h, body) = post_json(s.app.clone(), "/api/coordinator/tick", &json!({}), Some(&s.cookie)).await;
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        "/api/coordinator/tick",
+        &json!({}),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "tick: {body}");
     body
 }
@@ -555,7 +607,11 @@ async fn dispatch_one(s: &Setup, title: &str) -> (String, String) {
     let card_id = id_of(&card, "card");
     move_to_ready(s, &card_id).await;
     let body = tick_ok(s).await;
-    assert_eq!(body["dispatched"], json!(1), "tick should dispatch 1: {body}");
+    assert_eq!(
+        body["dispatched"],
+        json!(1),
+        "tick should dispatch 1: {body}"
+    );
     let token = token_for_card(&s.fake, &card_id);
     (card_id, token)
 }
@@ -568,10 +624,20 @@ async fn drive_to_review(s: &Setup, card_id: &str) {
     }
     tick_ok(s).await; // session gone -> review
     let card = fetch_card_ok(s, card_id).await;
-    assert_eq!(card["list_kind"], json!("review"), "card should be in review: {card}");
+    assert_eq!(
+        card["list_kind"],
+        json!("review"),
+        "card should be in review: {card}"
+    );
 }
 
-async fn upload_ok_cookie(s: &Setup, card_id: &str, filename: &str, content_type: &str, b64: &str) -> Value {
+async fn upload_ok_cookie(
+    s: &Setup,
+    card_id: &str,
+    filename: &str,
+    content_type: &str,
+    b64: &str,
+) -> Value {
     let (status, _h, body) = post_json(
         s.app.clone(),
         &format!("/api/cards/{card_id}/attachments"),
@@ -579,12 +645,21 @@ async fn upload_ok_cookie(s: &Setup, card_id: &str, filename: &str, content_type
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "upload should succeed, got status {status} body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "upload should succeed, got status {status} body: {body}"
+    );
     body
 }
 
 async fn list_attachments_ok(s: &Setup, card_id: &str) -> Vec<Value> {
-    let (status, _h, body) = get_json(s.app.clone(), &format!("/api/cards/{card_id}/attachments"), Some(&s.cookie)).await;
+    let (status, _h, body) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/attachments"),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "list attachments: {body}");
     body.as_array()
         .unwrap_or_else(|| panic!("attachments should be an array, got: {body}"))
@@ -600,8 +675,16 @@ async fn upload_list_download_delete_and_validation() {
     let s = setup().await;
     let card = create_card_ok(&s, "Image card").await;
     let card_id = id_of(&card, "card");
-    assert_eq!(card["attachment_count"], json!(0), "new card has no attachments: {card}");
-    assert_eq!(card["attachments"], json!([]), "new card attachments empty: {card}");
+    assert_eq!(
+        card["attachment_count"],
+        json!(0),
+        "new card has no attachments: {card}"
+    );
+    assert_eq!(
+        card["attachments"],
+        json!([]),
+        "new card attachments empty: {card}"
+    );
 
     // Unauthenticated -> 401.
     let (status, _h, body) = post_json(
@@ -611,7 +694,11 @@ async fn upload_list_download_delete_and_validation() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauth upload should be 401: {body}");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "unauth upload should be 401: {body}"
+    );
 
     // Unknown card -> 404.
     let unknown = Uuid::new_v4().to_string();
@@ -622,7 +709,11 @@ async fn upload_list_download_delete_and_validation() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown card upload should be 404: {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown card upload should be 404: {body}"
+    );
 
     // Validation failures -> 400.
     let bad_cases: Vec<Value> = vec![
@@ -642,7 +733,11 @@ async fn upload_list_download_delete_and_validation() {
             Some(&s.cookie),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "payload {payload} should be 400, got {status}: {body}");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "payload {payload} should be 400, got {status}: {body}"
+        );
     }
 
     // Oversized raw upload -> 413.
@@ -667,21 +762,42 @@ async fn upload_list_download_delete_and_validation() {
     // Valid JSON base64 upload (path-y filename is reduced to its basename).
     let att = upload_ok_cookie(&s, &card_id, "../evil/screenshot.png", "image/png", PNG_B64).await;
     let att_id = id_of(&att, "attachment");
-    assert_eq!(att["filename"], json!("screenshot.png"), "filename should be basename: {att}");
+    assert_eq!(
+        att["filename"],
+        json!("screenshot.png"),
+        "filename should be basename: {att}"
+    );
     assert_eq!(att["card_id"], json!(card_id), "attachment: {att}");
     assert_eq!(att["content_type"], json!("image/png"), "attachment: {att}");
-    assert_eq!(att["size_bytes"], json!(PNG_BYTES.len()), "attachment: {att}");
+    assert_eq!(
+        att["size_bytes"],
+        json!(PNG_BYTES.len()),
+        "attachment: {att}"
+    );
     assert_eq!(att["uploaded_by"], json!(s.user_id), "attachment: {att}");
     assert_eq!(att["uploader_name"], json!(NAME), "attachment: {att}");
-    assert_eq!(att["sent_to_agent"], json!(false), "user upload starts unsent: {att}");
+    assert_eq!(
+        att["sent_to_agent"],
+        json!(false),
+        "user upload starts unsent: {att}"
+    );
     assert_eq!(
         att["url"],
         json!(format!("/api/cards/{card_id}/attachments/{att_id}")),
         "attachment: {att}"
     );
-    assert!(att["created_at"].as_str().is_some_and(|t| !t.is_empty()), "attachment: {att}");
-    assert!(att.get("data").is_none(), "metadata must not embed bytes: {att}");
-    assert!(att.get("data_base64").is_none(), "metadata must not embed bytes: {att}");
+    assert!(
+        att["created_at"].as_str().is_some_and(|t| !t.is_empty()),
+        "attachment: {att}"
+    );
+    assert!(
+        att.get("data").is_none(),
+        "metadata must not embed bytes: {att}"
+    );
+    assert!(
+        att.get("data_base64").is_none(),
+        "metadata must not embed bytes: {att}"
+    );
 
     // Raw-body upload also works.
     let (status, _h, bytes) = request_bytes(
@@ -694,7 +810,12 @@ async fn upload_list_download_delete_and_validation() {
         b"GIF89afake-gif-payload".to_vec(),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "raw upload: {}", String::from_utf8_lossy(&bytes));
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "raw upload: {}",
+        String::from_utf8_lossy(&bytes)
+    );
     let raw_att: Value = serde_json::from_slice(&bytes).expect("raw upload JSON");
 
     // List: oldest first, both present.
@@ -706,7 +827,14 @@ async fn upload_list_download_delete_and_validation() {
     // Card JSON carries attachments + count; board cards too.
     let fetched = fetch_card_ok(&s, &card_id).await;
     assert_eq!(fetched["attachment_count"], json!(2), "fetched: {fetched}");
-    assert_eq!(fetched["attachments"].as_array().expect("attachments array").len(), 2, "fetched: {fetched}");
+    assert_eq!(
+        fetched["attachments"]
+            .as_array()
+            .expect("attachments array")
+            .len(),
+        2,
+        "fetched: {fetched}"
+    );
     let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
     let board_card = board["lists"]
         .as_array()
@@ -715,7 +843,11 @@ async fn upload_list_download_delete_and_validation() {
         .flat_map(|list| list["cards"].as_array().cloned().unwrap_or_default())
         .find(|c| c["id"] == json!(card_id))
         .expect("card on board");
-    assert_eq!(board_card["attachment_count"], json!(2), "board card: {board_card}");
+    assert_eq!(
+        board_card["attachment_count"],
+        json!(2),
+        "board card: {board_card}"
+    );
 
     // Download: bytes + safe headers.
     let (status, headers, bytes) = request_bytes(
@@ -730,14 +862,32 @@ async fn upload_list_download_delete_and_validation() {
     .await;
     assert_eq!(status, StatusCode::OK, "download should succeed");
     assert_eq!(bytes, PNG_BYTES, "downloaded bytes should round-trip");
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     assert_eq!(ct, "image/png", "download content-type");
-    let disp = headers.get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(disp.contains("screenshot.png"), "disposition should carry filename, got: {disp}");
-    let nosniff = headers.get("x-content-type-options").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let disp = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        disp.contains("screenshot.png"),
+        "disposition should carry filename, got: {disp}"
+    );
+    let nosniff = headers
+        .get("x-content-type-options")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     assert_eq!(nosniff, "nosniff");
-    let csp = headers.get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(csp.contains("sandbox"), "CSP should sandbox downloads, got: {csp}");
+    let csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        csp.contains("sandbox"),
+        "CSP should sandbox downloads, got: {csp}"
+    );
 
     // Unknown attachment download -> 404.
     let (status, _h, _b) = request_bytes(
@@ -750,7 +900,11 @@ async fn upload_list_download_delete_and_validation() {
         Vec::new(),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown attachment should be 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown attachment should be 404"
+    );
 
     // Delete: cookie user -> 200; then download -> 404 and count drops.
     let (status, _h, body) = delete_json(
@@ -770,9 +924,17 @@ async fn upload_list_download_delete_and_validation() {
         Vec::new(),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "deleted attachment should be 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "deleted attachment should be 404"
+    );
     let fetched = fetch_card_ok(&s, &card_id).await;
-    assert_eq!(fetched["attachment_count"], json!(1), "after delete: {fetched}");
+    assert_eq!(
+        fetched["attachment_count"],
+        json!(1),
+        "after delete: {fetched}"
+    );
 
     // Deleting again -> 404.
     let (status, _h, _body) = delete_json(
@@ -796,7 +958,10 @@ async fn agent_token_uploads_but_cannot_delete_or_cross_projects() {
     // The dispatch prompt advertises the upload/download CLI.
     let prompt = last_prompt_text(&s.fake);
     for needle in ["board upload", "board download", "board attachments"] {
-        assert!(prompt.contains(needle), "dispatch prompt should mention {needle:?}:\n{prompt}");
+        assert!(
+            prompt.contains(needle),
+            "dispatch prompt should mention {needle:?}:\n{prompt}"
+        );
     }
 
     // Token upload -> 201, attributed to the agent, born sent (the agent
@@ -810,14 +975,34 @@ async fn agent_token_uploads_but_cannot_delete_or_cross_projects() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "token upload: {body}");
     let att_id = id_of(&body, "attachment");
-    assert!(body["uploaded_by"].is_null(), "agent upload has no user id: {body}");
-    assert_eq!(body["uploader_name"], json!("fast-coder"), "agent upload: {body}");
-    assert_eq!(body["sent_to_agent"], json!(true), "agent upload born sent: {body}");
+    assert!(
+        body["uploaded_by"].is_null(),
+        "agent upload has no user id: {body}"
+    );
+    assert_eq!(
+        body["uploader_name"],
+        json!("fast-coder"),
+        "agent upload: {body}"
+    );
+    assert_eq!(
+        body["sent_to_agent"],
+        json!(true),
+        "agent upload born sent: {body}"
+    );
 
     // Token can list and download its own project's attachments.
-    let (status, body) = get_token_json(s.app.clone(), &format!("/api/cards/{card_id}/attachments"), &token).await;
+    let (status, body) = get_token_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/attachments"),
+        &token,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "token list: {body}");
-    assert_eq!(body.as_array().expect("array").len(), 1, "token list: {body}");
+    assert_eq!(
+        body.as_array().expect("array").len(),
+        1,
+        "token list: {body}"
+    );
     let (status, _h, bytes) = request_bytes(
         s.app.clone(),
         "GET",
@@ -841,7 +1026,11 @@ async fn agent_token_uploads_but_cannot_delete_or_cross_projects() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "token delete should be 403: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "token delete should be 403: {body}"
+    );
 
     // Second project + card + cookie upload there.
     let dir_b = project_dir(&s.root, "beta");
@@ -881,16 +1070,33 @@ async fn agent_token_uploads_but_cannot_delete_or_cross_projects() {
         &json!({ "filename": "hijack.png", "content_type": "image/png", "data_base64": PNG_B64 }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "cross-project upload should be 403: {body}");
-    let (status, body) = get_token_json(s.app.clone(), &format!("/api/cards/{card_b_id}/attachments"), &token).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "cross-project list should be 403: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cross-project upload should be 403: {body}"
+    );
+    let (status, body) = get_token_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_b_id}/attachments"),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cross-project list should be 403: {body}"
+    );
     let (status, body) = get_token_json(
         s.app.clone(),
         &format!("/api/cards/{card_b_id}/attachments/{att_b_id}"),
         &token,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "cross-project download should be 403: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cross-project download should be 403: {body}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -913,21 +1119,35 @@ async fn dispatch_and_request_changes_include_user_images() {
     assert_eq!(body["dispatched"], json!(1), "dispatch: {body}");
 
     let prompt = last_prompt_text(&s.fake);
-    assert!(prompt.contains("screenshot.png"), "dispatch prompt should name the image:\n{prompt}");
-    assert!(prompt.contains(&att_id), "dispatch prompt should carry the attachment id:\n{prompt}");
+    assert!(
+        prompt.contains("screenshot.png"),
+        "dispatch prompt should name the image:\n{prompt}"
+    );
+    assert!(
+        prompt.contains(&att_id),
+        "dispatch prompt should carry the attachment id:\n{prompt}"
+    );
     assert!(
         prompt.contains("board download"),
         "dispatch prompt should tell the agent how to download:\n{prompt}"
     );
 
     let listed = list_attachments_ok(&s, &card_id).await;
-    assert_eq!(listed[0]["sent_to_agent"], json!(true), "marked sent after dispatch: {listed:?}");
+    assert_eq!(
+        listed[0]["sent_to_agent"],
+        json!(true),
+        "marked sent after dispatch: {listed:?}"
+    );
 
     // Drive to review, attach a new image, request changes -> new image is
     // included (and marked sent), feedback still present.
     drive_to_review(&s, &card_id).await;
     let att2 = upload_ok_cookie(&s, &card_id, "after.png", "image/webp", WEBP_B64).await;
-    assert_eq!(att2["sent_to_agent"], json!(false), "new upload unsent: {att2}");
+    assert_eq!(
+        att2["sent_to_agent"],
+        json!(false),
+        "new upload unsent: {att2}"
+    );
 
     let (status, _h, body) = post_json(
         s.app.clone(),
@@ -939,13 +1159,26 @@ async fn dispatch_and_request_changes_include_user_images() {
     assert_eq!(status, StatusCode::OK, "request-changes: {body}");
 
     let prompt = last_prompt_text(&s.fake);
-    assert!(prompt.contains("fix the layout"), "prompt should carry feedback:\n{prompt}");
-    assert!(prompt.contains("after.png"), "prompt should name the new image:\n{prompt}");
-    assert!(prompt.contains("board download"), "prompt should carry download instructions:\n{prompt}");
+    assert!(
+        prompt.contains("fix the layout"),
+        "prompt should carry feedback:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("after.png"),
+        "prompt should name the new image:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("board download"),
+        "prompt should carry download instructions:\n{prompt}"
+    );
 
     let listed = list_attachments_ok(&s, &card_id).await;
     for item in &listed {
-        assert_eq!(item["sent_to_agent"], json!(true), "all sent after follow-up: {listed:?}");
+        assert_eq!(
+            item["sent_to_agent"],
+            json!(true),
+            "all sent after follow-up: {listed:?}"
+        );
     }
 }
 
@@ -974,11 +1207,18 @@ async fn session_prompt_sends_verbatim_and_defers_pending_user_image() {
     // Manual chat contains only what the user typed: no attachment
     // mention, no board download instructions, no board context.
     let prompt = last_prompt_text(&s.fake);
-    assert_eq!(prompt, "look at this screenshot", "manual prompt must be verbatim:\n{prompt}");
+    assert_eq!(
+        prompt, "look at this screenshot",
+        "manual prompt must be verbatim:\n{prompt}"
+    );
 
     // The pending card attachment is deferred, not lost: still unsent.
     let listed = list_attachments_ok(&s, &card_id).await;
-    assert_eq!(listed[0]["sent_to_agent"], json!(false), "still unsent after manual prompt: {listed:?}");
+    assert_eq!(
+        listed[0]["sent_to_agent"],
+        json!(false),
+        "still unsent after manual prompt: {listed:?}"
+    );
 
     // The next non-manual follow-up (request-changes) carries it and
     // marks it sent, exactly as before.
@@ -993,15 +1233,25 @@ async fn session_prompt_sends_verbatim_and_defers_pending_user_image() {
     assert_eq!(status, StatusCode::OK, "request-changes: {body}");
 
     let prompt = last_prompt_text(&s.fake);
-    assert!(prompt.contains("chat-shot.gif"), "request-changes should name the image:\n{prompt}");
-    assert!(prompt.contains(&att_id), "request-changes should carry the attachment id:\n{prompt}");
+    assert!(
+        prompt.contains("chat-shot.gif"),
+        "request-changes should name the image:\n{prompt}"
+    );
+    assert!(
+        prompt.contains(&att_id),
+        "request-changes should carry the attachment id:\n{prompt}"
+    );
     assert!(
         prompt.contains("board download"),
         "request-changes should carry download instructions:\n{prompt}"
     );
 
     let listed = list_attachments_ok(&s, &card_id).await;
-    assert_eq!(listed[0]["sent_to_agent"], json!(true), "marked sent after request-changes: {listed:?}");
+    assert_eq!(
+        listed[0]["sent_to_agent"],
+        json!(true),
+        "marked sent after request-changes: {listed:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,7 +1259,9 @@ async fn session_prompt_sends_verbatim_and_defers_pending_user_image() {
 // ---------------------------------------------------------------------------
 
 fn board_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools").join("board")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("board")
 }
 
 async fn run_cli(args: &[&str], token: &str, board_url: &str) -> (i32, String, String) {
@@ -1042,15 +1294,31 @@ async fn cli_upload_attachments_download() {
     let img_arg = img_path.display().to_string();
     let (code, stdout, stderr) = run_cli(&["upload", &card_id, &img_arg], &token, &board_url).await;
     assert_eq!(code, 0, "board upload should succeed, stderr: {stderr}");
-    let att: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("upload stdout should be JSON ({e}): {stdout}"));
-    let expected_name = img_path.file_name().expect("fixture file name").to_string_lossy().into_owned();
-    assert_eq!(att["filename"], json!(expected_name), "filename defaults to the file basename: {att}");
+    let att: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("upload stdout should be JSON ({e}): {stdout}"));
+    let expected_name = img_path
+        .file_name()
+        .expect("fixture file name")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        att["filename"],
+        json!(expected_name),
+        "filename defaults to the file basename: {att}"
+    );
     let att_id = att["id"].as_str().expect("attachment id").to_owned();
 
     let (code, stdout, stderr) = run_cli(&["attachments", &card_id], &token, &board_url).await;
-    assert_eq!(code, 0, "board attachments should succeed, stderr: {stderr}");
+    assert_eq!(
+        code, 0,
+        "board attachments should succeed, stderr: {stderr}"
+    );
     let listed: Value = serde_json::from_str(&stdout).expect("attachments stdout should be JSON");
-    assert_eq!(listed.as_array().expect("array").len(), 1, "listed: {listed}");
+    assert_eq!(
+        listed.as_array().expect("array").len(),
+        1,
+        "listed: {listed}"
+    );
 
     // Download round-trips the exact bytes.
     let out_path = std::env::temp_dir().join(format!("board-cli-dl-{}.png", Uuid::new_v4()));
@@ -1063,14 +1331,24 @@ async fn cli_upload_attachments_download() {
     .await;
     assert_eq!(code, 0, "board download should succeed, stderr: {stderr}");
     let downloaded = std::fs::read(&out_path).expect("downloaded file should exist");
-    assert_eq!(downloaded, PNG_BYTES, "downloaded bytes should match the upload");
+    assert_eq!(
+        downloaded, PNG_BYTES,
+        "downloaded bytes should match the upload"
+    );
 
     // Missing file -> clean exit 1, no traceback.
     let missing = std::env::temp_dir().join(format!("board-cli-missing-{}.png", Uuid::new_v4()));
     let missing_arg = missing.display().to_string();
-    let (code, _stdout, stderr) = run_cli(&["upload", &card_id, &missing_arg], &token, &board_url).await;
-    assert_eq!(code, 1, "upload of a missing file should exit 1, stderr: {stderr}");
-    assert!(!stderr.contains("Traceback"), "CLI should not dump a traceback: {stderr}");
+    let (code, _stdout, stderr) =
+        run_cli(&["upload", &card_id, &missing_arg], &token, &board_url).await;
+    assert_eq!(
+        code, 1,
+        "upload of a missing file should exit 1, stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Traceback"),
+        "CLI should not dump a traceback: {stderr}"
+    );
 
     let _ = std::fs::remove_file(&img_path);
     let _ = std::fs::remove_file(&out_path);
@@ -1090,7 +1368,14 @@ async fn frontend_attachment_hooks() {
     }
     let (status, _h, html) = get_text(s.app.clone(), "/").await;
     assert_eq!(status, StatusCode::OK, "GET / should be 200");
-    for needle in ["drawer-attachment-file", "drawer-attachments-list", "Attachments"] {
-        assert!(html.contains(needle), "index.html should contain {needle:?}");
+    for needle in [
+        "drawer-attachment-file",
+        "drawer-attachments-list",
+        "Attachments",
+    ] {
+        assert!(
+            html.contains(needle),
+            "index.html should contain {needle:?}"
+        );
     }
 }

@@ -27,10 +27,7 @@ async fn get_text(app: Router, uri: &str) -> String {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
     let bytes = response
         .into_body()
@@ -45,12 +42,24 @@ async fn get_text(app: Router, uri: &str) -> String {
 async fn style_css_uses_opencode_dark_palette() {
     let app = test_app().await;
     let body = get_text(app, "/style.css").await;
-    for needle in ["--bg: #000000", "#161616", "#242424", "#2e2e2e", "#fafafa", "ui-monospace"] {
+    for needle in [
+        "--bg: #000000",
+        "#161616",
+        "#242424",
+        "#2e2e2e",
+        "#fafafa",
+        "ui-monospace",
+    ] {
         assert!(body.contains(needle), "style.css should contain {needle:?}");
     }
     // The old blue-tinted panels and bright-blue accent are gone.
-    for stale in ["#111318", "#1a1e27", "#222836", "#343b4d", "#3b82f6", "#6ea8fe"] {
-        assert!(!body.contains(stale), "style.css should no longer contain {stale:?}");
+    for stale in [
+        "#111318", "#1a1e27", "#222836", "#343b4d", "#3b82f6", "#6ea8fe",
+    ] {
+        assert!(
+            !body.contains(stale),
+            "style.css should no longer contain {stale:?}"
+        );
     }
     // Existing chat/session hooks stay styled.
     for needle in [
@@ -71,8 +80,14 @@ async fn style_css_uses_opencode_dark_palette() {
 async fn new_chat_messages_fade_in_quickly() {
     let app = test_app().await;
     let body = get_text(app, "/style.css").await;
-    assert!(body.contains("@keyframes chat-fade-in"), "style.css should define the chat fade keyframes");
-    assert!(body.contains(".chat-enter"), "style.css should style .chat-enter");
+    assert!(
+        body.contains("@keyframes chat-fade-in"),
+        "style.css should define the chat fade keyframes"
+    );
+    assert!(
+        body.contains(".chat-enter"),
+        "style.css should style .chat-enter"
+    );
     assert!(body.contains("160ms"), "chat fade should be quick (160ms)");
     assert!(body.contains("opacity"), "chat fade should animate opacity");
     assert!(
@@ -85,7 +100,10 @@ async fn new_chat_messages_fade_in_quickly() {
 async fn app_js_fades_in_only_new_chat_messages_on_all_surfaces() {
     let app = test_app().await;
     let body = get_text(app, "/app.js").await;
-    assert!(body.contains("chat-enter"), "app.js should tag new messages with chat-enter");
+    assert!(
+        body.contains("chat-enter"),
+        "app.js should tag new messages with chat-enter"
+    );
     assert!(
         body.contains("fadeInNewChatMessages"),
         "app.js should have the new-message fade helper"
@@ -96,13 +114,19 @@ async fn app_js_fades_in_only_new_chat_messages_on_all_surfaces() {
     // (coordinator stored messages) instead of full re-render fades —
     // same "only new messages animate" behaviour, incremental patching.
     let calls = body.matches("fadeInNewChatMessages(").count();
-    assert!(calls >= 4, "app.js should call fadeInNewChatMessages on remaining re-render surfaces, got {calls}");
+    assert!(
+        calls >= 4,
+        "app.js should call fadeInNewChatMessages on remaining re-render surfaces, got {calls}"
+    );
     assert!(
         body.contains("msgEnter") && body.contains("enterClass"),
         "app.js should fade new transcript messages via msgEnter/patch enterClass"
     );
     for needle in ["coordinator-chat-message", "sv-user", "comment-bubble"] {
-        assert!(body.contains(needle), "app.js should fade {needle:?} messages");
+        assert!(
+            body.contains(needle),
+            "app.js should fade {needle:?} messages"
+        );
     }
 }
 
@@ -155,7 +179,16 @@ async fn board_columns_flex_to_fill_widescreen_space() {
 async fn index_uses_opencode_block_logo() {
     let app = test_app().await;
     let body = get_text(app, "/").await;
-    assert!(body.contains("app-logo"), "index should carry the OpenCode block logo");
-    assert!(body.contains("data-slot=\"code\""), "index logo should use the OpenCode mark paths");
-    assert!(body.contains("#000000"), "index should declare the black theme color");
+    assert!(
+        body.contains("app-logo"),
+        "index should carry the OpenCode block logo"
+    );
+    assert!(
+        body.contains("data-slot=\"code\""),
+        "index logo should use the OpenCode mark paths"
+    );
+    assert!(
+        body.contains("#000000"),
+        "index should declare the black theme color"
+    );
 }

@@ -31,10 +31,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-ui-theme-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("opencode-board-ui-theme-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
@@ -50,10 +48,7 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -63,7 +58,11 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .expect("response body should be readable")
         .to_bytes()
         .to_vec();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 async fn get_ok_text(app: Router, uri: &str) -> String {
@@ -104,7 +103,12 @@ async fn css_theme_tokens() {
         &body,
         "GET /style.css",
         &[
-            "--bg:", "--panel:", "--border:", "--text:", "--muted:", "--accent:",
+            "--bg:",
+            "--panel:",
+            "--border:",
+            "--text:",
+            "--muted:",
+            "--accent:",
         ],
     );
 }
@@ -132,11 +136,7 @@ async fn css_msg_enter_animation() {
 async fn css_reduced_motion() {
     let app = test_app().await;
     let body = get_ok_text(app, "/style.css").await;
-    assert_contains_all(
-        &body,
-        "GET /style.css",
-        &["@media (prefers-reduced-motion"],
-    );
+    assert_contains_all(&body, "GET /style.css", &["@media (prefers-reduced-motion"]);
 }
 
 // ---------------------------------------------------------------------------

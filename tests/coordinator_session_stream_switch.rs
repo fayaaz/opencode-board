@@ -57,7 +57,9 @@ async fn app_js() -> String {
 }
 
 fn function_body<'a>(js: &'a str, sig: &str) -> &'a str {
-    let start = js.find(sig).unwrap_or_else(|| panic!("app.js should contain {sig:?}"));
+    let start = js
+        .find(sig)
+        .unwrap_or_else(|| panic!("app.js should contain {sig:?}"));
     let after = &js[start + sig.len()..];
     let end = ["\nasync function ", "\nfunction "]
         .iter()
@@ -70,9 +72,16 @@ fn function_body<'a>(js: &'a str, sig: &str) -> &'a str {
 }
 
 fn assert_before(body: &str, first: &str, second: &str, what: &str) {
-    let f = body.find(first).unwrap_or_else(|| panic!("{what}: should contain {first:?}; body:\n{body}"));
-    let s = body.find(second).unwrap_or_else(|| panic!("{what}: should contain {second:?}; body:\n{body}"));
-    assert!(f < s, "{what}: {first:?} (at {f}) must come before {second:?} (at {s}); body:\n{body}");
+    let f = body
+        .find(first)
+        .unwrap_or_else(|| panic!("{what}: should contain {first:?}; body:\n{body}"));
+    let s = body
+        .find(second)
+        .unwrap_or_else(|| panic!("{what}: should contain {second:?}; body:\n{body}"));
+    assert!(
+        f < s,
+        "{what}: {first:?} (at {f}) must come before {second:?} (at {s}); body:\n{body}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -143,27 +152,41 @@ const HARNESS: &str = r#"
 
 #[test]
 fn pure_reducer_resets_on_upstream_session_switch() {
-    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("static/app.js"))
-        .expect("read app.js");
-    let begin = source.find("// BEGIN chat-stream-pure").expect("pure begin marker");
+    let source =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("static/app.js"))
+            .expect("read app.js");
+    let begin = source
+        .find("// BEGIN chat-stream-pure")
+        .expect("pure begin marker");
     let start = begin + "// BEGIN chat-stream-pure".len();
-    let end = source[start..].find("// END chat-stream-pure").expect("pure end marker");
+    let end = source[start..]
+        .find("// END chat-stream-pure")
+        .expect("pure end marker");
     let block = &source[start..start + end];
     let harness = format!("{block}\n{HARNESS}\n");
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
-    let path: PathBuf = std::env::temp_dir().join(format!("oc_stream_switch_{}_{}.js", std::process::id(), nanos));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "oc_stream_switch_{}_{}.js",
+        std::process::id(),
+        nanos
+    ));
     std::fs::write(&path, &harness).expect("write harness");
     let output = match Command::new("node").arg(&path).output() {
         Ok(o) => o,
-        Err(e) if e.kind() == ErrorKind::NotFound => match Command::new("gjs").arg(&path).output() {
-            Ok(o) => o,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!("skipping: neither node nor gjs found");
-                let _ = std::fs::remove_file(&path);
-                return;
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match Command::new("gjs").arg(&path).output() {
+                Ok(o) => o,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    eprintln!("skipping: neither node nor gjs found");
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                Err(e) => panic!("spawn gjs: {e}"),
             }
-            Err(e) => panic!("spawn gjs: {e}"),
-        },
+        }
         Err(e) => panic!("spawn node: {e}"),
     };
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -183,9 +206,12 @@ fn pure_reducer_resets_on_upstream_session_switch() {
 #[tokio::test]
 async fn activate_session_resets_stream_state_before_fetch() {
     let js = app_js().await;
-    let body = function_body(&js, "async function activateCoordinatorChatSession(localId)");
+    let body = function_body(
+        &js,
+        "async function activateCoordinatorChatSession(localId)",
+    );
     assert_before(
-        &body,
+        body,
         "resetChatStreamCaches(\"coordinator\")",
         "/coordinator-chat/sessions/",
         "activateCoordinatorChatSession must reset coordinator stream caches before the activate fetch",
@@ -196,7 +222,7 @@ async fn activate_session_resets_stream_state_before_fetch() {
     );
     // Reset/clear must precede loading the new session too.
     assert_before(
-        &body,
+        body,
         "resetChatStreamCaches(\"coordinator\")",
         "loadCoordinatorChat(pid)",
         "activateCoordinatorChatSession must reset stream state before loadCoordinatorChat",
@@ -208,7 +234,7 @@ async fn load_coordinator_chat_applies_messages_session_before_transcript() {
     let js = app_js().await;
     let body = function_body(&js, "async function loadCoordinatorChat(projectId)");
     assert_before(
-        &body,
+        body,
         "coordinatorUpstreamSessionId = chatSessionId",
         "/coordinator-chat/transcript",
         "loadCoordinatorChat must apply the /messages session_id to coordinatorUpstreamSessionId BEFORE the transcript fetch",
@@ -223,7 +249,9 @@ async fn load_coordinator_chat_applies_messages_session_before_transcript() {
     );
     // A failed /messages fetch must not leave the old upstream id in place:
     // the catch for the messages fetch clears it/reset state.
-    let catch_at = body.find("Failed to load Coordinator Chat").expect("messages catch present");
+    let catch_at = body
+        .find("Failed to load Coordinator Chat")
+        .expect("messages catch present");
     let window_start = catch_at.saturating_sub(500);
     let catch_block = &body[window_start..(catch_at + 200).min(body.len())];
     assert!(
@@ -241,7 +269,7 @@ async fn stream_event_handler_rekeys_coordinator_state_by_session() {
         "handleSessionStreamEvent must rekey coordinatorStreamState by upstream session before observing; body:\n{body}"
     );
     assert_before(
-        &body,
+        body,
         "chatStreamStateForSession",
         "chatStreamStateObserve(coordinatorStreamState",
         "rekey must happen before observe for the coordinator surface",

@@ -78,9 +78,7 @@ fn require_auth(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     }
 }
 
-async fn fake_info(
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+async fn fake_info(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     Ok(Json(json!({})))
 }
@@ -106,10 +104,7 @@ async fn fake_event(headers: HeaderMap) -> Response {
             Duration::from_secs(2)
         };
         tokio::time::sleep(delay).await;
-        Some((
-            Ok::<Bytes, Infallible>(Bytes::from_static(SSE_LINE)),
-            n + 1,
-        ))
+        Some((Ok::<Bytes, Infallible>(Bytes::from_static(SSE_LINE)), n + 1))
     });
     let body = Body::from_stream(stream);
     Response::builder()
@@ -277,9 +272,7 @@ async fn wait_for_session_update(ws: &mut WsStream, context: &str) -> String {
                  containing {LIVE_SESSION_ID:?}: {err:?}; seen: {seen:?}"
             ),
             Ok(Some(Ok(Message::Text(text)))) => text.as_str().to_owned(),
-            Ok(Some(Ok(Message::Binary(bytes)))) => {
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
+            Ok(Some(Ok(Message::Binary(bytes)))) => String::from_utf8_lossy(&bytes).into_owned(),
             Ok(Some(Ok(Message::Ping(_))))
             | Ok(Some(Ok(Message::Pong(_))))
             | Ok(Some(Ok(Message::Frame(_)))) => continue,
@@ -315,11 +308,8 @@ async fn ws_receives_session_update_from_upstream_event() {
     )
     .await;
 
-    let message = wait_for_session_update(
-        &mut ws,
-        "ws_receives_session_update_from_upstream_event",
-    )
-    .await;
+    let message =
+        wait_for_session_update(&mut ws, "ws_receives_session_update_from_upstream_event").await;
     assert!(
         message.contains("session_update"),
         "WS message should contain \"session_update\" (relayed from upstream \

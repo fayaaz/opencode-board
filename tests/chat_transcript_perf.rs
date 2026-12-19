@@ -35,15 +35,19 @@ fn pure_region(source: &str, start: &str, end: &str) -> String {
         .find(start)
         .unwrap_or_else(|| panic!("static/app.js should contain the marker {start:?}"))
         + start.len();
-    let end_rel = source[start_at..]
-        .find(end)
-        .unwrap_or_else(|| panic!("static/app.js should contain the marker {end:?} after {start:?}"));
+    let end_rel = source[start_at..].find(end).unwrap_or_else(|| {
+        panic!("static/app.js should contain the marker {end:?} after {start:?}")
+    });
     source[start_at..start_at + end_rel].to_string()
 }
 
 fn pure_program() -> String {
     let js = app_js();
-    let markdown = pure_region(&js, "// chat-pure:markdown:start", "// chat-pure:markdown:end");
+    let markdown = pure_region(
+        &js,
+        "// chat-pure:markdown:start",
+        "// chat-pure:markdown:end",
+    );
     let patch = pure_region(&js, "// chat-pure:patch:start", "// chat-pure:patch:end");
     let checks = repo_file("tests/fixtures/chat_pure_checks.js");
     let fixture = repo_file("tests/fixtures/long_transcript.json");
@@ -66,10 +70,8 @@ function escapeHtml(value) {{
 /// Run the harness under gjs (preferred) or node. Returns `None` when neither
 /// runtime exists, mirroring `tests/js_syntax.rs`.
 fn run_harness(program: &str) -> Option<(bool, String, String)> {
-    let path: PathBuf = std::env::temp_dir().join(format!(
-        "opencode-chat-pure-{}.js",
-        uuid::Uuid::new_v4()
-    ));
+    let path: PathBuf =
+        std::env::temp_dir().join(format!("opencode-chat-pure-{}.js", uuid::Uuid::new_v4()));
     std::fs::write(&path, program).expect("harness should be writable");
     for runtime in ["gjs", "node"] {
         match Command::new(runtime).arg(&path).output() {
@@ -112,7 +114,10 @@ fn long_transcript_fixture_is_multi_hundred_messages() {
         .as_array()
         .expect("fixture should hold a messages array")
         .len();
-    assert!(count >= 300, "fixture should be multi-hundred messages, got {count}");
+    assert!(
+        count >= 300,
+        "fixture should be multi-hundred messages, got {count}"
+    );
 }
 
 #[test]
@@ -159,7 +164,10 @@ fn transcript_regions_and_large_outputs_are_accessible() {
         "chatNodeReusable",
         "orderedPrefix",
     ] {
-        assert!(js.contains(needle), "static/app.js should contain {needle:?}");
+        assert!(
+            js.contains(needle),
+            "static/app.js should contain {needle:?}"
+        );
     }
 
     let css = repo_file("static/style.css");
@@ -175,6 +183,9 @@ fn transcript_regions_and_large_outputs_are_accessible() {
         ".sv-tool-output-large",
         ".sv-diff-details",
     ] {
-        assert!(css.contains(needle), "static/style.css should style {needle}");
+        assert!(
+            css.contains(needle),
+            "static/style.css should style {needle}"
+        );
     }
 }

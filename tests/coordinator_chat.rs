@@ -280,7 +280,10 @@ fn queue_replies(fake: &Arc<Mutex<FakeState>>, replies: Vec<String>) {
 }
 
 fn fake_last_prompt_text(fake: &Arc<Mutex<FakeState>>) -> String {
-    fake.lock().expect("fake state lock").last_prompt_text.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .last_prompt_text
+        .clone()
 }
 
 fn fake_prompt_texts(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
@@ -292,7 +295,10 @@ fn fake_session_create_count(fake: &Arc<Mutex<FakeState>>) -> usize {
 }
 
 fn fake_create_directories(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
-    fake.lock().expect("fake state lock").create_directories.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .create_directories
+        .clone()
 }
 
 fn fake_agent_bodies_parsed(fake: &Arc<Mutex<FakeState>>) -> Vec<Value> {
@@ -300,8 +306,9 @@ fn fake_agent_bodies_parsed(fake: &Arc<Mutex<FakeState>>) -> Vec<Value> {
     st.agent_bodies
         .iter()
         .map(|raw| {
-            serde_json::from_str(raw)
-                .unwrap_or_else(|err| panic!("recorded agent body should be JSON ({err}), got: {raw}"))
+            serde_json::from_str(raw).unwrap_or_else(|err| {
+                panic!("recorded agent body should be JSON ({err}), got: {raw}")
+            })
         })
         .collect()
 }
@@ -311,10 +318,7 @@ fn fake_agent_bodies_parsed(fake: &Arc<Mutex<FakeState>>) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -375,11 +379,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -570,7 +570,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -579,7 +583,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -619,16 +626,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -677,11 +691,7 @@ async fn list_comments_ok(s: &Setup, card_id: &str) -> Vec<Value> {
 // Coordinator-chat helpers
 // ---------------------------------------------------------------------------
 
-async fn post_chat(
-    s: &Setup,
-    project_id: &str,
-    message: &str,
-) -> (StatusCode, Value) {
+async fn post_chat(s: &Setup, project_id: &str, message: &str) -> (StatusCode, Value) {
     let (status, _h, body) = post_json(
         s.app.clone(),
         &format!("/api/projects/{project_id}/coordinator-chat"),
@@ -887,9 +897,12 @@ async fn chat_reuses_session_and_persists_history() {
     );
 
     // coordinator[0].actions has the create entry.
-    let first_actions = messages[1]["actions"]
-        .as_array()
-        .unwrap_or_else(|| panic!("coordinator[0].actions should be an array, got: {}", messages[1]));
+    let first_actions = messages[1]["actions"].as_array().unwrap_or_else(|| {
+        panic!(
+            "coordinator[0].actions should be an array, got: {}",
+            messages[1]
+        )
+    });
     assert!(
         first_actions
             .iter()
@@ -991,8 +1004,12 @@ async fn chat_update_move_assign_comment_delete() {
     );
 
     // Card B is gone.
-    let (status_b, _h, _body_b) =
-        get_json(s.app.clone(), &format!("/api/cards/{card_b_id}"), Some(&s.cookie)).await;
+    let (status_b, _h, _body_b) = get_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_b_id}"),
+        Some(&s.cookie),
+    )
+    .await;
     assert_eq!(
         status_b,
         StatusCode::NOT_FOUND,
@@ -1226,7 +1243,11 @@ async fn actions_block_missing_outer_brace_recovers() {
         "chat should succeed, got status {status} body: {body}"
     );
     let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 2, "both actions should be recovered and applied, got: {applied:?} body: {body}");
+    assert_eq!(
+        applied.len(),
+        2,
+        "both actions should be recovered and applied, got: {applied:?} body: {body}"
+    );
     for entry in applied {
         assert_eq!(entry["op"], json!("create_card"), "body: {body}");
         assert_eq!(entry["status"], json!("ok"), "body: {body}");
@@ -1250,15 +1271,23 @@ async fn actions_block_truncated_mid_action_salvages_complete() {
     );
     let applied = actions_applied(&body);
     assert!(
-        applied.iter().any(|a| a["op"] == json!("create_card") && a["status"] == json!("ok")),
+        applied
+            .iter()
+            .any(|a| a["op"] == json!("create_card") && a["status"] == json!("ok")),
         "the complete action should be salvaged and applied, got: {applied:?}"
     );
     assert!(
-        applied.iter().any(|a| a["op"] == json!("parse_block") && a["status"] == json!("error")),
+        applied
+            .iter()
+            .any(|a| a["op"] == json!("parse_block") && a["status"] == json!("error")),
         "the truncation should still be reported, got: {applied:?}"
     );
     let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
-    assert_eq!(total_card_count(&board), 1, "only the complete card should exist, board: {board}");
+    assert_eq!(
+        total_card_count(&board),
+        1,
+        "only the complete card should exist, board: {board}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,7 +1415,11 @@ async fn chat_mark_landed_actions_apply_through_paginated_window() {
         "chat should succeed even when the message window slides, got status {status} body: {body}"
     );
     let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 5, "all five actions must be applied: {applied:?}");
+    assert_eq!(
+        applied.len(),
+        5,
+        "all five actions must be applied: {applied:?}"
+    );
     for (i, entry) in applied.iter().enumerate() {
         assert_eq!(entry["op"], json!("mark_landed"), "entry: {entry}");
         assert_eq!(entry["status"], json!("ok"), "entry: {entry} body: {body}");
@@ -1728,11 +1761,7 @@ async fn frontend_hooks() {
 #[tokio::test]
 async fn chat_create_agent_action_is_refused_and_writes_no_file() {
     let s = setup().await;
-    let agent_file = s
-        .dir
-        .join(".opencode")
-        .join("agents")
-        .join("chat-coder.md");
+    let agent_file = s.dir.join(".opencode").join("agents").join("chat-coder.md");
 
     // The create_agent board-action is removed: agents are defined by
     // .opencode/agents/*.md files the board must never write.
@@ -1748,12 +1777,23 @@ async fn chat_create_agent_action_is_refused_and_writes_no_file() {
         json!([{ "op": "create_agent", "slug": "chat-coder", "description": "second pass", "overwrite": true }]),
         json!([{ "op": "create_agent", "slug": "Bad Slug!" }]),
     ] {
-        queue_replies(&s.fake, vec![reply_with_actions("Tried to create an agent.", payload)]);
+        queue_replies(
+            &s.fake,
+            vec![reply_with_actions("Tried to create an agent.", payload)],
+        );
         let (status, body) = post_chat(&s, &s.project_id, "create chat-coder").await;
-        assert_eq!(status, StatusCode::OK, "coordinator-chat turn itself should succeed: {body}");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "coordinator-chat turn itself should succeed: {body}"
+        );
         let applied = actions_applied(&body);
         assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
-        assert_eq!(applied[0]["op"], json!("create_agent"), "applied: {applied:?}");
+        assert_eq!(
+            applied[0]["op"],
+            json!("create_agent"),
+            "applied: {applied:?}"
+        );
         assert_eq!(applied[0]["status"], json!("error"), "applied: {applied:?}");
         let error = applied[0]["error"].as_str().unwrap_or_default();
         assert!(
@@ -1774,14 +1814,19 @@ async fn chat_create_agent_action_is_refused_and_writes_no_file() {
     .await;
     assert_eq!(status, StatusCode::OK, "list agents: {listing}");
     assert!(
-        listing["agents"].as_array().expect("agents array").is_empty(),
+        listing["agents"]
+            .as_array()
+            .expect("agents array")
+            .is_empty(),
         "refused create_agent must not add agents: {listing}"
     );
 
     // The coordinator prompt must no longer advertise the create op.
     let prompts = fake_prompt_texts(&s.fake);
     assert!(
-        prompts.iter().all(|prompt| !prompt.contains("create_agent{")),
+        prompts
+            .iter()
+            .all(|prompt| !prompt.contains("create_agent{")),
         "coordinator prompt must not offer create_agent: {prompts:?}"
     );
 }
@@ -1839,9 +1884,21 @@ async fn coordinator_add_comment_delivers_to_in_progress_session() {
     for entry in applied {
         assert_eq!(entry["status"], json!("ok"), "entry: {entry}, body: {body}");
     }
-    assert_eq!(applied[0]["sent_to_agent"], json!(true), "auto-sent entry: {applied:?}");
-    assert_eq!(applied[1]["sent_to_agent"], json!(true), "explicit entry: {applied:?}");
-    assert_eq!(applied[2]["sent_to_agent"], json!(false), "human-only entry: {applied:?}");
+    assert_eq!(
+        applied[0]["sent_to_agent"],
+        json!(true),
+        "auto-sent entry: {applied:?}"
+    );
+    assert_eq!(
+        applied[1]["sent_to_agent"],
+        json!(true),
+        "explicit entry: {applied:?}"
+    );
+    assert_eq!(
+        applied[2]["sent_to_agent"],
+        json!(false),
+        "human-only entry: {applied:?}"
+    );
 
     let comments = list_comments_ok(&s, &card_id).await;
     let by_body = |needle: &str| {
@@ -1869,7 +1926,9 @@ async fn coordinator_add_comment_delivers_to_in_progress_session() {
         let prompt = prompts
             .iter()
             .find(|p| p.contains(needle))
-            .unwrap_or_else(|| panic!("card session should have been prompted with {needle:?}, got: {prompts:?}"));
+            .unwrap_or_else(|| {
+                panic!("card session should have been prompted with {needle:?}, got: {prompts:?}")
+            });
         assert!(
             prompt.contains("Card comment from Coordinator:"),
             "prompt should attribute the comment to Coordinator, got: {prompt}"
@@ -2111,8 +2170,14 @@ async fn chat_update_review_settings_alias_and_context() {
     assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
     assert_eq!(settings["review"]["mode"], json!("hybrid"));
     assert_eq!(settings["review"]["reviewer_agent"], json!("reviewer"));
-    assert_eq!(settings["review"]["reviewer_provider_id"], json!("anthropic"));
-    assert_eq!(settings["review"]["reviewer_model"], json!("claude-sonnet-5"));
+    assert_eq!(
+        settings["review"]["reviewer_provider_id"],
+        json!("anthropic")
+    );
+    assert_eq!(
+        settings["review"]["reviewer_model"],
+        json!("claude-sonnet-5")
+    );
     assert_eq!(settings["review"]["on_request_changes"], json!("human"));
     assert_eq!(settings["review"]["max_rounds"], json!(2));
     assert_eq!(settings["review"]["auto_approve"], json!(false));
@@ -2350,15 +2415,26 @@ async fn coordinator_create_card_and_fetch(s: &Setup, message: &str, action: Val
         "coordinator-chat should succeed, got status {status} body: {body}"
     );
     let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 1, "actions_applied: {applied:?} body: {body}");
-    assert_eq!(applied[0]["op"], json!("create_card"), "applied: {applied:?}");
+    assert_eq!(
+        applied.len(),
+        1,
+        "actions_applied: {applied:?} body: {body}"
+    );
+    assert_eq!(
+        applied[0]["op"],
+        json!("create_card"),
+        "applied: {applied:?}"
+    );
     assert_eq!(
         applied[0]["status"],
         json!("ok"),
         "create_card action should succeed, got: {applied:?} body: {body}"
     );
     let card_id = applied[0]["card_id"].as_str().unwrap_or_else(|| {
-        panic!("create_card result should carry a card_id, got: {}", applied[0])
+        panic!(
+            "create_card result should carry a card_id, got: {}",
+            applied[0]
+        )
     });
     fetch_card_ok(s.app.clone(), &s.cookie, card_id).await
 }

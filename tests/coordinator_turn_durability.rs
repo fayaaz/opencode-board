@@ -73,9 +73,7 @@ impl TurnObservation {
 async fn observe_pending_turn(db_url: &str) -> TurnObservation {
     let pool = match sqlx::SqlitePool::connect(db_url).await {
         Ok(pool) => pool,
-        Err(err) => {
-            return TurnObservation::failed(format!("connect to board db failed: {err}"))
-        }
+        Err(err) => return TurnObservation::failed(format!("connect to board db failed: {err}")),
     };
     let count = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM coordinator_turns WHERE status IN ('pending','partial')",
@@ -507,7 +505,9 @@ async fn rebuild_app(s: &Setup) -> Router {
     config.opencode_url = s.fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
     config.chat_reply_timeout_secs = 1;
-    build_app(config).await.expect("second build_app should succeed")
+    build_app(config)
+        .await
+        .expect("second build_app should succeed")
 }
 
 async fn board_pool(db_url: &str) -> sqlx::SqlitePool {

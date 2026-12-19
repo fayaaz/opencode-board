@@ -932,13 +932,8 @@ async fn project_list_and_sync_do_not_dispatch_host_probe_operations() {
             { "id": "oc-plain", "canonical": "/host-node-a/projects/plain" }
         ]);
     }
-    let (status, _h, sync_body) = post_json(
-        app.clone(),
-        "/api/projects/sync",
-        &json!({}),
-        Some(&cookie),
-    )
-    .await;
+    let (status, _h, sync_body) =
+        post_json(app.clone(), "/api/projects/sync", &json!({}), Some(&cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -957,12 +952,20 @@ async fn project_list_and_sync_do_not_dispatch_host_probe_operations() {
         .iter()
         .find(|entry| entry["directory"] == json!(HOST_PROJECT_DIR))
         .unwrap_or_else(|| panic!("synced git project should be listed, got: {projects}"));
-    assert_eq!(demo["is_git"], json!(true), "vcs git => is_git=true: {demo}");
+    assert_eq!(
+        demo["is_git"],
+        json!(true),
+        "vcs git => is_git=true: {demo}"
+    );
     let plain = entries
         .iter()
         .find(|entry| entry["directory"] == json!("/host-node-a/projects/plain"))
         .unwrap_or_else(|| panic!("synced non-git project should be listed, got: {projects}"));
-    assert_eq!(plain["is_git"], json!(false), "missing vcs => is_git=false: {plain}");
+    assert_eq!(
+        plain["is_git"],
+        json!(false),
+        "missing vcs => is_git=false: {plain}"
+    );
     assert_eq!(
         recorded_operations(&fake).len(),
         ops_after_create,

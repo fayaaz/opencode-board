@@ -12,10 +12,7 @@ const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-auth-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("opencode-board-auth-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
@@ -25,10 +22,7 @@ async fn test_app() -> Router {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -83,11 +77,7 @@ async fn post_json(
     (status, headers, value)
 }
 
-async fn get(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
+async fn get(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut builder = Request::builder().method("GET").uri(uri);
     if let Some(cookie) = cookie {
         builder = builder.header(header::COOKIE, cookie);
@@ -96,9 +86,7 @@ async fn get(
     send(app, request).await
 }
 
-async fn bootstrap(
-    app: Router,
-) -> (StatusCode, HeaderMap, Value) {
+async fn bootstrap(app: Router) -> (StatusCode, HeaderMap, Value) {
     post_json(
         app,
         "/api/auth/bootstrap",
@@ -140,8 +128,14 @@ async fn bootstrap_creates_admin_and_sets_cookie() {
     assert_eq!(body["is_admin"], true);
 
     let cookie = set_cookie(&headers);
-    assert!(cookie.contains("session="), "Set-Cookie should contain session=, got: {cookie}");
-    assert!(cookie.contains("HttpOnly"), "Set-Cookie should contain HttpOnly, got: {cookie}");
+    assert!(
+        cookie.contains("session="),
+        "Set-Cookie should contain session=, got: {cookie}"
+    );
+    assert!(
+        cookie.contains("HttpOnly"),
+        "Set-Cookie should contain HttpOnly, got: {cookie}"
+    );
 }
 
 #[tokio::test]
@@ -182,8 +176,14 @@ async fn login_correct_credentials_returns_200_and_cookie() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let cookie = set_cookie(&headers);
-    assert!(cookie.contains("session="), "login Set-Cookie should contain session=, got: {cookie}");
-    assert!(cookie.contains("HttpOnly"), "login Set-Cookie should contain HttpOnly, got: {cookie}");
+    assert!(
+        cookie.contains("session="),
+        "login Set-Cookie should contain session=, got: {cookie}"
+    );
+    assert!(
+        cookie.contains("HttpOnly"),
+        "login Set-Cookie should contain HttpOnly, got: {cookie}"
+    );
 }
 
 #[tokio::test]
@@ -228,7 +228,10 @@ async fn me_with_cookie_returns_200() {
     let (status, _h, bytes) = get(app, "/api/auth/me", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     let body = String::from_utf8_lossy(&bytes);
-    assert!(body.contains(EMAIL), "/me response should contain the user email, got: {body}");
+    assert!(
+        body.contains(EMAIL),
+        "/me response should contain the user email, got: {body}"
+    );
 }
 
 #[tokio::test]

@@ -209,7 +209,7 @@ fn strip_console_prefix(line: &str) -> &str {
     line
 }
 
-fn section<'a>(out: &'a str, name: &str) -> String {
+fn section(out: &str, name: &str) -> String {
     let start = format!("===SECTION:{name}===");
     let end = format!("===END:{name}===");
     let start_idx = out
@@ -246,14 +246,21 @@ fn must_not_have(out: &str, label: &str, needle: &str) {
 fn synthetic_shell_background_result_renders_compact_notice_not_raw_xml() {
     let Some(out) = harness_output() else { return };
     let sec = section(out, "SYNTHETIC_SHELL_DONE");
-    assert!(!sec.is_empty() && sec != "null", "synthetic shell notice should render:\n{sec}");
+    assert!(
+        !sec.is_empty() && sec != "null",
+        "synthetic shell notice should render:\n{sec}"
+    );
     // Must not leak the raw background-result payload as a generic uppercase sv-system dump.
     must_not_have(&sec, "SYNTHETIC_SHELL_DONE", "<background-result");
     must_not_have(&sec, "SYNTHETIC_SHELL_DONE", "BACKGROUND-RESULT");
     must_not_have(&sec, "SYNTHETIC_SHELL_DONE", "sv-system");
     // Compact structured notice with the meaningful bits.
     must_have(&sec, "SYNTHETIC_SHELL_DONE", "sv-notice");
-    must_have(&sec, "SYNTHETIC_SHELL_DONE", "data-notice-kind=\"synthetic\"");
+    must_have(
+        &sec,
+        "SYNTHETIC_SHELL_DONE",
+        "data-notice-kind=\"synthetic\"",
+    );
     must_have(&sec, "SYNTHETIC_SHELL_DONE", "cargo test --test board");
     must_have(&sec, "SYNTHETIC_SHELL_DONE", "exit code 0");
 }
@@ -262,13 +269,20 @@ fn synthetic_shell_background_result_renders_compact_notice_not_raw_xml() {
 fn synthetic_subagent_background_result_renders_compact_notice() {
     let Some(out) = harness_output() else { return };
     let sec = section(out, "SYNTHETIC_SUBAGENT_DONE");
-    assert!(!sec.is_empty() && sec != "null", "synthetic subagent notice should render:\n{sec}");
+    assert!(
+        !sec.is_empty() && sec != "null",
+        "synthetic subagent notice should render:\n{sec}"
+    );
     must_not_have(&sec, "SYNTHETIC_SUBAGENT_DONE", "<background-result");
     must_not_have(&sec, "SYNTHETIC_SUBAGENT_DONE", "BACKGROUND-RESULT");
     must_not_have(&sec, "SYNTHETIC_SUBAGENT_DONE", "sv-system");
     must_have(&sec, "SYNTHETIC_SUBAGENT_DONE", "sv-notice");
     must_have(&sec, "SYNTHETIC_SUBAGENT_DONE", "explore");
-    must_have(&sec, "SYNTHETIC_SUBAGENT_DONE", "parser lives in src/lib.rs");
+    must_have(
+        &sec,
+        "SYNTHETIC_SUBAGENT_DONE",
+        "parser lives in src/lib.rs",
+    );
 }
 
 #[test]
@@ -276,7 +290,10 @@ fn synthetic_empty_description_is_omitted() {
     let Some(out) = harness_output() else { return };
     let sec = section(out, "SYNTHETIC_EMPTY");
     // sessionMessageElement should return null for an empty synthetic.
-    assert_eq!(sec, "NULL", "empty synthetic notice should be omitted (null), got:\n{sec}");
+    assert_eq!(
+        sec, "NULL",
+        "empty synthetic notice should be omitted (null), got:\n{sec}"
+    );
 }
 
 #[test]
@@ -315,6 +332,10 @@ fn location_switched_renders_compact_row() {
     let sec = section(out, "LOCATION_SWITCHED");
     must_not_have(&sec, "LOCATION_SWITCHED", "sv-system");
     must_have(&sec, "LOCATION_SWITCHED", "sv-notice");
-    must_have(&sec, "LOCATION_SWITCHED", "data-notice-kind=\"location-switched\"");
+    must_have(
+        &sec,
+        "LOCATION_SWITCHED",
+        "data-notice-kind=\"location-switched\"",
+    );
     must_have(&sec, "LOCATION_SWITCHED", "/tmp/other-worktree");
 }

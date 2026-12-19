@@ -39,10 +39,7 @@ async fn get_ok_text(app: Router, uri: &str) -> String {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -130,7 +127,9 @@ async fn coordinator_chat_frame_has_fixed_height_and_scrolling_transcript() {
         .map(str::trim)
         .find(|decl| decl.starts_with("height:"))
         .unwrap_or_else(|| {
-            panic!("#coordinator-chat-section.chat-shell must declare a fixed height; rule: {section}")
+            panic!(
+                "#coordinator-chat-section.chat-shell must declare a fixed height; rule: {section}"
+            )
         });
     let height = height_line
         .trim_start_matches("height:")

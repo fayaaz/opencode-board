@@ -90,21 +90,20 @@ fn board_optimistic_move_helpers_contract() {
 
     let output = match Command::new("node").arg(&harness_path).output() {
         Ok(output) => output,
-        Err(e) if e.kind() == ErrorKind::NotFound => match Command::new("gjs")
-            .arg(&harness_path)
-            .output()
-        {
-            Ok(output) => output,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!(
-                    "skipping board_optimistic_move_helpers_contract: neither `node` nor \
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match Command::new("gjs").arg(&harness_path).output() {
+                Ok(output) => output,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    eprintln!(
+                        "skipping board_optimistic_move_helpers_contract: neither `node` nor \
                      `gjs` found in PATH"
-                );
-                let _ = std::fs::remove_file(&harness_path);
-                return;
+                    );
+                    let _ = std::fs::remove_file(&harness_path);
+                    return;
+                }
+                Err(e) => panic!("failed to spawn `gjs` for the optimistic-move harness: {e}"),
             }
-            Err(e) => panic!("failed to spawn `gjs` for the optimistic-move harness: {e}"),
-        },
+        }
         Err(e) => panic!("failed to spawn `node` for the optimistic-move harness: {e}"),
     };
 

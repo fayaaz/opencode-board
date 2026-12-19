@@ -35,10 +35,7 @@ fn temp_database_url() -> (String, PathBuf) {
         "opencode-board-composer-parity-{}.sqlite",
         Uuid::new_v4()
     ));
-    (
-        format!("sqlite://{}?mode=rwc", path.display()),
-        path,
-    )
+    (format!("sqlite://{}?mode=rwc", path.display()), path)
 }
 
 fn temp_project_root() -> PathBuf {
@@ -110,10 +107,7 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -340,7 +334,11 @@ async fn session_prompt_forwards_inline_attachments() {
     );
 
     let bodies = prompt_bodies(&s.fake);
-    assert_eq!(bodies.len(), 1, "exactly one upstream prompt expected: {bodies:?}");
+    assert_eq!(
+        bodies.len(),
+        1,
+        "exactly one upstream prompt expected: {bodies:?}"
+    );
     let prompt: Value =
         serde_json::from_str(&bodies[0]).expect("upstream prompt body should be JSON");
     assert!(
@@ -358,8 +356,14 @@ async fn session_prompt_forwards_inline_attachments() {
         json!("data:image/png;base64,aGVsbG8="),
         "file uri should be a data URL: {files:?}"
     );
-    assert!(files[0].get("data").is_none(), "file must not carry data key: {files:?}");
-    assert!(files[0].get("mime").is_none(), "file must not carry mime key: {files:?}");
+    assert!(
+        files[0].get("data").is_none(),
+        "file must not carry data key: {files:?}"
+    );
+    assert!(
+        files[0].get("mime").is_none(),
+        "file must not carry mime key: {files:?}"
+    );
     assert_eq!(files[0]["name"], json!("shot.png"), "file name: {files:?}");
     assert_eq!(
         files[0]["source"]["type"],
@@ -392,7 +396,11 @@ async fn session_prompt_defaults_empty_mime_in_data_uri() {
     );
 
     let bodies = prompt_bodies(&s.fake);
-    assert_eq!(bodies.len(), 1, "exactly one upstream prompt expected: {bodies:?}");
+    assert_eq!(
+        bodies.len(),
+        1,
+        "exactly one upstream prompt expected: {bodies:?}"
+    );
     let prompt: Value =
         serde_json::from_str(&bodies[0]).expect("upstream prompt body should be JSON");
     let files = prompt["files"]

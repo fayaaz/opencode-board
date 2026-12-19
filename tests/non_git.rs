@@ -46,18 +46,13 @@ const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
 // ---------------------------------------------------------------------------
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-non-git-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("opencode-board-non-git-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-non-git-root-{}",
-        Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("opencode-board-non-git-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -176,10 +171,8 @@ async fn fake_session_agent(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/agent {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -193,10 +186,8 @@ async fn fake_session_model(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/model {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/model {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -321,10 +312,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -385,11 +373,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -679,7 +663,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -688,7 +676,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -728,16 +719,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -779,7 +777,10 @@ fn worktree_calls(fake: &Arc<Mutex<FakeState>>) -> usize {
 }
 
 fn session_directories(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
-    fake.lock().expect("fake state lock").session_directories.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .session_directories
+        .clone()
 }
 
 fn last_session_directory(fake: &Arc<Mutex<FakeState>>) -> String {
@@ -833,8 +834,7 @@ fn assert_warning_contains_git(card: &Value, what: &str) {
 async fn synced_non_git_dispatches_in_place_with_warning() {
     let s = setup().await;
     // ROOT/support with no .git, synced with opencode id "oc-sup".
-    let (support_dir, project_id) =
-        setup_synced_project(&s, "support", false, "oc-sup").await;
+    let (support_dir, project_id) = setup_synced_project(&s, "support", false, "oc-sup").await;
 
     let _agent = create_agent_ok(
         s.app.clone(),
@@ -1093,8 +1093,7 @@ async fn git_worktree_failure_still_blocks() {
 async fn interrupt_clears_warning() {
     let s = setup().await;
     // Synced non-git project: dispatch sets the warning.
-    let (_support_dir, project_id) =
-        setup_synced_project(&s, "support", false, "oc-sup").await;
+    let (_support_dir, project_id) = setup_synced_project(&s, "support", false, "oc-sup").await;
 
     let _agent = create_agent_ok(
         s.app.clone(),
@@ -1145,7 +1144,11 @@ async fn frontend_hooks() {
     let s = setup().await;
 
     let (status, _headers, body) = get_text_no_auth(s.app.clone(), "/app.js").await;
-    assert_eq!(status, StatusCode::OK, "GET /app.js should be 200, body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /app.js should be 200, body: {body}"
+    );
     assert!(
         body.contains("is_git"),
         "app.js should contain \"is_git\" (project git badge/flag), got {} chars",

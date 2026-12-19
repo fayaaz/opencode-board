@@ -46,10 +46,7 @@ async fn get_text(app: Router, uri: &str) -> String {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     assert_eq!(
         response.status(),
         StatusCode::OK,

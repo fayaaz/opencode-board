@@ -615,13 +615,8 @@ async fn setup_with_timeout(acceptance_timeout_secs: u64) -> Setup {
             { "id": "oc-alpha-1", "canonical": dir.display().to_string() }
         ]);
     }
-    let (status, _h, body) = post_json(
-        app.clone(),
-        "/api/projects/sync",
-        &json!({}),
-        Some(&cookie),
-    )
-    .await;
+    let (status, _h, body) =
+        post_json(app.clone(), "/api/projects/sync", &json!({}), Some(&cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -785,7 +780,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -794,7 +793,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -834,16 +836,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -1298,12 +1307,8 @@ async fn worktree_scoped_permission_surfaces_in_inbox_listing() {
         })],
     );
 
-    let (status, _h, body) = get_json(
-        s.app.clone(),
-        "/api/opencode/permissions",
-        Some(&s.cookie),
-    )
-    .await;
+    let (status, _h, body) =
+        get_json(s.app.clone(), "/api/opencode/permissions", Some(&s.cookie)).await;
     assert_eq!(
         status,
         StatusCode::OK,

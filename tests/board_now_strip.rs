@@ -26,10 +26,7 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -39,7 +36,11 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .expect("response body should be readable")
         .to_bytes()
         .to_vec();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn assert_contains_all(context: &str, body: &str, needles: &[&str]) {
@@ -109,11 +110,7 @@ async fn css_strip_styles() {
     let (status, _headers, body) = get_text(app, "/style.css").await;
     assert_eq!(status, StatusCode::OK, "GET /style.css body: {body}");
     // Spec to implementer: container carries BOTH id and class; this asserts the id selector.
-    assert_contains_all(
-        "GET /style.css",
-        &body,
-        &[".now-chip", "#board-now-strip"],
-    );
+    assert_contains_all("GET /style.css", &body, &[".now-chip", "#board-now-strip"]);
 }
 
 #[tokio::test]

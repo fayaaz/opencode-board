@@ -44,10 +44,7 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -57,7 +54,11 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .expect("response body should be readable")
         .to_bytes()
         .to_vec();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 async fn get_ok_text(app: Router, uri: &str) -> String {

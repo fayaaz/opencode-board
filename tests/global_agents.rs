@@ -1062,17 +1062,6 @@ async fn import_from_opencode(
     (status, body)
 }
 
-async fn import_ok(s: &Setup, project_id: &str, slug: &str) -> Value {
-    let (status, body) =
-        import_from_opencode(s.app.clone(), Some(&s.cookie), project_id, slug).await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "import of {slug:?} into {project_id} should be 201, got status {status} body: {body}"
-    );
-    body
-}
-
 fn agent_id_of(agent: &Value) -> String {
     agent["id"]
         .as_str()

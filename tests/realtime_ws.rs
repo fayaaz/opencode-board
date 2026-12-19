@@ -129,10 +129,8 @@ async fn fake_session_agent(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/agent {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -146,10 +144,8 @@ async fn fake_session_model(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/model {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/model {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -215,7 +211,9 @@ async fn fake_worktree(
         st.calls
             .push(format!("POST /api/worktree {}", body_text(&body)));
     }
-    Ok(Json(json!({ "directory": "/tmp/opencode-board-realtime-ws-worktree" })))
+    Ok(Json(
+        json!({ "directory": "/tmp/opencode-board-realtime-ws-worktree" }),
+    ))
 }
 
 async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
@@ -359,13 +357,7 @@ async fn rest_json(
     (status, value)
 }
 
-async fn post_json_ok(
-    h: &Harness,
-    uri: &str,
-    payload: &Value,
-    expected: u16,
-    what: &str,
-) -> Value {
+async fn post_json_ok(h: &Harness, uri: &str, payload: &Value, expected: u16, what: &str) -> Value {
     let (status, body) = rest_json(
         h,
         reqwest::Method::POST,
@@ -508,11 +500,7 @@ async fn connect_ws_ok(ws_url: &str, cookie: &str, context: &str) -> WsStream {
 /// string in `must_contain`; fails after a single 5s deadline. Non-text
 /// frames (ping/pong) are skipped. Panic messages carry the context and
 /// every message seen so far.
-async fn wait_for_board_changed(
-    ws: &mut WsStream,
-    must_contain: &[&str],
-    context: &str,
-) -> String {
+async fn wait_for_board_changed(ws: &mut WsStream, must_contain: &[&str], context: &str) -> String {
     let deadline = Instant::now() + WS_TIMEOUT;
     let mut seen: Vec<String> = Vec::new();
     loop {
@@ -543,7 +531,9 @@ async fn wait_for_board_changed(
             ),
             Some(Ok(Message::Text(text))) => text.as_str().to_owned(),
             Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
-            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
+            Some(Ok(Message::Ping(_)))
+            | Some(Ok(Message::Pong(_)))
+            | Some(Ok(Message::Frame(_))) => {
                 continue;
             }
             Some(Ok(Message::Close(frame))) => panic!(

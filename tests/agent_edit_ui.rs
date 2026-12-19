@@ -45,10 +45,7 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -58,7 +55,11 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .expect("response body should be readable")
         .to_bytes()
         .to_vec();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 async fn get_ok_text(app: Router, uri: &str) -> String {
@@ -92,29 +93,76 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
 // ---------------------------------------------------------------------------
 
 fn assert_contains_none(body: &str, uri: &str, needles: &[&str]) {
-    let present: Vec<&str> = needles.iter().copied().filter(|n| body.contains(n)).collect();
-    assert!(present.is_empty(), "{uri} must not contain {needles:?}; present: {present:?}");
+    let present: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|n| body.contains(n))
+        .collect();
+    assert!(
+        present.is_empty(),
+        "{uri} must not contain {needles:?}; present: {present:?}"
+    );
 }
 
 #[tokio::test]
 async fn app_js_has_no_edit_button_or_edit_mode() {
     let app = test_app().await;
     let body = get_ok_text(app, "/app.js").await;
-    assert_contains_none(&body, "GET /app.js", &["agent-edit-btn", "startAgentEdit", "editingAgentId", "clearAgentEditMode", "agent-clone-btn", "startAgentClone"]);
-    assert_contains_all(&body, "GET /app.js", &["agent-file-path", "orphaned", "/agents/sync"]);
+    assert_contains_none(
+        &body,
+        "GET /app.js",
+        &[
+            "agent-edit-btn",
+            "startAgentEdit",
+            "editingAgentId",
+            "clearAgentEditMode",
+            "agent-clone-btn",
+            "startAgentClone",
+        ],
+    );
+    assert_contains_all(
+        &body,
+        "GET /app.js",
+        &["agent-file-path", "orphaned", "/agents/sync"],
+    );
 }
 
 #[tokio::test]
 async fn app_js_has_no_agent_edit_form_fields() {
     let app = test_app().await;
     let body = get_ok_text(app, "/app.js").await;
-    assert_contains_none(&body, "GET /app.js", &["agent-slug", "agent-description", "agent-variant", "agent-system", "agent-permission-preset", "agent-color", "agent-max-concurrent", "agent-tags", "agent-enabled", "permission_preset"]);
+    assert_contains_none(
+        &body,
+        "GET /app.js",
+        &[
+            "agent-slug",
+            "agent-description",
+            "agent-variant",
+            "agent-system",
+            "agent-permission-preset",
+            "agent-color",
+            "agent-max-concurrent",
+            "agent-tags",
+            "agent-enabled",
+            "permission_preset",
+        ],
+    );
 }
 
 #[tokio::test]
 async fn index_html_has_no_agent_form() {
     let app = test_app().await;
     let body = get_ok_text(app, "/").await;
-    assert_contains_none(&body, "GET /", &["agent-form-title", "agent-form-submit-btn", "agent-edit-source", "agent-edit-cancel-btn", "create-agent-form"]);
+    assert_contains_none(
+        &body,
+        "GET /",
+        &[
+            "agent-form-title",
+            "agent-form-submit-btn",
+            "agent-edit-source",
+            "agent-edit-cancel-btn",
+            "create-agent-form",
+        ],
+    );
     assert_contains_all(&body, "GET /", &["agents-sync-btn", ".opencode/agents"]);
 }

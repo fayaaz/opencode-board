@@ -243,9 +243,7 @@ async fn drop_session_chat_optimistic_helper_matches_by_id_or_normalized_text() 
 
     let lower = region.to_lowercase();
     assert!(
-        lower.contains("normalize")
-            || region.contains("\\s+")
-            || region.contains(".trim()"),
+        lower.contains("normalize") || region.contains("\\s+") || region.contains(".trim()"),
         "dropSessionChatOptimisticIfRepresented must match by normalized \
          user text (whitespace-normalized/trimmed comparison against the \
          durable user messages, e.g. fixture {FIXTURE_USER_TEXT:?}) or by \
@@ -288,10 +286,8 @@ async fn send_session_chat_failure_marks_failed_with_inline_retry() {
     let region = function_region(&js, "sendSessionChatWith");
 
     let has_helper = region.contains("markSessionChatSendFailed");
-    let has_inline_failed =
-        region.contains("data-chat-failed") || region.contains("sv-send-error");
-    let has_retry =
-        region.contains("chat-send-retry-btn") || region.contains("Retry");
+    let has_inline_failed = region.contains("data-chat-failed") || region.contains("sv-send-error");
+    let has_retry = region.contains("chat-send-retry-btn") || region.contains("Retry");
     assert!(
         has_helper || (has_inline_failed && has_retry),
         "sendSessionChatWith's failure path must call a failed-send helper \
@@ -790,9 +786,8 @@ fn run_harness_once() -> Option<String> {
         .replace("\nwireEvents();\n", "\n")
         .replace("\nboot();\n", "\n");
     let fixture_raw = repo_file(TRANSCRIPT_FIXTURE);
-    let script = format!(
-        "{HARNESS_STUB}\n{stripped}\nconst FIXTURE = {fixture_raw};\n{HARNESS_DRIVER}\n"
-    );
+    let script =
+        format!("{HARNESS_STUB}\n{stripped}\nconst FIXTURE = {fixture_raw};\n{HARNESS_DRIVER}\n");
     let path: PathBuf = std::env::temp_dir().join(format!(
         "opencode-board-card-session-optimistic-harness-{}.js",
         Uuid::new_v4()

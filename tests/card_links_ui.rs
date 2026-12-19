@@ -218,8 +218,7 @@ fn has_delete_link_call(js: &str) -> bool {
     while let Some(rel) = js[from..].find("/links/") {
         let at = from + rel;
         let after = window_slice(js, at, at + 200);
-        if after.contains("${") || after.contains("encodeURIComponent") || after.contains('+')
-        {
+        if after.contains("${") || after.contains("encodeURIComponent") || after.contains('+') {
             let window = window_slice(js, at.saturating_sub(200), at + 600);
             if window.contains("DELETE") {
                 return true;
@@ -260,14 +259,14 @@ fn run_card_links_harness(block: &str, render_extra: &str) -> Option<String> {
         Err(e) if e.kind() == ErrorKind::NotFound => match run("gjs") {
             Ok(output) => output,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!(
-                    "skipping card-links JS harness: neither `node` nor `gjs` found in PATH"
-                );
+                eprintln!("skipping card-links JS harness: neither `node` nor `gjs` found in PATH");
                 let _ = std::fs::remove_file(&harness_path);
                 return None;
             }
             Err(e) => {
-                return Some(format!("failed to spawn `gjs` for the card-links harness: {e}"));
+                return Some(format!(
+                    "failed to spawn `gjs` for the card-links harness: {e}"
+                ));
             }
         },
         Err(e) => {
@@ -342,9 +341,8 @@ async fn card_links_drawer_ui_contract() {
         _ => false,
     };
     if !inside_drawer {
-        failures.push(
-            "index.html: #drawer-links should be inside the #card-drawer aside".to_string(),
-        );
+        failures
+            .push("index.html: #drawer-links should be inside the #card-drawer aside".to_string());
     }
     // Target: free-text input hinting a ticket key (or card id accepted).
     match find_tag_containing_id(&html, "drawer-link-target") {
@@ -371,9 +369,7 @@ async fn card_links_drawer_ui_contract() {
                 ));
             }
         }
-        None => {
-            failures.push("#drawer-link-relation tag missing (see id count above)".to_string())
-        }
+        None => failures.push("#drawer-link-relation tag missing (see id count above)".to_string()),
     }
     match find_tag_containing_id(&html, "drawer-link-add-btn") {
         Some(tag) => {
@@ -383,9 +379,7 @@ async fn card_links_drawer_ui_contract() {
                 ));
             }
         }
-        None => {
-            failures.push("#drawer-link-add-btn tag missing (see id count above)".to_string())
-        }
+        None => failures.push("#drawer-link-add-btn tag missing (see id count above)".to_string()),
     }
 
     // ------------------------------------------------------------------
@@ -484,7 +478,9 @@ async fn card_links_drawer_ui_contract() {
                 );
             }
         }
-        None => failures.push("app.js should define loadCardLinks (see global needles)".to_string()),
+        None => {
+            failures.push("app.js should define loadCardLinks (see global needles)".to_string())
+        }
     }
 
     match link_form_handler_window(&js) {
@@ -517,9 +513,9 @@ async fn card_links_drawer_ui_contract() {
                 );
             }
         }
-        None => failures.push(
-            "app.js should wire a submit listener on #drawer-link-form".to_string(),
-        ),
+        None => {
+            failures.push("app.js should wire a submit listener on #drawer-link-form".to_string())
+        }
     }
 
     if !has_delete_link_call(&js) {

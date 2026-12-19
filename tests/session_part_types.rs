@@ -302,10 +302,8 @@ fn run_harness_once() -> Option<String> {
         .replace("\nwireEvents();\n", "\n")
         .replace("\nboot();\n", "\n");
     let script = format!("{HARNESS_STUB}\n{stripped}\n{HARNESS_DRIVER}\n");
-    let path: PathBuf = std::env::temp_dir().join(format!(
-        "opencode-board-part-harness-{}.js",
-        Uuid::new_v4()
-    ));
+    let path: PathBuf =
+        std::env::temp_dir().join(format!("opencode-board-part-harness-{}.js", Uuid::new_v4()));
     std::fs::write(&path, &script).expect("harness script should be writable");
 
     let run = |program: &str| -> Result<std::process::Output, std::io::Error> {
@@ -354,9 +352,9 @@ static HARNESS_OUTPUT: OnceLock<Option<String>> = OnceLock::new();
 fn harness_section(label: &str) -> Option<String> {
     let output = HARNESS_OUTPUT.get_or_init(run_harness_once).as_deref()?;
     let start_marker = format!("===SECTION:{label}===");
-    let start = output.find(&start_marker).unwrap_or_else(|| {
-        panic!("harness output should contain section {label}, got:\n{output}")
-    });
+    let start = output
+        .find(&start_marker)
+        .unwrap_or_else(|| panic!("harness output should contain section {label}, got:\n{output}"));
     let rest = &output[start + start_marker.len()..];
     let end = rest.find("===END:").unwrap_or(rest.len());
     Some(rest[..end].trim().to_owned())
@@ -543,7 +541,11 @@ fn compaction_part_and_message_render_legibly() {
             "$0.02",
         ],
     );
-    assert_segment_lacks(&msg, "compaction message", &["<history>", "&quot;summary&quot;"]);
+    assert_segment_lacks(
+        &msg,
+        "compaction message",
+        &["<history>", "&quot;summary&quot;"],
+    );
 }
 
 #[test]
@@ -733,10 +735,7 @@ async fn get_text(app: Router, uri: &str) -> String {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     assert_eq!(response.status(), StatusCode::OK, "GET {uri} should be 200");
     let bytes = response
         .into_body()
@@ -984,10 +983,7 @@ async fn spawn_fake_opencode() -> (String, Arc<Mutex<FakeState>>) {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -1049,11 +1045,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -1141,10 +1133,7 @@ fn fake_calls(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
 #[tokio::test]
 async fn child_session_messages_proxy_real_shapes() {
     let s = setup().await;
-    let uri = format!(
-        "/api/cards/{}/sessions/ses_child1/messages",
-        s.card_id
-    );
+    let uri = format!("/api/cards/{}/sessions/ses_child1/messages", s.card_id);
     let (status, _h, body) = get_json(s.app.clone(), &uri, Some(&s.cookie)).await;
     assert_eq!(
         status,
@@ -1191,7 +1180,8 @@ async fn child_session_messages_auth_and_validation() {
     );
 
     // Unknown card -> 404.
-    let missing_uri = "/api/cards/00000000-0000-0000-0000-000000000000/sessions/ses_child1/messages";
+    let missing_uri =
+        "/api/cards/00000000-0000-0000-0000-000000000000/sessions/ses_child1/messages";
     let (status, _h, _body) = get_json(s.app.clone(), missing_uri, Some(&s.cookie)).await;
     assert_eq!(
         status,

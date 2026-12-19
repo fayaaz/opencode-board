@@ -66,10 +66,7 @@ struct LongStreamState {
 
 type LongStreamShared = Arc<LongStreamState>;
 
-async fn fake_event_long(
-    State(state): State<LongStreamShared>,
-    headers: HeaderMap,
-) -> Response {
+async fn fake_event_long(State(state): State<LongStreamShared>, headers: HeaderMap) -> Response {
     state.connections.fetch_add(1, Ordering::SeqCst);
     if authorization_header(&headers) != EXPECTED_AUTH {
         return Response::builder()
@@ -153,10 +150,7 @@ struct BackoffState {
 
 type BackoffShared = Arc<BackoffState>;
 
-async fn fake_event_backoff(
-    State(state): State<BackoffShared>,
-    headers: HeaderMap,
-) -> Response {
+async fn fake_event_backoff(State(state): State<BackoffShared>, headers: HeaderMap) -> Response {
     let attempt = state.attempts.fetch_add(1, Ordering::SeqCst) + 1;
     state
         .starts
@@ -218,9 +212,9 @@ async fn fake_event_backoff(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(
-            futures_util::stream::pending::<Result<Bytes, Infallible>>(),
-        ))
+        .body(Body::from_stream(futures_util::stream::pending::<
+            Result<Bytes, Infallible>,
+        >()))
         .expect("SSE response should build")
 }
 
@@ -347,10 +341,7 @@ async fn fake_event_reconnect(
                             std::future::pending::<()>().await;
                         }
                     }
-                    return Some((
-                        Ok::<Bytes, Infallible>(Bytes::from(event)),
-                        (1usize, rx),
-                    ));
+                    return Some((Ok::<Bytes, Infallible>(Bytes::from(event)), (1usize, rx)));
                 }
                 None
             }
@@ -367,9 +358,9 @@ async fn fake_event_reconnect(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(
-            futures_util::stream::pending::<Result<Bytes, Infallible>>(),
-        ))
+        .body(Body::from_stream(futures_util::stream::pending::<
+            Result<Bytes, Infallible>,
+        >()))
         .expect("SSE response should build")
 }
 
@@ -556,7 +547,10 @@ async fn relay_keeps_one_epoch_across_15s_heartbeats_and_delivers_post_15s_event
 
     let before_epoch = before.get("epoch").and_then(Value::as_str).unwrap_or("");
     let post_epoch = post.get("epoch").and_then(Value::as_str).unwrap_or("");
-    assert!(!before_epoch.is_empty(), "before event should have an epoch: {before}");
+    assert!(
+        !before_epoch.is_empty(),
+        "before event should have an epoch: {before}"
+    );
     assert_eq!(
         post_epoch, before_epoch,
         "the post-15s event must share the same epoch (no relay reconnect/\

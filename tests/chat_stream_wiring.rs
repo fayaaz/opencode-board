@@ -340,7 +340,10 @@ async fn load_coordinator_chat_uses_coordinator_transcript_cache() {
     assert_contains_all(
         region,
         "loadCoordinatorChat",
-        &["coordinatorTranscriptMessages", "coordinatorUpstreamSessionId"],
+        &[
+            "coordinatorTranscriptMessages",
+            "coordinatorUpstreamSessionId",
+        ],
     );
 }
 

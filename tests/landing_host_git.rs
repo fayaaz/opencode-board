@@ -847,7 +847,9 @@ async fn fake_session_messages(
     let mut messages: Vec<Value> = st
         .shell_messages
         .iter()
-        .filter(|(session_id, _)| params.get("type").map(String::as_str) == Some("shell") && session_id == &id)
+        .filter(|(session_id, _)| {
+            params.get("type").map(String::as_str) == Some("shell") && session_id == &id
+        })
         .map(|(_, message)| message.clone())
         .collect();
     if params.get("order").map(String::as_str) == Some("desc") {

@@ -13,18 +13,13 @@ const NAME: &str = "Admin User";
 const PASSWORD: &str = "correct-horse-battery";
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-agents-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("opencode-board-agents-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
 fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-agents-root-{}",
-        Uuid::new_v4()
-    ));
+    let root = std::env::temp_dir().join(format!("opencode-board-agents-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
     std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
@@ -36,10 +31,7 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
 }
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -80,9 +72,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(
-            serde_json::to_string(payload).expect("payload should serialize"),
-        ),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -100,11 +92,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -139,7 +127,11 @@ async fn setup() -> (Router, String, PathBuf, PathBuf, String) {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "bootstrap should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "bootstrap should succeed, got: {body}"
+    );
     let cookie = session_cookie_pair(&headers);
 
     let dir = project_dir(&root, "alpha");
@@ -150,7 +142,11 @@ async fn setup() -> (Router, String, PathBuf, PathBuf, String) {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create project should succeed, got: {project}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project should succeed, got: {project}"
+    );
     let project_id = project["id"]
         .as_str()
         .unwrap_or_else(|| panic!("project should have a string id, got: {project}"))
@@ -178,7 +174,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -187,7 +187,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -227,16 +230,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -254,7 +264,11 @@ async fn create_card_ok(app: Router, cookie: &str, project_id: &str, title: &str
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create card should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create card should succeed, got: {body}"
+    );
     body
 }
 
@@ -269,14 +283,9 @@ fn entry_id(entry: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn agent_path(project_dir: &Path, slug: &str) -> PathBuf {
-    project_dir.join(".opencode").join("agents").join(format!("{slug}.md"))
-}
-
 // ---------------------------------------------------------------------------
 // 1. Create returns 201 profile
 // ---------------------------------------------------------------------------
-
 
 #[tokio::test]
 async fn create_agent_endpoint_is_gone_and_writes_no_file() {
@@ -309,10 +318,17 @@ async fn create_agent_endpoint_is_gone_and_writes_no_file() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated create should be 401");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated create should be 401"
+    );
 
     assert!(
-        !dir.join(".opencode").join("agents").join("fast-coder.md").exists(),
+        !dir.join(".opencode")
+            .join("agents")
+            .join("fast-coder.md")
+            .exists(),
         "410 create stub must not write an agent file"
     );
     let (status, _h, body) = get_json(
@@ -370,7 +386,11 @@ async fn patch_clone_delete_import_endpoints_are_gone_and_file_untouched() {
     .await;
     attempts.push((r.0, r.2));
     for (status, body) in attempts {
-        assert_eq!(status, StatusCode::GONE, "agent write should be 410, got: {body}");
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "agent write should be 410, got: {body}"
+        );
     }
 
     assert_eq!(
@@ -379,7 +399,10 @@ async fn patch_clone_delete_import_endpoints_are_gone_and_file_untouched() {
         "410 write stubs must not modify the agent file"
     );
     assert!(
-        !dir.join(".opencode").join("agents").join("fast-coder-copy.md").exists(),
+        !dir.join(".opencode")
+            .join("agents")
+            .join("fast-coder-copy.md")
+            .exists(),
         "410 clone stub must not write a copy"
     );
 
@@ -424,8 +447,14 @@ async fn file_defined_agent_has_no_preset_or_source_and_file_is_verbatim() {
     assert_eq!(agent["model_id"], "deepseek-v4.1-flash");
     assert_eq!(agent["variant"], "high");
     assert_eq!(agent["file_path"], json!(path.display().to_string()));
-    assert!(agent.get("permission_preset").is_none(), "no preset in payload: {agent}");
-    assert!(agent.get("source").is_none(), "no source in payload: {agent}");
+    assert!(
+        agent.get("permission_preset").is_none(),
+        "no preset in payload: {agent}"
+    );
+    assert!(
+        agent.get("source").is_none(),
+        "no source in payload: {agent}"
+    );
     assert_eq!(
         std::fs::read_to_string(&path).expect("agent file readable"),
         content,
@@ -441,9 +470,10 @@ async fn editing_file_to_disable_agent_takes_effect_on_resync() {
     assert_eq!(created["enabled"], true, "starts enabled: {created}");
 
     let path = dir.join(".opencode").join("agents").join("fast-coder.md");
-    let edited = std::fs::read_to_string(&path)
-        .expect("agent file")
-        .replace("description: Fast coder", "description: Fast coder\ndisable: true");
+    let edited = std::fs::read_to_string(&path).expect("agent file").replace(
+        "description: Fast coder",
+        "description: Fast coder\ndisable: true",
+    );
     std::fs::write(&path, edited).expect("rewrite agent file");
 
     let (status, _h, body) = get_json(
@@ -454,8 +484,15 @@ async fn editing_file_to_disable_agent_takes_effect_on_resync() {
     .await;
     assert_eq!(status, StatusCode::OK, "list: {body}");
     let agent = body["agents"].as_array().expect("agents array")[0].clone();
-    assert_eq!(agent["id"], json!(agent_id), "id stable across file edits: {body}");
-    assert_eq!(agent["enabled"], false, "disable:true in file disables on resync: {body}");
+    assert_eq!(
+        agent["id"],
+        json!(agent_id),
+        "id stable across file edits: {body}"
+    );
+    assert_eq!(
+        agent["enabled"], false,
+        "disable:true in file disables on resync: {body}"
+    );
 }
 
 #[tokio::test]
@@ -475,8 +512,9 @@ async fn list_agents_contains_created_and_builtins() {
         .as_array()
         .unwrap_or_else(|| panic!("body.agents should be an array, got: {body}"));
     assert!(
-        agents.iter().any(|a| entry_id(a).as_deref() == Some("fast-coder")
-            || a["slug"] == "fast-coder"),
+        agents
+            .iter()
+            .any(|a| entry_id(a).as_deref() == Some("fast-coder") || a["slug"] == "fast-coder"),
         "agents should contain fast-coder, got: {body}"
     );
 
@@ -525,7 +563,11 @@ async fn patch_card_pinned_agent_id_valid_ok_unknown_400() {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "pinning unknown agent should be 400");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "pinning unknown agent should be 400"
+    );
 }
 
 #[tokio::test]
@@ -534,11 +576,13 @@ async fn create_agent_minimal_defaults_mode_all_and_steps_sane() {
 
     let minimal = json!({ "slug": "minimal-agent", "description": "Minimal agent" });
     let profile = create_agent_ok(app.clone(), &cookie, &project_id, &minimal).await;
-    assert_eq!(profile["mode"], "all", "default mode should be \"all\", got: {profile}");
+    assert_eq!(
+        profile["mode"], "all",
+        "default mode should be \"all\", got: {profile}"
+    );
     let steps = &profile["steps"];
     assert!(
-        steps.is_null()
-            || steps.as_i64().map(|n| n >= 1).unwrap_or(false),
+        steps.is_null() || steps.as_i64().map(|n| n >= 1).unwrap_or(false),
         "steps should be null or >= 1 when omitted, got: {profile}"
     );
 
@@ -550,7 +594,10 @@ async fn create_agent_minimal_defaults_mode_all_and_steps_sane() {
         "steps": 3
     });
     let profile2 = create_agent_ok(app, &cookie, &project_id, &stepped).await;
-    assert_eq!(profile2["mode"], "primary", "explicit mode should be respected, got: {profile2}");
+    assert_eq!(
+        profile2["mode"], "primary",
+        "explicit mode should be respected, got: {profile2}"
+    );
     let steps2 = &profile2["steps"];
     assert!(
         steps2.as_i64().map(|n| n >= 1).unwrap_or(false),

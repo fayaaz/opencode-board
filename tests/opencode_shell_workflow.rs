@@ -376,7 +376,7 @@ async fn fake_session_shell(
             } else if obj
                 .get("command")
                 .and_then(Value::as_str)
-                .map_or(true, str::is_empty)
+                .is_none_or(str::is_empty)
             {
                 body_error =
                     Some("InvalidRequestError: required property `command` is missing".to_owned());

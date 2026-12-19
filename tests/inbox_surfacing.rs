@@ -149,10 +149,8 @@ async fn fake_session_agent(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/agent {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -166,10 +164,8 @@ async fn fake_session_model(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/model {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/model {}", body_text(&body)));
     }
     Ok(Json(json!({ "data": {} })))
 }
@@ -249,7 +245,9 @@ async fn fake_worktree(
         st.calls
             .push(format!("POST /api/worktree {}", body_text(&body)));
     }
-    Ok(Json(json!({ "directory": "/tmp/opencode-board-inbox-surfacing-worktree" })))
+    Ok(Json(
+        json!({ "directory": "/tmp/opencode-board-inbox-surfacing-worktree" }),
+    ))
 }
 
 /// Real shape (see tests/permission_stuck.rs):
@@ -445,13 +443,7 @@ async fn get_text(h: &Harness, uri: &str) -> (u16, String) {
     (status, text)
 }
 
-async fn post_json_ok(
-    h: &Harness,
-    uri: &str,
-    payload: &Value,
-    expected: u16,
-    what: &str,
-) -> Value {
+async fn post_json_ok(h: &Harness, uri: &str, payload: &Value, expected: u16, what: &str) -> Value {
     let (status, body) = rest_json(
         h,
         reqwest::Method::POST,
@@ -658,7 +650,9 @@ async fn wait_for_board_changed(
             ),
             Some(Ok(Message::Text(text))) => text.as_str().to_owned(),
             Some(Ok(Message::Binary(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
-            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
+            Some(Ok(Message::Ping(_)))
+            | Some(Ok(Message::Pong(_)))
+            | Some(Ok(Message::Frame(_))) => {
                 continue;
             }
             Some(Ok(Message::Close(frame))) => panic!(
@@ -698,7 +692,8 @@ async fn frontend_ws_handler_reloads_inboxes() {
 
     let (status, body) = get_text(&h, "/app.js").await;
     assert_eq!(
-        status, 200,
+        status,
+        200,
         "GET /app.js should succeed (200), got status {status}; first 500 chars: {}",
         body.chars().take(500).collect::<String>()
     );
@@ -741,7 +736,8 @@ async fn frontend_count_badges() {
 
     let (status, index_body) = get_text(&h, "/").await;
     assert_eq!(
-        status, 200,
+        status,
+        200,
         "GET / should succeed (200), got status {status}; first 500 chars: {}",
         index_body.chars().take(500).collect::<String>()
     );
@@ -763,7 +759,8 @@ async fn frontend_count_badges() {
 
     let (status, app_body) = get_text(&h, "/app.js").await;
     assert_eq!(
-        status, 200,
+        status,
+        200,
         "GET /app.js should succeed (200), got status {status}; first 500 chars: {}",
         app_body.chars().take(500).collect::<String>()
     );

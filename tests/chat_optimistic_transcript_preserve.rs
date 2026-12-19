@@ -271,23 +271,25 @@ fn run_harness() -> Option<String> {
             );
             Some(format!("{stdout}\n{stderr}"))
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => match run("gjs") {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                assert!(
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match run("gjs") {
+                Ok(output) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                    assert!(
                     output.status.success(),
                     "gjs harness should run cleanly (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
                     output.status
                 );
-                Some(format!("{stdout}\n{stderr}"))
+                    Some(format!("{stdout}\n{stderr}"))
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    eprintln!("skipping optimistic-preserve harness: neither `node` nor `gjs` found in PATH");
+                    None
+                }
+                Err(e) => panic!("failed to spawn `gjs` for the harness: {e}"),
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!("skipping optimistic-preserve harness: neither `node` nor `gjs` found in PATH");
-                None
-            }
-            Err(e) => panic!("failed to spawn `gjs` for the harness: {e}"),
-        },
+        }
         Err(e) => panic!("failed to spawn `node` for the harness: {e}"),
     };
     let _ = std::fs::remove_file(&path);

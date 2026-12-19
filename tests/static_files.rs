@@ -7,10 +7,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 fn temp_database_url() -> String {
-    let path = std::env::temp_dir().join(format!(
-        "opencode-board-static-{}.sqlite",
-        Uuid::new_v4()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("opencode-board-static-{}.sqlite", Uuid::new_v4()));
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
@@ -26,10 +24,7 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -39,7 +34,11 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, HeaderMap, String) {
         .expect("response body should be readable")
         .to_bytes()
         .to_vec();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn content_type(headers: &HeaderMap) -> String {
@@ -60,7 +59,10 @@ async fn root_serves_html_app_shell() {
         "GET / content-type should contain text/html, got: {}",
         content_type(&headers)
     );
-    assert!(body.contains("id=\"app\""), "GET / should contain id=\"app\"");
+    assert!(
+        body.contains("id=\"app\""),
+        "GET / should contain id=\"app\""
+    );
     assert!(
         body.contains("id=\"auth-view\""),
         "GET / should contain id=\"auth-view\" login/bootstrap container"

@@ -833,7 +833,10 @@ async fn progressing_long_turn_past_deadline_applies_terminal_actions_without_ti
 
     let titles = board_card_titles(&s).await;
     assert_eq!(
-        titles.iter().filter(|t| *t == "Progressing long card").count(),
+        titles
+            .iter()
+            .filter(|t| *t == "Progressing long card")
+            .count(),
         1,
         "the terminal action's card must exist exactly once, titles: {titles:?}"
     );

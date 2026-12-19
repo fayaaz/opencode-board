@@ -205,10 +205,7 @@ fn queue_replies(fake: &Arc<Mutex<FakeState>>, replies: Vec<String>) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -269,11 +266,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -791,10 +784,12 @@ async fn truncated_block_surfaces_actionable_parse_error_and_next_turn_note() {
     let parse = applied
         .iter()
         .find(|a| a["op"] == json!("parse_block") && a["status"] == json!("error"))
-        .unwrap_or_else(|| panic!("a truncated block must surface a parse_block error chip, got: {applied:?}"));
-    let error = parse["error"]
-        .as_str()
-        .unwrap_or_else(|| panic!("parse_block entry should carry an error string, got: {parse:?}"));
+        .unwrap_or_else(|| {
+            panic!("a truncated block must surface a parse_block error chip, got: {applied:?}")
+        });
+    let error = parse["error"].as_str().unwrap_or_else(|| {
+        panic!("parse_block entry should carry an error string, got: {parse:?}")
+    });
     assert!(
         error.to_ascii_lowercase().contains("re-emit") || error.contains("re-emit"),
         "the parse_block error must be actionable (tell the coordinator to re-emit), got: {error:?}"
@@ -815,7 +810,9 @@ async fn truncated_block_surfaces_actionable_parse_error_and_next_turn_note() {
         "second coordinator-chat should succeed, got status {status} body: {body}"
     );
     let prompts = fake_user_prompts(&s.fake);
-    let last_prompt = prompts.last().expect("a second prompt should have been sent upstream");
+    let last_prompt = prompts
+        .last()
+        .expect("a second prompt should have been sent upstream");
     assert!(
         last_prompt.contains("parse_block") || last_prompt.contains("failed to parse"),
         "the next turn's prompt must surface the previous parse failure, got:\n{last_prompt}"
@@ -844,7 +841,9 @@ async fn priming_tells_coordinator_not_to_duplicate_via_cli_mid_turn() {
     assert_eq!(status, StatusCode::OK);
 
     let prompts = fake_user_prompts(&s.fake);
-    let priming = prompts.first().expect("the priming prompt should be sent upstream");
+    let priming = prompts
+        .first()
+        .expect("the priming prompt should be sent upstream");
     assert!(
         !priming.contains("You can also manage cards directly with the board CLI"),
         "priming must not invite direct CLI card mutation mid-turn, got:\n{priming}"

@@ -661,7 +661,11 @@ async fn session_stream_wiring_matches_viewed_session_and_resets_on_switch() {
         .body(Body::empty())
         .expect("request should build");
     let response = app.oneshot(request).await.expect("service should respond");
-    assert_eq!(response.status(), StatusCode::OK, "GET /app.js should be 200");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "GET /app.js should be 200"
+    );
     let bytes = response
         .into_body()
         .collect()

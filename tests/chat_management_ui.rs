@@ -41,10 +41,7 @@ async fn get_text(app: Router, uri: &str) -> String {
         .uri(uri)
         .body(Body::empty())
         .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -182,11 +179,7 @@ async fn find_bar_markup_on_both_chat_surfaces() {
         &["chat-jump-latest"],
     );
     // Shared shell template (cloned for the card session surface).
-    let template = region(
-        &index,
-        r#"id="chat-shell-template""#,
-        "</template>",
-    );
+    let template = region(&index, r#"id="chat-shell-template""#, "</template>");
     assert_contains_all(template, "GET / (#chat-shell-template)", &find_bar);
     assert_contains_all(
         template,
@@ -285,11 +278,7 @@ async fn per_message_metadata_renders_for_both_roles() {
 
     // The model label is normalised as provider/model#variant.
     let model_ref = js_function_body(&js, "sessionModelRef");
-    assert_contains_all(
-        model_ref,
-        "sessionModelRef()",
-        &["formatProviderModel"],
-    );
+    assert_contains_all(model_ref, "sessionModelRef()", &["formatProviderModel"]);
 }
 
 /// Acceptance 3: the usage label reads `tokens` and `cost` from a message

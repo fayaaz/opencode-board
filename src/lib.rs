@@ -178,23 +178,38 @@ impl Config {
             chat_reply_timeout_secs: 60,
             landing_test_command: "true".to_owned(),
             pre_worktree_command_timeout_secs: env_u64_any(
-                &["PRE_WORKTREE_COMMAND_TIMEOUT_SECS", "WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS"],
+                &[
+                    "PRE_WORKTREE_COMMAND_TIMEOUT_SECS",
+                    "WORKFLOW_PRE_WORKTREE_TIMEOUT_SECS",
+                ],
                 PRE_WORKTREE_COMMAND_TIMEOUT_SECS,
             ),
             pre_landing_command_timeout_secs: env_u64_any(
-                &["PRE_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_PRE_LANDING_TIMEOUT_SECS"],
+                &[
+                    "PRE_LANDING_COMMAND_TIMEOUT_SECS",
+                    "WORKFLOW_PRE_LANDING_TIMEOUT_SECS",
+                ],
                 PRE_LANDING_COMMAND_TIMEOUT_SECS,
             ),
             post_landing_command_timeout_secs: env_u64_any(
-                &["POST_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_POST_LANDING_TIMEOUT_SECS"],
+                &[
+                    "POST_LANDING_COMMAND_TIMEOUT_SECS",
+                    "WORKFLOW_POST_LANDING_TIMEOUT_SECS",
+                ],
                 POST_LANDING_COMMAND_TIMEOUT_SECS,
             ),
             custom_landing_command_timeout_secs: env_u64_any(
-                &["CUSTOM_LANDING_COMMAND_TIMEOUT_SECS", "WORKFLOW_CUSTOM_LANDING_TIMEOUT_SECS"],
+                &[
+                    "CUSTOM_LANDING_COMMAND_TIMEOUT_SECS",
+                    "WORKFLOW_CUSTOM_LANDING_TIMEOUT_SECS",
+                ],
                 CUSTOM_LANDING_COMMAND_TIMEOUT_SECS,
             ),
             landing_test_command_timeout_secs: env_u64_any(
-                &["LANDING_TEST_COMMAND_TIMEOUT_SECS", "WORKFLOW_TEST_COMMAND_TIMEOUT_SECS"],
+                &[
+                    "LANDING_TEST_COMMAND_TIMEOUT_SECS",
+                    "WORKFLOW_TEST_COMMAND_TIMEOUT_SECS",
+                ],
                 LANDING_TEST_COMMAND_TIMEOUT_SECS,
             ),
             board_url: None,
@@ -399,11 +414,16 @@ fn status_of_event(
     match event_type {
         "permission.asked" => return Some("waiting-permission"),
         // OpenCode v2 execution lifecycle replaces legacy session.idle/status.
-        "session.idle" | "session.execution.succeeded" | "session.execution.failed"
+        "session.idle"
+        | "session.execution.succeeded"
+        | "session.execution.failed"
         | "session.execution.interrupted" => return Some("idle"),
         "session.step.failed" | "session.step.error" => return Some("step-error"),
-        "session.execution.started" | "session.step.started" | "session.step.ended"
-        | "session.step.first-token" | "session.step.streamed" => {
+        "session.execution.started"
+        | "session.step.started"
+        | "session.step.ended"
+        | "session.step.first-token"
+        | "session.step.streamed" => {
             return Some("running");
         }
         "session.tool.input.started" | "session.tool.input.delta" | "session.tool.input.ended" => {
@@ -566,7 +586,9 @@ impl StreamEventNormalizer {
             _ => None,
         };
         let ordinal = v2_ordinal(value);
-        let tool_id = (v2_kind == Some("tool")).then(|| v2_tool_id(value)).flatten();
+        let tool_id = (v2_kind == Some("tool"))
+            .then(|| v2_tool_id(value))
+            .flatten();
         let tool_name = v2_string(value, &["name", "toolName", "tool_name"]);
         let mut part_id = part
             .and_then(|part| lookup_event_string(part, &["id", "partID", "partId", "part_id"]))
@@ -603,133 +625,154 @@ impl StreamEventNormalizer {
         let synthesized: Option<Value> = if part.is_none() {
             match (&message_id, &part_id) {
                 (Some(mid), Some(pid)) => {
-            let tool_key = (
-                session_id.clone(),
-                mid.clone(),
-                pid.clone(),
-            );
-            match event_type.as_str() {
-                "session.text.started" => Some(json!({
-                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "text", "text": "",
-                })),
-                "session.text.ended" => Some(json!({
-                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "text",
-                    "text": full_text.clone().unwrap_or_default(),
-                })),
-                "session.reasoning.started" => Some(json!({
-                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning", "text": "",
-                })),
-                "session.reasoning.ended" => Some(json!({
-                    "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning",
-                    "text": full_text.clone().unwrap_or_default(),
-                })),
-                "session.tool.input.delta" => {
-                    if let Some(delta) = &delta {
-                        self.tools.entry(tool_key).or_default().input_text.push_str(delta);
+                    let tool_key = (session_id.clone(), mid.clone(), pid.clone());
+                    match event_type.as_str() {
+                        "session.text.started" => Some(json!({
+                            "id": pid, "messageID": mid, "sessionID": session_id, "type": "text", "text": "",
+                        })),
+                        "session.text.ended" => Some(json!({
+                            "id": pid, "messageID": mid, "sessionID": session_id, "type": "text",
+                            "text": full_text.clone().unwrap_or_default(),
+                        })),
+                        "session.reasoning.started" => Some(json!({
+                            "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning", "text": "",
+                        })),
+                        "session.reasoning.ended" => Some(json!({
+                            "id": pid, "messageID": mid, "sessionID": session_id, "type": "reasoning",
+                            "text": full_text.clone().unwrap_or_default(),
+                        })),
+                        "session.tool.input.delta" => {
+                            if let Some(delta) = &delta {
+                                self.tools
+                                    .entry(tool_key)
+                                    .or_default()
+                                    .input_text
+                                    .push_str(delta);
+                            }
+                            None
+                        }
+                        "session.tool.input.started" => {
+                            let info = self.tools.entry(tool_key).or_default();
+                            if tool_name.is_some() {
+                                info.name = tool_name.clone();
+                            }
+                            let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
+                            Some(json!({
+                                "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                                "tool": name, "name": name,
+                                "state": { "status": "pending", "input": info.input_text.clone() },
+                            }))
+                        }
+                        "session.tool.input.ended" => {
+                            let info = self.tools.entry(tool_key).or_default();
+                            if let Some(text) = &full_text {
+                                info.input_text = text.clone();
+                            }
+                            let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
+                            Some(json!({
+                                "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                                "tool": name, "name": name,
+                                "state": { "status": "pending", "input": info.input_text.clone() },
+                            }))
+                        }
+                        "session.tool.called" => {
+                            let info = self.tools.entry(tool_key).or_default();
+                            if let Some(input) = v2_field(value, &["input"]).cloned() {
+                                info.input = Some(input);
+                            }
+                            if info.input.is_none() && !info.input_text.is_empty() {
+                                info.input = Some(Value::String(info.input_text.clone()));
+                            }
+                            let name = info
+                                .name
+                                .clone()
+                                .or_else(|| tool_name.clone())
+                                .unwrap_or_else(|| "tool".to_owned());
+                            let input = info.input.clone().unwrap_or(Value::Null);
+                            Some(json!({
+                                "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                                "tool": name, "name": name,
+                                "state": { "status": "running", "input": input },
+                            }))
+                        }
+                        "session.tool.progress" | "session.tool.durable" => {
+                            let info = self.tools.entry(tool_key).or_default();
+                            let name = info
+                                .name
+                                .clone()
+                                .or_else(|| tool_name.clone())
+                                .unwrap_or_else(|| "tool".to_owned());
+                            let input = info
+                                .input
+                                .clone()
+                                .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                            let metadata = v2_field(value, &["metadata", "data"])
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            Some(json!({
+                                "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                                "tool": name, "name": name,
+                                "state": { "status": "running", "input": input, "metadata": metadata },
+                            }))
+                        }
+                        "session.tool.success" => {
+                            let info = self.tools.entry(tool_key).or_default();
+                            let name = info
+                                .name
+                                .clone()
+                                .or_else(|| tool_name.clone())
+                                .unwrap_or_else(|| "tool".to_owned());
+                            let input = info
+                                .input
+                                .clone()
+                                .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                            let content = v2_field(value, &["content"]).cloned();
+                            let output =
+                                content.as_ref().map(tool_content_text).unwrap_or_default();
+                            let metadata = v2_field(value, &["metadata"]).cloned();
+                            let mut state =
+                                json!({ "status": "completed", "input": input, "output": output });
+                            if let Some(content) = content {
+                                state["content"] = content;
+                            }
+                            if let Some(metadata) = metadata {
+                                state["metadata"] = metadata;
+                            }
+                            Some(json!({
+                                "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                                "tool": name, "name": name, "state": state,
+                            }))
+                        }
+                        "session.tool.failed" => {
+                            let info = self.tools.entry(tool_key).or_default();
+                            let name = info
+                                .name
+                                .clone()
+                                .or_else(|| tool_name.clone())
+                                .unwrap_or_else(|| "tool".to_owned());
+                            let input = info
+                                .input
+                                .clone()
+                                .unwrap_or_else(|| Value::String(info.input_text.clone()));
+                            let content = v2_field(value, &["content"]).cloned();
+                            let output =
+                                content.as_ref().map(tool_content_text).unwrap_or_default();
+                            let metadata = v2_field(value, &["metadata"]).cloned();
+                            let error = v2_field(value, &["error"]).cloned().unwrap_or(Value::Null);
+                            let mut state = json!({ "status": "error", "input": input, "output": output, "error": error });
+                            if let Some(content) = content {
+                                state["content"] = content;
+                            }
+                            if let Some(metadata) = metadata {
+                                state["metadata"] = metadata;
+                            }
+                            Some(json!({
+                                "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
+                                "tool": name, "name": name, "state": state,
+                            }))
+                        }
+                        _ => None,
                     }
-                    None
-                }
-                "session.tool.input.started" => {
-                    let info = self.tools.entry(tool_key).or_default();
-                    if tool_name.is_some() {
-                        info.name = tool_name.clone();
-                    }
-                    let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
-                    Some(json!({
-                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
-                        "tool": name, "name": name,
-                        "state": { "status": "pending", "input": info.input_text.clone() },
-                    }))
-                }
-                "session.tool.input.ended" => {
-                    let info = self.tools.entry(tool_key).or_default();
-                    if let Some(text) = &full_text {
-                        info.input_text = text.clone();
-                    }
-                    let name = info.name.clone().unwrap_or_else(|| "tool".to_owned());
-                    Some(json!({
-                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
-                        "tool": name, "name": name,
-                        "state": { "status": "pending", "input": info.input_text.clone() },
-                    }))
-                }
-                "session.tool.called" => {
-                    let info = self.tools.entry(tool_key).or_default();
-                    if let Some(input) = v2_field(value, &["input"]).cloned() {
-                        info.input = Some(input);
-                    }
-                    if info.input.is_none() && !info.input_text.is_empty() {
-                        info.input = Some(Value::String(info.input_text.clone()));
-                    }
-                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
-                    let input = info.input.clone().unwrap_or(Value::Null);
-                    Some(json!({
-                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
-                        "tool": name, "name": name,
-                        "state": { "status": "running", "input": input },
-                    }))
-                }
-                "session.tool.progress" | "session.tool.durable" => {
-                    let info = self.tools.entry(tool_key).or_default();
-                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
-                    let input = info
-                        .input
-                        .clone()
-                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
-                    let metadata = v2_field(value, &["metadata", "data"]).cloned().unwrap_or(Value::Null);
-                    Some(json!({
-                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
-                        "tool": name, "name": name,
-                        "state": { "status": "running", "input": input, "metadata": metadata },
-                    }))
-                }
-                "session.tool.success" => {
-                    let info = self.tools.entry(tool_key).or_default();
-                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
-                    let input = info
-                        .input
-                        .clone()
-                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
-                    let content = v2_field(value, &["content"]).cloned();
-                    let output = content.as_ref().map(tool_content_text).unwrap_or_default();
-                    let metadata = v2_field(value, &["metadata"]).cloned();
-                    let mut state = json!({ "status": "completed", "input": input, "output": output });
-                    if let Some(content) = content {
-                        state["content"] = content;
-                    }
-                    if let Some(metadata) = metadata {
-                        state["metadata"] = metadata;
-                    }
-                    Some(json!({
-                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
-                        "tool": name, "name": name, "state": state,
-                    }))
-                }
-                "session.tool.failed" => {
-                    let info = self.tools.entry(tool_key).or_default();
-                    let name = info.name.clone().or_else(|| tool_name.clone()).unwrap_or_else(|| "tool".to_owned());
-                    let input = info
-                        .input
-                        .clone()
-                        .unwrap_or_else(|| Value::String(info.input_text.clone()));
-                    let content = v2_field(value, &["content"]).cloned();
-                    let output = content.as_ref().map(tool_content_text).unwrap_or_default();
-                    let metadata = v2_field(value, &["metadata"]).cloned();
-                    let error = v2_field(value, &["error"]).cloned().unwrap_or(Value::Null);
-                    let mut state = json!({ "status": "error", "input": input, "output": output, "error": error });
-                    if let Some(content) = content {
-                        state["content"] = content;
-                    }
-                    if let Some(metadata) = metadata {
-                        state["metadata"] = metadata;
-                    }
-                    Some(json!({
-                        "id": pid, "messageID": mid, "sessionID": session_id, "type": "tool",
-                        "tool": name, "name": name, "state": state,
-                    }))
-                }
-                _ => None,
-            }
                 }
                 _ => None,
             }
@@ -970,9 +1013,7 @@ impl AppState {
                 "check the host OpenCode service is running at OPENCODE_URL, the board version \
                  matches the host opencode-board plugin capabilities, and the plugin is current"
             };
-            return Err(format!(
-                "opencode {status}: {truncated}; remedy: {remedy}"
-            ));
+            return Err(format!("opencode {status}: {truncated}; remedy: {remedy}"));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
@@ -1189,10 +1230,7 @@ impl AuthUser {
     /// Hard project-scope enforcement for Bearer API tokens: a token may
     /// only touch its own project. Cookie (user session) auth is
     /// unrestricted, preserving existing behaviour.
-    fn require_project_scope(
-        &self,
-        project_id: &str,
-    ) -> Result<(), (StatusCode, Json<Value>)> {
+    fn require_project_scope(&self, project_id: &str) -> Result<(), (StatusCode, Json<Value>)> {
         if let Some(scope) = &self.api_token {
             if scope.project_id != project_id {
                 return Err(forbidden());
@@ -1477,18 +1515,13 @@ const API_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
 /// before dispatch creates a worktree/session.
 const PRE_WORKTREE_COMMAND_TIMEOUT_SECS: u64 = 300;
 
-async fn revoke_api_tokens_for_card(
-    pool: &SqlitePool,
-    card_id: &str,
-) -> Result<(), sqlx::Error> {
+async fn revoke_api_tokens_for_card(pool: &SqlitePool, card_id: &str) -> Result<(), sqlx::Error> {
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "UPDATE api_tokens SET revoked_at = ? WHERE card_id = ? AND revoked_at IS NULL",
-    )
-    .bind(&now)
-    .bind(card_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE card_id = ? AND revoked_at IS NULL")
+        .bind(&now)
+        .bind(card_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -1614,11 +1647,7 @@ async fn bind_api_token_session(
 fn normalize_list_kind(raw: &str) -> String {
     let trimmed = raw.trim();
     // A UUID (list id) is passed through untouched for id resolution.
-    if trimmed.len() == 36
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-')
-    {
+    if trimmed.len() == 36 && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return trimmed.to_owned();
     }
     let lowered = trimmed.to_ascii_lowercase().replace('-', "_");
@@ -2248,10 +2277,7 @@ impl ReviewSettings {
 }
 
 fn review_token(value: &str) -> String {
-    value
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', ' '], "-")
+    value.trim().to_ascii_lowercase().replace(['_', ' '], "-")
 }
 
 fn parse_review_mode(value: &Value) -> Result<String, String> {
@@ -2265,10 +2291,16 @@ fn parse_review_mode(value: &Value) -> Result<String, String> {
         "" | "human" | "manual" | "default" | "off" | "none" | "human-review" => {
             Ok("human".to_owned())
         }
-        "ai" | "auto" | "automatic" | "agent" | "ai-review" | "ai-reviewer"
-        | "replace-human" | "ai-gate" => Ok("ai".to_owned()),
-        "hybrid" | "ai-first" | "ai-human" | "ai-then-human" | "ai-first-then-human"
-        | "ai-advisory" | "advisory" | "ai-plus-human" => Ok("hybrid".to_owned()),
+        "ai" | "auto" | "automatic" | "agent" | "ai-review" | "ai-reviewer" | "replace-human"
+        | "ai-gate" => Ok("ai".to_owned()),
+        "hybrid"
+        | "ai-first"
+        | "ai-human"
+        | "ai-then-human"
+        | "ai-first-then-human"
+        | "ai-advisory"
+        | "advisory"
+        | "ai-plus-human" => Ok("hybrid".to_owned()),
         other => Err(format!(
             "unknown review mode `{other}` (allowed: human, ai, hybrid)"
         )),
@@ -2282,10 +2314,7 @@ fn parse_review_context(value: &Value, field: &str) -> Result<String, String> {
     if let Some(flag) = setting_bool(value) {
         let fresh_key = matches!(
             review_token(field).as_str(),
-            "fresh-session"
-                | "use-fresh-session"
-                | "reviewer-fresh-session"
-                | "fresh"
+            "fresh-session" | "use-fresh-session" | "reviewer-fresh-session" | "fresh"
         );
         let reads_transcript = if fresh_key { !flag } else { flag };
         return Ok(if reads_transcript {
@@ -2298,10 +2327,20 @@ fn parse_review_context(value: &Value, field: &str) -> Result<String, String> {
         return Err("review context must be a string or boolean".to_owned());
     };
     match review_token(text).as_str() {
-        "" | "transcript" | "full" | "read" | "card" | "session" | "transcript-diff"
-        | "transcript-and-diff" | "diff" | "all" | "context" => Ok("transcript".to_owned()),
-        "fresh" | "none" | "minimal" | "prompt-only" | "no-context" | "title"
-        | "title-only" => Ok("fresh".to_owned()),
+        ""
+        | "transcript"
+        | "full"
+        | "read"
+        | "card"
+        | "session"
+        | "transcript-diff"
+        | "transcript-and-diff"
+        | "diff"
+        | "all"
+        | "context" => Ok("transcript".to_owned()),
+        "fresh" | "none" | "minimal" | "prompt-only" | "no-context" | "title" | "title-only" => {
+            Ok("fresh".to_owned())
+        }
         other => Err(format!(
             "unknown review context `{other}` (allowed: transcript, fresh)"
         )),
@@ -2458,7 +2497,12 @@ fn normalize_review_settings(
     ]) {
         next.max_rounds = parse_max_rounds(raw)?;
     }
-    if let Some((_, raw)) = get(&["auto_approve", "autoApprove", "auto_land", "land_on_approve"]) {
+    if let Some((_, raw)) = get(&[
+        "auto_approve",
+        "autoApprove",
+        "auto_land",
+        "land_on_approve",
+    ]) {
         next.auto_approve = if raw.is_null() {
             ReviewSettings::default().auto_approve
         } else {
@@ -2472,10 +2516,10 @@ fn normalize_review_settings(
         if raw.is_null() {
             next.timeout_secs = None;
         } else {
-            let Some(secs) = raw
-                .as_u64()
-                .or_else(|| raw.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
-            else {
+            let Some(secs) = raw.as_u64().or_else(|| {
+                raw.as_str()
+                    .and_then(|text| text.trim().parse::<u64>().ok())
+            }) else {
                 return Err("review timeout_secs must be a non-negative integer".to_owned());
             };
             next.timeout_secs = Some(secs.max(1));
@@ -2562,8 +2606,7 @@ fn normalize_review_settings(
                     next.reviewer_provider_id = Some(provider.to_owned());
                     next.reviewer_model = Some(model_id.to_owned());
                     if !variant_present {
-                        next.reviewer_variant =
-                            variant.filter(|text| !text.is_empty());
+                        next.reviewer_variant = variant.filter(|text| !text.is_empty());
                     }
                 }
             }
@@ -2637,8 +2680,7 @@ fn project_settings_from_stored(raw: &str) -> ProjectSettings {
     let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
         return ProjectSettings::default();
     };
-    apply_project_settings_patch(&ProjectSettings::default(), &value)
-        .unwrap_or_default()
+    apply_project_settings_patch(&ProjectSettings::default(), &value).unwrap_or_default()
 }
 
 fn project_settings_from_row(row: &sqlx::sqlite::SqliteRow) -> ProjectSettings {
@@ -2726,9 +2768,7 @@ fn parse_commit_toggle(value: &Value, field: &str) -> Result<String, String> {
             Ok("none".to_owned())
         }
         "commit" | "auto" | "auto-commit" | "auto-finalize" | "finalize" | "required"
-        | "enabled" | "on" | "commit-and-clean" => {
-            Ok("commit".to_owned())
-        }
+        | "enabled" | "on" | "commit-and-clean" => Ok("commit".to_owned()),
         other => Err(format!(
             "unknown {field} setting `{other}` (allowed: none, commit)"
         )),
@@ -2765,9 +2805,7 @@ fn normalize_ticket_start_settings(
         return Err("ticket_start settings must be a JSON object".to_owned());
     };
     let mut next = base.clone();
-    let get = |keys: &[&str]| -> Option<&Value> {
-        keys.iter().find_map(|key| obj.get(*key))
-    };
+    let get = |keys: &[&str]| -> Option<&Value> { keys.iter().find_map(|key| obj.get(*key)) };
 
     if let Some(raw) = get(&[
         "worktree",
@@ -3020,9 +3058,7 @@ fn parse_freeform_command_setting(
     };
     let trimmed = text.trim().to_owned();
     if trimmed.chars().count() > max_chars {
-        return Err(format!(
-            "{field} must be at most {max_chars} characters"
-        ));
+        return Err(format!("{field} must be at most {max_chars} characters"));
     }
     Ok(trimmed)
 }
@@ -3032,7 +3068,11 @@ fn parse_pre_landing_command_setting(value: &Value) -> Result<String, String> {
 }
 
 fn parse_post_landing_command_setting(value: &Value) -> Result<String, String> {
-    parse_freeform_command_setting(value, "post_landing_command", POST_LANDING_COMMAND_MAX_CHARS)
+    parse_freeform_command_setting(
+        value,
+        "post_landing_command",
+        POST_LANDING_COMMAND_MAX_CHARS,
+    )
 }
 
 fn parse_post_landing_prompt_setting(value: &Value) -> Result<String, String> {
@@ -3090,10 +3130,7 @@ fn parse_dirty_main_policy_setting(value: &Value) -> Result<DirtyMainPolicy, Str
     match value {
         Value::Null => Ok(DirtyMainPolicy::Block),
         Value::String(text) => {
-            let norm = text
-                .trim()
-                .to_ascii_lowercase()
-                .replace(['_', ' '], "-");
+            let norm = text.trim().to_ascii_lowercase().replace(['_', ' '], "-");
             match norm.as_str() {
                 "" | "block" | "fail" | "refuse" | "error" | "none" | "default" => {
                     Ok(DirtyMainPolicy::Block)
@@ -3121,9 +3158,7 @@ fn normalize_landing_settings(
         return Err("landing settings must be a JSON object".to_owned());
     };
     let mut next = base.clone();
-    let get = |keys: &[&str]| -> Option<&Value> {
-        keys.iter().find_map(|key| obj.get(*key))
-    };
+    let get = |keys: &[&str]| -> Option<&Value> { keys.iter().find_map(|key| obj.get(*key)) };
 
     if let Some(raw) = get(&["strategy", "landing_strategy", "mode"]) {
         next.strategy = parse_strategy_setting(raw)?;
@@ -3191,12 +3226,16 @@ fn normalize_landing_settings(
             next.require_commits_ahead = flag;
         }
     }
-    if let Some(raw) = get(&["allow_no_commits", "allow_empty_branch", "allow_zero_commits"]) {
+    if let Some(raw) = get(&[
+        "allow_no_commits",
+        "allow_empty_branch",
+        "allow_zero_commits",
+    ]) {
         if raw.is_null() {
             next.require_commits_ahead = true;
         } else {
-            let flag = setting_bool(raw)
-                .ok_or_else(|| "allow_no_commits must be a boolean".to_owned())?;
+            let flag =
+                setting_bool(raw).ok_or_else(|| "allow_no_commits must be a boolean".to_owned())?;
             next.require_commits_ahead = !flag;
         }
     }
@@ -3594,11 +3633,7 @@ fn apply_project_settings_patch(
         return Err("settings payload must be a JSON object".to_owned());
     };
     let mut next = existing.clone();
-    if obj
-        .get("reset")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if obj.get("reset").and_then(Value::as_bool).unwrap_or(false) {
         next = ProjectSettings::default();
     }
     if let Some(items) = obj.get("reset").and_then(Value::as_array) {
@@ -3610,8 +3645,7 @@ fn apply_project_settings_patch(
                 "landing" | "landing-settings" | "landing-config" => {
                     next.landing = LandingSettingsConfig::default();
                 }
-                "review" | "review-settings" | "review-config" | "reviewer"
-                | "review-workflow" => {
+                "review" | "review-settings" | "review-config" | "reviewer" | "review-workflow" => {
                     next.review = ReviewSettings::default();
                 }
                 "all" => next = ProjectSettings::default(),
@@ -3631,8 +3665,7 @@ fn apply_project_settings_patch(
                 "landing" | "landing-settings" | "landing-config" => {
                     next.landing = LandingSettingsConfig::default();
                 }
-                "review" | "review-settings" | "review-config" | "reviewer"
-                | "review-workflow" => {
+                "review" | "review-settings" | "review-config" | "reviewer" | "review-workflow" => {
                     next.review = ReviewSettings::default();
                 }
                 "all" => next = ProjectSettings::default(),
@@ -3674,10 +3707,8 @@ fn apply_project_settings_patch(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if !inline.is_empty() {
-            next.ticket_start = normalize_ticket_start_settings(
-                &next.ticket_start,
-                &Value::Object(inline),
-            )?;
+            next.ticket_start =
+                normalize_ticket_start_settings(&next.ticket_start, &Value::Object(inline))?;
         }
     }
 
@@ -3694,16 +3725,14 @@ fn apply_project_settings_patch(
         next.workflow_acknowledged = if raw.is_null() {
             true
         } else {
-            setting_bool(raw)
-                .ok_or_else(|| "workflow_acknowledged must be a boolean".to_owned())?
+            setting_bool(raw).ok_or_else(|| "workflow_acknowledged must be a boolean".to_owned())?
         };
     }
     if let Some(raw) = obj.get("workflow_prompted") {
         next.workflow_prompted = if raw.is_null() {
             true
         } else {
-            setting_bool(raw)
-                .ok_or_else(|| "workflow_prompted must be a boolean".to_owned())?
+            setting_bool(raw).ok_or_else(|| "workflow_prompted must be a boolean".to_owned())?
         };
     }
     if obj
@@ -3723,8 +3752,7 @@ fn apply_project_settings_patch(
         next.review_acknowledged = if raw.is_null() {
             true
         } else {
-            setting_bool(raw)
-                .ok_or_else(|| "review_acknowledged must be a boolean".to_owned())?
+            setting_bool(raw).ok_or_else(|| "review_acknowledged must be a boolean".to_owned())?
         };
     }
     if let Some(raw) = obj.get("review_prompted") {
@@ -3752,8 +3780,7 @@ fn apply_project_settings_patch(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if !inline.is_empty() {
-            next.review =
-                normalize_review_settings(&next.review, &Value::Object(inline))?;
+            next.review = normalize_review_settings(&next.review, &Value::Object(inline))?;
         }
     }
 
@@ -3805,8 +3832,7 @@ fn apply_project_settings_patch(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if !inline.is_empty() {
-            next.landing =
-                normalize_landing_settings(&next.landing, &Value::Object(inline))?;
+            next.landing = normalize_landing_settings(&next.landing, &Value::Object(inline))?;
         }
     }
 
@@ -3839,10 +3865,7 @@ fn apply_project_settings_patch(
                 REVIEW_INLINE_FIELD_KEYS.contains(&key.as_str())
                     || matches!(
                         key.as_str(),
-                        "review_mode"
-                            | "prompt_template"
-                            | "context"
-                            | "trigger"
+                        "review_mode" | "prompt_template" | "context" | "trigger"
                     )
             })
             .map(|(key, value)| (key.clone(), value.clone()))
@@ -3866,7 +3889,9 @@ fn payload_mentions_review_settings(payload: &Value) -> bool {
     if first_present_setting(obj, &REVIEW_SECTION_KEYS).is_some()
         || obj.contains_key("review_acknowledged")
         || obj.contains_key("review_prompted")
-        || obj.keys().any(|key| REVIEW_FIELD_KEYS.contains(&key.as_str()))
+        || obj
+            .keys()
+            .any(|key| REVIEW_FIELD_KEYS.contains(&key.as_str()))
     {
         return true;
     }
@@ -4322,10 +4347,7 @@ async fn project_settings_api_json(
             "workflow_setup".to_owned(),
             workflow_setup_info_json(state, main_dir, settings).await,
         );
-        obj.insert(
-            "review_setup".to_owned(),
-            review_setup_info_json(settings),
-        );
+        obj.insert("review_setup".to_owned(), review_setup_info_json(settings));
         obj.insert(
             "acknowledged".to_owned(),
             json!(settings.workflow_acknowledged || settings.acknowledged),
@@ -4361,10 +4383,7 @@ async fn project_json(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value 
     let mut settings_json = settings.to_api_json();
     let workflow_setup = workflow_setup_info_json(state, Some(&directory), &settings).await;
     if let Some(obj) = settings_json.as_object_mut() {
-        obj.insert(
-            "workflow_setup".to_owned(),
-            workflow_setup.clone(),
-        );
+        obj.insert("workflow_setup".to_owned(), workflow_setup.clone());
     }
     json!({
         "id": row.get::<String, _>("id"),
@@ -4635,7 +4654,11 @@ struct CardModelSelection {
 }
 
 impl CardModelSelection {
-    fn cleaned(provider_id: Option<String>, model_id: Option<String>, variant: Option<String>) -> Self {
+    fn cleaned(
+        provider_id: Option<String>,
+        model_id: Option<String>,
+        variant: Option<String>,
+    ) -> Self {
         fn clean(value: Option<String>) -> Option<String> {
             value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
         }
@@ -4650,7 +4673,6 @@ impl CardModelSelection {
     fn is_set(&self) -> bool {
         self.provider_id.is_some() && self.model_id.is_some()
     }
-
 }
 
 /// Read the ticket-picked model from a card row (columns added by
@@ -4660,7 +4682,11 @@ fn card_model_from_row(row: &sqlx::sqlite::SqliteRow) -> CardModelSelection {
         row.try_get::<Option<String>, _>("model_provider_id")
             .ok()
             .flatten()
-            .or_else(|| row.try_get::<Option<String>, _>("provider_id").ok().flatten()),
+            .or_else(|| {
+                row.try_get::<Option<String>, _>("provider_id")
+                    .ok()
+                    .flatten()
+            }),
         row.try_get::<Option<String>, _>("model_id").ok().flatten(),
         row.try_get::<Option<String>, _>("model_variant")
             .ok()
@@ -4711,9 +4737,9 @@ fn payload_model_component(
         if let Some(value) = payload.get(*key) {
             return match value {
                 Value::Null => Ok(Some(None)),
-                Value::String(text) => Ok(Some(
-                    Some(text.trim().to_owned()).filter(|s| !s.is_empty()),
-                )),
+                Value::String(text) => {
+                    Ok(Some(Some(text.trim().to_owned()).filter(|s| !s.is_empty())))
+                }
                 _ => Err(format!("{field_name} must be a string or null")),
             };
         }
@@ -4762,7 +4788,8 @@ fn payload_card_model_update(payload: &Value) -> Result<Option<CardModelUpdate>,
                     }
                 }
                 Value::Object(_) => {
-                    let (provider_id, model_id, variant) = parse_agent_model(&json!({ "model": value }));
+                    let (provider_id, model_id, variant) =
+                        parse_agent_model(&json!({ "model": value }));
                     CardModelUpdate {
                         provider_id: Some(provider_id),
                         model_id: Some(model_id),
@@ -4821,11 +4848,8 @@ fn payload_card_model_update(payload: &Value) -> Result<Option<CardModelUpdate>,
 /// set together (or both be unset, which clears the pick); a variant
 /// without a provider/model pair is rejected.
 fn validate_card_model(selection: CardModelSelection) -> Result<CardModelSelection, String> {
-    let selection = CardModelSelection::cleaned(
-        selection.provider_id,
-        selection.model_id,
-        selection.variant,
-    );
+    let selection =
+        CardModelSelection::cleaned(selection.provider_id, selection.model_id, selection.variant);
     match (&selection.provider_id, &selection.model_id) {
         (Some(_), Some(_)) => Ok(selection),
         (None, None) => {
@@ -5011,10 +5035,7 @@ fn build_quick_view(card: &Value, session_running: bool, model: &CardModelSelect
     let reviewer_model = card.get("review_model").and_then(Value::as_str);
     let reviewer_variant = card.get("review_variant").and_then(Value::as_str);
     let reviewer_round = card.get("review_rounds").cloned().unwrap_or(json!(0));
-    let reviewer_verdict = card
-        .get("review_verdict")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let reviewer_verdict = card.get("review_verdict").cloned().unwrap_or(Value::Null);
     // A stale `reviewing` status (missing/expired owner lease, or a card
     // that has left the Review list) is not a running reviewer; only a
     // healthy in-flight review on a card actually in Review reports running.
@@ -5090,15 +5111,17 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     // values (null when the ticket picks no model); the *effective* model
     // (ticket pick, else the agent's) is resolved in
     // `card_json_with_agent`.
-    let ticket_model_provider_id: Option<String> =
-        row.try_get::<Option<String>, _>("model_provider_id")
-            .ok()
-            .flatten()
-            .or_else(|| row.try_get::<Option<String>, _>("provider_id").ok().flatten());
-    let ticket_model_id: Option<String> = row
-        .try_get::<Option<String>, _>("model_id")
+    let ticket_model_provider_id: Option<String> = row
+        .try_get::<Option<String>, _>("model_provider_id")
         .ok()
-        .flatten();
+        .flatten()
+        .or_else(|| {
+            row.try_get::<Option<String>, _>("provider_id")
+                .ok()
+                .flatten()
+        });
+    let ticket_model_id: Option<String> =
+        row.try_get::<Option<String>, _>("model_id").ok().flatten();
     let ticket_model_variant: Option<String> = row
         .try_get::<Option<String>, _>("model_variant")
         .ok()
@@ -5303,11 +5326,17 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         );
         obj.insert(
             "pinned_model".to_owned(),
-            ticket_model_label.clone().map(Value::String).unwrap_or(Value::Null),
+            ticket_model_label
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
         obj.insert(
             "selected_model".to_owned(),
-            ticket_model_label.clone().map(Value::String).unwrap_or(Value::Null),
+            ticket_model_label
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
         obj.insert(
             "effective_provider_id".to_owned(),
@@ -5326,16 +5355,10 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
             .unwrap_or(Value::Null);
         let review_model = obj.get("review_model").cloned().unwrap_or(Value::Null);
         let review_variant = obj.get("review_variant").cloned().unwrap_or(Value::Null);
-        let review_session_id = obj
-            .get("review_session_id")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let review_session_id = obj.get("review_session_id").cloned().unwrap_or(Value::Null);
         let review_rounds = obj.get("review_rounds").cloned().unwrap_or(json!(0));
         let review_error = obj.get("review_error").cloned().unwrap_or(Value::Null);
-        let review_updated_at = obj
-            .get("review_updated_at")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let review_updated_at = obj.get("review_updated_at").cloned().unwrap_or(Value::Null);
         obj.insert("reviewer_agent".to_owned(), review_agent.clone());
         obj.insert(
             "reviewer_provider_id".to_owned(),
@@ -5343,10 +5366,7 @@ fn card_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         );
         obj.insert("reviewer_model".to_owned(), review_model.clone());
         obj.insert("reviewer_variant".to_owned(), review_variant.clone());
-        obj.insert(
-            "reviewer_session_id".to_owned(),
-            review_session_id.clone(),
-        );
+        obj.insert("reviewer_session_id".to_owned(), review_session_id.clone());
         obj.insert("review_round".to_owned(), review_rounds.clone());
         // Additive in-flight review run ownership/lease surfacing: expose the
         // owner + lease, the heartbeat age and a computed `stale` flag so the
@@ -5490,10 +5510,7 @@ async fn card_json_with_agent(
             .map(|v| v == 0)
             .unwrap_or(true);
     if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "pending_acceptance".to_owned(),
-            json!(pending_acceptance),
-        );
+        obj.insert("pending_acceptance".to_owned(), json!(pending_acceptance));
     }
     // Attachment metadata (no bytes) so the board face can badge counts and
     // the drawer can render thumbnails without a second fetch.
@@ -5561,7 +5578,10 @@ async fn card_json_with_agent(
         value.clone().map(Value::String).unwrap_or(Value::Null)
     };
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("agent_provider_id".to_owned(), opt_string(&effective.provider_id));
+        obj.insert(
+            "agent_provider_id".to_owned(),
+            opt_string(&effective.provider_id),
+        );
         obj.insert("agent_model_id".to_owned(), opt_string(&effective.model_id));
         obj.insert("agent_variant".to_owned(), opt_string(&effective.variant));
         obj.insert(
@@ -5572,7 +5592,10 @@ async fn card_json_with_agent(
             "effective_model_id".to_owned(),
             opt_string(&effective.model_id),
         );
-        obj.insert("effective_variant".to_owned(), opt_string(&effective.variant));
+        obj.insert(
+            "effective_variant".to_owned(),
+            opt_string(&effective.variant),
+        );
         obj.insert(
             "assigned_agent_provider_id".to_owned(),
             opt_string(&assigned_agent_model.provider_id),
@@ -5922,14 +5945,12 @@ async fn mark_attachments_sent(
     }
     let now = Utc::now().to_rfc3339();
     for id in ids {
-        sqlx::query(
-            "UPDATE card_attachments SET sent_to_agent = 1, sent_at = ? WHERE id = ?",
-        )
-        .bind(&now)
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(internal_error)?;
+        sqlx::query("UPDATE card_attachments SET sent_to_agent = 1, sent_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(internal_error)?;
     }
     Ok(())
 }
@@ -6133,7 +6154,11 @@ async fn post_outcome_comment_with_sent(
 ) -> Option<String> {
     let now = Utc::now().to_rfc3339();
     let id = uuid::Uuid::new_v4().to_string();
-    let sent_at: Option<String> = if sent_to_agent { Some(now.clone()) } else { None };
+    let sent_at: Option<String> = if sent_to_agent {
+        Some(now.clone())
+    } else {
+        None
+    };
     if let Err(err) = sqlx::query(
         "INSERT INTO card_comments \
          (id, card_id, author_id, author_name, body, sent_to_agent, sent_at, created_at) \
@@ -6237,21 +6262,17 @@ async fn agent_label_for_card(
     agent_id: Option<&str>,
     agent_slug: Option<&str>,
 ) -> String {
-    if let Ok(Some(row)) = sqlx::query(
-        "SELECT model_provider_id, model_id, model_variant FROM cards WHERE id = ?",
-    )
-    .bind(card_id)
-    .fetch_optional(pool)
-    .await
+    if let Ok(Some(row)) =
+        sqlx::query("SELECT model_provider_id, model_id, model_variant FROM cards WHERE id = ?")
+            .bind(card_id)
+            .fetch_optional(pool)
+            .await
     {
         let ticket_model = card_model_from_row(&row);
         if ticket_model.is_set() {
             let slug = match agent_id.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(id) => match fetch_agent_row(pool, id).await {
-                    Ok(Some(agent_row)) => agent_row
-                        .get::<String, _>("slug")
-                        .trim()
-                        .to_owned(),
+                    Ok(Some(agent_row)) => agent_row.get::<String, _>("slug").trim().to_owned(),
                     _ => String::new(),
                 },
                 None => String::new(),
@@ -6337,11 +6358,10 @@ async fn allocate_ticket_key(
     pool: &SqlitePool,
     project_id: &str,
 ) -> Result<(i64, String), sqlx::Error> {
-    let name: Option<String> =
-        sqlx::query_scalar("SELECT name FROM projects WHERE id = ?")
-            .bind(project_id)
-            .fetch_optional(pool)
-            .await?;
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?;
     let name = name.ok_or(sqlx::Error::RowNotFound)?;
     sqlx::query("UPDATE projects SET next_ticket_seq = next_ticket_seq + 1 WHERE id = ?")
         .bind(project_id)
@@ -6365,12 +6385,10 @@ async fn resolve_card_id(
     if exact.is_some() {
         return Ok(exact);
     }
-    sqlx::query_scalar(
-        "SELECT id FROM cards WHERE upper(ticket_key) = upper(?)",
-    )
-    .bind(id_or_key)
-    .fetch_optional(pool)
-    .await
+    sqlx::query_scalar("SELECT id FROM cards WHERE upper(ticket_key) = upper(?)")
+        .bind(id_or_key)
+        .fetch_optional(pool)
+        .await
 }
 
 async fn fetch_card_row(
@@ -6815,8 +6833,8 @@ async fn put_project_settings(
     else {
         return Err(not_found());
     };
-    let mut updated = apply_project_settings_patch(&existing, &payload)
-        .map_err(|err| bad_request(&err))?;
+    let mut updated =
+        apply_project_settings_patch(&existing, &payload).map_err(|err| bad_request(&err))?;
     validate_project_default_agent(&state, &project_id, &updated.ticket_start.default_agent)
         .await
         .map_err(|err| bad_request(&err))?;
@@ -7553,21 +7571,18 @@ async fn create_card(
             .get("list_kind")
             .or_else(|| payload.get("kind"))
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        => {
+            .is_some_and(|s| !s.trim().is_empty()) =>
+        {
             let kind_raw = payload
                 .get("list_kind")
                 .or_else(|| payload.get("kind"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let (resolved, _kind) = resolve_chat_list(
-                &state.pool,
-                &project_id,
-                &normalize_list_kind(kind_raw),
-            )
-            .await
-            .map_err(internal_error)?
-            .ok_or_else(|| bad_request("list not found"))?;
+            let (resolved, _kind) =
+                resolve_chat_list(&state.pool, &project_id, &normalize_list_kind(kind_raw))
+                    .await
+                    .map_err(internal_error)?
+                    .ok_or_else(|| bad_request("list not found"))?;
             resolved
         }
         _ => {
@@ -8114,7 +8129,9 @@ async fn patch_card(
         // sessions, or they keep writing into the old worktree while
         // the card is redispatched into a fresh one.
         if let Err(err) = interrupt_session_tree(&state, old_session_id).await {
-            tracing::warn!("upstream interrupt failed for abandoned session {old_session_id}: {err}");
+            tracing::warn!(
+                "upstream interrupt failed for abandoned session {old_session_id}: {err}"
+            );
         }
         revoke_api_tokens_for_card_best_effort(&state.pool, &card_id).await;
         post_outcome_comment(
@@ -8172,10 +8189,8 @@ async fn patch_card(
     reset_card_review_generation(
         &state.pool,
         &card_id,
-        old_list_kind.as_deref() != Some("review")
-            && new_list_kind.as_deref() == Some("review"),
-        old_list_kind.as_deref() == Some("review")
-            && new_list_kind.as_deref() != Some("review"),
+        old_list_kind.as_deref() != Some("review") && new_list_kind.as_deref() == Some("review"),
+        old_list_kind.as_deref() == Some("review") && new_list_kind.as_deref() != Some("review"),
     )
     .await
     .map_err(internal_error)?;
@@ -8214,14 +8229,12 @@ async fn patch_card(
                 tracing::warn!("upstream interrupt failed for session {old_session_id}: {err}");
             }
         }
-        sqlx::query(
-            "UPDATE cards SET live_child_sessions = '[]', updated_at = ? WHERE id = ?",
-        )
-        .bind(&now)
-        .bind(&card_id)
-        .execute(&state.pool)
-        .await
-        .map_err(internal_error)?;
+        sqlx::query("UPDATE cards SET live_child_sessions = '[]', updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
     }
 
     // Tokens for this card die when it reaches Done/Blocked, whoever moved it.
@@ -8328,7 +8341,11 @@ async fn delete_card(
     // orphaned subagent keeps writing into the abandoned worktree.
     let existing_session_id: Option<String> = existing
         .as_ref()
-        .and_then(|row| row.try_get::<Option<String>, _>("session_id").ok().flatten())
+        .and_then(|row| {
+            row.try_get::<Option<String>, _>("session_id")
+                .ok()
+                .flatten()
+        })
         .filter(|s| !s.trim().is_empty());
     if let Some(session_id) = existing_session_id.as_deref() {
         if let Err(err) = interrupt_session_tree(&state, session_id).await {
@@ -9176,12 +9193,8 @@ async fn sync_project_agent_files(
     // through the host bridge instead of reading the container filesystem.
     let host_ctx = HostOperationContext::for_project(project_id, directory);
     let agents_dir = Path::new(directory).join(".opencode").join("agents");
-    let agents_dir_read = host_bridge::fs_is_dir(
-        state,
-        &host_ctx,
-        &agents_dir.display().to_string(),
-    )
-    .await;
+    let agents_dir_read =
+        host_bridge::fs_is_dir(state, &host_ctx, &agents_dir.display().to_string()).await;
     let agent_files = host_bridge::agents_list(state, &host_ctx, directory)
         .await
         .map_err(internal_error)?;
@@ -9221,14 +9234,12 @@ async fn sync_project_agent_files(
             }
         };
 
-        let existing = sqlx::query(
-            "SELECT * FROM agents WHERE project_id = ? AND slug = ?",
-        )
-        .bind(project_id)
-        .bind(&slug)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(internal_error)?;
+        let existing = sqlx::query("SELECT * FROM agents WHERE project_id = ? AND slug = ?")
+            .bind(project_id)
+            .bind(&slug)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
 
         let Some(row) = existing else {
             let now = Utc::now().to_rfc3339();
@@ -9721,9 +9732,7 @@ fn descendants_bfs(root: &str, children_of: &HashMap<String, Vec<String>>) -> Ve
 /// on part/state metadata are accepted, and the owning session itself
 /// (bare `sessionID` on a part) is never reported as its own child.
 fn part_child_session_id(part: &Value, owning: &str) -> Option<String> {
-    let candidate = |value: Option<String>| {
-        value.filter(|s| s != owning && !s.trim().is_empty())
-    };
+    let candidate = |value: Option<String>| value.filter(|s| s != owning && !s.trim().is_empty());
     if let Some(found) = candidate(liveness_string(
         part,
         &[
@@ -9876,7 +9885,10 @@ async fn discover_descendant_sessions(
     let parents = fetch_session_parent_map(state).await;
     let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
     for (child, parent) in &parents {
-        children_of.entry(parent.clone()).or_default().push(child.clone());
+        children_of
+            .entry(parent.clone())
+            .or_default()
+            .push(child.clone());
     }
     let transcript_owned;
     let transcript_ref = match transcript {
@@ -10009,8 +10021,7 @@ fn question_options_text(options: &Value) -> String {
         if label.is_empty() {
             continue;
         }
-        let description =
-            pending_question_str(item, &["description"]).unwrap_or_default();
+        let description = pending_question_str(item, &["description"]).unwrap_or_default();
         if !description.is_empty() && description != label {
             rendered.push(format!("{label} — {description}"));
         } else {
@@ -10077,12 +10088,12 @@ fn parse_pending_questions(value: &Value) -> Vec<PendingQuestion> {
         let id = pending_question_str(&item, &["id", "requestID", "requestId", "formID"])
             .unwrap_or_default()
             .to_owned();
-        let session_id =
-            pending_question_str(&item, &["sessionID", "sessionId", "session_id"])
-                .unwrap_or_default()
-                .to_owned();
-        let title =
-            pending_question_str(&item, &["title", "header"]).unwrap_or_default().to_owned();
+        let session_id = pending_question_str(&item, &["sessionID", "sessionId", "session_id"])
+            .unwrap_or_default()
+            .to_owned();
+        let title = pending_question_str(&item, &["title", "header"])
+            .unwrap_or_default()
+            .to_owned();
         let mut lines: Vec<String> = Vec::new();
         if let Some(fields) = item.get("fields").and_then(Value::as_array) {
             for field in fields {
@@ -10196,10 +10207,7 @@ async fn fetch_pending_questions_for_session(
             .cloned()
             .collect(),
     };
-    for question in global_legacy
-        .iter()
-        .filter(|q| q.session_id == session_id)
-    {
+    for question in global_legacy.iter().filter(|q| q.session_id == session_id) {
         if !questions
             .iter()
             .any(|q| !q.id.is_empty() && q.id == question.id)
@@ -10221,10 +10229,7 @@ async fn cancel_pending_forms_best_effort(state: &AppState, session_id: &str) {
         for question in parse_pending_questions(&value) {
             if !question.id.is_empty() {
                 let _ = state
-                    .oc_delete_value(&format!(
-                        "/api/session/{session_id}/form/{}",
-                        question.id
-                    ))
+                    .oc_delete_value(&format!("/api/session/{session_id}/form/{}", question.id))
                     .await;
             }
         }
@@ -10382,7 +10387,10 @@ fn sanitize_workflow_output(combined: &str) -> String {
     let tail: String = if total <= WORKFLOW_OUTPUT_TAIL_CHARS {
         trimmed.to_owned()
     } else {
-        trimmed.chars().skip(total - WORKFLOW_OUTPUT_TAIL_CHARS).collect()
+        trimmed
+            .chars()
+            .skip(total - WORKFLOW_OUTPUT_TAIL_CHARS)
+            .collect()
     };
     tail.trim().to_owned()
 }
@@ -10835,7 +10843,10 @@ fn workflow_session_entry_archived(entry: &Value) -> bool {
     if entry.get("deleted").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    if entry.get("archived_at").is_some_and(|value| !value.is_null()) {
+    if entry
+        .get("archived_at")
+        .is_some_and(|value| !value.is_null())
+    {
         return true;
     }
     if entry
@@ -10862,9 +10873,7 @@ async fn check_workflow_session_availability(
     session_id: &str,
 ) -> WorkflowSessionAvailability {
     if let Ok(active_value) = state.oc_get_value("/api/session/active").await {
-        if parse_active_sessions(&active_value)
-            .is_some_and(|set| set.contains(session_id))
-        {
+        if parse_active_sessions(&active_value).is_some_and(|set| set.contains(session_id)) {
             return WorkflowSessionAvailability::Busy;
         }
     }
@@ -10910,10 +10919,7 @@ async fn check_workflow_session_availability(
         }
     }
     match state
-        .oc_get_value(&format!(
-            "/api/session/{}",
-            encode_path_segment(session_id)
-        ))
+        .oc_get_value(&format!("/api/session/{}", encode_path_segment(session_id)))
         .await
     {
         Ok(raw) => {
@@ -10999,8 +11005,7 @@ async fn resolve_workflow_target_session(
                 .filter(|session_id| !session_id.is_empty())
             {
                 match await_workflow_session_availability(state, reusable).await {
-                    WorkflowSessionAvailability::Usable
-                    | WorkflowSessionAvailability::Unknown => {
+                    WorkflowSessionAvailability::Usable | WorkflowSessionAvailability::Unknown => {
                         return Ok(ResolvedWorkflowSession {
                             session_id: reusable.to_owned(),
                             ephemeral: false,
@@ -11067,8 +11072,7 @@ async fn create_workflow_host_session(state: &AppState, cwd: &str) -> Result<Str
             )
         })?;
     let session_id = opencode_session_id_from_value(&resp).ok_or_else(|| {
-        "host OpenCode session response missing id while dispatching a workflow command"
-            .to_owned()
+        "host OpenCode session response missing id while dispatching a workflow command".to_owned()
     })?;
     if let Err(err) = state
         .oc_post(
@@ -11299,12 +11303,12 @@ async fn run_host_workflow_command(
         .await;
     }
     interrupt_or_cleanup_workflow_session(
-                state,
-                &session_id,
-                ephemeral_session,
-                req.retain_ephemeral_session,
-            )
-            .await;
+        state,
+        &session_id,
+        ephemeral_session,
+        req.retain_ephemeral_session,
+    )
+    .await;
     Ok(workflow_command_timed_out(
         timeout_secs,
         session_id,
@@ -11737,14 +11741,13 @@ async fn workflow_command_callback(
     .await
     .map_err(internal_error)?;
     if result.rows_affected() == 0 {
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM workflow_command_runs WHERE id = ?",
-        )
-        .bind(&run_id)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT status FROM workflow_command_runs WHERE id = ?")
+                .bind(&run_id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten();
         let message = match current.as_deref() {
             Some("completed") => "duplicate callback: workflow command result already received",
             Some("timed_out") => "workflow command run already timed out",
@@ -12212,7 +12215,6 @@ fn session_string(value: &Value, keys: &[&str]) -> Option<String> {
         .map(str::to_owned)
 }
 
-
 /// A still-`running`/`pending` tool part and the child session it
 /// links to, when it names one.
 struct RunningToolPart {
@@ -12374,8 +12376,7 @@ fn session_meta(item: &Value) -> SessionMeta {
         ),
         provider_id: model_provider
             .or_else(|| session_string(item, &["providerID", "providerId", "provider_id"])),
-        model_id: model_id
-            .or_else(|| session_string(item, &["modelID", "modelId", "model_id"])),
+        model_id: model_id.or_else(|| session_string(item, &["modelID", "modelId", "model_id"])),
         variant: model_variant.or_else(|| session_string(item, &["variant"])),
     }
 }
@@ -12385,9 +12386,7 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
     match value.as_array() {
         Some(items) => entries.extend(items.iter().map(|item| (None, item))),
         None => match value.get("data") {
-            Some(Value::Array(items)) => {
-                entries.extend(items.iter().map(|item| (None, item)))
-            }
+            Some(Value::Array(items)) => entries.extend(items.iter().map(|item| (None, item))),
             Some(Value::Object(map)) => {
                 entries.extend(map.iter().map(|(id, item)| (Some(id.clone()), item)))
             }
@@ -12397,13 +12396,12 @@ fn parse_session_list_info(value: &Value) -> SessionListInfo {
     let mut parent_of = std::collections::HashMap::new();
     let mut meta_of = std::collections::HashMap::new();
     for (key_id, item) in entries {
-        let Some(id) = session_string(item, &["id", "sessionID", "sessionId", "session_id"])
-            .or(key_id)
+        let Some(id) =
+            session_string(item, &["id", "sessionID", "sessionId", "session_id"]).or(key_id)
         else {
             continue;
         };
-        if let Some(parent) =
-            session_string(item, &["parentID", "parentId", "parent_id", "parent"])
+        if let Some(parent) = session_string(item, &["parentID", "parentId", "parent_id", "parent"])
         {
             if parent != id {
                 parent_of.insert(id.clone(), parent);
@@ -12458,7 +12456,10 @@ fn descendant_session_ids(
         std::collections::HashMap::new();
     if let Some(info) = list_info {
         for (child, parent) in &info.parent_of {
-            children_of.entry(parent.clone()).or_default().push(child.clone());
+            children_of
+                .entry(parent.clone())
+                .or_default()
+                .push(child.clone());
         }
     }
     for child in transcript_children {
@@ -12554,28 +12555,59 @@ async fn auto_finalize_ticket_worktree(
     let expected_branch = ticket_start.resolve_branch(card_id);
     let mut actions: Vec<String> = Vec::new();
 
-    let (ok, out) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let (ok, out) = host_bridge::run_git(
+        state,
+        &host_ctx,
+        worktree,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+    )
+    .await;
     if !ok {
-        return Err(format!("could not determine worktree branch: {}", out.trim()));
+        return Err(format!(
+            "could not determine worktree branch: {}",
+            out.trim()
+        ));
     }
     let current = out.trim().to_owned();
     if current == "HEAD" || current.is_empty() {
         let ref_name = format!("refs/heads/{expected_branch}");
-        let branch_exists = host_bridge::run_git(state, &host_ctx, worktree, &["show-ref", "--verify", "--quiet", &ref_name])
+        let branch_exists = host_bridge::run_git(
+            state,
+            &host_ctx,
+            worktree,
+            &["show-ref", "--verify", "--quiet", &ref_name],
+        )
+        .await
+        .0;
+        let (ok, out) = if branch_exists {
+            let branch_is_ancestor = host_bridge::run_git(
+                state,
+                &host_ctx,
+                worktree,
+                &["merge-base", "--is-ancestor", &expected_branch, "HEAD"],
+            )
             .await
             .0;
-        let (ok, out) = if branch_exists {
-            let branch_is_ancestor =
-                host_bridge::run_git(state, &host_ctx, worktree, &["merge-base", "--is-ancestor", &expected_branch, "HEAD"])
-                    .await
-                    .0;
             if branch_is_ancestor {
-                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", "-B", &expected_branch]).await
+                host_bridge::run_git(
+                    state,
+                    &host_ctx,
+                    worktree,
+                    &["checkout", "-B", &expected_branch],
+                )
+                .await
             } else {
-                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", &expected_branch]).await
+                host_bridge::run_git(state, &host_ctx, worktree, &["checkout", &expected_branch])
+                    .await
             }
         } else {
-            host_bridge::run_git(state, &host_ctx, worktree, &["checkout", "-b", &expected_branch]).await
+            host_bridge::run_git(
+                state,
+                &host_ctx,
+                worktree,
+                &["checkout", "-b", &expected_branch],
+            )
+            .await
         };
         if !ok {
             return Err(format!(
@@ -12588,14 +12620,21 @@ async fn auto_finalize_ticket_worktree(
         ));
     }
 
-    let (ok, branch_out) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let (ok, branch_out) = host_bridge::run_git(
+        state,
+        &host_ctx,
+        worktree,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+    )
+    .await;
     let branch = if ok && !branch_out.trim().is_empty() {
         branch_out.trim().to_owned()
     } else {
         expected_branch
     };
 
-    let (ok, porcelain) = host_bridge::run_git(state, &host_ctx, worktree, &["status", "--porcelain"]).await;
+    let (ok, porcelain) =
+        host_bridge::run_git(state, &host_ctx, worktree, &["status", "--porcelain"]).await;
     if !ok {
         return Err(format!(
             "could not determine ticket worktree status: {}",
@@ -12619,15 +12658,26 @@ async fn auto_finalize_ticket_worktree(
             return Err(format!("could not stage uncommitted work: {}", out.trim()));
         }
         let message = ticket_start.resolve_commit_message(card_id);
-        let (ok, out) = host_bridge::run_git(state, &host_ctx, worktree, &["commit", "-m", &message]).await;
+        let (ok, out) =
+            host_bridge::run_git(state, &host_ctx, worktree, &["commit", "-m", &message]).await;
         if !ok {
             return Err(format!(
                 "could not auto-commit uncommitted work: {}",
                 out.trim()
             ));
         }
-        let (ok, hash) = host_bridge::run_git(state, &host_ctx, worktree, &["rev-parse", "--short", "HEAD"]).await;
-        let hash = if ok { hash.trim().to_owned() } else { String::new() };
+        let (ok, hash) = host_bridge::run_git(
+            state,
+            &host_ctx,
+            worktree,
+            &["rev-parse", "--short", "HEAD"],
+        )
+        .await;
+        let hash = if ok {
+            hash.trim().to_owned()
+        } else {
+            String::new()
+        };
         let hash_note = if hash.is_empty() {
             String::new()
         } else {
@@ -12697,11 +12747,7 @@ fn push_unique_file(files: &mut Vec<String>, raw: &str) {
     }
 }
 
-fn collect_review_diff(
-    value: &Value,
-    files: &mut Vec<String>,
-    parts: &mut Vec<String>,
-) {
+fn collect_review_diff(value: &Value, files: &mut Vec<String>, parts: &mut Vec<String>) {
     match value {
         Value::Null => {}
         Value::String(text) => {
@@ -12772,8 +12818,21 @@ fn normalize_review_verdict_token(raw: &str) -> Option<&'static str> {
         .trim_matches(|c: char| {
             matches!(
                 c,
-                '"' | '\'' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '{' | '}' | '.' | ','
-                    | ';' | ':' | '!'
+                '"' | '\''
+                    | '`'
+                    | '*'
+                    | '_'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '.'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '!'
             )
         })
         .to_ascii_lowercase()
@@ -12783,12 +12842,10 @@ fn normalize_review_verdict_token(raw: &str) -> Option<&'static str> {
         | "accepted" | "ok" | "ship" | "ship_it" => Some("approve"),
         "request_changes" | "requestchanges" | "request_change" | "changes_requested"
         | "changes" | "change_requested" | "revise" | "revision" | "reject" | "rejected"
-        | "needs_changes" | "changes_needed" | "fix" | "fixes_needed" => {
-            Some("request_changes")
-        }
+        | "needs_changes" | "changes_needed" | "fix" | "fixes_needed" => Some("request_changes"),
         "needs_human" | "need_human" | "needs_human_review" | "human" | "human_review"
-        | "escalate" | "escalated" | "escalation" | "needs_review" | "uncertain"
-        | "unknown" | "review" => Some("needs_human"),
+        | "escalate" | "escalated" | "escalation" | "needs_review" | "uncertain" | "unknown"
+        | "review" => Some("needs_human"),
         _ => None,
     }
 }
@@ -12803,7 +12860,9 @@ fn review_key_value_line(line: &str) -> Option<(String, String)> {
         .trim()
         .trim_start_matches("**")
         .trim();
-    let (left, right) = cleaned.split_once(':').or_else(|| cleaned.split_once('='))?;
+    let (left, right) = cleaned
+        .split_once(':')
+        .or_else(|| cleaned.split_once('='))?;
     let key = left
         .trim()
         .trim_matches('*')
@@ -12930,8 +12989,8 @@ fn parse_review_verdict_text(text: &str) -> Option<(String, String)> {
                     verdict_line = Some(index);
                 }
             }
-            "review_feedback" | "feedback" | "reason" | "summary" | "comments"
-            | "notes" | "details"
+            "review_feedback" | "feedback" | "reason" | "summary" | "comments" | "notes"
+            | "details"
                 if !value.is_empty() =>
             {
                 feedback = Some(value);
@@ -12991,10 +13050,7 @@ fn parse_review_verdict_text(text: &str) -> Option<(String, String)> {
             trimmed.chars().take(4000).collect()
         }
     });
-    Some((
-        verdict,
-        truncate_chars_text(feedback.trim(), 4000),
-    ))
+    Some((verdict, truncate_chars_text(feedback.trim(), 4000)))
 }
 
 #[derive(Clone, Debug)]
@@ -13480,7 +13536,12 @@ async fn run_reviewer_session(
             &json!({ "agent": audit.agent }),
         )
         .await
-        .map_err(|err| fail(format!("could not assign reviewer agent: {err}"), &session_id))?;
+        .map_err(|err| {
+            fail(
+                format!("could not assign reviewer agent: {err}"),
+                &session_id,
+            )
+        })?;
     if let (Some(provider_id), Some(model_id)) =
         (audit.provider_id.as_deref(), audit.model.as_deref())
     {
@@ -13496,7 +13557,12 @@ async fn run_reviewer_session(
         state
             .oc_post(&format!("/api/session/{session_id}/model"), &body)
             .await
-            .map_err(|err| fail(format!("could not assign reviewer model: {err}"), &session_id))?;
+            .map_err(|err| {
+                fail(
+                    format!("could not assign reviewer model: {err}"),
+                    &session_id,
+                )
+            })?;
     }
     let timeout_secs = run
         .timeout_override_secs
@@ -13554,8 +13620,7 @@ async fn poll_reviewer_session(
     let started = tokio::time::Instant::now();
     let mut idle_deadline = started + idle_timeout;
     let hard_deadline = started + idle_timeout.saturating_mul(10);
-    let poll_interval =
-        std::time::Duration::from_millis(state.review_poll_interval_ms.max(1));
+    let poll_interval = std::time::Duration::from_millis(state.review_poll_interval_ms.max(1));
     let mut previous_reply_snapshot: Option<String> = None;
     let mut previous_transcript_snapshot: Option<String> = None;
     loop {
@@ -13584,10 +13649,7 @@ async fn poll_reviewer_session(
             }
             Ok(None) => {
                 let _ = state
-                    .oc_post(
-                        &format!("/api/session/{session_id}/interrupt"),
-                        &json!({}),
-                    )
+                    .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
                     .await;
                 return Err(ReviewerRunError::Aborted);
             }
@@ -13618,8 +13680,7 @@ async fn poll_reviewer_session(
                 if !transcript_snapshot.is_empty()
                     && previous_transcript_snapshot.as_deref() != Some(transcript_snapshot.as_str())
                 {
-                    idle_deadline =
-                        (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
+                    idle_deadline = (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
                     touch_review_heartbeat(&state.pool, card_id, session_id, timeout_secs).await;
                 }
                 previous_transcript_snapshot = Some(transcript_snapshot);
@@ -13721,10 +13782,7 @@ async fn finish_ai_review_failure(
         audit.model_label(),
         audit.session_id.as_deref().unwrap_or("none"),
     );
-    if let Some(excerpt) = feedback_excerpt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(excerpt) = feedback_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
         body.push_str("\n\nReviewer response excerpt:\n");
         body.push_str(&truncate_chars_text(excerpt, 1500));
     }
@@ -13841,13 +13899,7 @@ async fn apply_ai_review_outcome(
                 }
                 _ => {}
             }
-            let body = ai_review_comment_body(
-                "approve",
-                &feedback,
-                audit,
-                round,
-                &action_note,
-            );
+            let body = ai_review_comment_body("approve", &feedback, audit, round, &action_note);
             post_outcome_comment_with_sent(&state.pool, card_id, &body, false).await;
             publish_board_changed(state, project_id, Some(card_id));
             if auto_land {
@@ -13888,8 +13940,8 @@ async fn apply_ai_review_outcome(
             }
         }
         "request_changes" => {
-            let rounds_allowed = settings.on_request_changes == "auto"
-                && round <= settings.max_rounds;
+            let rounds_allowed =
+                settings.on_request_changes == "auto" && round <= settings.max_rounds;
             let session_id: Option<String> = row
                 .try_get::<Option<String>, _>("session_id")
                 .ok()
@@ -14076,13 +14128,8 @@ async fn apply_ai_review_outcome(
                     }
                     _ => {}
                 }
-                let body = ai_review_comment_body(
-                    "request_changes",
-                    &feedback,
-                    audit,
-                    round,
-                    &note,
-                );
+                let body =
+                    ai_review_comment_body("request_changes", &feedback, audit, round, &note);
                 post_outcome_comment_with_sent(&state.pool, card_id, &body, false).await;
                 publish_board_changed(state, project_id, Some(card_id));
             }
@@ -14169,15 +14216,14 @@ async fn run_ai_review(
         .unwrap_or(1)
         .max(1);
     let review_round = review_rounds as u32;
-    let project_directory: String = sqlx::query_scalar::<_, String>(
-        "SELECT directory FROM projects WHERE id = ?",
-    )
-    .bind(&project_id)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
+    let project_directory: String =
+        sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
     let host_ctx = HostOperationContext::for_card(
         &project_id,
         &card_id,
@@ -14217,12 +14263,12 @@ async fn run_ai_review(
                         .join("\n\n");
                     transcript_summary = truncate_chars_text(&joined, 6000);
                     if transcript_summary.trim().is_empty() {
-                        transcript_summary = "(card session has no assistant transcript)".to_owned();
+                        transcript_summary =
+                            "(card session has no assistant transcript)".to_owned();
                     }
                 }
                 Err(err) => {
-                    transcript_summary =
-                        format!("(could not load card session transcript: {err})");
+                    transcript_summary = format!("(could not load card session transcript: {err})");
                 }
             }
             match state
@@ -14796,19 +14842,13 @@ async fn coordinator_tick_inner(
         let card_id: String = row.get("id");
         let session_id: String = row.get("session_id");
         let project_id: String = row.get("project_id");
-        let pending = fetch_pending_questions_for_session(
-            state,
-            &session_id,
-            &global_forms,
-            &global_legacy,
-        )
-        .await;
+        let pending =
+            fetch_pending_questions_for_session(state, &session_id, &global_forms, &global_legacy)
+                .await;
         if pending.is_empty() {
             continue;
         }
-        let Some(blocked_id) =
-            list_id_for_kind(&state.pool, &project_id, "blocked").await?
-        else {
+        let Some(blocked_id) = list_id_for_kind(&state.pool, &project_id, "blocked").await? else {
             continue;
         };
         let now = Utc::now().to_rfc3339();
@@ -14826,8 +14866,13 @@ async fn coordinator_tick_inner(
         let agent_id: Option<String> = row.get("agent_id");
         let agent_slug: Option<String> = row.get("agent_slug");
         let attempts: i64 = row.get("attempts");
-        let label =
-            agent_label_for_card(&state.pool, &card_id, agent_id.as_deref(), agent_slug.as_deref()).await;
+        let label = agent_label_for_card(
+            &state.pool,
+            &card_id,
+            agent_id.as_deref(),
+            agent_slug.as_deref(),
+        )
+        .await;
         post_outcome_comment(
             &state.pool,
             &card_id,
@@ -14883,8 +14928,13 @@ async fn coordinator_tick_inner(
                     let agent_id: Option<String> = row.get("agent_id");
                     let agent_slug: Option<String> = row.get("agent_slug");
                     let attempts: i64 = row.get("attempts");
-                    let label =
-                        agent_label_for_card(&state.pool, &card_id, agent_id.as_deref(), agent_slug.as_deref()).await;
+                    let label = agent_label_for_card(
+                        &state.pool,
+                        &card_id,
+                        agent_id.as_deref(),
+                        agent_slug.as_deref(),
+                    )
+                    .await;
                     post_outcome_comment(
                         &state.pool,
                         &card_id,
@@ -15205,8 +15255,13 @@ async fn coordinator_tick_inner(
                 let agent_id: Option<String> = row.get("agent_id");
                 let agent_slug: Option<String> = row.get("agent_slug");
                 let attempts: i64 = row.get("attempts");
-                let label =
-                    agent_label_for_card(&state.pool, &card_id, agent_id.as_deref(), agent_slug.as_deref()).await;
+                let label = agent_label_for_card(
+                    &state.pool,
+                    &card_id,
+                    agent_id.as_deref(),
+                    agent_slug.as_deref(),
+                )
+                .await;
                 // Fetch the transcript first: a successful fetch with no
                 // assistant output is a failure (Blocked), while a failed
                 // fetch keeps the existing Review path (best-effort summary).
@@ -15214,9 +15269,7 @@ async fn coordinator_tick_inner(
                     .oc_get_value(&format!("/api/session/{session_id}/message"))
                     .await
                     .ok();
-                let transcript_texts = transcript_value
-                    .as_ref()
-                    .map(extract_assistant_texts);
+                let transcript_texts = transcript_value.as_ref().map(extract_assistant_texts);
                 // Stage 0 (corroborated transitive liveness — OPENCO-69/70/71):
                 // the card session leaving the active set is not enough —
                 // background subagent descendants, a corroborated
@@ -15230,17 +15283,13 @@ async fn coordinator_tick_inner(
                 // no child link always blocks. Descendant activity counts
                 // toward seen-active, and the backstop below lets a
                 // never-seen parent finish on descendant + git evidence.
-                let list_info =
-                    cached_session_list_info(state, &mut session_list_cache).await;
+                let list_info = cached_session_list_info(state, &mut session_list_cache).await;
                 let transcript_children = transcript_value
                     .as_ref()
                     .map(|value| transcript_child_sessions(value, &session_id))
                     .unwrap_or_default();
-                let descendants = descendant_session_ids(
-                    &session_id,
-                    list_info.as_ref(),
-                    &transcript_children,
-                );
+                let descendants =
+                    descendant_session_ids(&session_id, list_info.as_ref(), &transcript_children);
                 // OPENCO-69's discovery (session-list parent chain +
                 // transcript links, outstanding children included) is
                 // the live-children source; corroboration filters out
@@ -15399,12 +15448,12 @@ async fn coordinator_tick_inner(
                          review_updated_at = NULL, \
                          updated_at = ? WHERE id = ?",
                     )
-                        .bind(&review_id)
-                        .bind(&now)
-                        .bind(&card_id)
-                        .execute(&state.pool)
-                        .await
-                        .map_err(internal_error)?;
+                    .bind(&review_id)
+                    .bind(&now)
+                    .bind(&card_id)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
                     let summary = match &transcript_texts {
                         Some(texts) => texts
                             .last()
@@ -15465,8 +15514,7 @@ async fn coordinator_tick_inner(
             .await
             .map_err(internal_error)?;
             let mut locations: Vec<Option<String>> = Vec::new();
-            let mut row_locations: Vec<Option<String>> =
-                Vec::with_capacity(permission_rows.len());
+            let mut row_locations: Vec<Option<String>> = Vec::with_capacity(permission_rows.len());
             for row in &permission_rows {
                 let project_directory: String = row.get("project_directory");
                 let location = permission_location_directory(
@@ -15481,9 +15529,7 @@ async fn coordinator_tick_inner(
             let mut requests: Vec<Value> = Vec::new();
             let mut successful_locations: HashSet<Option<String>> = HashSet::new();
             for location in &locations {
-                if let Ok(items) =
-                    fetch_permission_requests(state, location.as_deref()).await
-                {
+                if let Ok(items) = fetch_permission_requests(state, location.as_deref()).await {
                     merge_permission_requests(&mut requests, items);
                     successful_locations.insert(location.clone());
                 }
@@ -15504,9 +15550,7 @@ async fn coordinator_tick_inner(
                 if found {
                     continue;
                 }
-                if let Ok(items) =
-                    fetch_session_permission_requests(state, &session_id).await
-                {
+                if let Ok(items) = fetch_session_permission_requests(state, &session_id).await {
                     session_fallback_authoritative.insert(session_id.clone());
                     for mut item in items {
                         match permission_session_id(&item) {
@@ -15514,10 +15558,7 @@ async fn coordinator_tick_inner(
                             Some(_) => continue,
                             None => {
                                 if let Some(obj) = item.as_object_mut() {
-                                    obj.insert(
-                                        "sessionID".to_owned(),
-                                        json!(session_id.clone()),
-                                    );
+                                    obj.insert("sessionID".to_owned(), json!(session_id.clone()));
                                 }
                             }
                         }
@@ -15533,10 +15574,7 @@ async fn coordinator_tick_inner(
                 let card_id: String = row.get("id");
                 let session_id: String = row.get("session_id");
                 let project_id: String = row.get("project_id");
-                let pending = row
-                    .get::<Option<i64>, _>("permission_pending")
-                    .unwrap_or(0)
-                    != 0;
+                let pending = row.get::<Option<i64>, _>("permission_pending").unwrap_or(0) != 0;
                 let stored_id: Option<String> = row.get("permission_request_id");
                 let now = Utc::now().to_rfc3339();
                 let matching = requests.iter().find(|item| {
@@ -15544,8 +15582,7 @@ async fn coordinator_tick_inner(
                         && permission_request_id(item).is_some()
                 });
                 if let Some(item) = matching {
-                    let request_id =
-                        permission_request_id(item).unwrap_or_default().to_owned();
+                    let request_id = permission_request_id(item).unwrap_or_default().to_owned();
                     if !pending || stored_id.as_deref() != Some(request_id.as_str()) {
                         sqlx::query(
                             "UPDATE cards SET permission_pending = 1, \
@@ -15845,7 +15882,12 @@ async fn coordinator_tick_inner(
         let (attachments_section, unsent_attachment_ids) =
             pending_attachments_prompt(state, &board_token, card_id).await?;
         prompt.push_str(&attachments_section);
-        prompt.push_str(&board_cli_section(state, &board_token, card_id, &project_id));
+        prompt.push_str(&board_cli_section(
+            state,
+            &board_token,
+            card_id,
+            &project_id,
+        ));
 
         let attempt = dispatch_to_opencode(
             state,
@@ -15956,10 +15998,11 @@ async fn coordinator_tick_inner(
                                     })
                                     .collect();
                                 if !files.is_empty() {
-                                    let branch_note = prior_branch.as_deref().map_or_else(
-                                        String::new,
-                                        |branch| format!(" on branch {branch}"),
-                                    );
+                                    let branch_note = prior_branch
+                                        .as_deref()
+                                        .map_or_else(String::new, |branch| {
+                                            format!(" on branch {branch}")
+                                        });
                                     post_outcome_comment(
                                         &state.pool,
                                         card_id,
@@ -16086,10 +16129,7 @@ async fn card_session_passthrough(
 /// `.redo`): each maps to a dedicated upstream session endpoint rather
 /// than the custom-command endpoint. `help` never leaves the board.
 const CHAT_BUILTIN_SLASH_COMMANDS: [(&str, &str); 4] = [
-    (
-        "compact",
-        "Summarize the session to reduce context size",
-    ),
+    ("compact", "Summarize the session to reduce context size"),
     ("undo", "Undo the last message"),
     ("redo", "Redo the last undone message"),
     ("help", "Explain the available slash commands"),
@@ -16141,17 +16181,13 @@ async fn upstream_custom_slash_commands(state: &AppState) -> Vec<Value> {
 /// upstream behaviour — inject now) or `queue` (hold in the upstream
 /// session inbox until the current turn finishes). Anything else is a
 /// 400 before any upstream prompt is sent.
-fn validated_delivery(
-    payload: &Value,
-) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+fn validated_delivery(payload: &Value) -> Result<Option<String>, (StatusCode, Json<Value>)> {
     match payload.get("delivery") {
         None | Some(Value::Null) => Ok(None),
         Some(value) => match value.as_str() {
             Some("queue") => Ok(Some("queue".to_owned())),
             Some("steer") => Ok(Some("steer".to_owned())),
-            _ => Err(bad_request(
-                "delivery must be \"queue\" or \"steer\"",
-            )),
+            _ => Err(bad_request("delivery must be \"queue\" or \"steer\"")),
         },
     }
 }
@@ -16225,10 +16261,7 @@ async fn run_chat_slash_command(
             body.insert("delivery".to_owned(), json!(delivery));
         }
         state
-            .oc_post(
-                &format!("{card_path}/compact"),
-                &Value::Object(body),
-            )
+            .oc_post(&format!("{card_path}/compact"), &Value::Object(body))
             .await
             .map_err(bad_gateway)?;
         return Ok(json!({ "status": "ok", "command": "compact" }));
@@ -16461,10 +16494,7 @@ async fn project_opencode_files(
         return Err(not_found());
     }
     let q = query.q.unwrap_or_default();
-    let path = format!(
-        "/api/fs/find?query={}&limit=20",
-        url_query_escape(q.trim())
-    );
+    let path = format!("/api/fs/find?query={}&limit=20", url_query_escape(q.trim()));
     Ok(Json(state.oc_get(&path).await?))
 }
 
@@ -16675,8 +16705,7 @@ async fn post_card_session_command(
     let delivery = validated_delivery(&payload)?;
     if name.trim().eq_ignore_ascii_case("help") {
         return Ok(Json(
-            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref())
-                .await?,
+            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref()).await?,
         ));
     }
     let project_id: String = row.get("project_id");
@@ -16827,8 +16856,7 @@ async fn post_coordinator_command(
     let delivery = validated_delivery(&payload)?;
     if name.trim().eq_ignore_ascii_case("help") {
         return Ok(Json(
-            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref())
-                .await?,
+            run_chat_slash_command(&state, "", &name, &text, &files, delivery.as_deref()).await?,
         ));
     }
     let local_session = ensure_active_coordinator_session(&state, &project_id).await?;
@@ -16967,7 +16995,10 @@ fn clean_generated_title(raw: &str) -> String {
     let mut title = raw.trim().to_owned();
     // Strip a leading Markdown heading marker / bullet / bold markers.
     title = title.trim_start_matches('#').trim().to_owned();
-    if let Some(rest) = title.strip_prefix("- ").or_else(|| title.strip_prefix("* ")) {
+    if let Some(rest) = title
+        .strip_prefix("- ")
+        .or_else(|| title.strip_prefix("* "))
+    {
         title = rest.trim().to_owned();
     }
     if let Some(rest) = title.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
@@ -16977,13 +17008,17 @@ fn clean_generated_title(raw: &str) -> String {
 }
 
 fn generated_task_from_json_value(value: &Value) -> Option<GeneratedTask> {
-    let title = payload_string_field(
-        value,
-        &["title", "task_title", "headline", "name"],
-    )?;
+    let title = payload_string_field(value, &["title", "task_title", "headline", "name"])?;
     let description = payload_string_field(
         value,
-        &["description", "summary", "body", "details", "markdown", "content"],
+        &[
+            "description",
+            "summary",
+            "body",
+            "details",
+            "markdown",
+            "content",
+        ],
     )
     .unwrap_or_default();
     let priority = payload_string_field(value, &["priority"]);
@@ -17091,14 +17126,15 @@ fn parse_generated_task_text(raw: &str, fallback_title: &str) -> GeneratedTask {
         let title_idx = lines
             .iter()
             .position(|l| label_value(l, &["title"]).is_some());
-        let desc_idx = lines.iter().position(|l| {
-            label_value(l, &["description", "summary", "desc"]).is_some()
-        });
+        let desc_idx = lines
+            .iter()
+            .position(|l| label_value(l, &["description", "summary", "desc"]).is_some());
         if let (Some(t_idx), Some(d_idx)) = (title_idx, desc_idx) {
             if d_idx > t_idx {
                 let title = label_value(lines[t_idx], &["title"]).unwrap_or_default();
                 let mut desc_parts: Vec<String> = Vec::new();
-                if let Some(first) = label_value(lines[d_idx], &["description", "summary", "desc"]) {
+                if let Some(first) = label_value(lines[d_idx], &["description", "summary", "desc"])
+                {
                     if !first.is_empty() {
                         desc_parts.push(first);
                     }
@@ -17483,10 +17519,8 @@ async fn get_card_session_permissions(
         .ok()
         .flatten();
     let project_directory = state.project_directory(&project_id).await?;
-    let location = permission_location_directory(
-        worktree_dir.as_deref(),
-        project_directory.as_deref(),
-    );
+    let location =
+        permission_location_directory(worktree_dir.as_deref(), project_directory.as_deref());
     let mut filtered: Vec<Value> = Vec::new();
     let mut scoped_error: Option<String> = None;
     match fetch_permission_requests(&state, location.as_deref()).await {
@@ -17551,14 +17585,9 @@ async fn reply_opencode_permission(
     }
 }
 
-fn push_question_item(
-    items: &mut Vec<Value>,
-    seen: &mut HashSet<String>,
-    item: Value,
-) {
+fn push_question_item(items: &mut Vec<Value>, seen: &mut HashSet<String>, item: Value) {
     let session_id =
-        pending_question_str(&item, &["sessionID", "sessionId", "session_id"])
-            .unwrap_or_default();
+        pending_question_str(&item, &["sessionID", "sessionId", "session_id"]).unwrap_or_default();
     let id = pending_question_str(&item, &["id", "requestID", "requestId", "formID"])
         .unwrap_or_default();
     if seen.insert(format!("{session_id}\0{id}")) {
@@ -17675,8 +17704,7 @@ async fn question_answer_object(
                 if text.is_empty() {
                     return Err(required());
                 }
-                let field_keys =
-                    pending_form_field_keys(state, session_id, request_id).await;
+                let field_keys = pending_form_field_keys(state, session_id, request_id).await;
                 let field_key = field_keys
                     .first()
                     .cloned()
@@ -17689,14 +17717,11 @@ async fn question_answer_object(
                 if values.is_empty() {
                     return Err(required());
                 }
-                let field_keys =
-                    pending_form_field_keys(state, session_id, request_id).await;
+                let field_keys = pending_form_field_keys(state, session_id, request_id).await;
                 let mut map = serde_json::Map::new();
                 for (index, entry) in values.iter().enumerate() {
                     if let Some(obj) = entry.as_object() {
-                        if let Some(field_key) =
-                            obj.get("key").and_then(Value::as_str)
-                        {
+                        if let Some(field_key) = obj.get("key").and_then(Value::as_str) {
                             let answered = obj
                                 .get("answer")
                                 .or_else(|| obj.get("value"))
@@ -17727,8 +17752,7 @@ async fn question_answer_object(
                 return Err(required());
             }
             other => {
-                let field_keys =
-                    pending_form_field_keys(state, session_id, request_id).await;
+                let field_keys = pending_form_field_keys(state, session_id, request_id).await;
                 let field_key = field_keys
                     .first()
                     .cloned()
@@ -18094,7 +18118,11 @@ fn landing_strategy_from_name(norm: &str) -> Option<LandingStrategy> {
     match norm {
         "merge" | "merge-commit" => Some(LandingStrategy::Merge),
         "squash" | "squash-merge" => Some(LandingStrategy::Squash),
-        "rebase-ff" | "rebase+ff" | "rebase-fast-forward" | "rebase" | "fast-forward"
+        "rebase-ff"
+        | "rebase+ff"
+        | "rebase-fast-forward"
+        | "rebase"
+        | "fast-forward"
         | "ff-only" => Some(LandingStrategy::RebaseFastForward),
         "mark-done-only" | "mark-done" | "markdoneonly" | "done-only" => {
             Some(LandingStrategy::MarkDoneOnly)
@@ -18289,9 +18317,9 @@ fn landing_setup_prompt_body(
             instr.origin.describe(),
             instr.source_path
         ),
-        LandingDiscovery::NeedsInput { reason, .. } => format!(
-            "No confident landing plan was discovered yet: {reason}"
-        ),
+        LandingDiscovery::NeedsInput { reason, .. } => {
+            format!("No confident landing plan was discovered yet: {reason}")
+        }
     };
     let clean = if settings.landing.require_clean_worktree {
         "required"
@@ -19249,9 +19277,9 @@ fn infer_landing_plan_strings(
         }
     };
     let add_strategy = |strategies: &mut Vec<LandingStrategy>,
-                            evidence: &mut Vec<String>,
-                            strategy: LandingStrategy,
-                            line: String| {
+                        evidence: &mut Vec<String>,
+                        strategy: LandingStrategy,
+                        line: String| {
         if !strategies.contains(&strategy) {
             strategies.push(strategy);
         }
@@ -19442,18 +19470,14 @@ fn infer_landing_plan_strings(
                     continue;
                 }
                 if let Some(phrase_end) = explicit_merge_phrase_end(&lower, at) {
-                    if !negated_before(&lower, at)
-                        && !merge_negated_after(&lower, phrase_end)
-                    {
+                    if !negated_before(&lower, at) && !merge_negated_after(&lower, phrase_end) {
                         // Semver/release context ("Merge commits are
                         // ignored by the semver tool") additionally
                         // suppresses the phrase when the same
                         // sentence names semver and the trailing
                         // clause says ignored/not-counted.
-                        let sentence_start = lower[..at]
-                            .rfind(['.', ';'])
-                            .map(|i| i + 1)
-                            .unwrap_or(0);
+                        let sentence_start =
+                            lower[..at].rfind(['.', ';']).map(|i| i + 1).unwrap_or(0);
                         let sentence_end = lower[phrase_end..]
                             .find(['.', ';'])
                             .map(|i| phrase_end + i)
@@ -19999,9 +20023,7 @@ async fn run_pre_landing_command(
             env: envs,
             timeout_secs,
             session_directory: main_dir.to_owned(),
-            session_target: WorkflowSessionTarget::ReuseOrNew(
-                reuse_session_id.map(str::to_owned),
-            ),
+            session_target: WorkflowSessionTarget::ReuseOrNew(reuse_session_id.map(str::to_owned)),
             retain_ephemeral_session: false,
             host_operation: None,
         },
@@ -20076,9 +20098,7 @@ async fn append_post_landing_command_step(
             env: envs,
             timeout_secs,
             session_directory: main_dir.to_owned(),
-            session_target: WorkflowSessionTarget::ReuseOrNew(
-                reuse_session_id.map(str::to_owned),
-            ),
+            session_target: WorkflowSessionTarget::ReuseOrNew(reuse_session_id.map(str::to_owned)),
             retain_ephemeral_session: false,
             host_operation: None,
         },
@@ -20110,7 +20130,11 @@ async fn append_post_landing_command_step(
                  completed and stays landed (remedy: fix the command configured as \
                  `landing.post_landing_command` in project settings and run it manually \
                  if needed)",
-                if outcome.timed_out { "timed out" } else { "failed" },
+                if outcome.timed_out {
+                    "timed out"
+                } else {
+                    "failed"
+                },
                 outcome.status,
                 workflow_session_label(&outcome)
             ));
@@ -20462,11 +20486,7 @@ fn landing_command_env(
 /// `main` / `main-checkout` uses the main checkout; any other value is a
 /// path (absolute or relative to the main checkout), supporting
 /// `{main}` / `{landing_worktree}` placeholders.
-fn resolve_test_working_directory(
-    raw: &str,
-    main_dir: &str,
-    landing_dir: &str,
-) -> String {
+fn resolve_test_working_directory(raw: &str, main_dir: &str, landing_dir: &str) -> String {
     let trimmed = raw.trim();
     let norm = trimmed.to_ascii_lowercase().replace(['_', ' '], "-");
     match norm.as_str() {
@@ -20853,14 +20873,8 @@ async fn build_landing_preview_with_host(
             "post_landing_session".to_owned(),
             json!(project_settings.landing.post_landing_session.as_str()),
         );
-        values.insert(
-            "test_working_directory".to_owned(),
-            json!(working_dir_raw),
-        );
-        values.insert(
-            "check_working_directory".to_owned(),
-            json!(working_dir_raw),
-        );
+        values.insert("test_working_directory".to_owned(), json!(working_dir_raw));
+        values.insert("check_working_directory".to_owned(), json!(working_dir_raw));
         values.insert(
             "test_working_directory_resolved".to_owned(),
             json!(working_dir_resolved),
@@ -20893,10 +20907,7 @@ async fn build_landing_preview_with_host(
             "auto_send_to_agent_on_failure".to_owned(),
             json!(project_settings.landing.send_to_agent_on_failure),
         );
-        values.insert(
-            "landing_settings".to_owned(),
-            settings_json.clone(),
-        );
+        values.insert("landing_settings".to_owned(), settings_json.clone());
     };
 
     let mut result = match discover_landing_via_host(
@@ -21050,7 +21061,9 @@ async fn build_landing_preview_with_host(
                     }
                     match instr.strategy {
                         LandingStrategy::RebaseFastForward => {
-                            steps.push("commit: rebased ticket commits fast-forward to main".to_owned());
+                            steps.push(
+                                "commit: rebased ticket commits fast-forward to main".to_owned(),
+                            );
                         }
                         LandingStrategy::Squash => {
                             steps.push(
@@ -21348,10 +21361,7 @@ async fn run_landing_with_host(
         .await;
         return;
     };
-    let worktree_stat = match host
-        .call("fs_stat", json!({ "path": worktree }))
-        .await
-    {
+    let worktree_stat = match host.call("fs_stat", json!({ "path": worktree })).await {
         Ok(result) => result,
         Err(err) => {
             fail_landing(
@@ -21419,13 +21429,18 @@ async fn run_landing_with_host(
     };
     let explicitly_configured = project_settings.landing.is_plan_configured() || explicit_files;
     if !project_settings.acknowledged && !explicitly_configured {
-        let discovery_preview =
-            match discover_landing_via_host(host, main_dir, &worktree, &layout, &project_settings)
-                .await
-            {
-                Ok(discovery) => discovery,
-                Err(err) => {
-                    fail_landing_step(
+        let discovery_preview = match discover_landing_via_host(
+            host,
+            main_dir,
+            &worktree,
+            &layout,
+            &project_settings,
+        )
+        .await
+        {
+            Ok(discovery) => discovery,
+            Err(err) => {
+                fail_landing_step(
                         state,
                         card_id,
                         &project_id,
@@ -21441,9 +21456,9 @@ async fn run_landing_with_host(
                         None,
                     )
                     .await;
-                    return;
-                }
-            };
+                return;
+            }
+        };
         let body = landing_setup_prompt_body(&project_id, &discovery_preview, &project_settings);
         post_landing_outcome_comment(&state.pool, card_id, &body).await;
         let mut acknowledged_settings = project_settings.clone();
@@ -21593,7 +21608,11 @@ async fn run_landing_with_host(
     // non-zero exit, dispatch failure or timeout aborts landing before
     // anything is merged: the card stays in Review `failed` and the
     // landing is safely retryable.
-    let pre_landing_command = project_settings.landing.pre_landing_command.trim().to_owned();
+    let pre_landing_command = project_settings
+        .landing
+        .pre_landing_command
+        .trim()
+        .to_owned();
     if !pre_landing_command.is_empty() {
         let hook_timeout_secs = state.pre_landing_command_timeout_secs;
         match run_pre_landing_command(
@@ -21752,10 +21771,7 @@ async fn run_landing_with_host(
 
     // Ticket branch: current worktree branch, or force-create
     // `board/<cardid8>` at the detached worktree HEAD.
-    let branch_result = match host
-        .call("git_branch", json!({ "dir": worktree }))
-        .await
-    {
+    let branch_result = match host.call("git_branch", json!({ "dir": worktree })).await {
         Ok(result) => result,
         Err(err) => {
             fail_landing_step(
@@ -21850,10 +21866,7 @@ async fn run_landing_with_host(
     // there is deliberately no blanket dirty check here: the merge and
     // tests run in an isolated landing worktree, and git itself refuses
     // the final fast-forward if dirty files in main would be overwritten.
-    let main_branch_result = match host
-        .call("git_branch", json!({ "dir": main_dir }))
-        .await
-    {
+    let main_branch_result = match host.call("git_branch", json!({ "dir": main_dir })).await {
         Ok(result) => result,
         Err(err) => {
             fail_landing_step(
@@ -21902,10 +21915,7 @@ async fn run_landing_with_host(
         return;
     }
 
-    let main_head_result = match host
-        .call("git_head", json!({ "dir": main_dir }))
-        .await
-    {
+    let main_head_result = match host.call("git_head", json!({ "dir": main_dir })).await {
         Ok(result) => result,
         Err(err) => {
             fail_landing_step(
@@ -21977,10 +21987,7 @@ async fn run_landing_with_host(
                     .join(", ")
             ));
         }
-        let ticket_head = match host
-            .call("git_head", json!({ "dir": worktree }))
-            .await
-        {
+        let ticket_head = match host.call("git_head", json!({ "dir": worktree })).await {
             Ok(result) if host_ok(&result) => {
                 let commit = host_path_field(&result, "commit");
                 (!commit.is_empty()).then_some(commit)
@@ -22278,8 +22285,8 @@ async fn run_landing_with_host(
     // pill and remedy; retrying after a human Approve re-runs the command.
     if instructions.strategy.uses_custom_command() {
         let strategy = instructions.strategy;
-        let command = effective_custom_landing_command(&instructions)
-            .filter(|cmd| !cmd.trim().is_empty());
+        let command =
+            effective_custom_landing_command(&instructions).filter(|cmd| !cmd.trim().is_empty());
         let Some(command) = command else {
             fail_landing_step(
                 state,
@@ -22323,10 +22330,7 @@ async fn run_landing_with_host(
                     .join(", ")
             ));
         }
-        let ticket_head = match host
-            .call("git_head", json!({ "dir": worktree }))
-            .await
-        {
+        let ticket_head = match host.call("git_head", json!({ "dir": worktree })).await {
             Ok(result) if host_ok(&result) => {
                 let commit = host_path_field(&result, "commit");
                 (!commit.is_empty()).then_some(commit)
@@ -22351,9 +22355,7 @@ async fn run_landing_with_host(
                 env: envs,
                 timeout_secs,
                 session_directory: main_dir.to_owned(),
-                session_target: WorkflowSessionTarget::ReuseOrNew(
-                    card_session_id.clone(),
-                ),
+                session_target: WorkflowSessionTarget::ReuseOrNew(card_session_id.clone()),
                 retain_ephemeral_session: false,
                 host_operation: None,
             },
@@ -22607,10 +22609,7 @@ async fn run_landing_with_host(
     }
 
     // Clean up a stale landing worktree/dir from a previous attempt.
-    match host
-        .call("fs_stat", json!({ "path": landing_dir }))
-        .await
-    {
+    match host.call("fs_stat", json!({ "path": landing_dir })).await {
         Ok(stat) if host_ok(&stat) && host_bool_field(&stat, "exists") => {
             cleanup_landing_worktree(host, main_dir, &landing_dir).await;
         }
@@ -22773,7 +22772,14 @@ async fn run_landing_with_host(
     // cannot wedge the serialized landing lock. Each command that runs is
     // a logged step.
     for command in &effective_test_commands {
-        let envs = landing_command_env(card_id, &branch, main_dir, &worktree, "", instructions.strategy.as_str());
+        let envs = landing_command_env(
+            card_id,
+            &branch,
+            main_dir,
+            &worktree,
+            "",
+            instructions.strategy.as_str(),
+        );
         let shared_host_session = host.cached_session.is_some();
         let test_session_target = match host.cached_resolved_target() {
             Some(target) => target,
@@ -22808,10 +22814,7 @@ async fn run_landing_with_host(
             }
             Ok(outcome) => {
                 let _ = host
-                    .call(
-                        "git_abort",
-                        json!({ "dir": landing_dir, "mode": "merge" }),
-                    )
+                    .call("git_abort", json!({ "dir": landing_dir, "mode": "merge" }))
                     .await;
                 cleanup_landing_worktree(host, main_dir, &landing_dir).await;
                 let detail = if outcome.output_tail.is_empty() {
@@ -22841,10 +22844,7 @@ async fn run_landing_with_host(
             }
             Err(err) => {
                 let _ = host
-                    .call(
-                        "git_abort",
-                        json!({ "dir": landing_dir, "mode": "merge" }),
-                    )
+                    .call("git_abort", json!({ "dir": landing_dir, "mode": "merge" }))
                     .await;
                 cleanup_landing_worktree(host, main_dir, &landing_dir).await;
                 fail_landing_step(
@@ -22925,10 +22925,7 @@ async fn run_landing_with_host(
         }
     }
 
-    let head_result = match host
-        .call("git_head", json!({ "dir": landing_dir }))
-        .await
-    {
+    let head_result = match host.call("git_head", json!({ "dir": landing_dir })).await {
         Ok(result) => result,
         Err(err) => {
             cleanup_landing_worktree(host, main_dir, &landing_dir).await;
@@ -22986,10 +22983,7 @@ async fn run_landing_with_host(
     // Fast-forward main, but only if it has not moved since landing
     // started. Git itself protects dirty overlapping files here;
     // unrelated dirty files in main are preserved untouched.
-    let main_head_result = match host
-        .call("git_head", json!({ "dir": main_dir }))
-        .await
-    {
+    let main_head_result = match host.call("git_head", json!({ "dir": main_dir })).await {
         Ok(result) => result,
         Err(err) => json!({ "ok": false, "output": err }),
     };
@@ -23017,7 +23011,11 @@ async fn run_landing_with_host(
                  expected {}); refusing to fast-forward. {}",
                 detail,
                 main_head0,
-                if main_head_ok { "" } else { main_head_out.trim() }
+                if main_head_ok {
+                    ""
+                } else {
+                    main_head_out.trim()
+                }
             ),
             "approve again so landing retries against the new main HEAD; \
              landing is safely retryable",
@@ -23265,16 +23263,14 @@ async fn start_landing_for_review_card(
         .try_get::<Option<String>, _>("landing_status")
         .ok()
         .flatten();
-    let project_directory: Option<String> = sqlx::query_scalar::<_, String>(
-        "SELECT directory FROM projects WHERE id = ?",
-    )
-    .bind(&project_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    let project_directory: Option<String> =
+        sqlx::query_scalar::<_, String>("SELECT directory FROM projects WHERE id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?;
     let project_dir_text = project_directory.as_deref().unwrap_or("");
-    let approval_host_ctx =
-        HostOperationContext::for_project(&project_id, project_dir_text);
+    let approval_host_ctx = HostOperationContext::for_project(&project_id, project_dir_text);
     let container_visible = directory_is_visible(state, &approval_host_ctx, project_dir_text).await;
     let has_worktree = worktree_dir
         .as_deref()
@@ -23654,7 +23650,10 @@ async fn landing_choice_card(
         .ok_or_else(|| internal_error("project not found"))?;
 
     // Cancel: clear the pill, stay in Review, write nothing.
-    let cancel = payload.get("cancel").and_then(Value::as_bool).unwrap_or(false)
+    let cancel = payload
+        .get("cancel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
         || payload
             .get("choice")
             .and_then(Value::as_str)
@@ -23672,14 +23671,12 @@ async fn landing_choice_card(
         )
         .await;
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
-            "UPDATE cards SET landing_status = NULL, updated_at = ? WHERE id = ?",
-        )
-        .bind(&now)
-        .bind(&card_id)
-        .execute(&state.pool)
-        .await
-        .map_err(internal_error)?;
+        sqlx::query("UPDATE cards SET landing_status = NULL, updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&card_id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal_error)?;
         publish_board_changed(&state, &project_id, Some(&card_id));
         let updated = updated_card_json(&state, &card_id).await?;
         return Ok((StatusCode::OK, Json(updated)).into_response());
@@ -24136,25 +24133,24 @@ async fn create_card_comment(
     }
     // Token comments are attributed to the agent slug, not a user row
     // (author_id stays NULL, like Coordinator outcome comments).
-    let (author_id, author_name): (Option<String>, String) =
-        if let Some(scope) = &user.api_token {
-            let card_agent_slug: Option<String> = card_row.get("agent_slug");
-            let name = scope
-                .agent_slug
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| card_agent_slug.filter(|s| !s.trim().is_empty()))
-                .unwrap_or_else(|| "agent".to_owned());
-            (None, name)
-        } else {
-            let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
-                .bind(&user.id)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(internal_error)?
-                .unwrap_or_else(|| user.name.clone());
-            (Some(user.id.clone()), name)
-        };
+    let (author_id, author_name): (Option<String>, String) = if let Some(scope) = &user.api_token {
+        let card_agent_slug: Option<String> = card_row.get("agent_slug");
+        let name = scope
+            .agent_slug
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| card_agent_slug.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "agent".to_owned());
+        (None, name)
+    } else {
+        let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
+            .bind(&user.id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal_error)?
+            .unwrap_or_else(|| user.name.clone());
+        (Some(user.id.clone()), name)
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     sqlx::query(
@@ -24309,12 +24305,9 @@ async fn upload_attachment(
             .is_some_and(|b| *b == b'{');
 
     let (raw_filename, declared_type, data): (Option<String>, String, Vec<u8>) = if is_json {
-        let payload: Value = serde_json::from_slice(&body)
-            .map_err(|_| bad_request("invalid JSON body"))?;
-        let filename = payload_string_field(
-            &payload,
-            &["filename", "file_name", "name"],
-        );
+        let payload: Value =
+            serde_json::from_slice(&body).map_err(|_| bad_request("invalid JSON body"))?;
+        let filename = payload_string_field(&payload, &["filename", "file_name", "name"]);
         let mut content_type = payload_string_field(
             &payload,
             &["content_type", "contentType", "mime_type", "mimeType"],
@@ -24350,15 +24343,12 @@ async fn upload_attachment(
         .map_err(|_| bad_request("invalid base64 data"))?;
         (filename, content_type, decoded)
     } else {
-        let filename = query
-            .filename
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                headers
-                    .get("x-filename")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
-            });
+        let filename = query.filename.filter(|s| !s.trim().is_empty()).or_else(|| {
+            headers
+                .get("x-filename")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        });
         (filename, header_content_type.clone(), body.to_vec())
     };
 
@@ -24479,12 +24469,10 @@ async fn get_card_attachment(
     AxumPath((card_id, attachment_id)): AxumPath<(String, String)>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     scoped_card_row(&state, &user, &card_id).await?;
-    let row = sqlx::query(
-        &format!(
-            "SELECT {ATTACHMENT_METADATA_COLUMNS}, data FROM card_attachments \
+    let row = sqlx::query(&format!(
+        "SELECT {ATTACHMENT_METADATA_COLUMNS}, data FROM card_attachments \
              WHERE id = ? AND card_id = ?"
-        ),
-    )
+    ))
     .bind(&attachment_id)
     .bind(&card_id)
     .fetch_optional(&state.pool)
@@ -24510,10 +24498,7 @@ async fn get_card_attachment(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static("default-src 'none'; sandbox"),
             ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
         ],
         axum::body::Bytes::from(data),
     ))
@@ -24828,12 +24813,7 @@ async fn request_changes_card(
 /// clear every dispatch field so the next tick redispatches, and post an
 /// outcome comment naming the reason. The caller owns the list/pin/model
 /// UPDATE; this only clears session state.
-async fn abandon_card_session(
-    state: &AppState,
-    card_id: &str,
-    old_session_id: &str,
-    reason: &str,
-) {
+async fn abandon_card_session(state: &AppState, card_id: &str, old_session_id: &str, reason: &str) {
     cancel_pending_forms_best_effort(state, old_session_id).await;
     if let Err(err) = interrupt_session_tree(state, old_session_id).await {
         tracing::warn!("upstream interrupt failed for abandoned session {old_session_id}: {err}");
@@ -24863,7 +24843,11 @@ async fn abandon_card_session(
 /// Whether a card row is in Ready-pending-acceptance (session assigned,
 /// never seen active) or Blocked — the states where changing the pin/model
 /// or moving back to Ready must abandon the old session.
-fn card_is_pending_or_blocked(kind: Option<&str>, session_id: Option<&str>, seen_active: i64) -> bool {
+fn card_is_pending_or_blocked(
+    kind: Option<&str>,
+    session_id: Option<&str>,
+    seen_active: i64,
+) -> bool {
     match kind {
         Some("blocked") => true,
         Some("ready") => {
@@ -24900,16 +24884,18 @@ async fn retry_card(
     // acceptance (session assigned, never seen active) can also be
     // restarted from the drawer — it abandons the dead session and the
     // next tick redispatches. A plain Ready card (no session) still 400s.
-    if !card_is_pending_or_blocked(kind.as_deref(), old_session_id_pre.as_deref(), seen_active_pre) {
+    if !card_is_pending_or_blocked(
+        kind.as_deref(),
+        old_session_id_pre.as_deref(),
+        seen_active_pre,
+    ) {
         return Err(bad_request("card is not blocked"));
     }
     // Retrying abandons the old session. When it was paused on an agent
     // question, cancel the pending form upstream and kill its token so
     // the orphaned session cannot linger (or act) after the retry.
     let old_session_id: Option<String> = row.get("session_id");
-    if let Some(old_session_id) =
-        old_session_id.filter(|s| !s.trim().is_empty())
-    {
+    if let Some(old_session_id) = old_session_id.filter(|s| !s.trim().is_empty()) {
         cancel_pending_forms_best_effort(&state, &old_session_id).await;
         if let Err(err) = interrupt_session_tree(&state, &old_session_id).await {
             tracing::warn!("upstream interrupt failed for session {old_session_id}: {err}");
@@ -25239,9 +25225,12 @@ fn assistant_step_has_progress_signals(item: &Value) -> bool {
     {
         return true;
     }
-    assistant_item_parts(item)
-        .iter()
-        .any(|part| matches!(part.get("type").and_then(Value::as_str), Some("tool" | "reasoning")))
+    assistant_item_parts(item).iter().any(|part| {
+        matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("tool" | "reasoning")
+        )
+    })
 }
 
 fn item_created(item: &Value) -> Option<f64> {
@@ -25373,10 +25362,7 @@ impl ReplyBaseline {
                 .get("assistant_texts")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize,
-            idle_items: value
-                .get("idle_items")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize,
+            idle_items: value.get("idle_items").and_then(Value::as_u64).unwrap_or(0) as usize,
         }
     }
 }
@@ -25386,7 +25372,9 @@ fn item_is_new(item: &Value, baseline: &ReplyBaseline) -> bool {
         return !baseline.ids.contains(id);
     }
     match item_created(item) {
-        Some(created) => baseline.newest_created.is_none_or(|newest| created > newest),
+        Some(created) => baseline
+            .newest_created
+            .is_none_or(|newest| created > newest),
         None => false,
     }
 }
@@ -25477,8 +25465,7 @@ fn flattened_assistant_parts<'a>(items: impl IntoIterator<Item = &'a Value>) -> 
 fn has_new_idle_item(value: &Value, baseline: &ReplyBaseline) -> bool {
     if baseline.anchored() {
         message_items(value).into_iter().any(|item| {
-            item.get("type").and_then(Value::as_str) == Some("idle")
-                && item_is_new(item, baseline)
+            item.get("type").and_then(Value::as_str) == Some("idle") && item_is_new(item, baseline)
         })
     } else {
         count_idle_items(value) > baseline.idle_items
@@ -25604,7 +25591,9 @@ fn actions_from_value(value: &Value) -> Option<Vec<Value>> {
     if let Some(actions) = value.get("actions").and_then(Value::as_array) {
         return Some(normalize_actions(actions.clone()));
     }
-    value.as_array().map(|actions| normalize_actions(actions.clone()))
+    value
+        .as_array()
+        .map(|actions| normalize_actions(actions.clone()))
 }
 
 /// Close any containers left open at EOF (the live OPENCO-18 failure:
@@ -25676,8 +25665,7 @@ fn salvage_actions(text: &str) -> (Vec<Value>, Option<usize>) {
         if idx >= bytes.len() || bytes[idx] == b']' {
             break;
         }
-        let mut stream =
-            serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
         match stream.next() {
             Some(Ok(value)) => {
                 let normalized = normalize_action(value);
@@ -25812,12 +25800,10 @@ fn parse_bare_reply_actions(reply_raw: &str) -> (String, ParsedReplyActions) {
             continue;
         }
         let fragment = &reply_raw[start..];
-        let mut stream =
-            serde_json::Deserializer::from_str(fragment).into_iter::<Value>();
+        let mut stream = serde_json::Deserializer::from_str(fragment).into_iter::<Value>();
         match stream.next() {
             Some(Ok(value)) => {
-                let actions = if let Some(actions) =
-                    value.get("actions").and_then(Value::as_array)
+                let actions = if let Some(actions) = value.get("actions").and_then(Value::as_array)
                 {
                     Some(normalize_actions(actions.clone()))
                 } else if value.as_array().is_some_and(|items| {
@@ -25830,7 +25816,9 @@ fn parse_bare_reply_actions(reply_raw: &str) -> (String, ParsedReplyActions) {
                                 .is_some_and(|s| !s.is_empty())
                         })
                 }) {
-                    value.as_array().map(|items| normalize_actions(items.clone()))
+                    value
+                        .as_array()
+                        .map(|items| normalize_actions(items.clone()))
                 } else {
                     None
                 };
@@ -25855,9 +25843,7 @@ fn parse_bare_reply_actions(reply_raw: &str) -> (String, ParsedReplyActions) {
                     let parsed = parse_actions_block(fragment);
                     if !parsed.actions.is_empty() || parsed.error.is_some() {
                         let (_, consumed) = salvage_actions(fragment);
-                        let mut end = consumed
-                            .map(|used| start + used)
-                            .unwrap_or(reply_raw.len());
+                        let mut end = consumed.map(|used| start + used).unwrap_or(reply_raw.len());
                         // Also strip a directly following `]`/`}` the
                         // salvage stopped short of.
                         while end < reply_raw.len()
@@ -25865,10 +25851,9 @@ fn parse_bare_reply_actions(reply_raw: &str) -> (String, ParsedReplyActions) {
                         {
                             end += 1;
                         }
-                        let reply_text =
-                            format!("{}{}", &reply_raw[..start], &reply_raw[end..])
-                                .trim()
-                                .to_owned();
+                        let reply_text = format!("{}{}", &reply_raw[..start], &reply_raw[end..])
+                            .trim()
+                            .to_owned();
                         return (reply_text, parsed);
                     }
                     return (
@@ -25975,14 +25960,12 @@ async fn fetch_card_in_project(
     if row.is_some() {
         return Ok(row);
     }
-    sqlx::query(
-        "SELECT * FROM cards WHERE project_id = ? AND upper(ticket_key) = upper(?)",
-    )
-    .bind(project_id)
-    .bind(card_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|err| err.to_string())
+    sqlx::query("SELECT * FROM cards WHERE project_id = ? AND upper(ticket_key) = upper(?)")
+        .bind(project_id)
+        .bind(card_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 fn action_str<'a>(action: &'a Value, key: &str) -> Option<&'a str> {
@@ -26503,8 +26486,13 @@ async fn apply_move_card_action(
             .flatten()
             .filter(|s| !s.trim().is_empty());
         if let Some(old_session) = old_session.as_deref() {
-            abandon_card_session(state, &card_id, old_session, "moved from Blocked back to Ready")
-                .await;
+            abandon_card_session(
+                state,
+                &card_id,
+                old_session,
+                "moved from Blocked back to Ready",
+            )
+            .await;
             Some(old_session.to_owned())
         } else {
             None
@@ -26548,12 +26536,9 @@ async fn apply_assign_agent_action(
         .ok()
         .flatten()
         .unwrap_or(0);
-    let old_kind: Option<String> = card_list_kind(
-        &state.pool,
-        &_row.get::<String, _>("list_id"),
-    )
-    .await
-    .map_err(|err| format!("{err:?}"))?;
+    let old_kind: Option<String> = card_list_kind(&state.pool, &_row.get::<String, _>("list_id"))
+        .await
+        .map_err(|err| format!("{err:?}"))?;
     let slug_or_id = action_str_first(action, &["agent_slug", "slug", "agent", "agent_id"])
         .ok_or_else(|| "agent not found".to_owned())?
         .trim()
@@ -26609,8 +26594,11 @@ async fn apply_assign_agent_action(
     // session so the next tick redispatches with the new pin (mirrors
     // patch_card).
     let abandoned_session = if old_pinned_agent_id.as_deref() != Some(agent_id.as_str())
-        && card_is_pending_or_blocked(old_kind.as_deref(), old_session_id.as_deref(), old_seen_active)
-    {
+        && card_is_pending_or_blocked(
+            old_kind.as_deref(),
+            old_session_id.as_deref(),
+            old_seen_active,
+        ) {
         if let Some(old_session) = old_session_id.as_deref() {
             abandon_card_session(
                 state,
@@ -26682,8 +26670,11 @@ async fn apply_assign_model_action(
     .await
     .map_err(|err| err.to_string())?;
     let abandoned_session = if card_model != old_model
-        && card_is_pending_or_blocked(old_kind.as_deref(), old_session_id.as_deref(), old_seen_active)
-    {
+        && card_is_pending_or_blocked(
+            old_kind.as_deref(),
+            old_session_id.as_deref(),
+            old_seen_active,
+        ) {
         if let Some(old_session) = old_session_id.as_deref() {
             abandon_card_session(
                 state,
@@ -26734,10 +26725,9 @@ async fn apply_restart_card_action(
         .await?
         .ok_or_else(|| "card not found".to_owned())?;
     let card_id: String = row.get("id");
-    let old_kind: Option<String> =
-        card_list_kind(&state.pool, &row.get::<String, _>("list_id"))
-            .await
-            .map_err(|err| format!("{err:?}"))?;
+    let old_kind: Option<String> = card_list_kind(&state.pool, &row.get::<String, _>("list_id"))
+        .await
+        .map_err(|err| format!("{err:?}"))?;
     let old_session_id: Option<String> = row
         .try_get::<Option<String>, _>("session_id")
         .ok()
@@ -26748,14 +26738,25 @@ async fn apply_restart_card_action(
         .ok()
         .flatten()
         .unwrap_or(0);
-    let attempts: i64 = row.try_get::<Option<i64>, _>("attempts").ok().flatten().unwrap_or(0);
-    if !card_is_pending_or_blocked(old_kind.as_deref(), old_session_id.as_deref(), old_seen_active) {
+    let attempts: i64 = row
+        .try_get::<Option<i64>, _>("attempts")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if !card_is_pending_or_blocked(
+        old_kind.as_deref(),
+        old_session_id.as_deref(),
+        old_seen_active,
+    ) {
         return Err(
             "card is not stuck in pending acceptance or Blocked; restart_card only recovers a dispatched-but-never-started (pending acceptance) or Blocked card"
                 .to_owned(),
         );
     }
-    let force = action.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let force = action
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if attempts >= 3 && !force {
         return Err(format!(
             "card has already been attempted {attempts} times; ask the user before restarting again, or pass force:true"
@@ -26765,8 +26766,7 @@ async fn apply_restart_card_action(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            "coordinator recovery: dispatched session never started / produced no output"
-                .to_owned()
+            "coordinator recovery: dispatched session never started / produced no output".to_owned()
         });
     // Clear pin + ticket model to the default build agent and move to
     // Ready (appended), then abandon the old session.
@@ -27303,13 +27303,8 @@ async fn apply_project_settings_action(
             .fetch_optional(&state.pool)
             .await
             .map_err(|err| err.to_string())?;
-    let api = project_settings_api_json(
-        state,
-        Some(project_id),
-        main_dir.as_deref(),
-        &updated,
-    )
-    .await;
+    let api =
+        project_settings_api_json(state, Some(project_id), main_dir.as_deref(), &updated).await;
     Ok(json!({
         "op": action_op(action),
         "status": "ok",
@@ -27408,7 +27403,9 @@ async fn apply_chat_action(
                 .await
                 .unwrap_or_else(|err| action_error(&op, err))
         }
-        "update_ticket_start" | "set_ticket_start" | "update_ticket_start_settings"
+        "update_ticket_start"
+        | "set_ticket_start"
+        | "update_ticket_start_settings"
         | "configure_ticket_start" => {
             apply_project_settings_action(state, project_id, action, Some("ticket_start"))
                 .await
@@ -27547,10 +27544,7 @@ async fn fetch_coordinator_turn(
 /// The human whose board-actions a turn applies (e.g. `create_card` owner).
 /// Recovered from the turn's persisted user message so the reconciler (no
 /// `AuthUser` in scope) applies actions exactly like the original send did.
-async fn coordinator_turn_user(
-    state: &AppState,
-    user_message_id: Option<&str>,
-) -> AuthUser {
+async fn coordinator_turn_user(state: &AppState, user_message_id: Option<&str>) -> AuthUser {
     let mut user = AuthUser {
         id: String::new(),
         email: String::new(),
@@ -29452,13 +29446,11 @@ async fn activate_coordinator_session(
     local_id: &str,
 ) -> Result<CoordinatorSessionInfo, (StatusCode, Json<Value>)> {
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "UPDATE coordinator_chat_sessions SET is_active = 0 WHERE project_id = ?",
-    )
-    .bind(project_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    sqlx::query("UPDATE coordinator_chat_sessions SET is_active = 0 WHERE project_id = ?")
+        .bind(project_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
     sqlx::query(
         "UPDATE coordinator_chat_sessions SET is_active = 1, updated_at = ? \
          WHERE project_id = ? AND id = ?",
@@ -29485,23 +29477,20 @@ async fn create_new_coordinator_session(
     project_id: &str,
 ) -> Result<(CoordinatorSessionInfo, bool), (StatusCode, Json<Value>)> {
     let active = ensure_active_coordinator_session(state, project_id).await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM chat_messages WHERE coordinator_session_id = ?",
-    )
-    .bind(&active.id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_messages WHERE coordinator_session_id = ?")
+            .bind(&active.id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
     if count == 0 && active.session_id.is_none() {
         return Ok((active, false));
     }
-    sqlx::query(
-        "UPDATE coordinator_chat_sessions SET is_active = 0 WHERE project_id = ?",
-    )
-    .bind(project_id)
-    .execute(&state.pool)
-    .await
-    .map_err(internal_error)?;
+    sqlx::query("UPDATE coordinator_chat_sessions SET is_active = 0 WHERE project_id = ?")
+        .bind(project_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_error)?;
     let info = insert_coordinator_session(state, project_id, None).await?;
     sync_coordinator_active_pointer(state, project_id, None).await?;
     Ok((info, true))
@@ -30518,12 +30507,9 @@ async fn get_coordinator_chat_inbox(
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
-    let target = coordinator_chat_target(
-        &state,
-        &project_id,
-        query.coordinator_session_id.as_deref(),
-    )
-    .await?;
+    let target =
+        coordinator_chat_target(&state, &project_id, query.coordinator_session_id.as_deref())
+            .await?;
     let Some(session_id) = target.session_id else {
         return Ok(Json(json!({ "session_id": Value::Null, "items": [] })));
     };
@@ -30552,12 +30538,9 @@ async fn post_coordinator_chat_inbox_cancel(
     if !state.project_exists(&project_id).await? {
         return Err(not_found());
     }
-    let target = coordinator_chat_target(
-        &state,
-        &project_id,
-        query.coordinator_session_id.as_deref(),
-    )
-    .await?;
+    let target =
+        coordinator_chat_target(&state, &project_id, query.coordinator_session_id.as_deref())
+            .await?;
     let Some(session_id) = target.session_id else {
         return Err(bad_request(
             "no session for this project's coordinator chat",
@@ -30634,10 +30617,7 @@ async fn interrupt_coordinator_chat(
         return Err(bad_request("no session for coordinator chat"));
     };
     state
-        .oc_post(
-            &format!("/api/session/{session_id}/interrupt"),
-            &json!({}),
-        )
+        .oc_post(&format!("/api/session/{session_id}/interrupt"), &json!({}))
         .await
         .map_err(bad_gateway)?;
     Ok(Json(json!({ "status": "interrupted" })))
@@ -30698,9 +30678,7 @@ async fn put_coordinator_chat_settings(
     let model_id = normalized_setting(&payload, "model_id");
     let variant = normalized_setting(&payload, "variant");
     if provider_id.is_some() != model_id.is_some() {
-        return Err(bad_request(
-            "provider_id and model_id must be set together",
-        ));
+        return Err(bad_request("provider_id and model_id must be set together"));
     }
     let existing_row = sqlx::query(
         "SELECT session_id, provider_id, model_id, variant, agent_slug \
@@ -30710,20 +30688,25 @@ async fn put_coordinator_chat_settings(
     .fetch_optional(&state.pool)
     .await
     .map_err(internal_error)?;
-    let (existing_session_id, existing_provider_id, existing_model_id, existing_variant, existing_agent_slug) =
-        match existing_row {
-            Some(row) => (
-                row.get::<Option<String>, _>("session_id")
-                    .filter(|s| !s.trim().is_empty()),
-                row.get::<Option<String>, _>("provider_id"),
-                row.get::<Option<String>, _>("model_id"),
-                row.get::<Option<String>, _>("variant"),
-                row.get::<Option<String>, _>("agent_slug")
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty()),
-            ),
-            None => (None, None, None, None, None),
-        };
+    let (
+        existing_session_id,
+        existing_provider_id,
+        existing_model_id,
+        existing_variant,
+        existing_agent_slug,
+    ) = match existing_row {
+        Some(row) => (
+            row.get::<Option<String>, _>("session_id")
+                .filter(|s| !s.trim().is_empty()),
+            row.get::<Option<String>, _>("provider_id"),
+            row.get::<Option<String>, _>("model_id"),
+            row.get::<Option<String>, _>("variant"),
+            row.get::<Option<String>, _>("agent_slug")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        ),
+        None => (None, None, None, None, None),
+    };
     // Settings fields are independent: a payload that omits the
     // provider/model keys (e.g. an agent_slug-only update) preserves the
     // stored model triple, and a payload that omits `agent_slug`
@@ -30735,11 +30718,7 @@ async fn put_coordinator_chat_settings(
     let (effective_provider_id, effective_model_id, effective_variant) = if model_keys_present {
         (provider_id.clone(), model_id.clone(), variant.clone())
     } else {
-        (
-            existing_provider_id,
-            existing_model_id,
-            existing_variant,
-        )
+        (existing_provider_id, existing_model_id, existing_variant)
     };
     let agent_slug = if payload.get("agent_slug").is_some() {
         normalized_setting(&payload, "agent_slug")
@@ -30800,9 +30779,7 @@ async fn put_coordinator_chat_settings(
 /// base64-charset string (`=` only as trailing padding) whose decoded size
 /// (estimated as len*3/4) is at most 2MB. Shared by coordinator chat and
 /// card-session prompts (chat parity 5/6).
-fn validated_prompt_files(
-    payload: &Value,
-) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
+fn validated_prompt_files(payload: &Value) -> Result<Vec<Value>, (StatusCode, Json<Value>)> {
     let mut chat_files: Vec<Value> = Vec::new();
     if let Some(files_value) = payload.get("files") {
         if !files_value.is_null() {
@@ -30822,18 +30799,14 @@ fn validated_prompt_files(
                     match ch {
                         'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' => {
                             if seen_padding {
-                                return Err(bad_request(
-                                    "files[].data_base64 is not valid base64",
-                                ));
+                                return Err(bad_request("files[].data_base64 is not valid base64"));
                             }
                         }
                         '=' => {
                             seen_padding = true;
                         }
                         _ => {
-                            return Err(bad_request(
-                                "files[].data_base64 is not valid base64",
-                            ));
+                            return Err(bad_request("files[].data_base64 is not valid base64"));
                         }
                     }
                 }
@@ -31175,9 +31148,7 @@ impl CoordinatorBoardSnapshot {
             .unwrap_or(legacy_done_count);
         let settings = value
             .get("settings")
-            .and_then(|raw| {
-                apply_project_settings_patch(&ProjectSettings::default(), raw).ok()
-            })
+            .and_then(|raw| apply_project_settings_patch(&ProjectSettings::default(), raw).ok())
             .unwrap_or_default();
         Some(Self {
             cards,
@@ -31293,10 +31264,18 @@ fn coordinator_card_changes(old: &CoordinatorCardSnap, card: &CoordinatorCardSna
         ));
     }
     let was_pending = old.kind == "ready"
-        && old.session_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        && old
+            .session_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
         && !old.session_seen_active;
     let is_pending = card.kind == "ready"
-        && card.session_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        && card
+            .session_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
         && !card.session_seen_active;
     if is_pending && !was_pending {
         changes.push("now pending acceptance (dispatched, never seen active)".to_owned());
@@ -31506,12 +31485,7 @@ async fn fetch_stored_coordinator_messages(
     match rows {
         Ok(rows) => rows
             .iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("role"),
-                    row.get::<String, _>("body"),
-                )
-            })
+            .map(|row| (row.get::<String, _>("role"), row.get::<String, _>("body")))
             .collect(),
         Err(err) => {
             tracing::warn!("failed to load stored coordinator messages: {err}");
@@ -31688,7 +31662,9 @@ async fn mint_coordinator_cli_token(
     .execute(&state.pool)
     .await
     {
-        tracing::warn!("failed to revoke prior coordinator CLI tokens for session {session_id}: {err}");
+        tracing::warn!(
+            "failed to revoke prior coordinator CLI tokens for session {session_id}: {err}"
+        );
         return None;
     }
     match mint_api_token(&state.pool, project_id, None, Some(session_id), None).await {
@@ -31790,9 +31766,9 @@ fn coordinator_transcript_divergence(
             .map(|(_, body)| body.as_str())
             .collect();
         if !probe.is_empty()
-            && !stored_bodies.iter().any(|body| {
-                body.contains(&probe) || first_line_excerpt(body, 80) == probe
-            })
+            && !stored_bodies
+                .iter()
+                .any(|body| body.contains(&probe) || first_line_excerpt(body, 80) == probe)
         {
             notes.push(
                 "the upstream transcript has a newer coordinator reply that is not in the stored board messages"
@@ -31846,22 +31822,18 @@ async fn post_coordinator_chat(
     .fetch_optional(&state.pool)
     .await
     .map_err(internal_error)?;
-    let (
-        stored_provider_id,
-        stored_model_id,
-        stored_variant,
-        stored_agent_slug,
-    ) = match existing_row {
-        Some(row) => (
-            row.get::<Option<String>, _>("provider_id"),
-            row.get::<Option<String>, _>("model_id"),
-            row.get::<Option<String>, _>("variant"),
-            row.get::<Option<String>, _>("agent_slug")
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-        ),
-        None => (None, None, None, None),
-    };
+    let (stored_provider_id, stored_model_id, stored_variant, stored_agent_slug) =
+        match existing_row {
+            Some(row) => (
+                row.get::<Option<String>, _>("provider_id"),
+                row.get::<Option<String>, _>("model_id"),
+                row.get::<Option<String>, _>("variant"),
+                row.get::<Option<String>, _>("agent_slug")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+            ),
+            None => (None, None, None, None),
+        };
     let desired_agent = stored_agent_slug.as_deref().unwrap_or("build").to_owned();
     // Session: the active local coordinator session (or the one named by
     // an optional `coordinator_session_id`, which is activated first).
@@ -31950,11 +31922,7 @@ async fn post_coordinator_chat(
             state
                 .oc_post(
                     &format!("/api/session/{session_id}/model"),
-                    &coordinator_chat_model_body(
-                        provider_id,
-                        model_id,
-                        stored_variant.as_deref(),
-                    ),
+                    &coordinator_chat_model_body(provider_id, model_id, stored_variant.as_deref()),
                 )
                 .await
                 .map_err(bad_gateway)?;
@@ -32018,9 +31986,8 @@ async fn post_coordinator_chat(
         &upstream_assistant_texts,
         priming_present,
     );
-    let full_prime = created_new_session
-        || message_items(&baseline_value).is_empty()
-        || priming_lost;
+    let full_prime =
+        created_new_session || message_items(&baseline_value).is_empty() || priming_lost;
     // A full prime on an already-existing upstream session is a re-prime:
     // the instructions are sent upstream for continuity but they are
     // internal priming, never visible board context. Only a genuinely new
@@ -32039,13 +32006,12 @@ async fn post_coordinator_chat(
     // A still-valid token is left alone (no churn on ordinary turns).
     let token_status = coordinator_cli_token_status(&state, &session_id).await;
     let token_expiry_note = !full_prime && token_status != CoordinatorTokenStatus::Valid;
-    let coordinator_cli_token: Option<String> = if full_prime
-        || token_status != CoordinatorTokenStatus::Valid
-    {
-        mint_coordinator_cli_token(&state, &project_id, &session_id).await
-    } else {
-        None
-    };
+    let coordinator_cli_token: Option<String> =
+        if full_prime || token_status != CoordinatorTokenStatus::Valid {
+            mint_coordinator_cli_token(&state, &project_id, &session_id).await
+        } else {
+            None
+        };
 
     let host = headers
         .get(header::HOST)
@@ -32152,9 +32118,9 @@ async fn post_coordinator_chat(
         // Follow-up turn: compact delta (or fresh snapshot) only — no
         // system prompt resend. With no changes, a valid token and no
         // divergence this stays empty, exactly as before OPENCO-35.
-        let delta_lines = previous_snapshot.as_ref().map(|previous| {
-            coordinator_board_delta_lines(previous, &board_snapshot)
-        });
+        let delta_lines = previous_snapshot
+            .as_ref()
+            .map(|previous| coordinator_board_delta_lines(previous, &board_snapshot));
         let mut followup_context = String::new();
         if !divergence_notes.is_empty() {
             followup_context.push_str(&format!(
@@ -32167,9 +32133,7 @@ async fn post_coordinator_chat(
         } else {
             match &delta_lines {
                 Some(lines) if !lines.is_empty() => {
-                    followup_context.push_str(
-                        "Board changes since your last turn (delta):\n",
-                    );
+                    followup_context.push_str("Board changes since your last turn (delta):\n");
                     for line in lines {
                         followup_context.push_str(line);
                         followup_context.push('\n');
@@ -32186,10 +32150,8 @@ async fn post_coordinator_chat(
                     // the lines below are the same compact card lines
                     // (done cards omitted, with the count summary).
                     followup_context.push_str(&coordinator_snapshot_card_lines(&board_snapshot));
-                    followup_context.push_str(&format!(
-                        "Agents: {}\n",
-                        board_snapshot.agents.join(", ")
-                    ));
+                    followup_context
+                        .push_str(&format!("Agents: {}\n", board_snapshot.agents.join(", ")));
                     // With no stored snapshot the coordinator has no prior
                     // settings context to diff against, so send them once.
                     followup_context.push_str(&format!(
@@ -32507,8 +32469,7 @@ async fn post_coordinator_chat(
                     }
                     let active = fetch_active_set(&state).await;
                     let session_left = matches!(&active, Some(set) if !set.contains(&session_id));
-                    let has_signals =
-                        newest_step.is_some_and(assistant_step_has_progress_signals);
+                    let has_signals = newest_step.is_some_and(assistant_step_has_progress_signals);
                     // Never finish while the newest step is in flight —
                     // not on the session leaving the active set (it can
                     // lag/vanish between steps) and not on stability.
@@ -32621,21 +32582,26 @@ async fn post_coordinator_chat(
     // in-flight human marker before finalize so an automatic retry spawned for
     // THIS turn's malformed reply is not mistaken for a newer human turn.
     drop(human_turn_guard);
-    let finalized =
-        finalize_coordinator_turn(&state, &turn_id, &reply_raw, !capture_timed_out, &captured_parts).await?;
+    let finalized = finalize_coordinator_turn(
+        &state,
+        &turn_id,
+        &reply_raw,
+        !capture_timed_out,
+        &captured_parts,
+    )
+    .await?;
     let (reply_text, actions_applied) = match finalized {
         Some(finalized) => (finalized.reply_text, finalized.actions),
         None => {
             // Another path (the reconciler) already finalized this turn:
             // report the persisted state instead of applying anything
             // a second time.
-            let row = sqlx::query(
-                "SELECT reply_text, actions_json FROM coordinator_turns WHERE id = ?",
-            )
-            .bind(&turn_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal_error)?;
+            let row =
+                sqlx::query("SELECT reply_text, actions_json FROM coordinator_turns WHERE id = ?")
+                    .bind(&turn_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(internal_error)?;
             match row {
                 Some(row) => {
                     let reply_text: String = row.get("reply_text");
@@ -32911,7 +32877,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             "/api/projects/{id}/opencode/providers",
             get(project_opencode_providers),
         )
-        .route("/api/projects/{id}/opencode/files", get(project_opencode_files))
+        .route(
+            "/api/projects/{id}/opencode/files",
+            get(project_opencode_files),
+        )
         .route(
             "/api/projects/{id}/coordinator-command",
             post(post_coordinator_command),
@@ -32984,10 +32953,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             "/api/projects/{id}/agents",
             get(list_agents).post(create_agent),
         )
-        .route(
-            "/api/projects/{id}/agents/sync",
-            post(sync_agent_files),
-        )
+        .route("/api/projects/{id}/agents/sync", post(sync_agent_files))
         .route(
             "/api/projects/{id}/agents/from-opencode",
             post(import_opencode_agent),
@@ -33185,10 +33151,8 @@ mod create_task_from_session_tests {
         assert_eq!(labelled.title, "Labelled title");
         assert!(labelled.description.contains("Markdown body here"));
 
-        let heading = parse_generated_task_text(
-            "# Heading title\n\n## Summary\n\nHeading body",
-            "fallback",
-        );
+        let heading =
+            parse_generated_task_text("# Heading title\n\n## Summary\n\nHeading body", "fallback");
         assert_eq!(heading.title, "Heading title");
         assert!(heading.description.contains("Heading body"));
     }
@@ -33289,7 +33253,8 @@ mod landing_instructions_tests {
         )
         .expect_err("conflicting local strategies");
         assert!(
-            conflict.contains("local landing") && conflict.contains("multiple different strategies"),
+            conflict.contains("local landing")
+                && conflict.contains("multiple different strategies"),
             "{conflict}"
         );
     }
@@ -33360,11 +33325,15 @@ mod landing_instructions_tests {
                     .to_owned(),
             ),
         ];
-        let inferred = infer_landing_plan(&sources)
-            .expect("modV guidance must infer rebase-ff confidently (_merge false positives ignored_)");
+        let inferred = infer_landing_plan(&sources).expect(
+            "modV guidance must infer rebase-ff confidently (_merge false positives ignored_)",
+        );
         assert_eq!(inferred.strategy, LandingStrategy::RebaseFastForward);
         assert!(
-            inferred.test_commands.iter().any(|c| c.contains("cargo test")),
+            inferred
+                .test_commands
+                .iter()
+                .any(|c| c.contains("cargo test")),
             "test gate should be picked up: {:?}",
             inferred.test_commands
         );
@@ -33492,8 +33461,7 @@ mod landing_instructions_tests {
         assert_eq!(merged.landing.strategy, Some(LandingStrategy::Squash));
         assert_eq!(merged.landing.test_commands, ["cargo test"]);
         assert_eq!(
-            merged.landing.pre_landing_command,
-            "git pull --ff-only\necho prep",
+            merged.landing.pre_landing_command, "git pull --ff-only\necho prep",
             "partial patch preserves the hook"
         );
         assert_eq!(merged.ticket_start.branch, "ticket");
@@ -33519,7 +33487,10 @@ mod landing_instructions_tests {
         let defaults = ProjectSettings::default();
         let default_start = defaults.ticket_start.to_api_json();
         assert!(
-            default_start.as_object().unwrap().contains_key("pre_worktree_command"),
+            default_start
+                .as_object()
+                .unwrap()
+                .contains_key("pre_worktree_command"),
             "default ticket_start API JSON must contain pre_worktree_command key: {default_start}"
         );
         assert_eq!(
@@ -33529,7 +33500,10 @@ mod landing_instructions_tests {
         );
         let storage = defaults.ticket_start.to_storage_json();
         assert!(
-            storage.as_object().unwrap().contains_key("pre_worktree_command"),
+            storage
+                .as_object()
+                .unwrap()
+                .contains_key("pre_worktree_command"),
             "default storage JSON must contain pre_worktree_command key: {storage}"
         );
         assert_eq!(
@@ -33553,7 +33527,10 @@ mod landing_instructions_tests {
             json!("echo hello\nnpm install"),
             "pre_worktree_command must be stored trimmed (multiline preserved): {start}"
         );
-        assert_eq!(updated.ticket_start.branch, "none", "other ticket_start fields preserved");
+        assert_eq!(
+            updated.ticket_start.branch, "none",
+            "other ticket_start fields preserved"
+        );
         assert!(
             ticket_start_is_configured(&updated.ticket_start),
             "setting pre_worktree_command alone should mark ticket_start configured"
@@ -33581,12 +33558,13 @@ mod landing_instructions_tests {
             "null must clear to null"
         );
 
-        let merged = apply_project_settings_patch(
-            &updated,
-            &json!({"ticket_start": {"branch": "ticket"}}),
-        )
-        .expect("partial patch preserves pre_worktree_command");
-        assert_eq!(merged.ticket_start.to_api_json()["pre_worktree_command"], json!("echo hello\nnpm install"));
+        let merged =
+            apply_project_settings_patch(&updated, &json!({"ticket_start": {"branch": "ticket"}}))
+                .expect("partial patch preserves pre_worktree_command");
+        assert_eq!(
+            merged.ticket_start.to_api_json()["pre_worktree_command"],
+            json!("echo hello\nnpm install")
+        );
         assert_eq!(merged.ticket_start.branch, "ticket");
 
         let reset_section = apply_project_settings_patch(&updated, &json!({"ticket_start": null}))
@@ -33597,11 +33575,9 @@ mod landing_instructions_tests {
             "ticket_start null reset must clear pre_worktree_command"
         );
 
-        let reset_list = apply_project_settings_patch(
-            &updated,
-            &json!({"reset": ["ticket_start"]}),
-        )
-        .expect("reset list resets ticket_start");
+        let reset_list =
+            apply_project_settings_patch(&updated, &json!({"reset": ["ticket_start"]}))
+                .expect("reset list resets ticket_start");
         assert_eq!(
             reset_list.ticket_start.to_api_json()["pre_worktree_command"],
             json!(null),
@@ -33619,7 +33595,12 @@ mod landing_instructions_tests {
             "inline top-level patch must set pre_worktree_command"
         );
 
-        for bad in [json!(42), json!(true), json!(["echo hi"]), json!({"cmd": "echo hi"})] {
+        for bad in [
+            json!(42),
+            json!(true),
+            json!(["echo hi"]),
+            json!({"cmd": "echo hi"}),
+        ] {
             let err = apply_project_settings_patch(
                 &defaults,
                 &json!({"ticket_start": {"pre_worktree_command": bad}}),
@@ -33635,27 +33616,20 @@ mod landing_instructions_tests {
     #[test]
     fn invalid_project_settings_values_are_rejected() {
         let defaults = ProjectSettings::default();
-        let bad_strategy = apply_project_settings_patch(
-            &defaults,
-            &json!({"landing": {"strategy": "bogus"}}),
-        )
-        .expect_err("unknown strategy");
+        let bad_strategy =
+            apply_project_settings_patch(&defaults, &json!({"landing": {"strategy": "bogus"}}))
+                .expect_err("unknown strategy");
         assert!(bad_strategy.contains("landing strategy"), "{bad_strategy}");
-        let bad_branch = apply_project_settings_patch(
-            &defaults,
-            &json!({"ticket_start": {"branch": "weird"}}),
-        )
-        .expect_err("unknown branch");
+        let bad_branch =
+            apply_project_settings_patch(&defaults, &json!({"ticket_start": {"branch": "weird"}}))
+                .expect_err("unknown branch");
         assert!(bad_branch.contains("branch"), "{bad_branch}");
         let bad_hook = apply_project_settings_patch(
             &defaults,
             &json!({"landing": {"pre_landing_command": 123}}),
         )
         .expect_err("numeric pre_landing_command");
-        assert!(
-            bad_hook.contains("pre_landing_command"),
-            "{bad_hook}"
-        );
+        assert!(bad_hook.contains("pre_landing_command"), "{bad_hook}");
     }
 
     #[test]

@@ -270,7 +270,10 @@ fn fake_session_create_count(fake: &Arc<Mutex<FakeState>>) -> usize {
 }
 
 fn fake_deleted_sessions(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
-    fake.lock().expect("fake state lock").deleted_sessions.clone()
+    fake.lock()
+        .expect("fake state lock")
+        .deleted_sessions
+        .clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -278,10 +281,7 @@ fn fake_deleted_sessions(fake: &Arc<Mutex<FakeState>>) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -359,11 +359,7 @@ async fn delete_json(
     request_json(app, "DELETE", uri, cookie, None).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -482,11 +478,7 @@ async fn get_chat_messages_ok(s: &Setup, project_id: &str) -> Value {
     body
 }
 
-async fn clear_chat(
-    s: &Setup,
-    project_id: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, Value) {
+async fn clear_chat(s: &Setup, project_id: &str, cookie: Option<&str>) -> (StatusCode, Value) {
     let (status, _h, body) = delete_json(
         s.app.clone(),
         &format!("/api/projects/{project_id}/coordinator-chat"),
@@ -562,9 +554,9 @@ async fn clear_empties_history_and_keeps_upstream_session() {
     let chat_session_id = session_id_of(&body, "chat response");
 
     let cleared = clear_chat_ok(&s, &s.project_id).await;
-    let deleted = cleared["messages_deleted"]
-        .as_i64()
-        .unwrap_or_else(|| panic!("clear response should have integer messages_deleted, got: {cleared}"));
+    let deleted = cleared["messages_deleted"].as_i64().unwrap_or_else(|| {
+        panic!("clear response should have integer messages_deleted, got: {cleared}")
+    });
     assert_eq!(
         deleted, 0,
         "clear-as-new-session must not delete any messages, got: {cleared}"
@@ -592,7 +584,11 @@ async fn clear_empties_history_and_keeps_upstream_session() {
         .expect("messages response should carry a sessions array")
         .iter()
         .find(|session| session["session_id"] == json!(chat_session_id))
-        .unwrap_or_else(|| panic!("archived session {chat_session_id} should be listed after clear, got: {history}"));
+        .unwrap_or_else(|| {
+            panic!(
+                "archived session {chat_session_id} should be listed after clear, got: {history}"
+            )
+        });
     assert_eq!(
         archived["message_count"],
         json!(2),

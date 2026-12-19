@@ -204,7 +204,13 @@ async fn fake_session_active(
     Ok(Json(json!({ "data": Value::Object(map) })))
 }
 
-fn assistant_item(id: &str, created: i64, completed: Option<i64>, finish: Option<&str>, content: Value) -> Value {
+fn assistant_item(
+    id: &str,
+    created: i64,
+    completed: Option<i64>,
+    finish: Option<&str>,
+    content: Value,
+) -> Value {
     let mut time = json!({ "created": created });
     if let Some(completed) = completed {
         time["completed"] = json!(completed);
@@ -275,11 +281,7 @@ async fn fake_session_messages(
     // are unchanged across these polls (the live OPENCO-18 gap).
     // Polls >= 10 the item completes with finish:"tool-calls".
     let (step1_completed, step1_finish, tool_status) = if poll >= 10 {
-        (
-            Some(1_700_000_001_500),
-            Some("tool-calls"),
-            "completed",
-        )
+        (Some(1_700_000_001_500), Some("tool-calls"), "completed")
     } else {
         (None, None, "running")
     };
@@ -369,10 +371,7 @@ fn set_fake_card_id(fake: &Arc<Mutex<FakeState>>, card_id: &str) {
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -433,11 +432,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -581,11 +576,7 @@ fn id_of(value: &Value, what: &str) -> String {
 // Coordinator-chat helpers
 // ---------------------------------------------------------------------------
 
-async fn post_chat(
-    s: &Setup,
-    project_id: &str,
-    message: &str,
-) -> (StatusCode, Value) {
+async fn post_chat(s: &Setup, project_id: &str, message: &str) -> (StatusCode, Value) {
     let (status, _h, body) = post_json(
         s.app.clone(),
         &format!("/api/projects/{project_id}/coordinator-chat"),
@@ -664,7 +655,11 @@ async fn tool_in_first_item_gap_then_terminal_stop_applies_actions() {
     // The actions block lives in the final step: parsing the JOINED
     // reply must find it, apply the create, and report it ok.
     let applied = actions_applied(&body);
-    assert_eq!(applied.len(), 1, "actions_applied: {applied:?} body: {body}");
+    assert_eq!(
+        applied.len(),
+        1,
+        "actions_applied: {applied:?} body: {body}"
+    );
     assert_eq!(applied[0]["op"], json!("create_card"), "body: {body}");
     assert_eq!(applied[0]["status"], json!("ok"), "body: {body}");
     let created_id = applied[0]["card_id"]

@@ -130,10 +130,8 @@ async fn fake_session_agent(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/agent {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/agent {}", body_text(&body)));
     }
     Ok(Json(json!({})))
 }
@@ -147,10 +145,8 @@ async fn fake_session_model(
     require_auth(&headers)?;
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls.push(format!(
-            "POST /api/session/{id}/model {}",
-            body_text(&body)
-        ));
+        st.calls
+            .push(format!("POST /api/session/{id}/model {}", body_text(&body)));
     }
     Ok(Json(json!({})))
 }
@@ -217,8 +213,7 @@ async fn fake_session_messages(
     require_auth(&headers)?;
     let mode = {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("GET /api/session/{id}/message "));
+        st.calls.push(format!("GET /api/session/{id}/message "));
         st.transcript_mode.clone()
     };
     if mode == "fail" {
@@ -326,10 +321,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -390,11 +382,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -435,7 +423,8 @@ async fn put_project_settings_ok(s: &Setup, payload: &Value) -> Value {
 /// Force a card Ready and explicitly unassigned (`pinned_agent_id: null`),
 /// simulating a legacy card that predates creation-time defaults.
 async fn create_ready_unpinned_card(s: &Setup, title: &str, description: &str) -> String {
-    let card_id = create_ready_card(s.app.clone(), &s.cookie, &s.project_id, title, description).await;
+    let card_id =
+        create_ready_card(s.app.clone(), &s.cookie, &s.project_id, title, description).await;
     let (status, _h, body) = patch_json(
         s.app.clone(),
         &format!("/api/cards/{card_id}"),
@@ -443,7 +432,11 @@ async fn create_ready_unpinned_card(s: &Setup, title: &str, description: &str) -
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "clearing pin should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "clearing pin should succeed, got: {body}"
+    );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
     assert!(
         card["pinned_agent_id"].is_null(),
@@ -460,7 +453,11 @@ async fn pin_card_to(s: &Setup, card_id: &str, agent_id: &str) {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "pinning card should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "pinning card should succeed, got: {body}"
+    );
 }
 
 struct Setup {
@@ -668,7 +665,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -677,7 +678,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -717,16 +721,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -779,7 +790,8 @@ async fn drive_to_review(s: &Setup, card_id: &str) {
     // (and marks session seen-active); completes nothing.
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(
-        body["completed"], json!(0),
+        body["completed"],
+        json!(0),
         "tick while session active should complete nothing, got: {body}"
     );
     assert_eq!(
@@ -793,7 +805,8 @@ async fn drive_to_review(s: &Setup, card_id: &str) {
     }
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(
-        body["completed"], json!(1),
+        body["completed"],
+        json!(1),
         "tick after session disappears should complete 1, got: {body}"
     );
     assert_eq!(
@@ -914,7 +927,8 @@ async fn dispatch_happy_path() {
     let s = setup().await;
 
     // Unauthenticated tick -> 401.
-    let (status, _h, _body) = post_json(s.app.clone(), "/api/coordinator/tick", &json!({}), None).await;
+    let (status, _h, _body) =
+        post_json(s.app.clone(), "/api/coordinator/tick", &json!({}), None).await;
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
@@ -1029,7 +1043,11 @@ async fn second_tick_while_active_no_redispatch() {
 
     let first = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(first["dispatched"], json!(1), "first tick: {first}");
-    assert_eq!(session_create_count(&s.fake), 1, "one session after first tick");
+    assert_eq!(
+        session_create_count(&s.fake),
+        1,
+        "one session after first tick"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
         "ready",
@@ -1077,7 +1095,11 @@ async fn completion_moves_to_review_after_seen_active() {
     .await;
 
     let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    assert_eq!(
+        dispatch["dispatched"],
+        json!(1),
+        "dispatch tick: {dispatch}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
         "ready",
@@ -1327,8 +1349,14 @@ async fn prompt_failure_blocks_card() {
         StatusCode::OK,
         "retry from Blocked should succeed, got body: {body}"
     );
-    assert!(body["last_error"].is_null(), "retry body last_error should be null: {body}");
-    assert!(body["session_id"].is_null(), "retry body session_id should be null: {body}");
+    assert!(
+        body["last_error"].is_null(),
+        "retry body last_error should be null: {body}"
+    );
+    assert!(
+        body["session_id"].is_null(),
+        "retry body session_id should be null: {body}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
         "ready",
@@ -1343,7 +1371,11 @@ async fn prompt_failure_blocks_card() {
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "tick after retry: {body}");
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert_eq!(card["attempts"], json!(1), "card after successful retry dispatch: {card}");
+    assert_eq!(
+        card["attempts"],
+        json!(1),
+        "card after successful retry dispatch: {card}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
         "ready",
@@ -1390,7 +1422,11 @@ async fn pinned_agent_preferred() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "pinning card should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "pinning card should succeed, got: {body}"
+    );
 
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "tick: {body}");
@@ -1427,8 +1463,14 @@ async fn concurrency_cap() {
     let mut card_ids = Vec::new();
     for title in ["Cap one", "Cap two", "Cap three"] {
         card_ids.push(
-            create_ready_card(s.app.clone(), &s.cookie, &s.project_id, title, "capped work")
-                .await,
+            create_ready_card(
+                s.app.clone(),
+                &s.cookie,
+                &s.project_id,
+                title,
+                "capped work",
+            )
+            .await,
         );
     }
 
@@ -1462,8 +1504,14 @@ async fn concurrency_cap() {
             pending += 1;
         }
     }
-    assert_eq!(pending, 1, "exactly one card should be Ready-pending (session_id set)");
-    assert_eq!(undispatched, 2, "two cards should be Ready with no session at cap");
+    assert_eq!(
+        pending, 1,
+        "exactly one card should be Ready-pending (session_id set)"
+    );
+    assert_eq!(
+        undispatched, 2,
+        "two cards should be Ready with no session at cap"
+    );
 
     // Second tick dispatches 0 (cap reached; pending card may accept).
     let body2 = tick_ok(s.app.clone(), &s.cookie).await;
@@ -1499,7 +1547,10 @@ async fn builtin_fallback_no_custom_agents() {
     );
 
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert!(card["agent_id"].is_null(), "builtin card agent_id should be null: {card}");
+    assert!(
+        card["agent_id"].is_null(),
+        "builtin card agent_id should be null: {card}"
+    );
     let session_id = card["session_id"]
         .as_str()
         .unwrap_or_else(|| panic!("builtin-dispatched card should have session_id: {card}"));
@@ -1715,7 +1766,11 @@ async fn retry_from_non_blocked_400() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "approve unknown card should be 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "approve unknown card should be 404"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1750,7 +1805,11 @@ async fn pending_acceptance_dead_session_blocks_after_grace_with_named_error() {
 
     // Tick 1: dispatch -> Ready-pending; the fake never activates the session.
     let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    assert_eq!(
+        dispatch["dispatched"],
+        json!(1),
+        "dispatch tick: {dispatch}"
+    );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
     assert_eq!(card["session_id"], json!("ses_1"), "card: {card}");
     {
@@ -1849,10 +1908,18 @@ async fn repin_agent_on_pending_acceptance_abandons_session_and_redispatches() {
     .await;
 
     let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    assert_eq!(
+        dispatch["dispatched"],
+        json!(1),
+        "dispatch tick: {dispatch}"
+    );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
     assert_eq!(card["session_id"], json!("ses_1"), "card: {card}");
-    assert_eq!(session_create_count(&s.fake), 1, "one session after dispatch");
+    assert_eq!(
+        session_create_count(&s.fake),
+        1,
+        "one session after dispatch"
+    );
 
     // Change the pinned agent while the card is Ready-pending-acceptance.
     let (status, _h, body) = patch_json(
@@ -1862,7 +1929,11 @@ async fn repin_agent_on_pending_acceptance_abandons_session_and_redispatches() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "re-pinning should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "re-pinning should succeed, got: {body}"
+    );
     assert!(
         body["session_id"].is_null(),
         "re-pinning must abandon the old session, got body: {body}"
@@ -1932,8 +2003,16 @@ async fn manual_blocked_to_ready_abandons_session_and_redispatches() {
     .await;
 
     let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
-    assert_eq!(session_create_count(&s.fake), 1, "one session after dispatch");
+    assert_eq!(
+        dispatch["dispatched"],
+        json!(1),
+        "dispatch tick: {dispatch}"
+    );
+    assert_eq!(
+        session_create_count(&s.fake),
+        1,
+        "one session after dispatch"
+    );
 
     // Park the dispatched card in Blocked (its session stays attached today).
     let board = get_board_ok(s.app.clone(), &s.cookie, &s.project_id).await;
@@ -1945,7 +2024,11 @@ async fn manual_blocked_to_ready_abandons_session_and_redispatches() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "moving to Blocked should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "moving to Blocked should succeed, got: {body}"
+    );
     assert_eq!(
         card_kind(s.app.clone(), &s.cookie, &s.project_id, &card_id).await,
         "blocked",
@@ -1967,7 +2050,11 @@ async fn manual_blocked_to_ready_abandons_session_and_redispatches() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "moving back to Ready should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "moving back to Ready should succeed, got: {body}"
+    );
     assert!(
         body["session_id"].is_null(),
         "drag-retry must abandon the old session, got body: {body}"
@@ -1991,7 +2078,11 @@ async fn manual_blocked_to_ready_abandons_session_and_redispatches() {
 
     // Next tick redispatches instead of bouncing back to Blocked at timeout.
     let tick = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(tick["dispatched"], json!(1), "tick after drag retry: {tick}");
+    assert_eq!(
+        tick["dispatched"],
+        json!(1),
+        "tick after drag retry: {tick}"
+    );
     assert_eq!(
         session_create_count(&s.fake),
         2,
@@ -2028,7 +2119,11 @@ async fn interrupt_clears_local_state_when_upstream_fails() {
     .await;
 
     let dispatch = tick_ok(s.app.clone(), &s.cookie).await;
-    assert_eq!(dispatch["dispatched"], json!(1), "dispatch tick: {dispatch}");
+    assert_eq!(
+        dispatch["dispatched"],
+        json!(1),
+        "dispatch tick: {dispatch}"
+    );
     {
         let mut st = s.fake.lock().expect("fake state lock");
         st.fail_interrupt = true;
@@ -2082,10 +2177,20 @@ async fn pinning_disabled_agent_is_rejected() {
 
     // Disable via the agent file (the board cannot patch agents):
     // add disable:true and resync through the agents list.
-    let agent_path = s.dir.join(".opencode").join("agents").join("sleepy-coder.md");
+    let agent_path = s
+        .dir
+        .join(".opencode")
+        .join("agents")
+        .join("sleepy-coder.md");
     let content = std::fs::read_to_string(&agent_path).expect("agent file");
-    let edited = content.replace("description: sleepy-coder description", "description: sleepy-coder description\ndisable: true");
-    assert_ne!(edited, content, "file should contain the description line: {content}");
+    let edited = content.replace(
+        "description: sleepy-coder description",
+        "description: sleepy-coder description\ndisable: true",
+    );
+    assert_ne!(
+        edited, content,
+        "file should contain the description line: {content}"
+    );
     std::fs::write(&agent_path, edited).expect("rewrite agent file");
     let (status, _h, body) = get_json(
         s.app.clone(),
@@ -2093,9 +2198,23 @@ async fn pinning_disabled_agent_is_rejected() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "listing agents should succeed, got: {body}");
-    let disabled = body["agents"].as_array().expect("agents array").iter().find(|a| a["id"].as_str() == Some(agent_id.as_str())).cloned().expect("agent listed after resync");
-    assert_eq!(disabled["enabled"], json!(false), "agent should be disabled via file: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing agents should succeed, got: {body}"
+    );
+    let disabled = body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["id"].as_str() == Some(agent_id.as_str()))
+        .cloned()
+        .expect("agent listed after resync");
+    assert_eq!(
+        disabled["enabled"],
+        json!(false),
+        "agent should be disabled via file: {body}"
+    );
 
     let card_id = create_ready_card(
         s.app.clone(),
@@ -2168,19 +2287,33 @@ async fn dispatch_unpinned_uses_build_when_no_default_override() {
     // Legacy/unpinned card with enabled custom agents present and no
     // project default override: dispatch must use built-in build, not a
     // least-busy custom agent.
-    let card_id = create_ready_unpinned_card(&s, "Legacy unpinned work", "predates project defaults").await;
+    let card_id =
+        create_ready_unpinned_card(&s, "Legacy unpinned work", "predates project defaults").await;
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "tick: {body}");
 
-    assert_any_call_contains(&s.fake, &["/agent", "\"build\""], "builtin build agent for unpinned card");
+    assert_any_call_contains(
+        &s.fake,
+        &["/agent", "\"build\""],
+        "builtin build agent for unpinned card",
+    );
     let calls = fake_calls(&s.fake);
     assert!(
-        !calls.iter().any(|c| c.contains("fast-coder") || c.contains("other-coder")),
+        !calls
+            .iter()
+            .any(|c| c.contains("fast-coder") || c.contains("other-coder")),
         "unpinned dispatch with no default override must not pick a custom agent, calls: {calls:?}"
     );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert!(card["agent_id"].is_null(), "builtin-dispatched card agent_id should be null: {card}");
-    assert_eq!(card["agent_slug"], json!("build"), "builtin-dispatched card agent_slug should be build: {card}");
+    assert!(
+        card["agent_id"].is_null(),
+        "builtin-dispatched card agent_id should be null: {card}"
+    );
+    assert_eq!(
+        card["agent_slug"],
+        json!("build"),
+        "builtin-dispatched card agent_slug should be build: {card}"
+    );
 }
 
 #[tokio::test]
@@ -2222,21 +2355,38 @@ async fn dispatch_prefers_configured_default_over_least_busy_and_explicit_pin_wi
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "busy-pin tick: {body}");
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &busy_card_id).await;
-    assert_eq!(card["agent_id"], json!(a_id), "busy card should dispatch to pinned default-coder: {card}");
+    assert_eq!(
+        card["agent_id"],
+        json!(a_id),
+        "busy card should dispatch to pinned default-coder: {card}"
+    );
 
     // An unpinned card still prefers the configured default (busy with
     // 1) over the least-busy other agent (0), under its cap.
-    let unpinned_id = create_ready_unpinned_card(&s, "Unpinned prefers default", "should use the project default").await;
+    let unpinned_id = create_ready_unpinned_card(
+        &s,
+        "Unpinned prefers default",
+        "should use the project default",
+    )
+    .await;
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "unpinned tick: {body}");
-    assert_any_call_contains(&s.fake, &["/agent", "default-coder"], "configured default agent assignment");
+    assert_any_call_contains(
+        &s.fake,
+        &["/agent", "default-coder"],
+        "configured default agent assignment",
+    );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &unpinned_id).await;
     assert_eq!(
         card["agent_id"],
         json!(a_id),
         "unpinned card should dispatch to the configured project default agent, not least-busy other-coder: {card}"
     );
-    assert_eq!(card["agent_slug"], json!("default-coder"), "unpinned card slug: {card}");
+    assert_eq!(
+        card["agent_slug"],
+        json!("default-coder"),
+        "unpinned card slug: {card}"
+    );
 
     // An explicit pin overrides the project default.
     let pinned_b_id = create_ready_card(
@@ -2256,7 +2406,11 @@ async fn dispatch_prefers_configured_default_over_least_busy_and_explicit_pin_wi
         json!(b_id),
         "explicitly pinned card should dispatch to its pin over the project default: {card}"
     );
-    assert_eq!(card["agent_slug"], json!("other-coder"), "explicitly pinned card slug: {card}");
+    assert_eq!(
+        card["agent_slug"],
+        json!("other-coder"),
+        "explicitly pinned card slug: {card}"
+    );
 }
 
 #[tokio::test]
@@ -2293,11 +2447,16 @@ async fn dispatch_excludes_subagent_agents_when_unpinned() {
     // No default override: an unpinned card must not auto-dispatch to
     // the subagent-mode agent (nor to least-busy fast-coder); it uses
     // the built-in build agent.
-    let card_id = create_ready_unpinned_card(&s, "Unpinned subagent guard", "must not use a subagent").await;
+    let card_id =
+        create_ready_unpinned_card(&s, "Unpinned subagent guard", "must not use a subagent").await;
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "tick: {body}");
 
-    assert_any_call_contains(&s.fake, &["/agent", "\"build\""], "builtin build agent instead of a subagent");
+    assert_any_call_contains(
+        &s.fake,
+        &["/agent", "\"build\""],
+        "builtin build agent instead of a subagent",
+    );
     let calls = fake_calls(&s.fake);
     assert!(
         !calls.iter().any(|c| c.contains("tdd-go-implementer")),
@@ -2308,8 +2467,15 @@ async fn dispatch_excludes_subagent_agents_when_unpinned() {
         "unpinned dispatch with no default override must not pick least-busy fast-coder, calls: {calls:?}"
     );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert!(card["agent_id"].is_null(), "builtin-dispatched card agent_id should be null: {card}");
-    assert_eq!(card["agent_slug"], json!("build"), "builtin-dispatched card agent_slug should be build: {card}");
+    assert!(
+        card["agent_id"].is_null(),
+        "builtin-dispatched card agent_id should be null: {card}"
+    );
+    assert_eq!(
+        card["agent_slug"],
+        json!("build"),
+        "builtin-dispatched card agent_slug should be build: {card}"
+    );
 
     // A pinned normal agent still dispatches normally afterwards.
     let fast_id = {
@@ -2320,7 +2486,15 @@ async fn dispatch_excludes_subagent_agents_when_unpinned() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "list agents: {body}");
-        body["agents"].as_array().unwrap().iter().find(|a| a["slug"].as_str() == Some("fast-coder")).unwrap()["id"].as_str().unwrap().to_owned()
+        body["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["slug"].as_str() == Some("fast-coder"))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
     let pinned_id = create_ready_card(
         s.app.clone(),
@@ -2333,9 +2507,17 @@ async fn dispatch_excludes_subagent_agents_when_unpinned() {
     pin_card_to(&s, &pinned_id, &fast_id).await;
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "pinned tick: {body}");
-    assert_any_call_contains(&s.fake, &["/agent", "fast-coder"], "pinned normal agent assignment");
+    assert_any_call_contains(
+        &s.fake,
+        &["/agent", "fast-coder"],
+        "pinned normal agent assignment",
+    );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &pinned_id).await;
-    assert_eq!(card["agent_id"], json!(fast_id), "pinned normal card: {card}");
+    assert_eq!(
+        card["agent_id"],
+        json!(fast_id),
+        "pinned normal card: {card}"
+    );
 }
 
 #[tokio::test]
@@ -2365,10 +2547,20 @@ async fn dispatch_unpinned_falls_back_to_build_when_configured_default_disabled(
 
     // Disable the configured default via its agent file, then resync
     // through the agents list (mirrors pinning_disabled_agent_is_rejected).
-    let agent_path = s.dir.join(".opencode").join("agents").join("default-coder.md");
+    let agent_path = s
+        .dir
+        .join(".opencode")
+        .join("agents")
+        .join("default-coder.md");
     let content = std::fs::read_to_string(&agent_path).expect("agent file");
-    let edited = content.replace("description: default-coder description", "description: default-coder description\ndisable: true");
-    assert_ne!(edited, content, "agent file should contain the description line: {content}");
+    let edited = content.replace(
+        "description: default-coder description",
+        "description: default-coder description\ndisable: true",
+    );
+    assert_ne!(
+        edited, content,
+        "agent file should contain the description line: {content}"
+    );
     std::fs::write(&agent_path, edited).expect("rewrite agent file");
     let (status, _h, body) = get_json(
         s.app.clone(),
@@ -2376,23 +2568,55 @@ async fn dispatch_unpinned_falls_back_to_build_when_configured_default_disabled(
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "listing agents should succeed, got: {body}");
-    let disabled = body["agents"].as_array().expect("agents array").iter().find(|x| x["id"].as_str() == Some(a_id.as_str())).cloned().expect("agent listed after resync");
-    assert_eq!(disabled["enabled"], json!(false), "precondition: default agent should be disabled via file, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "listing agents should succeed, got: {body}"
+    );
+    let disabled = body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|x| x["id"].as_str() == Some(a_id.as_str()))
+        .cloned()
+        .expect("agent listed after resync");
+    assert_eq!(
+        disabled["enabled"],
+        json!(false),
+        "precondition: default agent should be disabled via file, got: {body}"
+    );
 
     // The unpinned card falls back to built-in build instead of
     // failing or picking an arbitrary other custom agent.
-    let card_id = create_ready_unpinned_card(&s, "Disabled default fallback", "default agent was disabled").await;
+    let card_id = create_ready_unpinned_card(
+        &s,
+        "Disabled default fallback",
+        "default agent was disabled",
+    )
+    .await;
     let body = tick_ok(s.app.clone(), &s.cookie).await;
     assert_eq!(body["dispatched"], json!(1), "fallback tick: {body}");
 
-    assert_any_call_contains(&s.fake, &["/agent", "\"build\""], "builtin build fallback when the configured default is disabled");
+    assert_any_call_contains(
+        &s.fake,
+        &["/agent", "\"build\""],
+        "builtin build fallback when the configured default is disabled",
+    );
     let calls = fake_calls(&s.fake);
     assert!(
-        !calls.iter().any(|c| c.contains("other-coder") || c.contains("default-coder")),
+        !calls
+            .iter()
+            .any(|c| c.contains("other-coder") || c.contains("default-coder")),
         "disabled-default fallback must not pick an arbitrary custom agent, calls: {calls:?}"
     );
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
-    assert!(card["agent_id"].is_null(), "builtin fallback card agent_id should be null: {card}");
-    assert_eq!(card["agent_slug"], json!("build"), "builtin fallback card agent_slug should be build: {card}");
+    assert!(
+        card["agent_id"].is_null(),
+        "builtin fallback card agent_id should be null: {card}"
+    );
+    assert_eq!(
+        card["agent_slug"],
+        json!("build"),
+        "builtin fallback card agent_slug should be build: {card}"
+    );
 }

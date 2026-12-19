@@ -70,7 +70,7 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
 
 // ---------------------------------------------------------------------------
 // Strict fake OpenCode server (real shapes, from tests/real_api_shapes.rs)
-/// + `GET /api/model/default`; session create activates immediately.
+// + `GET /api/model/default`; session create activates immediately.
 // ---------------------------------------------------------------------------
 
 struct FakeState {
@@ -199,8 +199,7 @@ async fn fake_session_agent(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/agent {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/agent {raw}"));
     }
     match parse_body(&raw) {
         Some(value) if is_valid_agent_body(&value) => Ok(Json(json!({ "data": {} }))),
@@ -218,8 +217,7 @@ async fn fake_session_model(
     let raw = body_text(&body);
     {
         let mut st = state.lock().expect("fake state lock");
-        st.calls
-            .push(format!("POST /api/session/{id}/model {raw}"));
+        st.calls.push(format!("POST /api/session/{id}/model {raw}"));
     }
     match parse_body(&raw) {
         Some(value) if is_valid_model_body(&value) => Ok(Json(json!({ "data": {} }))),
@@ -369,10 +367,7 @@ async fn spawn_fake_opencode(worktree_dir: &str) -> (String, Arc<Mutex<FakeState
 // ---------------------------------------------------------------------------
 
 async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("service should respond");
+    let response = app.oneshot(request).await.expect("service should respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -449,11 +444,7 @@ async fn post_json(
     request_json(app, "POST", uri, cookie, Some(payload)).await
 }
 
-async fn get_json(
-    app: Router,
-    uri: &str,
-    cookie: Option<&str>,
-) -> (StatusCode, HeaderMap, Value) {
+async fn get_json(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, Value) {
     request_json(app, "GET", uri, cookie, None).await
 }
 
@@ -656,7 +647,11 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
     // Agents are file-defined: write .opencode/agents/<slug>.md from the
     // payload, then list agents (which syncs files into the read-model).
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "list projects should succeed, got: {projects}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list projects should succeed, got: {projects}"
+    );
     let directory = projects
         .as_array()
         .expect("projects array")
@@ -665,7 +660,10 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .and_then(|p| p["directory"].as_str())
         .expect("project directory")
         .to_owned();
-    let slug = payload["slug"].as_str().expect("agent payload slug").to_owned();
+    let slug = payload["slug"]
+        .as_str()
+        .expect("agent payload slug")
+        .to_owned();
     let mut md = String::from("---\n");
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
         md.push_str(&format!("description: {v}\n"));
@@ -705,16 +703,23 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         md.push_str(system);
         md.push('\n');
     }
-    let agents_dir = std::path::Path::new(&directory).join(".opencode").join("agents");
+    let agents_dir = std::path::Path::new(&directory)
+        .join(".opencode")
+        .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
         Some(cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "list agents should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
     body["agents"]
         .as_array()
         .expect("agents array")
@@ -870,11 +875,12 @@ async fn default_model_unreachable_502() {
     let mut config2 = Config::for_test(&s.db_url);
     config2.opencode_url = "http://127.0.0.1:1".to_owned();
     config2.opencode_password = Some("testpw".to_owned());
-    let app2 = build_app(config2).await.expect("second build_app should succeed");
+    let app2 = build_app(config2)
+        .await
+        .expect("second build_app should succeed");
     let cookie2 = login_cookie(app2.clone()).await;
 
-    let (status, _h, body) =
-        get_json(app2, "/api/opencode/default-model", Some(&cookie2)).await;
+    let (status, _h, body) = get_json(app2, "/api/opencode/default-model", Some(&cookie2)).await;
     assert_eq!(
         status,
         StatusCode::BAD_GATEWAY,
@@ -963,7 +969,11 @@ async fn pinned_agent_model_shown_before_dispatch() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "pinning card should succeed, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "pinning card should succeed, got: {body}"
+    );
 
     // No tick / no dispatch: fields fall back to the pinned agent.
     let card = fetch_card_ok(s.app.clone(), &s.cookie, &card_id).await;
@@ -1012,7 +1022,10 @@ async fn builtin_fallback_card_model_fields_null() {
         json!("build"),
         "builtin fallback slug should be \"build\", got: {card}"
     );
-    assert!(card["agent_id"].is_null(), "builtin card agent_id should be null: {card}");
+    assert!(
+        card["agent_id"].is_null(),
+        "builtin card agent_id should be null: {card}"
+    );
     assert_model_fields(&card, &Value::Null, &Value::Null, &Value::Null);
 }
 
@@ -1025,7 +1038,11 @@ async fn frontend_app_js_mentions_model_fields() {
     let s = setup().await;
 
     let (status, _h, text) = request_raw(s.app, "GET", "/app.js", Some(&s.cookie)).await;
-    assert_eq!(status, StatusCode::OK, "GET /app.js should be 200, got body: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /app.js should be 200, got body: {text}"
+    );
     for needle in [
         "agent_model_id",
         "agent_provider_id",
