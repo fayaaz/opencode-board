@@ -114,7 +114,6 @@ pub struct Config {
     pub database_url: String,
     pub opencode_url: String,
     pub opencode_password: Option<String>,
-    pub project_roots: Vec<PathBuf>,
     pub cookie_secure: bool,
     pub coordinator_enabled: bool,
     pub coordinator_interval_secs: u64,
@@ -171,7 +170,6 @@ impl Config {
             database_url: database_url.to_owned(),
             opencode_url: "http://127.0.0.1:49374".to_owned(),
             opencode_password: None,
-            project_roots: Vec::new(),
             cookie_secure: false,
             coordinator_enabled: false,
             coordinator_interval_secs: 30,
@@ -211,7 +209,6 @@ impl Config {
 struct AppState {
     pool: SqlitePool,
     cookie_secure: bool,
-    project_roots: Vec<PathBuf>,
     oc_client: reqwest::Client,
     /// Dedicated client for host workflow shell POSTs and result polling. It
     /// has no shared 15s total request timeout, so long-running landing test
@@ -1745,33 +1742,6 @@ fn normalize_absolute_path(path: &Path) -> PathBuf {
         out.push("/");
     }
     out
-}
-
-/// Lexically normalize `path` and return it when it lies under one of the
-/// configured project roots, else `None`.
-///
-/// The board runs in a container that cannot resolve host paths reliably, so
-/// this never touches the filesystem: `.`/`..`/trailing slashes are folded
-/// textually and `Path::starts_with` compares whole components (a root
-/// `/a/b` never matches `/a/bc`). OpenCode's canonical project metadata is
-/// authoritative for sync, so a symlink under a root is accepted by its
-/// lexical path rather than resolved.
-fn normalize_under_project_roots(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
-    let normalized = normalize_absolute_path(path);
-    roots
-        .iter()
-        .any(|root| normalized.starts_with(normalize_absolute_path(root)))
-        .then_some(normalized)
-}
-
-/// The configured project roots as opaque host path strings (the host bridge
-/// never interprets them; the host plugin compares them component-wise).
-fn project_root_strings(state: &AppState) -> Vec<String> {
-    state
-        .project_roots
-        .iter()
-        .map(|root| root.display().to_string())
-        .collect()
 }
 
 /// Does `<directory>/.git` exist on the host? (A worktree's `.git` is a file.)
@@ -6719,36 +6689,23 @@ async fn create_project(
         return Err(bad_request("directory must be an absolute path"));
     }
     let host_ctx = HostOperationContext::for_project("", &directory_raw);
-    // Local mode keeps the lexical allowlist check (no symlink resolution,
-    // no container filesystem access). Opencode mode cannot see host paths
-    // at all, so the host probe is authoritative for the canonical handle,
-    // the allowlist decision and git-ness.
+    // Local mode normalizes the lexical path (no symlink resolution, no
+    // container filesystem access). Opencode mode cannot see host paths at
+    // all, so the host probe is authoritative for the canonical handle and
+    // git-ness.
     let (directory, is_git) = match state.host_bridge {
         HostBridgeMode::Local => {
-            let Some(canonical_dir) =
-                normalize_under_project_roots(&state.project_roots, raw_path)
-            else {
-                return Err(bad_request("directory is outside project roots"));
-            };
-            let directory = canonical_dir.display().to_string();
-            let is_git = host_bridge::project_probe(&state, &host_ctx, &directory, &[])
+            let directory = normalize_absolute_path(raw_path).display().to_string();
+            let is_git = host_bridge::project_probe(&state, &host_ctx, &directory)
                 .await
                 .map(|probe| probe.is_git)
                 .unwrap_or(false);
             (directory, is_git)
         }
         HostBridgeMode::Opencode => {
-            let probe = host_bridge::project_probe(
-                &state,
-                &host_ctx,
-                &directory_raw,
-                &project_root_strings(&state),
-            )
-            .await
-            .map_err(bad_gateway)?;
-            if !probe.under_root {
-                return Err(bad_request("directory is outside project roots"));
-            }
+            let probe = host_bridge::project_probe(&state, &host_ctx, &directory_raw)
+                .await
+                .map_err(bad_gateway)?;
             (probe.canonical, probe.is_git)
         }
     };
@@ -8431,12 +8388,7 @@ async fn sync_projects(
             skipped += 1;
             continue;
         };
-        let Some(canonical_path) =
-            normalize_under_project_roots(&state.project_roots, Path::new(canonical_raw))
-        else {
-            skipped += 1;
-            continue;
-        };
+        let canonical_path = normalize_absolute_path(Path::new(canonical_raw));
         let directory = canonical_path.display().to_string();
         let name = canonical_path
             .file_name()
@@ -8464,7 +8416,7 @@ async fn sync_projects(
                 HostBridgeMode::Local => {
                     let host_ctx =
                         HostOperationContext::for_project("", &directory);
-                    host_bridge::project_probe(&state, &host_ctx, &directory, &[])
+                    host_bridge::project_probe(&state, &host_ctx, &directory)
                         .await
                         .map(|probe| probe.is_git)
                         .unwrap_or(false)
@@ -12037,7 +11989,7 @@ async fn prepare_dispatch_directory(
     }
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
-    let project_is_git = host_bridge::project_probe(state, &host_ctx, project_directory, &[])
+    let project_is_git = host_bridge::project_probe(state, &host_ctx, project_directory)
         .await
         .map(|probe| probe.is_git)
         .unwrap_or(false);
@@ -23337,7 +23289,7 @@ async fn start_landing_for_review_card(
                 // the host-path git check applies. Opencode mode treats the
                 // path as an opaque host handle and probes it instead.
                 project_is_git =
-                    host_bridge::project_probe(state, &approval_host_ctx, project_directory, &[])
+                    host_bridge::project_probe(state, &approval_host_ctx, project_directory)
                         .await
                         .map(|probe| probe.is_git)
                         .unwrap_or(false);
@@ -32825,7 +32777,6 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
     let state = AppState {
         pool,
         cookie_secure: config.cookie_secure,
-        project_roots: config.project_roots,
         oc_client,
         oc_workflow_client,
         oc_event_client,

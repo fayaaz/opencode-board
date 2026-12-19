@@ -446,7 +446,6 @@ async fn setup_with_timeout(chat_reply_timeout_secs: u64) -> Setup {
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.chat_reply_timeout_secs = chat_reply_timeout_secs;
     let app = build_app(config).await.expect("build_app should succeed");
 

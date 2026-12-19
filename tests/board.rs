@@ -17,7 +17,7 @@ fn temp_database_url() -> String {
     format!("sqlite://{}?mode=rwc", path.display())
 }
 
-/// A fresh, real directory that acts as the single configured project root.
+/// A fresh, real directory used as the parent for test project directories.
 fn temp_project_root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("opencode-board-board-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("project root should be creatable");
@@ -31,7 +31,7 @@ fn project_dir(root: &Path, name: &str) -> PathBuf {
     std::fs::canonicalize(&dir).expect("project dir should canonicalize")
 }
 
-/// A real directory outside any configured project root.
+/// A real directory outside the temp parent used by `setup`.
 fn outside_dir() -> PathBuf {
     let dir = std::env::temp_dir()
         .join(format!("opencode-board-board-outside-{}", Uuid::new_v4()))
@@ -124,12 +124,11 @@ async fn delete_json(
     request_json(app, "DELETE", uri, cookie, None).await
 }
 
-/// Builds an app whose only project root is a fresh temp dir, bootstraps the
-/// admin, and returns `(app, admin_cookie, project_root)`.
+/// Builds an app with a fresh temp parent dir, bootstraps the admin, and
+/// returns `(app, admin_cookie, temp_parent)`.
 async fn setup() -> (Router, String, PathBuf) {
     let root = temp_project_root();
-    let mut config = Config::for_test(&temp_database_url());
-    config.project_roots = vec![root.clone()];
+    let config = Config::for_test(&temp_database_url());
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, _body) = post_json(
@@ -276,27 +275,36 @@ async fn create_project_duplicate_directory_returns_409() {
 }
 
 #[tokio::test]
-async fn create_project_directory_outside_roots_returns_400() {
+async fn create_project_anywhere_on_host_succeeds() {
     let (app, cookie, _root) = setup().await;
     let dir = outside_dir();
 
-    let (status, _h, _body) = post_json(
+    let (status, _h, body) = post_json(
         app,
         "/api/projects",
         &json!({ "name": "Outside", "directory": dir.display().to_string() }),
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating a project anywhere on the host should succeed, got body: {body}"
+    );
+    assert_eq!(
+        body["directory"],
+        dir.display().to_string(),
+        "created project should keep the normalized host directory, got: {body}"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn create_project_accepts_symlink_inside_root_lexically_and_rejects_relative_directory() {
+async fn create_project_accepts_symlink_lexically_and_rejects_relative_directory() {
     let (app, cookie, root) = setup().await;
 
-    // `<root>/linked` is a symlink to a directory outside the root. The board
-    // container must validate the lexical path only, not resolve the symlink.
+    // `<root>/linked` is a symlink to a directory elsewhere. Local mode must
+    // normalize the lexical path only, not resolve the symlink.
     let outside = outside_dir();
     let linked = root.join("linked");
     std::os::unix::fs::symlink(&outside, &linked).expect("symlink should be creatable");
@@ -311,7 +319,7 @@ async fn create_project_accepts_symlink_inside_root_lexically_and_rejects_relati
     assert_eq!(
         status,
         StatusCode::CREATED,
-        "symlink inside the project root should be accepted lexically, got body: {body}"
+        "symlink path should be accepted lexically, got body: {body}"
     );
     assert_eq!(
         body["directory"],

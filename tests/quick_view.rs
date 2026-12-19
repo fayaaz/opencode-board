@@ -147,7 +147,6 @@ async fn setup() -> Setup {
     let root = temp_project_root();
     let db_url = temp_database_url();
     let mut config = Config::for_test(&db_url);
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
     let (status, headers, _body) = post_json(
         app.clone(),

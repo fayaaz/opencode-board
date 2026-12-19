@@ -457,7 +457,6 @@ async fn setup() -> Setup {
     let mut config = Config::for_test(&temp_database_url());
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     // 15 s comfortably covers poll >= 16 at 250 ms/poll (~4 s plus
     // per-poll upstream latency), while still failing fast if a loop
     // ever runs to the deadline.

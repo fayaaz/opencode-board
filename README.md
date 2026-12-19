@@ -116,10 +116,10 @@ Then:
    creates the first admin account (name, email, password ≥ 8 characters).
    Do this promptly — anyone who can reach the board on the LAN could do it
    instead.
-3. Click **Sync Projects**. This imports the projects OpenCode knows about
-   whose directories are under `BOARD_PROJECT_ROOTS`, and seeds each board with
-   the lists Backlog → Ready → In Progress → Review → Done (+ Blocked).
-   (Projects can also be created manually if their directory is under a root.)
+3. Click **Sync Projects**. This imports every project OpenCode knows about,
+   and seeds each board with the lists Backlog → Ready → In Progress →
+   Review → Done (+ Blocked). (Projects can also be created manually for any
+   absolute host directory.)
 4. **Define an agent** for the project by creating
    `.opencode/agents/<slug>.md` in the project directory, then click
    **Sync agents** in the Agents panel (see [Agents](#agents)).
@@ -210,15 +210,14 @@ it, and it updates live over the existing WebSocket refresh.
 
 `docker-compose.yml` interpolates these variables; set them in your shell or
 in a `.env` file next to `docker-compose.yml`. The defaults shown are for the
-original author's host (uid/gid 1002, projects under `/home/fayaaz/Documents`,
-OpenCode on port 49374) — override them on any other host.
+original author's host (uid/gid 1002, OpenCode on port 49374) — override them
+on any other host.
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `BOARD_PORT` | `8787` | Host port the board listens on. With host networking there is no port mapping: compose passes it to the app as `PORT=${BOARD_PORT:-8787}` and the app binds that host port directly. |
 | `OPENCODE_URL` | `http://127.0.0.1:49374` | URL of the host OpenCode service. The port is dynamic: run `opencode service status` on the host (it prints e.g. `http://127.0.0.1:49374`), take that port, and set `OPENCODE_URL=http://127.0.0.1:<port>`. After an OpenCode restart changes the port, update this and recreate the container (`docker compose up -d`). Host networking is required here: OpenCode binds loopback only, so the board must share the host network namespace to reach `127.0.0.1`. |
 | `OPENCODE_PASSWORD` | — | OpenCode API password for HTTP basic auth. Compose passes it from your shell/`.env` (`OPENCODE_PASSWORD: "${OPENCODE_PASSWORD:-}"`). On the host, read it from the OpenCode service credentials, e.g. `OPENCODE_PASSWORD="$(jq -r .password ~/.config/opencode/service.json)"` before `docker compose up -d`. No credential file is mounted into the container. **Rotate** by updating the value (and the host file) and recreating the container (`docker compose up -d --force-recreate`); the board reads it once at startup. |
-| `BOARD_PROJECT_ROOTS` | `/home/fayaaz/Documents` | Comma-separated allowlist of host directories the board may sync/create projects under. Paths are normalized lexically (no symlink or filesystem resolution) and OpenCode's canonical project metadata is authoritative, since the container cannot resolve host paths; projects whose normalized directory is outside every root are skipped/rejected. Values are host paths checked by the host probe/bridge; nothing is mounted from them into the container. |
 | `COORDINATOR_ENABLED` | `true` | Enables the background coordinator loop that dispatches Ready cards and reconciles In Progress ones. Set `false` to disable (cards can still be triggered manually with "Tick now"). |
 | `COORDINATOR_INTERVAL_SECS` | `30` | Coordinator poll interval in seconds (minimum 1). |
 | `ACCEPTANCE_TIMEOUT_SECS` | `900` | How long a dispatched session may take to become active before the coordinator treats the dispatch as not accepted (see the acceptance probe in [How the coordinator works](#how-the-coordinator-works)). |
@@ -1761,15 +1760,15 @@ maintainer release process, and scope are specified in
   and never copies the credential file into the image or a container mount.
   Keep the host credential file's permissions tight, rotate the password on
   the host and recreate the container with the new value.
-- **Project roots allowlist.** Sync and manual project creation are limited
-  to lexically normalized directories under `BOARD_PROJECT_ROOTS` (the board
-  never resolves host paths against the container filesystem; OpenCode's
-  canonical project metadata is authoritative); keep this as narrow
-  as practical. The board container itself has no host project filesystem
+- **Project paths are not restricted by a board allowlist.** Sync imports
+  every project OpenCode reports, and manual creation accepts any absolute
+  host path (paths are normalized lexically, never resolved against the
+  container filesystem; OpenCode's canonical project metadata is authoritative
+  for sync). The board container itself has no host project filesystem
   access: reads/writes/agent-file work goes through the host bridge, which
-  validates absolute paths against the same allowlist. The host OpenCode
-  process (not the board) owns the project trees, so its own permissions are
-  the real boundary.
+  validates absolute paths and executes only fixed operations. The host
+  OpenCode process (not the board) owns the project trees, so its own
+  permissions are the real boundary.
 - **Host networking trade-off.** The container uses `network_mode: host`, so
   it shares the host network namespace (required to reach the loopback-bound
   OpenCode service at `127.0.0.1`): there is no network isolation between
@@ -1830,7 +1829,6 @@ make dev              # alias for `make run`
 # …or by hand, overriding the docker-oriented defaults:
 DATABASE_URL='sqlite:board.db?mode=rwc' \
 OPENCODE_URL='http://127.0.0.1:49374' \
-BOARD_PROJECT_ROOTS="$HOME/Documents" \
 cargo run
 make build            # cargo build --release
 make check            # cargo check (type-check without building tests)
@@ -1902,10 +1900,11 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
   `docker compose exec board curl -fs http://127.0.0.1:8787/healthz`
   (use your `BOARD_PORT`/`PORT` value if you changed it from the default 8787).
   If the host port is taken, start with e.g. `BOARD_PORT=8788 docker compose up -d`.
-- **Sync Projects imports nothing.** The OpenCode project directories must be
-  under `BOARD_PROJECT_ROOTS`. Paths are host-local handles resolved by the
-  host probe/bridge; the container mounts nothing, so there is no container
-  path to match.
+- **Sync Projects imports nothing.** The board imports every project OpenCode
+  reports from `/api/project`, so check OpenCode reachability/authentication
+  and that its project list is non-empty. Paths are host-local handles
+  resolved by the host probe/bridge; the container mounts nothing, so there is
+  no container path to match.
 - **Host operations fail (agent file / project / git).** With
   `BOARD_HOST_BRIDGE=opencode` the board runs `board host-op` through the
   OpenCode session shell API. Confirm the host `board` CLI is installed and

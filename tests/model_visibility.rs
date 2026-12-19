@@ -502,7 +502,6 @@ async fn setup() -> Setup {
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -865,13 +864,12 @@ async fn default_model_proxy_passthrough_and_auth() {
 async fn default_model_unreachable_502() {
     let s = setup().await;
 
-    // Second app: same DB + same project roots, unreachable OpenCode URL
+    // Second app: same DB, unreachable OpenCode URL
     // (pattern from opencode_proxy wrong-password test). Login via its own
     // login cookie against the shared DB.
     let mut config2 = Config::for_test(&s.db_url);
     config2.opencode_url = "http://127.0.0.1:1".to_owned();
     config2.opencode_password = Some("testpw".to_owned());
-    config2.project_roots = vec![s.root.clone()];
     let app2 = build_app(config2).await.expect("second build_app should succeed");
     let cookie2 = login_cookie(app2.clone()).await;
 

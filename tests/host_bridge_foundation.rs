@@ -89,6 +89,50 @@ fn board_source_uses_host_bridge_module_for_git() {
 }
 
 #[test]
+fn host_project_probe_cli_reports_host_facts_without_allowlist_fields() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let project = std::env::temp_dir().join(format!(
+        "opencode-board-host-op-probe-{}",
+        Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(project.join(".git")).expect("temp project should be creatable");
+    let canonical = std::fs::canonicalize(&project).expect("temp project should canonicalize");
+
+    let output = std::process::Command::new("python3")
+        .arg(format!("{manifest_dir}/tools/board"))
+        .args([
+            "host-op",
+            "project.probe",
+            "--args-json",
+            &json!({ "path": canonical.display().to_string() }).to_string(),
+        ])
+        .output()
+        .expect("python3 tools/board host-op should run");
+    assert!(
+        output.status.success(),
+        "host-op project.probe should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("host-op should print a JSON envelope");
+    assert_eq!(envelope["ok"], json!(true), "envelope: {envelope}");
+    let result = &envelope["result"];
+    assert_eq!(
+        result["canonical"],
+        json!(canonical.display().to_string()),
+        "project.probe canonical path: {result}"
+    );
+    assert_eq!(result["exists"], json!(true), "project.probe exists: {result}");
+    assert_eq!(result["is_dir"], json!(true), "project.probe is_dir: {result}");
+    assert_eq!(result["is_git"], json!(true), "project.probe is_git: {result}");
+    assert!(
+        result.get("under_root").is_none() && result.get("roots").is_none(),
+        "project.probe must not report roots/under_root, got: {result}"
+    );
+}
+
+#[test]
 fn production_wires_opencode_host_bridge_and_session_shell_operations() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let lib_source =

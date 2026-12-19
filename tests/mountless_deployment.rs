@@ -831,7 +831,6 @@ async fn mountless_invisible_project_path_fails_closed_and_cannot_mark_done() {
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app");
     let cookie = bootstrap(app.clone()).await;
 
@@ -1040,7 +1039,6 @@ async fn mounted_project_dispatches_real_worktree_and_landing_merges_tests_clean
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     let app = build_app(config).await.expect("build_app");
     let serve_app = app.clone();

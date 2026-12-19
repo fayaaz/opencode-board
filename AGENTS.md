@@ -209,9 +209,9 @@ status and clickable linked card; board cards with links show a
   default); the host `board` CLI with `host-op` support (`tools/board`) must
   be on the host PATH. The container never interprets, canonicalizes or accesses project
   paths: they are opaque host-local handles from OpenCode or the host probe,
-  which keeps per-node path mapping (OPENCO-16) possible. `BOARD_PROJECT_ROOTS`
-  is still the allowlist of canonical host paths under which projects must
-  live, enforced by the host-side probe/bridge.
+  which keeps per-node path mapping (OPENCO-16) possible. There is no
+  board-side project-root allowlist: sync imports every project OpenCode
+  reports and manual creation accepts any absolute host path.
 - **OpenCode credentials** are supplied via `OPENCODE_PASSWORD` (compose) or
   `OPENCODE_PASSWORD_FILE` (development); the board authenticates to OpenCode
   with HTTP Basic auth. No credential file is mounted into the container.
@@ -324,7 +324,6 @@ Parsed in `src/main.rs` into `Config` (plus `RUST_LOG` for `tracing`):
 | `PORT` | `8787` | Listen port (compose: `PORT=${BOARD_PORT:-8787}`). |
 | `OPENCODE_URL` | `http://127.0.0.1:49374` | Host OpenCode service URL (host networking; port is dynamic per `opencode service status`). |
 | `OPENCODE_PASSWORD_FILE` / `OPENCODE_PASSWORD` | — (file wins) | OpenCode Basic-auth password: JSON `{"password": …}` file or raw/env value (`parse_opencode_password`). |
-| `BOARD_PROJECT_ROOTS` | — (empty) | Comma-separated allowlist of canonical project roots. |
 | `BOARD_URL` / `BOARD_PUBLIC_URL` | `http://127.0.0.1:$PORT` | URL advertised to dispatched agents for the `board` CLI. |
 | `COOKIE_SECURE` | `false` | Sets the `Secure` flag on the session cookie. |
 | `COORDINATOR_ENABLED` / `COORDINATOR_INTERVAL_SECS` | `true` / `30` | Background coordinator loop. |
@@ -340,7 +339,6 @@ cargo test --test landing         # one integration-test file
 cargo test --test board filters   # filter tests within a file
 DATABASE_URL='sqlite:board.db?mode=rwc' \
 OPENCODE_URL='http://127.0.0.1:49374' \
-BOARD_PROJECT_ROOTS="$HOME/Documents" \
 cargo run                         # local run (override the docker defaults)
 docker compose up --build -d      # containerised run (see README.md)
 ```
@@ -445,11 +443,13 @@ Edge cases:
   overall cap and is revoked with the review, and never grants
   card-edit, comment, landing or human-only access. Only the SHA-256 hash
   is stored; plaintext appears only in the reviewer prompt.
-- Project sync/creation validates paths **lexically** against the
-  `BOARD_PROJECT_ROOTS` host-path allowlist (folding `.`/`..`/trailing
-  slashes without resolving symlinks or touching the container
-  filesystem) and treats OpenCode's canonical project metadata as
-  authoritative, because the container cannot resolve host paths;
+- Project sync/creation treats host paths as opaque handles: manual creation
+  requires an absolute path normalized **lexically** (folding
+  `.`/`..`/trailing slashes without resolving symlinks or touching the
+  container filesystem) and treats OpenCode's canonical project metadata as
+  authoritative for sync, because the container cannot resolve host paths;
+  there is no board-side project-root allowlist (the host bridge executes
+  only fixed absolute-path operations and OpenCode owns host permissions);
   agent slugs are validated and unique per project,
   and agent definitions live **only** in
   `<project>/.opencode/agents/<slug>.md` files (single source of truth;

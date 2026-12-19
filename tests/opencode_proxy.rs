@@ -267,23 +267,21 @@ async fn app_with(
     db_url: &str,
     opencode_url: &str,
     opencode_password: Option<&str>,
-    root: &Path,
 ) -> Router {
     let mut config = Config::for_test(db_url);
     config.opencode_url = opencode_url.to_owned();
     config.opencode_password = opencode_password.map(str::to_owned);
-    config.project_roots = vec![root.to_path_buf()];
     build_app(config).await.expect("build_app should succeed")
 }
 
-/// Fresh root (with alpha/beta), fake opencode, fresh DB, bootstrapped app.
+/// Fresh project dirs (alpha/beta), fake opencode, fresh DB, bootstrapped app.
 async fn setup() -> (Router, String, PathBuf, String, String) {
     let root = temp_project_root();
     let _alpha = project_dir(&root, "alpha");
     let _beta = project_dir(&root, "beta");
     let fake_url = spawn_fake_opencode(&root).await;
     let db_url = temp_database_url();
-    let app = app_with(&db_url, &fake_url, Some("testpw"), &root).await;
+    let app = app_with(&db_url, &fake_url, Some("testpw")).await;
     let cookie = bootstrap_cookie(app.clone()).await;
     (app, cookie, root, fake_url, db_url)
 }
@@ -364,10 +362,10 @@ async fn health_authed_contains_version_and_unauthenticated_401() {
 
 #[tokio::test]
 async fn health_wrong_password_returns_502() {
-    let (_app, _cookie, root, fake_url, db_url) = setup().await;
+    let (_app, _cookie, _root, fake_url, db_url) = setup().await;
 
     // Second app against the same fake + same DB, but with the wrong password.
-    let app2 = app_with(&db_url, &fake_url, Some("wrong"), &root).await;
+    let app2 = app_with(&db_url, &fake_url, Some("wrong")).await;
     let cookie2 = login_cookie(app2.clone()).await;
 
     let (status, _h, body) = get_json(app2, "/api/opencode/health", Some(&cookie2)).await;
@@ -384,7 +382,7 @@ async fn health_unreachable_returns_502_with_error_json() {
     let _alpha = project_dir(&root, "alpha");
     let _beta = project_dir(&root, "beta");
     let db_url = temp_database_url();
-    let app = app_with(&db_url, "http://127.0.0.1:1", Some("testpw"), &root).await;
+    let app = app_with(&db_url, "http://127.0.0.1:1", Some("testpw")).await;
     let cookie = bootstrap_cookie(app.clone()).await;
 
     let (status, _h, body) = get_json(app, "/api/opencode/health", Some(&cookie)).await;
@@ -400,19 +398,19 @@ async fn health_unreachable_returns_502_with_error_json() {
 }
 
 #[tokio::test]
-async fn sync_imports_alpha_beta_skips_outside_idempotent_and_seeds_board() {
+async fn sync_imports_all_opencode_projects_idempotent_and_seeds_board() {
     let (app, cookie, _root, _fake_url, _db_url) = setup().await;
 
     let body = sync_ok(app.clone(), &cookie).await;
     assert_eq!(
         body["synced"],
-        json!(2),
-        "first sync should sync 2, got: {body}"
+        json!(3),
+        "first sync should sync all 3 projects, got: {body}"
     );
     assert_eq!(
         body["skipped"],
-        json!(1),
-        "first sync should skip 1, got: {body}"
+        json!(0),
+        "first sync should skip none, got: {body}"
     );
 
     let projects = list_projects(app.clone(), &cookie).await;
@@ -427,10 +425,10 @@ async fn sync_imports_alpha_beta_skips_outside_idempotent_and_seeds_board() {
         "beta should be listed once, got: {projects:?}"
     );
     assert!(
-        !projects
+        projects
             .iter()
-            .any(|p| directory_of(p) == "/etc/outside" || directory_of(p).ends_with("/outside")),
-        "outside project should not be synced, got: {projects:?}"
+            .any(|p| directory_of(p) == "/etc/outside"),
+        "every OpenCode project should be synced, including /etc/outside, got: {projects:?}"
     );
 
     // Second sync must not create duplicates.
@@ -473,12 +471,12 @@ async fn sync_imports_alpha_beta_skips_outside_idempotent_and_seeds_board() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sync_trusts_opencode_canonical_for_symlinked_project_inside_root() {
+async fn sync_trusts_opencode_canonical_for_symlinked_project_lexically() {
     let root = temp_project_root();
 
-    // A directory OUTSIDE the configured root, and `<root>/linked` pointing
-    // at it. OpenCode reports the project as `<root>/linked`, which is what
-    // the board must trust instead of resolving the symlink itself.
+    // A symlink to a directory elsewhere. OpenCode reports the project as
+    // `<root>/linked`, which is what the board must trust instead of resolving
+    // the symlink itself.
     let outside =
         std::env::temp_dir().join(format!("opencode-board-proxy-outside-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&outside).expect("outside dir should be creatable");
@@ -492,19 +490,19 @@ async fn sync_trusts_opencode_canonical_for_symlinked_project_inside_root() {
     )
     .await;
     let db_url = temp_database_url();
-    let app = app_with(&db_url, &fake_url, Some("testpw"), &root).await;
+    let app = app_with(&db_url, &fake_url, Some("testpw")).await;
     let cookie = bootstrap_cookie(app.clone()).await;
 
     let body = sync_ok(app.clone(), &cookie).await;
     assert_eq!(
         body["synced"],
         json!(1),
-        "OpenCode project at the symlink path inside the root should sync, got: {body}"
+        "OpenCode project at the symlink path should sync, got: {body}"
     );
     assert_eq!(
         body["skipped"],
         json!(0),
-        "OpenCode project at the symlink path inside the root should not be skipped, got: {body}"
+        "OpenCode project at the symlink path should not be skipped, got: {body}"
     );
 
     let projects = list_projects(app, &cookie).await;

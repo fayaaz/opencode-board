@@ -121,7 +121,7 @@ struct Setup { app: Router, cookie: String, project_id: String, fake: Arc<Mutex<
 async fn setup() -> Setup {
     let root=temp_root(); let dir=root.join("alpha"); std::fs::create_dir_all(&dir).unwrap();
     let (url,fake)=spawn().await;
-    let mut cfg=Config::for_test(&temp_db()); cfg.opencode_url=url; cfg.opencode_password=Some("testpw".into()); cfg.project_roots=vec![root];
+    let mut cfg=Config::for_test(&temp_db()); cfg.opencode_url=url; cfg.opencode_password=Some("testpw".into());
     let app=build_app(cfg).await.unwrap();
     let (s,h,_b)=postj(app.clone(),"/api/auth/bootstrap",&json!({"email":EMAIL,"name":"A","password":PASSWORD}),None).await;
     assert_eq!(s,StatusCode::CREATED);

@@ -143,7 +143,11 @@ fn makefile_recipes_run_the_underlying_tools() {
     assert_recipe_contains(
         &content,
         "run",
-        &["DATABASE_URL", "OPENCODE_URL", "BOARD_PROJECT_ROOTS", "run"],
+        &["DATABASE_URL", "OPENCODE_URL", "PORT", "run"],
+    );
+    assert!(
+        !content.contains("BOARD_PROJECT_ROOTS"),
+        "Makefile must not configure the removed project-roots allowlist"
     );
     assert_recipe_contains(&content, "docker-build", &["$(DOCKER_COMPOSE)", "build"]);
     assert_recipe_contains(&content, "up", &["$(DOCKER_COMPOSE)", "up --build"]);

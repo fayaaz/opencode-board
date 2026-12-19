@@ -907,7 +907,6 @@ async fn bootstrap(root: PathBuf, worktree_dir: String, edit: impl FnOnce(&mut C
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     // Keep legacy-prompt waits short so RED failures surface immediately
     // instead of hanging on an old callback that never arrives.
@@ -1291,7 +1290,6 @@ async fn prepare_landing_card_with_db(
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     config.pre_worktree_command_timeout_secs = 1;
     config.pre_landing_command_timeout_secs = 1;

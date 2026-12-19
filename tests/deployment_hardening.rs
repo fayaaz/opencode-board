@@ -114,6 +114,37 @@ fn compose_is_a_mountless_control_plane() {
 }
 
 #[test]
+fn project_roots_allowlist_is_removed_end_to_end() {
+    for name in ["README.md", "AGENTS.md", "Makefile", "docker-compose.yml"] {
+        let content = read_repo_file(name);
+        assert!(
+            !content.contains("BOARD_PROJECT_ROOTS"),
+            "{name} must not document/configure the removed BOARD_PROJECT_ROOTS allowlist"
+        );
+    }
+    for name in ["src/main.rs", "src/lib.rs", "src/host_bridge.rs", "tools/board"] {
+        let content = read_repo_file(name);
+        for forbidden in [
+            "BOARD_PROJECT_ROOTS",
+            "project_roots",
+            "normalize_under_project_roots",
+            "under_root",
+            "_host_is_under_root",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "{name} must not contain the removed project-roots allowlist symbol `{forbidden}`"
+            );
+        }
+    }
+    let cli = read_repo_file("tools/board");
+    assert!(
+        !cli.contains("args.get(\"roots\")"),
+        "tools/board project.probe must not read a roots argument"
+    );
+}
+
+#[test]
 fn runtime_image_is_a_mountless_control_plane() {
     let dockerfile = read_repo_file("Dockerfile");
     let last_from = dockerfile

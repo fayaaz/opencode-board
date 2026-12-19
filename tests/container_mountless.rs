@@ -94,8 +94,7 @@ fn compose_has_no_host_project_worktree_or_service_mounts() {
     }
 
     // No Documents volume mapping: host projects are reached through the host
-    // bridge, never mounted into the container. (`BOARD_PROJECT_ROOTS` may
-    // still name a host path as an allowlist value; that is not a mount.)
+    // bridge, never mounted into the container.
     for line in content.lines() {
         if line.trim_start().starts_with("- ") {
             assert!(

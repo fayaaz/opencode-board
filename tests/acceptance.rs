@@ -399,7 +399,6 @@ async fn setup_with_timeout(acceptance_timeout_secs: u64) -> Setup {
     let mut config = Config::for_test(&temp_database_url());
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.acceptance_timeout_secs = acceptance_timeout_secs;
     let app = build_app(config).await.expect("build_app should succeed");
 

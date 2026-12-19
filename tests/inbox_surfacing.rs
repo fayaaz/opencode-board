@@ -338,7 +338,6 @@ async fn spawn_harness(with_fake_opencode: bool) -> Harness {
 
     let mut fake: Option<Arc<Mutex<FakeState>>> = None;
     let mut config = Config::for_test(&temp_database_url());
-    config.project_roots = vec![root.clone()];
     if with_fake_opencode {
         let (fake_url, fake_state) = spawn_fake_opencode().await;
         config.opencode_url = fake_url;

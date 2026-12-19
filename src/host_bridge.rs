@@ -180,7 +180,6 @@ fn local_canonicalize_or_normalize(path: &Path) -> String {
 pub struct HostProjectProbe {
     /// Real path when it exists, otherwise the lexically normalized path.
     pub canonical: String,
-    pub under_root: bool,
     /// Part of the probe protocol; callers currently only need git-ness.
     #[allow(dead_code)]
     pub exists: bool,
@@ -487,56 +486,33 @@ pub async fn fs_remove_path(
     }
 }
 
-/// Probe a project directory on the host: canonical path, whether it is under
-/// one of `roots`, existence, directory-ness and git-ness.
+/// Probe a project directory on the host: canonical path, existence,
+/// directory-ness and git-ness.
 pub async fn project_probe(
     state: &AppState,
     ctx: &HostOperationContext,
     path: &str,
-    roots: &[String],
 ) -> Result<HostProjectProbe, String> {
     match state.host_bridge {
         HostBridgeMode::Local => {
             let canonical = local_canonicalize_or_normalize(Path::new(path));
-            let canonical_path = PathBuf::from(&canonical);
-            let under_root = roots.iter().any(|root| {
-                let root_path = std::fs::canonicalize(root)
-                    .unwrap_or_else(|_| normalize_absolute_path(Path::new(root)));
-                canonical_path.starts_with(&root_path)
-            });
             let dir = Path::new(path);
             Ok(HostProjectProbe {
                 canonical,
-                under_root,
                 exists: dir.exists(),
                 is_dir: dir.is_dir(),
                 is_git: dir.join(".git").exists(),
             })
         }
         HostBridgeMode::Opencode => {
-            let result = run_host_operation(
-                state,
-                ctx,
-                "project.probe",
-                json!({ "path": path, "roots": roots }),
-            )
-            .await?;
+            let result =
+                run_host_operation(state, ctx, "project.probe", json!({ "path": path })).await?;
             host_result_ok(&result)?;
             let canonical = result_string(&result, &["canonical"])
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| path.to_owned());
-            // Mirror the local check exactly: no configured roots means no
-            // directory is allowed, never "allow everything", and the
-            // comparison is component-wise (not a string prefix).
-            let under_root = result_bool(&result, "under_root").unwrap_or_else(|| {
-                let canonical_path = Path::new(&canonical);
-                roots
-                    .iter()
-                    .any(|root| canonical_path.starts_with(Path::new(root)))
-            });
             Ok(HostProjectProbe {
                 canonical,
-                under_root,
                 exists: result_bool(&result, "exists").unwrap_or(false),
                 is_dir: result_bool(&result, "is_dir").unwrap_or(false),
                 is_git: result_bool(&result, "is_git").unwrap_or(false),

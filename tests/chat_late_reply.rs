@@ -465,7 +465,6 @@ async fn setup(mode: FakeMode, chat_reply_timeout_secs: u64) -> Setup {
     let (opencode_url, fake) = spawn_fake_opencode(mode).await;
     config.opencode_url = opencode_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root];
     config.chat_reply_timeout_secs = chat_reply_timeout_secs;
     let app = build_app(config).await.expect("build_app should succeed");
 

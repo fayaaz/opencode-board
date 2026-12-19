@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use opencode_board::{build_app, parse_opencode_password, Config, HostBridgeMode};
 
 fn env_or(key: &str, default: &str) -> String {
@@ -49,13 +47,6 @@ async fn main() -> anyhow::Result<()> {
 
     let database_url = env_or("DATABASE_URL", "sqlite:/data/board.db?mode=rwc");
     let opencode_url = env_or("OPENCODE_URL", "http://127.0.0.1:49374");
-    let project_roots: Vec<PathBuf> = std::env::var("BOARD_PROJECT_ROOTS")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
     let cookie_secure = truthy(std::env::var("COOKIE_SECURE").ok());
     let port: u16 = env_or("PORT", "8787").parse().unwrap_or(8787);
     // Advertise this board's URL to dispatched agents (for the `board`
@@ -154,7 +145,6 @@ async fn main() -> anyhow::Result<()> {
         database_url,
         opencode_url,
         opencode_password: opencode_password(),
-        project_roots,
         cookie_secure,
         coordinator_enabled,
         coordinator_interval_secs,

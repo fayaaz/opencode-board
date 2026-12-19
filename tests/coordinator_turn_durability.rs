@@ -432,7 +432,6 @@ async fn setup(chat_reply_timeout_secs: u64, observe_turns: bool, reply_text: &s
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.chat_reply_timeout_secs = chat_reply_timeout_secs;
     let app = build_app(config).await.expect("build_app should succeed");
 
@@ -507,7 +506,6 @@ async fn rebuild_app(s: &Setup) -> Router {
     let mut config = Config::for_test(&s.db_url);
     config.opencode_url = s.fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![s.root.clone()];
     config.chat_reply_timeout_secs = 1;
     build_app(config).await.expect("second build_app should succeed")
 }

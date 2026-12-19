@@ -14,8 +14,8 @@
 #   make fmt           cargo fmt --all
 #   make check         cargo check
 #   make run           local run with the README's docker-free env
-#                      defaults (DATABASE_URL, OPENCODE_URL,
-#                      BOARD_PROJECT_ROOTS, PORT — all overridable)
+#                      defaults (DATABASE_URL, OPENCODE_URL, PORT — all
+#                      overridable)
 #   make docker-build  docker compose build
 #   make up            docker compose up --build -d
 #   make down          docker compose down (keeps the board-data volume)
@@ -39,7 +39,6 @@ PARALLEL_TEST_JOBS ?= 12
 # and command-line assignments win over these.
 DATABASE_URL ?= sqlite:board.db?mode=rwc
 OPENCODE_URL ?= http://127.0.0.1:49374
-BOARD_PROJECT_ROOTS ?= $(HOME)/Documents
 PORT ?= 8787
 
 # Port the containerised board binds on the host (docker-compose.yml).
@@ -79,7 +78,7 @@ check: ## Cargo check without building test binaries
 
 run: ## Run locally (docker-free env defaults; see README.md)
 	DATABASE_URL='$(DATABASE_URL)' OPENCODE_URL='$(OPENCODE_URL)' \
-	BOARD_PROJECT_ROOTS='$(BOARD_PROJECT_ROOTS)' PORT='$(PORT)' \
+	PORT='$(PORT)' \
 	$(CARGO) run $(ARGS)
 
 dev: run ## Alias for `run`

@@ -22,7 +22,7 @@ use http_body_util::BodyExt;
 use opencode_board::{build_app, Config, HostBridgeMode};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -38,6 +38,7 @@ const EXPECTED_AUTH: &str = "Basic b3BlbmNvZGU6dGVzdHB3";
 
 const HOST_PROJECT_ROOT: &str = "/host-node-a/projects";
 const HOST_PROJECT_DIR: &str = "/host-node-a/projects/demo";
+const HOST_ANYWHERE_DIR: &str = "/mnt/DATA1/DJSETS";
 const HOST_AGENT_FILE: &str = "/host-node-a/projects/demo/.opencode/agents/remote-helper.md";
 const HOST_AGENT_CONTENT: &str = "---\ndescription: Remote helper\nmode: primary\nmodel: opencode/test-model\n---\n\nYou are remote.";
 
@@ -167,43 +168,31 @@ fn execute_host_operation(operation: &str, params: &Value) -> (bool, Value, Opti
     match operation {
         "project.probe" => {
             let path = param_str(params, &["path", "directory", "project_dir"]);
-            let roots: Vec<String> = params
-                .get("roots")
-                .or_else(|| params.get("project_roots"))
-                .and_then(Value::as_array)
-                .map(|roots| {
-                    roots
-                        .iter()
-                        .filter_map(|root| root.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+            if params.get("roots").is_some() || params.get("project_roots").is_some() {
+                return (
+                    false,
+                    Value::Null,
+                    Some("project.probe must not receive roots/allowlist args".to_owned()),
+                );
+            }
             let local = Path::new(path);
-            let synthetic = path.starts_with(HOST_PROJECT_ROOT);
+            let synthetic =
+                path.starts_with(HOST_PROJECT_ROOT) || path.trim_end_matches('/') == HOST_ANYWHERE_DIR;
             let exists = local.exists() || synthetic;
             let is_dir = local.is_dir() || synthetic;
             let is_git = local.join(".git").exists() || synthetic;
             let canonical = std::fs::canonicalize(path)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| path.to_owned());
-            let under_root = if roots.is_empty() {
-                synthetic
-            } else {
-                roots.iter().any(|root| {
-                    canonical.starts_with(root.trim_end_matches('/'))
-                        || path.starts_with(root.trim_end_matches('/'))
-                })
-            };
             (
                 true,
                 json!({
-                    "ok": exists && is_dir && is_git && under_root,
+                    "ok": exists && is_dir && is_git,
                     "path": path,
                     "exists": exists,
                     "is_dir": is_dir,
                     "is_git": is_git,
                     "canonical": canonical,
-                    "under_root": under_root,
                 }),
                 None,
             )
@@ -691,7 +680,6 @@ async fn remote_host_bridge_project_probe_and_agent_sync_use_host_operations() {
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
     // A host-local opaque root: it does NOT exist in the container/test fs.
-    config.project_roots = vec![PathBuf::from(HOST_PROJECT_ROOT)];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     let app = build_app(config).await.expect("build_app should succeed");
     let serve_app = app.clone();
@@ -742,11 +730,38 @@ async fn remote_host_bridge_project_probe_and_agent_sync_use_host_operations() {
         .expect("created project should have an id")
         .to_owned();
 
+    // Any host path is allowed: no project-roots allowlist is sent or checked.
+    let (status, _h, anywhere) = post_json(
+        app.clone(),
+        "/api/projects",
+        &json!({ "name": "DJSETS", "directory": HOST_ANYWHERE_DIR }),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating a project anywhere on the host must succeed, got: {anywhere}"
+    );
+    assert_eq!(
+        anywhere["directory"],
+        json!(HOST_ANYWHERE_DIR),
+        "the host probe canonical path should be stored, got: {anywhere}"
+    );
+
     let ops = recorded_operations(&fake);
+    let probe = ops
+        .iter()
+        .find(|op| op["operation"].as_str() == Some("project.probe"))
+        .unwrap_or_else(|| {
+            panic!(
+                "creating a remote project must dispatch a host `project.probe` operation, recorded: {ops:?}"
+            )
+        });
     assert!(
-        ops.iter()
-            .any(|op| op["operation"].as_str() == Some("project.probe")),
-        "creating a remote project must dispatch a host `project.probe` operation, recorded: {ops:?}"
+        probe["params"].get("roots").is_none() && probe["params"].get("project_roots").is_none(),
+        "project.probe must not send project roots, got params: {}",
+        probe["params"]
     );
 
     // Agent files also live only on the host: sync must consume `agents.list`
@@ -847,7 +862,6 @@ async fn project_list_and_sync_do_not_dispatch_host_probe_operations() {
     config.host_bridge = HostBridgeMode::Opencode;
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![PathBuf::from(HOST_PROJECT_ROOT)];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     let app = build_app(config).await.expect("build_app should succeed");
     let serve_app = app.clone();
@@ -966,7 +980,6 @@ async fn spawn_remote_board_app(fake_url: &str) -> (axum::Router, String) {
     config.host_bridge = HostBridgeMode::Opencode;
     config.opencode_url = fake_url.to_owned();
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![PathBuf::from(HOST_PROJECT_ROOT)];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     let app = build_app(config).await.expect("build_app should succeed");
     let serve_app = app.clone();

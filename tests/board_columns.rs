@@ -200,7 +200,6 @@ async fn setup() -> Setup {
     let mut config = Config::for_test(&temp_database_url());
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, _body) = post_json(
@@ -566,7 +565,6 @@ fn assert_contains_all(context: &str, body: &str, needles: &[&str]) {
 #[tokio::test]
 async fn static_assets_have_column_controls_preview_and_running_card() {
     let mut config = Config::for_test(&temp_database_url());
-    config.project_roots = vec![temp_project_root()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     // Column header controls: collapse (persisted), rename, reorder.

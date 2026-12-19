@@ -17,9 +17,6 @@ services:
       # README for the jq one-liner) and restart the container after
       # rotating it.
       OPENCODE_PASSWORD: "${OPENCODE_PASSWORD:-}"
-      # Host-path allowlist only (a value the host bridge/probe validates
-      # against); nothing is mounted from it into the container.
-      BOARD_PROJECT_ROOTS: "${BOARD_PROJECT_ROOTS:-/home/fayaaz/Documents}"
       # Host git/filesystem/project/agent access runs through the
       # opencode-board plugin's host bridge, never in this container.
       BOARD_HOST_BRIDGE: "${BOARD_HOST_BRIDGE:-opencode}"

@@ -214,7 +214,6 @@ async fn setup() -> Setup {
     let db_url = temp_database_url();
 
     let mut config = Config::for_test(&db_url);
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -262,7 +261,6 @@ async fn login_cookie(app: Router) -> String {
 
 async fn rebuild_app(s: &Setup) -> Router {
     let mut config = Config::for_test(&s.db_url);
-    config.project_roots = vec![s.root.clone()];
     build_app(config)
         .await
         .expect("second build_app on the same DB should succeed")

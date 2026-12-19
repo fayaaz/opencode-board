@@ -164,7 +164,6 @@ async fn setup_spawned() -> Setup {
     );
 
     let mut config = Config::for_test(&db_url);
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let serve_app = app.clone();

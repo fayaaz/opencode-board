@@ -1185,7 +1185,6 @@ async fn setup_with_bridge(host_bridge: HostBridgeMode) -> Setup {
     config.host_bridge = host_bridge;
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     let app = build_app(config).await.expect("build_app should succeed");
     let serve_app = app.clone();

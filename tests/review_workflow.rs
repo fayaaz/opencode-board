@@ -901,7 +901,6 @@ async fn bootstrap_with_config(root: PathBuf, config_edit: impl FnOnce(&mut Conf
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.review_timeout_secs = 5;
     config.review_poll_interval_ms = 10;
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
@@ -3355,7 +3354,6 @@ async fn restart(s: &Setup, config_edit: impl FnOnce(&mut Config)) -> Setup {
     let mut config = Config::for_test(&s.db_url);
     config.opencode_url = s.fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![s.root.clone()];
     config.review_timeout_secs = 2;
     config.review_poll_interval_ms = 10;
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));

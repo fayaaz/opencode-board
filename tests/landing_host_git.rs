@@ -1110,7 +1110,7 @@ async fn landing_runs_via_fake_host_operations_without_container_project_mounts(
     .await;
 
     // 4. Board app served on a real listener (host callbacks need HTTP
-    // reachability) with the project root allowlist covering the temp root.
+    // reachability).
     let board_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("board test listener should bind");
@@ -1121,7 +1121,6 @@ async fn landing_runs_via_fake_host_operations_without_container_project_mounts(
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.board_url = Some(format!("http://127.0.0.1:{}", board_addr.port()));
     let app = build_app(config).await.expect("build_app should succeed");
     let serve_app = app.clone();

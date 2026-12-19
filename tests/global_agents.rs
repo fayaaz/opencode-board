@@ -706,7 +706,6 @@ async fn setup() -> Setup {
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -764,7 +763,6 @@ async fn setup_project_in(root: PathBuf, dir: PathBuf, name: &str) -> Setup {
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -1513,7 +1511,6 @@ async fn sync_uses_opencode_agent_api_when_project_dir_missing() {
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -2046,11 +2043,10 @@ async fn opencode_down_still_lists_db_agents() {
     )
     .await;
 
-    // Second app: same DB + same roots, unreachable OpenCode upstream.
+    // Second app: same DB, unreachable OpenCode upstream.
     let mut config2 = Config::for_test(&s.db_url);
     config2.opencode_url = "http://127.0.0.1:1".to_owned();
     config2.opencode_password = Some("testpw".to_owned());
-    config2.project_roots = vec![s.root.clone()];
     let app2 = build_app(config2)
         .await
         .expect("second build_app should succeed");

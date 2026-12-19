@@ -477,7 +477,6 @@ async fn setup_with_chat_timeout(chat_reply_timeout_secs: u64, stall: bool) -> S
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.chat_reply_timeout_secs = chat_reply_timeout_secs;
     let app = build_app(config).await.expect("build_app should succeed");
 
@@ -711,7 +710,6 @@ async fn coordinator_turn_persists_full_parts_and_survives_restart() {
     let mut config2 = Config::for_test(&s.db_url);
     config2.opencode_url = "http://127.0.0.1:1".to_owned();
     config2.opencode_password = Some("testpw".to_owned());
-    config2.project_roots = vec![s.root.clone()];
     let app2 = build_app(config2).await.expect("restarted app should build");
     let history2 = chat_history(app2.clone(), &s.cookie, &s.project_id).await;
     let stored2 = coordinator_message(&history2);
@@ -863,7 +861,6 @@ async fn ws_chat_partial_streams_tool_parts_before_reply() {
     let mut config = Config::for_test(&temp_database_url());
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     config.chat_reply_timeout_secs = 15;
     let app = build_app(config).await.expect("build_app should succeed");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

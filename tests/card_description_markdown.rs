@@ -69,7 +69,6 @@ fn render_card_source(js: &str) -> &str {
 #[tokio::test]
 async fn card_face_description_is_rendered_markdown() {
     let mut config = Config::for_test(&temp_database_url());
-    config.project_roots = vec![temp_project_root()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let js = get_text_unauthenticated(app, "/app.js").await;

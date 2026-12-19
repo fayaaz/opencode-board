@@ -130,7 +130,6 @@ async fn delete_json(
 async fn setup() -> (Router, String, PathBuf, PathBuf, String) {
     let root = temp_project_root();
     let mut config = Config::for_test(&temp_database_url());
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(

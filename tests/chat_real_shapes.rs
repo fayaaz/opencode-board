@@ -454,7 +454,6 @@ async fn setup() -> Setup {
     let mut config = Config::for_test(&temp_database_url());
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     // chat_reply_timeout_secs / acceptance_timeout_secs keep for_test defaults.
     let app = build_app(config).await.expect("build_app should succeed");
 

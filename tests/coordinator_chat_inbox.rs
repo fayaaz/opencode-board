@@ -290,7 +290,6 @@ async fn setup() -> Setup {
     let mut config = Config::for_test(&db_url);
     config.opencode_url = fake_url;
     config.opencode_password = Some("testpw".to_owned());
-    config.project_roots = vec![root.clone()];
     // One second idle capture: the no-reply prompt returns the durable
     // 202 pending turn quickly instead of waiting the default minute.
     config.chat_reply_timeout_secs = 1;

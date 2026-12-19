@@ -152,7 +152,6 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
 async fn setup() -> (Router, String, PathBuf, PathBuf, String) {
     let root = temp_project_root();
     let mut config = Config::for_test(&temp_database_url());
-    config.project_roots = vec![root.clone()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -771,7 +770,6 @@ Late body.
 #[tokio::test]
 async fn agents_ui_is_read_only_directory_with_sync_and_file_errors() {
     let mut config = Config::for_test(&temp_database_url());
-    config.project_roots = vec![temp_project_root()];
     let app = build_app(config).await.expect("build_app should succeed");
 
     let app_js = get_ok_text(app.clone(), "/app.js").await;

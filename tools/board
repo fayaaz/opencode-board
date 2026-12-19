@@ -1371,13 +1371,6 @@ def _host_list_agent_files(project_dir, include_content=False):
     return agents
 
 
-def _host_is_under_root(candidate, root):
-    rel = os.path.relpath(candidate, root)
-    return rel == "." or not (
-        rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel)
-    )
-
-
 def _host_fs_read_file(args):
     path = _host_require_abs(args.get("path"), "path")
 
@@ -1556,12 +1549,6 @@ def _host_agents_copy(args):
 
 def _host_project_probe(args):
     path = _host_require_abs(args.get("path"), "path")
-    raw_roots = args.get("roots")
-    roots = (
-        [root for root in raw_roots if isinstance(root, str) and root.strip()]
-        if isinstance(raw_roots, list)
-        else []
-    )
 
     def action():
         exists = True
@@ -1577,22 +1564,12 @@ def _host_project_probe(args):
             canonical = os.path.realpath(path)
         except OSError:
             canonical = os.path.abspath(path)
-        under_root = False
-        for root in roots:
-            try:
-                canonical_root = os.path.realpath(root)
-            except OSError:
-                canonical_root = os.path.abspath(root)
-            if _host_is_under_root(canonical, canonical_root):
-                under_root = True
-                break
         return {
             "path": path,
             "exists": exists,
             "is_dir": is_dir,
             "is_git": is_git,
             "canonical": canonical,
-            "under_root": under_root,
             "parent": os.path.dirname(canonical),
         }
 
