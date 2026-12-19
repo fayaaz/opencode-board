@@ -8,8 +8,8 @@
 //! parts and `GET .../coordinator-chat/messages` returns no parts.
 //! Tool parts therefore only appear if a later reload succeeds via
 //! the separate upstream transcript fetch; if that fails the stored
-//! fallback loses them. Board-action chips are also appended at the
-//! end of the whole transcript instead of next to their message.
+//! fallback loses them. Board-action chips must instead be transient header
+//! results, not persistent transcript rows.
 //!
 //! Contract under test:
 //! - New additive `parts_json` column on `chat_messages` (migration
@@ -28,8 +28,8 @@
 //!   and after a board restart (fresh app, same DB, dead upstream).
 //! - Frontend: `handleCoordinatorChatPartial` renders live items via
 //!   the shared renderer into a live-transcript holder;
-//!   `appendCoordinatorActionChips` inserts chips after their own
-//!   message's node (never `listEl.appendChild(chips)`);
+//!   `appendCoordinatorActionChips` renders chips in the coordinator header
+//!   and fades them after 20 seconds (never in the transcript);
 //!   `renderCoordinatorChatMessage` renders stored `parts` through
 //!   `sessionMessageElement` in the fallback path.
 //!
@@ -751,8 +751,9 @@ async fn timed_out_turn_persists_tool_parts() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Frontend: live partials render via the shared renderer; chips are
-//    interleaved after their own message; stored fallback renders parts.
+// 3. Frontend: live partials render via the shared renderer; board-action
+//    results live in the coordinator header and fade after 20 seconds;
+//    stored fallback renders parts.
 // ---------------------------------------------------------------------------
 
 fn function_body<'a>(js: &'a str, signature: &str) -> &'a str {
@@ -768,10 +769,14 @@ fn function_body<'a>(js: &'a str, signature: &str) -> &'a str {
 }
 
 #[tokio::test]
-async fn frontend_live_parts_render_and_chips_interleave() {
+async fn frontend_live_parts_render_and_action_chips_use_header() {
     let s = setup_with_chat_timeout(10, false).await;
     let (status, js) = get_text(s.app.clone(), "/app.js", None).await;
     assert_eq!(status, StatusCode::OK, "GET /app.js should succeed");
+    let (status, html) = get_text(s.app.clone(), "/", None).await;
+    assert_eq!(status, StatusCode::OK, "GET / should succeed");
+    let (status, css) = get_text(s.app.clone(), "/style.css", None).await;
+    assert_eq!(status, StatusCode::OK, "GET /style.css should succeed");
 
     // Live partial handling renders through the shared renderer using
     // the streamed messages/parts, in a live holder (not text-only typing).
@@ -789,21 +794,77 @@ async fn frontend_live_parts_render_and_chips_interleave() {
         "app.js should have a coordinator-chat-live-transcript holder for live tool rendering"
     );
 
-    // Chips are inserted after their own message node, not appended
-    // at the end of the whole transcript list.
+    // Board-action results are header chrome, not transcript messages. The
+    // header host sits next to the title and before the collapsible body.
+    let header_start = html
+        .find("coordinator-chat-header")
+        .expect("index.html should keep the coordinator chat header");
+    let body_pos = html
+        .find(r#"id="coordinator-chat-body-wrap""#)
+        .expect("index.html should keep the coordinator chat body wrapper");
+    assert!(
+        header_start < body_pos,
+        "the coordinator chat header must precede its body wrapper"
+    );
+    let header = &html[header_start..body_pos];
+    let actions_offset = [
+        "coordinator-chat-actions",
+        "coordinator-chat-action-results",
+        "chat-shell-header-actions",
+    ]
+    .iter()
+    .filter_map(|needle| header.find(needle))
+    .min();
+    assert!(
+        actions_offset.is_some(),
+        "index.html should provide a board-action results container in the Coordinator chat header next to the title"
+    );
+    let title_pos = html
+        .find("Coordinator Chat")
+        .expect("index.html should keep the Coordinator Chat title");
+    let actions_pos =
+        header_start + actions_offset.expect("the header action container should exist");
+    assert!(
+        title_pos < actions_pos && actions_pos < body_pos,
+        "board-action results must be between the Coordinator Chat title and its transcript body (title={title_pos}, actions={actions_pos}, body={body_pos})"
+    );
+
+    // Neither the transcript renderer nor the stored-message fallback may
+    // append action chips to a message node. The header renderer schedules
+    // the automatic fade after exactly 20 seconds.
     let chips_body = function_body(&js, "function appendCoordinatorActionChips");
     assert!(
-        chips_body.contains(".after("),
-        "appendCoordinatorActionChips should insert chips after their message node (.after(), got: {chips_body}"
+        !chips_body.contains(".after(") && !chips_body.contains("listEl.appendChild(chips)"),
+        "appendCoordinatorActionChips must not insert board-action chips into the chat transcript, got: {chips_body}"
     );
     assert!(
-        !chips_body.contains("listEl.appendChild(chips)"),
-        "appendCoordinatorActionChips must NOT append chips at the transcript end (listEl.appendChild(chips)), got: {chips_body}"
+        chips_body.contains("setTimeout")
+            && ["20000", "20_000", "20 * 1000", "20*1000"]
+                .iter()
+                .any(|delay| chips_body.contains(delay)),
+        "appendCoordinatorActionChips should schedule the header chip fade after 20 seconds, got: {chips_body}"
+    );
+    let render_body = function_body(&js, "function renderCoordinatorChatMessage");
+    assert!(
+        !render_body.contains("el.appendChild(chips)"),
+        "renderCoordinatorChatMessage must not append board-action chips to the transcript message, got: {render_body}"
+    );
+    assert!(
+        js.contains("action.error") && js.contains("action.status"),
+        "header chips must retain action status labels and error details"
+    );
+    let action_css = css
+        .split('}')
+        .filter(|rule| rule.contains("coordinator-chat-action"))
+        .collect::<String>();
+    assert!(
+        action_css.contains("opacity")
+            && (action_css.contains("transition") || action_css.contains("animation")),
+        "style.css should style the header action chips with an opacity fade, got action rules: {action_css}"
     );
 
     // The stored-message fallback renders persisted parts through the
     // shared session renderer helpers.
-    let render_body = function_body(&js, "function renderCoordinatorChatMessage");
     assert!(
         render_body.contains("message.parts"),
         "renderCoordinatorChatMessage should render stored message.parts, got: {render_body}"

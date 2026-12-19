@@ -4327,20 +4327,6 @@ function renderCoordinatorChatMessage(message) {
     });
     el.appendChild(retryBtn);
   }
-  const actions = Array.isArray(message.actions) ? message.actions : [];
-  if (actions.length) {
-    const chips = document.createElement("div");
-    chips.className = "coordinator-chat-actions";
-    for (const action of actions) {
-      const chip = document.createElement("span");
-      chip.className =
-        "badge coordinator-chat-action-chip coordinator-chat-action-" + (action.status || "");
-      chip.textContent = (action.op || "unknown") + ": " + (action.status || "");
-      if (action.error) chip.title = action.error;
-      chips.appendChild(chip);
-    }
-    el.appendChild(chips);
-  }
   return el;
 }
 
@@ -5698,9 +5684,9 @@ async function loadCoordinatorChat(projectId) {
   // One shared conversation (chat parity 6/6): the full OpenCode session
   // transcript is the single surface, rendered through the same
   // incremental transcript renderer as card sessions — no duplicated
-  // second transcript section below the chat. Stored-message board-action
-  // chips are appended to that one conversation; when no transcript is
-  // available yet (no coordinator session), fall back to stored messages.
+  // second transcript section below the chat. Board-action results are
+  // rendered separately in the header; when no transcript is available yet
+  // (no coordinator session), fall back to stored messages.
   let renderedTranscript = false;
   // Keep any live holder from streamed partials on screen while the
   // transcript fetch is in flight; the full render below (and the
@@ -5731,7 +5717,6 @@ async function loadCoordinatorChat(projectId) {
       renderSessionTranscript(transcriptMessages, listEl, {
         session_id: chatSessionId,
       });
-      appendCoordinatorActionChips(listEl, storedMessages);
       renderedTranscript = true;
     }
     // A full fetch reconciles the reducer only up to what the snapshot
@@ -5784,6 +5769,9 @@ async function loadCoordinatorChat(projectId) {
       positionCoordinatorOptimisticBubble(listEl);
     }
   }
+  // Stored actions are shown in the header for both the transcript and
+  // stored-message fallback paths, never appended to a chat message.
+  appendCoordinatorActionChips(listEl, storedMessages);
   if (!isCurrent()) return;
   // Server-backed pending/inbox state: a reload mid-turn restores the
   // pending bubble, running status, Stop button and queue mode from the
@@ -5808,104 +5796,43 @@ async function loadCoordinatorChat(projectId) {
 }
 
 function appendCoordinatorActionChips(listEl, storedMessages) {
-  if (!listEl) return;
-  listEl
-    .querySelectorAll(":scope > .coordinator-chat-actions")
-    .forEach((el) => el.remove());
-  // Chips belong next to the message that produced them, interleaved
-  // in the transcript — not collected at the end of the whole list.
-  // Walk the stored messages in order against the rendered nodes: a
-  // user message advances past its user node; a coordinator message
-  // consumes the assistant window up to the next user node, and its
-  // chips anchor after that window's matching (last-line) assistant
-  // node, or its last assistant node when no line matches.
-  const rendered = Array.from(listEl.children).filter(
-    (el) =>
-      el.dataset &&
-      el.dataset.chatKey &&
-      !el.hasAttribute("data-chat-preserve") &&
-      !el.classList.contains("sv-empty")
-  );
-  const isUserNode = (el) =>
-    el.classList.contains("sv-user") ||
-    el.classList.contains("coordinator-chat-message-user");
-  const isAssistantNode = (el) =>
-    el.classList.contains("sv-assistant") ||
-    el.classList.contains("coordinator-chat-message-coordinator");
-  let cursor = 0;
-  const insertedByAnchor = new Map();
-  for (const message of storedMessages || []) {
-    const role = String((message && (message.role || message.type)) || "").toLowerCase();
-    if (role === "user") {
-      const excerpt = String(message.body || message.text || "").trim();
-      let found = -1;
-      for (let i = cursor; i < rendered.length; i++) {
-        if (
-          isUserNode(rendered[i]) &&
-          excerpt &&
-          (rendered[i].textContent || "").includes(excerpt)
-        ) {
-          found = i;
-          break;
-        }
-      }
-      cursor = found >= 0 ? found + 1 : Math.min(cursor + 1, rendered.length);
-      continue;
-    }
-    let windowEnd = rendered.length;
-    for (let i = cursor; i < rendered.length; i++) {
-      if (isUserNode(rendered[i])) {
-        windowEnd = i;
-        break;
-      }
-    }
-    let anchor = null;
-    let anchorIndex = -1;
-    const lines = String(message.body || message.text || "")
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const lastLine = lines.length ? lines[lines.length - 1] : "";
-    for (let i = cursor; i < windowEnd; i++) {
-      if (lastLine && (rendered[i].textContent || "").includes(lastLine)) {
-        anchor = rendered[i];
-        anchorIndex = i;
-      }
-    }
-    if (!anchor) {
-      for (let i = windowEnd - 1; i >= cursor; i--) {
-        if (isAssistantNode(rendered[i])) {
-          anchor = rendered[i];
-          anchorIndex = i;
-          break;
-        }
-      }
-    }
-    if (!anchor && windowEnd > cursor) {
-      anchor = rendered[windowEnd - 1];
-      anchorIndex = windowEnd - 1;
-    }
-    if (anchorIndex >= 0) cursor = anchorIndex + 1;
-    const actions = message && Array.isArray(message.actions) ? message.actions : [];
-    if (!actions.length || !anchor) continue;
-    const chips = document.createElement("div");
-    chips.className = "coordinator-chat-actions";
-    chips.setAttribute("data-chat-preserve", "true");
-    chips.dataset.chatKey =
-      "actions:" + (message.id || chatSigOf([message.created_at, message.body]));
-    for (const action of actions) {
-      const chip = document.createElement("span");
-      chip.className =
-        "badge coordinator-chat-action-chip coordinator-chat-action-" + (action.status || "");
-      chip.textContent = (action.op || "unknown") + ": " + (action.status || "");
-      if (action.error) chip.title = action.error;
-      chips.appendChild(chip);
-    }
-    const previous = insertedByAnchor.get(anchor);
-    if (previous) previous.after(chips);
-    else anchor.after(chips);
-    insertedByAnchor.set(anchor, chips);
+  // Board-action results are transient header chrome, never transcript rows.
+  // Prefer the shell containing the transcript so this also works for a
+  // mounted shell clone; fall back to the live coordinator header.
+  const shell = listEl && listEl.closest ? listEl.closest(".chat-shell") : null;
+  const container =
+    (shell && shell.querySelector(".coordinator-chat-action-results")) ||
+    (typeof $ === "function" ? $("coordinator-chat-action-results") : null) ||
+    (typeof document !== "undefined"
+      ? document.querySelector(".coordinator-chat-header .coordinator-chat-action-results")
+      : null);
+  if (!container) return;
+  if (container._coordinatorActionFadeTimer) {
+    clearTimeout(container._coordinatorActionFadeTimer);
+    container._coordinatorActionFadeTimer = null;
   }
+  container.classList.remove("is-fading");
+  container.innerHTML = "";
+  const actions = [];
+  for (const message of storedMessages || []) {
+    if (message && Array.isArray(message.actions)) actions.push(...message.actions);
+  }
+  for (const action of actions) {
+    const chip = document.createElement("span");
+    chip.className =
+      "badge coordinator-chat-action-chip coordinator-chat-action-" + (action.status || "");
+    chip.textContent = (action.op || "unknown") + ": " + (action.status || "");
+    if (action.error) {
+      chip.title = action.error;
+      chip.setAttribute("aria-label", chip.textContent + " — " + action.error);
+    }
+    container.appendChild(chip);
+  }
+  if (!actions.length) return;
+  container._coordinatorActionFadeTimer = setTimeout(() => {
+    container.classList.add("is-fading");
+    container._coordinatorActionFadeTimer = null;
+  }, 20000);
 }
 
 function populateChatProviderSelect(selected) {

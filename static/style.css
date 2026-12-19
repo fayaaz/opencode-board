@@ -449,6 +449,9 @@ input[type="checkbox"] { width: auto; }
 .agent-question, .question-request { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-bottom: 8px; }
 .agent-question .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .agent-question-field { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 13px; }
+.coordinator-chat-action-results { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 8px; opacity: 1; transition: opacity 300ms ease; }
+.coordinator-chat-action-results:empty { display: none; }
+.coordinator-chat-action-results.is-fading { opacity: 0; pointer-events: none; }
 .coordinator-chat-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .coordinator-chat-action-ok { color: var(--ok); }
 .coordinator-chat-action-error { color: var(--danger); }
