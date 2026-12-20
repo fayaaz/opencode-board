@@ -548,8 +548,8 @@ function __resetSession(oldMsg) {
   __resetIds([
     "session-viewer-body", "session-viewer", "session-chat-input",
     "session-viewer-session-id", "session-viewer-agent-model",
-    "session-viewer-title", "session-viewer-status", "session-chat-typing",
-    "session-chat-typing", "session-chat-send-btn",
+    "session-viewer-title", "session-viewer-status",
+    "session-chat-send-btn",
     "session-chat-stop-btn", "session-chat-waiting-note",
     "session-permissions", "session-inline-questions",
     "session-viewer-nav", "session-viewer-back-btn",

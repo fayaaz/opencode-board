@@ -474,7 +474,7 @@ async fn frontend_composer_hooks() {
         "renderSessionAttachmentChips",
         "sessionDrafts",
         "sessionChatSendInFlight",
-        "session-chat-typing",
+        "session-chat-activity",
         "Enter to send",
         "/session-prompt",
     ] {

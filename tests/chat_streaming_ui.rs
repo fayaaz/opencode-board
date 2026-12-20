@@ -17,7 +17,7 @@
 //! - Affordances: `id="session-jump-latest"`,
 //!   `id="coordinator-chat-jump-latest"`,
 //!   `id="session-chat-activity"`.
-//! - CSS: `.chat-jump-latest`, `.chat-typing`.
+//! - CSS: `.chat-jump-latest`, `.chat-activity-indicator`.
 //!
 //! The old renderer assigned `el.innerHTML = html;` on every poll, which
 //! is exactly the full re-render this feature removes.
@@ -109,6 +109,33 @@ async fn index_html_has_live_chat_affordances() {
             r#"id="coordinator-chat-jump-latest""#,
             r#"id="session-chat-activity""#,
         ],
+    );
+}
+
+// Regression guard: the session modal ("Jump into session") must render
+// exactly one status/activity row. The legacy uppercase
+// #session-streaming-indicator banner and the #session-chat-typing row must
+// not come back alongside #session-chat-activity.
+#[tokio::test]
+async fn index_html_session_viewer_has_single_status_row() {
+    let app = test_app().await;
+    let body = get_ok_text(app, "/").await;
+    assert!(
+        !body.contains("session-streaming-indicator"),
+        "index.html must not contain the legacy #session-streaming-indicator banner"
+    );
+    assert!(
+        !body.contains("session-chat-typing"),
+        "index.html must not contain the legacy #session-chat-typing row"
+    );
+    assert_eq!(
+        body.matches(r#"id="session-chat-activity""#).count(),
+        1,
+        "the session viewer must expose exactly one session status row (#session-chat-activity)"
+    );
+    assert!(
+        !body.contains(".session-streaming-indicator"),
+        "index.html must not reference the removed banner class"
     );
 }
 

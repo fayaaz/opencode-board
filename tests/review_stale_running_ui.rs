@@ -427,7 +427,7 @@ function __messagesWithToolStatus(status, legacy) {
     currentCard = __reviewCard();
     viewedSessionId = null;
     const statusEl = document.getElementById("session-viewer-status");
-    const typingEl = document.getElementById("session-chat-typing");
+    const typingEl = document.getElementById("session-chat-activity");
     const bodyEl = document.getElementById("session-viewer-body");
     updateSessionChatStatus({ running: sessionMessagesRunning(__messagesWithToolStatus("running", false)) });
     __line("STATUS_REVIEW_TEXT", __squash(statusEl && statusEl.textContent));
@@ -458,7 +458,7 @@ function __messagesWithToolStatus(status, legacy) {
     await loadSessionMessages("card_review");
     fetchJson = originalFetchJson;
     const statusEl = document.getElementById("session-viewer-status");
-    const typingEl = document.getElementById("session-chat-typing");
+    const typingEl = document.getElementById("session-chat-activity");
     __line("LOAD_STATUS_TEXT", __squash(statusEl && statusEl.textContent));
     __line("LOAD_TYPING_HIDDEN", String(typingEl && typingEl.hidden));
     __line("LOAD_TYPING_TEXT", __squash(typingEl && typingEl.textContent));

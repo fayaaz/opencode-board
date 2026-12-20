@@ -3866,11 +3866,6 @@ function renderChatActivityIndicator(surface, now) {
       typing.textContent = chatActivityText(state, at);
     }
   }
-  if (surface === "session") {
-    // Legacy #session-chat-typing row was removed; keep any stale node hidden.
-    const typingEl = $("session-chat-typing");
-    if (typingEl) typingEl.hidden = true;
-  }
   return state;
 }
 
