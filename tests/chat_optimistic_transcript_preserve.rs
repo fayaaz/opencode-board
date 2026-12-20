@@ -206,6 +206,8 @@ try { globalThis.location = { href: "http://127.0.0.1/", search: "", pathname: "
 globalThis.fetch = async () => { throw new Error("no fetch in harness"); };
 globalThis.WebSocket = function () {};
 globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
+globalThis.setInterval = () => 1;
+globalThis.clearInterval = () => {};
 globalThis.requestAnimationFrame = (fn) => { try { fn(); } catch (e) {} return 1; };
 globalThis.matchMedia = () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} });
 globalThis.ResizeObserver = function () { return { observe: () => {}, disconnect: () => {} }; };
