@@ -3801,9 +3801,11 @@ function chatActivityStateFor(surface) {
 }
 
 function chatActivityElementFor(surface) {
-  return surface === "session"
-    ? ($("session-streaming-indicator") || $("session-chat-activity"))
-    : $("coordinator-chat-activity");
+  // Each surface renders exactly one status/activity row: the shared
+  // .chat-activity-indicator element. The legacy uppercase
+  // #session-streaming-indicator banner and the #session-chat-typing row
+  // were removed so the session modal never shows two rows for one state.
+  return surface === "session" ? $("session-chat-activity") : $("coordinator-chat-activity");
 }
 
 function chatActivityKindFromLabel(label) {
@@ -3840,7 +3842,7 @@ function renderChatActivityIndicator(surface, now) {
   if (el) {
     el.hidden = !state.active;
     const base = surface === "session"
-      ? "session-streaming-indicator chat-activity-indicator"
+      ? "chat-activity-indicator session-chat-activity"
       : "chat-activity-indicator coordinator-chat-activity";
     const kind = state.kind || chatActivityKindFromLabel(state.label);
     const waiting = kind === "waiting-permission" || kind === "waiting-answer" || kind === "waiting-model";
@@ -3864,9 +3866,10 @@ function renderChatActivityIndicator(surface, now) {
       typing.textContent = chatActivityText(state, at);
     }
   }
-  if (surface === "session" && state.active) {
+  if (surface === "session") {
+    // Legacy #session-chat-typing row was removed; keep any stale node hidden.
     const typingEl = $("session-chat-typing");
-    if (typingEl && !typingEl.hidden) typingEl.textContent = chatActivityText(state, at);
+    if (typingEl) typingEl.hidden = true;
   }
   return state;
 }
@@ -11968,13 +11971,6 @@ function updateSessionComposerState() {
         running: sessionChatRunning,
       });
   }
-  const streamingEl = $("session-streaming-indicator");
-  if (streamingEl) {
-    streamingEl.hidden = !(sessionChatRunning || sessionChatSendInFlight || sessionChatActivityState.active);
-    if (sessionChatActivityState.active) {
-      streamingEl.textContent = chatActivityText(sessionChatActivityState, Date.now());
-    }
-  }
 }
 
 function updateSessionWaitingState(state) {
@@ -12001,7 +11997,6 @@ function updateSessionChatStatus(state) {
   sessionChatRunning = !!opts.running;
   const statusEl = $("session-viewer-status");
   const noteEl = $("session-chat-waiting-note");
-  const typingEl = $("session-chat-typing");
   const waitingPermission = !!opts.waitingPermission;
   const waitingQuestion = !!opts.waitingQuestion;
   const waiting = waitingPermission || waitingQuestion;
@@ -12021,10 +12016,6 @@ function updateSessionChatStatus(state) {
   const bodyEl = $("session-viewer-body");
   if (bodyEl) bodyEl.setAttribute("aria-busy", (opts.running || waiting) ? "true" : "false");
   updateSessionWaitingState(opts);
-  if (typingEl) {
-    typingEl.hidden = !(opts.running && !waiting);
-    typingEl.textContent = opts.running ? (stepLabel || "Agent is working…") : "";
-  }
   updateChatActivity("session", {
     running: !!(opts.running || waiting),
     label: waiting

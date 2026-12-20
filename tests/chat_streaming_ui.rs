@@ -16,8 +16,8 @@
 //!   `data-coordinator-chat-key`.
 //! - Affordances: `id="session-jump-latest"`,
 //!   `id="coordinator-chat-jump-latest"`,
-//!   `id="session-streaming-indicator"`.
-//! - CSS: `.chat-jump-latest`, `.session-streaming-indicator`.
+//!   `id="session-chat-activity"`.
+//! - CSS: `.chat-jump-latest`, `.chat-typing`.
 //!
 //! The old renderer assigned `el.innerHTML = html;` on every poll, which
 //! is exactly the full re-render this feature removes.
@@ -107,7 +107,7 @@ async fn index_html_has_live_chat_affordances() {
         &[
             r#"id="session-jump-latest""#,
             r#"id="coordinator-chat-jump-latest""#,
-            r#"id="session-streaming-indicator""#,
+            r#"id="session-chat-activity""#,
         ],
     );
 }
@@ -131,7 +131,7 @@ async fn app_js_incremental_session_transcript() {
             "restoreOpenDetails",
             "data-session-key",
             "session-jump-latest",
-            "session-streaming-indicator",
+            "session-chat-activity",
         ],
     );
     // The previous implementation rewrote the whole transcript on every
@@ -173,6 +173,6 @@ async fn css_live_chat_affordances() {
     assert_contains_all(
         &body,
         "GET /style.css",
-        &[".chat-jump-latest", ".session-streaming-indicator"],
+        &[".chat-jump-latest", ".chat-activity-indicator"],
     );
 }

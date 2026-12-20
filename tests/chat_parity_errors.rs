@@ -911,7 +911,6 @@ async function runSessionSend() {
   __el("session-chat-send-btn", "", false);
   __el("session-chat-stop-btn", "", true);
   __el("session-viewer-status", "chat-shell-status", false);
-  __el("session-streaming-indicator", "session-streaming-indicator chat-activity-indicator", true);
   __el("session-chat-activity", "chat-activity-indicator session-chat-activity", true);
   __el("session-chat-typing", "chat-typing", true);
   __el("session-chat-waiting-note", "", true);
@@ -1043,7 +1042,6 @@ async function runSessionLoad() {
   __el("session-viewer-agent-model", "", false);
   __el("session-viewer-title", "", false);
   __el("session-viewer-status", "chat-shell-status", false);
-  __el("session-streaming-indicator", "session-streaming-indicator chat-activity-indicator", true);
   __el("session-chat-activity", "chat-activity-indicator", true);
   __el("session-chat-typing", "chat-typing", true);
   __el("session-chat-waiting-note", "", true);
@@ -1109,7 +1107,6 @@ async function runReconnect() {
   var live = __el("live-indicator", "", false);
   var coordAct = __el("coordinator-chat-activity", "chat-activity-indicator coordinator-chat-activity", true);
   var sessAct = __el("session-chat-activity", "chat-activity-indicator session-chat-activity", true);
-  var sessStream = __el("session-streaming-indicator", "session-streaming-indicator chat-activity-indicator", true);
   updateChatActivity("coordinator", { running: false });
   updateChatActivity("session", { running: false });
   setLiveIndicator("Reconnecting…");
@@ -1117,8 +1114,6 @@ async function runReconnect() {
     liveText: String(live.textContent || ""),
     coordHidden: !!coordAct.hidden,
     coordText: String(coordAct.textContent || ""),
-    sessStreamHidden: !!sessStream.hidden,
-    sessStreamText: String(sessStream.textContent || ""),
     sessActHidden: !!sessAct.hidden,
     sessActText: String(sessAct.textContent || ""),
   };
@@ -1128,7 +1123,6 @@ async function runReconnect() {
   // connect): the repeat must not downgrade the busy surface to idle-only.
   setLiveIndicator("Reconnecting…");
   var busy = {
-    sessStreamText: String(sessStream.textContent || ""),
     sessActText: String(sessAct.textContent || ""),
     coordText: String(coordAct.textContent || ""),
     coordHidden: !!coordAct.hidden,
@@ -1136,7 +1130,6 @@ async function runReconnect() {
   setLiveIndicator("Live");
   var afterLive = {
     liveText: String(live.textContent || ""),
-    sessStreamText: String(sessStream.textContent || ""),
     sessActText: String(sessAct.textContent || ""),
     coordText: String(coordAct.textContent || ""),
     coordHidden: !!coordAct.hidden,
@@ -1654,8 +1647,8 @@ fn reconnect_announces_idle_and_busy_and_resyncs_open_surfaces() {
         "idle coordinator chat activity must announce Reconnecting…:\n{}",
         pretty(&v)
     );
-    let idle_session_visible = (idle["sessStreamHidden"].as_bool() == Some(false)
-        && idle["sessStreamText"]
+    let idle_session_visible = (idle["sessActHidden"].as_bool() == Some(false)
+        && idle["sessActText"]
             .as_str()
             .unwrap_or("")
             .contains("Reconnecting"))
@@ -1671,7 +1664,7 @@ fn reconnect_announces_idle_and_busy_and_resyncs_open_surfaces() {
     );
 
     let busy = &v["busy"];
-    let busy_session_reconnecting = busy["sessStreamText"]
+    let busy_session_reconnecting = busy["sessActText"]
         .as_str()
         .unwrap_or("")
         .contains("Reconnecting")
@@ -1694,7 +1687,7 @@ fn reconnect_announces_idle_and_busy_and_resyncs_open_surfaces() {
     );
 
     let after_live = &v["afterLive"];
-    let refreshing = after_live["sessStreamText"]
+    let refreshing = after_live["sessActText"]
         .as_str()
         .unwrap_or("")
         .contains("Refreshing")
