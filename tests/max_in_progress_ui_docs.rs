@@ -109,10 +109,14 @@ async fn max_in_progress_ui_contract_present() {
 
     // Load + save wiring: max_in_progress must appear near both functions.
     let load_pos = app_js_body
-        .find("loadProjectSettings")
+        .find("async function loadProjectSettings")
+        .or_else(|| app_js_body.find("function loadProjectSettings"))
+        .or_else(|| app_js_body.find("loadProjectSettings"))
         .expect("loadProjectSettings present");
     let save_pos = app_js_body
-        .find("saveProjectSettings")
+        .find("async function saveProjectSettings")
+        .or_else(|| app_js_body.find("function saveProjectSettings"))
+        .or_else(|| app_js_body.find("saveProjectSettings"))
         .expect("saveProjectSettings present");
     let field_positions: Vec<usize> = app_js_body
         .match_indices("max_in_progress")
