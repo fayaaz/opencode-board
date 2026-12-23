@@ -1666,6 +1666,16 @@ async fn coordinator_prompt_sent_once_per_session() {
         "first turn should carry the board CLI token, got:\n{}",
         prompts[0]
     );
+    assert!(
+        prompts[0].contains("link_cards") && prompts[0].contains("unlink_cards"),
+        "first turn should document link_cards/unlink_cards board-actions, got:\n{}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].contains("relation"),
+        "first turn should document card link relation field, got:\n{}",
+        prompts[0]
+    );
 
     // Follow-up: only the new user message, no repeated system prompt and
     // no board-token rotation.
