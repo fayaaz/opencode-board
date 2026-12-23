@@ -17532,15 +17532,20 @@ async fn list_opencode_permissions(
     // an unscoped fetch only sees host-global requests. Merge the
     // unscoped listing (kept for host-global requests) with one scoped
     // listing per distinct session location (card worktree, else
-    // project directory) across all cards that have a session, deduped
-    // by request id. Sessions still missed are retried per-session.
-    // A 502 is returned only when every fetch fails.
+    // project directory) across cards that can still have live sessions,
+    // deduped by request id. Sessions are retried per-session only when
+    // their location could not be fetched (or they have no location);
+    // a successful location-scoped fetch is authoritative. A 502 is
+    // returned only when every fetch fails.
     let rows = sqlx::query(
         "SELECT c.session_id AS session_id, \
          c.worktree_dir AS worktree_dir, \
          COALESCE(p.directory, '') AS project_directory \
-         FROM cards c LEFT JOIN projects p ON p.id = c.project_id \
+         FROM cards c \
+         JOIN lists l ON l.id = c.list_id \
+         LEFT JOIN projects p ON p.id = c.project_id \
          WHERE c.session_id IS NOT NULL AND c.session_id != '' \
+           AND l.kind != 'done' \
          ORDER BY c.created_at ASC, c.rowid ASC",
     )
     .fetch_all(&state.pool)
@@ -17548,19 +17553,22 @@ async fn list_opencode_permissions(
     .map_err(internal_error)?;
     let mut locations: Vec<String> = Vec::new();
     let mut session_ids: Vec<String> = Vec::new();
+    let mut session_location: HashMap<String, Option<String>> = HashMap::new();
     for row in &rows {
         let session_id: String = row.get("session_id");
-        if !session_ids.contains(&session_id) {
-            session_ids.push(session_id);
-        }
         let project_directory: String = row.get("project_directory");
-        if let Some(location) = permission_location_directory(
+        let location = permission_location_directory(
             row.get::<Option<String>, _>("worktree_dir").as_deref(),
             Some(project_directory.as_str()),
-        ) {
-            if !locations.contains(&location) {
-                locations.push(location);
+        );
+        if let Some(location) = location.as_deref() {
+            if !locations.contains(&location.to_owned()) {
+                locations.push(location.to_owned());
             }
+        }
+        if !session_ids.contains(&session_id) {
+            session_ids.push(session_id.clone());
+            session_location.insert(session_id, location);
         }
     }
 
@@ -17574,6 +17582,7 @@ async fn list_opencode_permissions(
         }
         Err(err) => first_error = Some(err),
     }
+    let mut failed_locations: HashSet<String> = HashSet::new();
     for location in &locations {
         match fetch_permission_requests(&state, Some(location)).await {
             Ok(items) => {
@@ -17581,6 +17590,7 @@ async fn list_opencode_permissions(
                 merge_permission_requests(&mut merged, items);
             }
             Err(err) => {
+                failed_locations.insert(location.clone());
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
@@ -17593,6 +17603,15 @@ async fn list_opencode_permissions(
                 && permission_request_id(item).is_some()
         });
         if found {
+            continue;
+        }
+        let location_succeeded = session_location
+            .get(session_id)
+            .and_then(|location| location.as_deref())
+            .map(|location| !failed_locations.contains(location))
+            .unwrap_or(false);
+        if location_succeeded {
+            // The location-scoped listing already answered for this session.
             continue;
         }
         if let Ok(items) = fetch_session_permission_requests(&state, session_id).await {
@@ -17728,8 +17747,10 @@ async fn list_opencode_questions(
     _user: AuthUser,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let session_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT session_id FROM cards \
-         WHERE session_id IS NOT NULL AND session_id != ''",
+        "SELECT DISTINCT c.session_id FROM cards c \
+         JOIN lists l ON l.id = c.list_id \
+         WHERE c.session_id IS NOT NULL AND c.session_id != '' \
+           AND l.kind != 'done'",
     )
     .fetch_all(&state.pool)
     .await

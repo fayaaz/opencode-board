@@ -279,6 +279,16 @@ status and clickable linked card; board cards with links show a
   explanation when upstream lacks the capability — never a faked success.
   `tests/message_actions.rs` covers the API contract and
   `tests/message_actions_ui.rs` the frontend wiring.
+- Page refresh is kept cheap (regression coverage: `tests/refresh_performance.rs`):
+  `project_json` serializes stored SQLite metadata only (workflow/landing
+  file discovery is deferred to `/api/projects/{id}/settings` and
+  `/workflow-setup`, which run a single shared discovery pass), pending
+  question/permission inbox listings probe only non-Done card sessions (and
+  the permission per-session fallback only when a location-scoped fetch
+  fails), and the frontend startup path requests `/api/projects` once,
+  reuses stored settings for initial selection, parallelizes independent
+  loaders, and shares the provider/model request with coordinator-chat
+  settings.
 
 ## 3. Frontend notes (`static/`)
 

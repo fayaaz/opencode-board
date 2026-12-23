@@ -1749,6 +1749,19 @@ callback tool and no per-run callback token. The host `board` CLI with
 Project list/board JSON reads the persisted `projects.is_git` value (set
 once on project create and from OpenCode's `vcs` metadata on sync), so
 loading projects never dispatches a host probe session per project.
+Project list/board serialization is also SQLite-only: host-file
+workflow/landing discovery is deferred (`workflow_setup.discovery_pending`
+is true with `configured_unknown`, `landing_configured_unknown`,
+`needs_setup_unknown`, and `prompt_required_unknown` flags) until the
+project settings or workflow-setup endpoint is requested; that explicit
+endpoint runs the discovery once and shares it between `landing_setup` and
+`workflow_setup`. A browser refresh requests `GET /api/projects` once,
+reuses the stored project payload for initial selection/settings, starts
+independent startup loaders concurrently, and shares provider/model
+loading with coordinator-chat settings. Pending-question and permission
+inbox listings only probe non-Done card sessions (plus the permission
+per-session fallback when a location-scoped fetch fails), so refresh work
+does not scale with completed-card history.
 `GET /api/projects/{id}/agents` mirrors OpenCode's agent catalog without
 dispatching host file operations either; the explicit `POST …/agents/sync`
 path runs the host file fallback and orphan reconciliation.
