@@ -138,6 +138,28 @@ fn js_function_body<'a>(js: &'a str, name: &str) -> &'a str {
     panic!("unterminated body for {name}");
 }
 
+/// Extract the body of the `click` listener registered on `$(button_id)` inside
+/// `wireEvents()`. The returned string is the balanced `{ ... }` block, so a
+/// scenario can execute the real click handler (including any helper it calls)
+/// against the DOM stub.
+fn js_wire_click_handler_body(js: &str, button_id: &str) -> String {
+    let wire = js_function_body(js, "wireEvents");
+    let anchor = format!("$({button_id:?})");
+    let anchor_pos = wire
+        .find(&anchor)
+        .unwrap_or_else(|| panic!("expected {anchor} in wireEvents()"));
+    let tail = &wire[anchor_pos..];
+    let listener_pos = tail
+        .find(".addEventListener(\"click\"")
+        .unwrap_or_else(|| panic!("expected a click listener near {anchor} in wireEvents()"));
+    let after = &tail[listener_pos..];
+    let open = after
+        .find('{')
+        .unwrap_or_else(|| panic!("expected a click handler body near {anchor}"));
+    let synthetic = format!("function __drawerClickHandler(){}", &after[open..]);
+    js_function_body(&synthetic, "__drawerClickHandler").to_owned()
+}
+
 fn snippet(region: &str) -> String {
     let trimmed = region.trim();
     if trimmed.chars().count() > 1200 {
@@ -913,5 +935,317 @@ async fn render_card_gates_agent_tree_behind_in_progress() {
          (cardIsInProgress) so non-In-Progress cards never get a stale tree; \
          body was:\n{}",
         snippet(render_card)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Review round 2 (1): drawer "Jump into session" buttons must close the
+//    drawer so the inert `#main-layout` / `#chat-frame` becomes visible and
+//    focusable while opening the correct chat tab (executable click handlers).
+// ---------------------------------------------------------------------------
+
+const DRAWER_CHAT_FRAME_DRIVER: &str = r###"
+(async function () {
+  __VIEW_HANDLER_BODY__
+  __REVIEW_HANDLER_BODY__
+  __initTabs();
+  document.contains = () => true;
+  const app = document.getElementById("app");
+  const main = document.getElementById("main-layout");
+  const drawer = document.getElementById("card-drawer");
+  const backdrop = document.getElementById("card-drawer-backdrop");
+  for (const child of [main, drawer, backdrop]) {
+    child.parentNode = app;
+    child.parentElement = app;
+  }
+  app.children = [main, drawer, backdrop];
+
+  const card = {
+    id: "card-177", title: "Review round 2", ticket_key: "OPENCO-177",
+    session_id: "sess-177", list_kind: "review",
+    review_session: { session_id: "rev-177", agent: "review" }
+  };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.indexOf("/api/cards/card-177") === 0) return __jsonResponse(card);
+    return __jsonResponse([]);
+  };
+  function openDrawerState() {
+    currentCard = card;
+    drawer.hidden = false;
+    backdrop.hidden = false;
+    document.body.classList.add("drawer-modal-open");
+    setCardDrawerBackgroundInert(true);
+  }
+  function observableState() {
+    const tab = chatTabsActive(chatTabsState);
+    return {
+      drawerHidden: drawer.hidden === true,
+      backdropHidden: backdrop.hidden === true,
+      mainInert: !!main.inert,
+      mainAria: main.getAttribute("aria-hidden"),
+      bodyModal: document.body.classList.contains("drawer-modal-open"),
+      tabId: tab ? String(tab.id || "") : "",
+      tabCardId: tab ? String(tab.cardId || (tab.card && tab.card.id) || "") : "",
+      tabSessionId: tab ? String(tab.sessionId || tab.viewedSessionId || "") : "",
+    };
+  }
+
+  // Reproduce the drawer-open state: setCardDrawerBackgroundInert(true)
+  // inerts #main-layout (which contains #chat-frame).
+  openDrawerState();
+  const before = observableState();
+  __line("SETUP_MAIN_INERT", before.mainInert && before.mainAria === "true" ? "1" : "0");
+  __line("SETUP_DRAWER_OPEN", !before.drawerHidden && !before.backdropHidden ? "1" : "0");
+
+  // (a) "Jump into session" (drawer-view-session-btn)
+  await __drawerViewSessionClick();
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  const jump = observableState();
+  __line("JUMP_DRAWER_CLOSED", jump.drawerHidden ? "1" : "0");
+  __line("JUMP_BACKDROP_CLOSED", jump.backdropHidden ? "1" : "0");
+  __line("JUMP_MAIN_NOT_INERT", !jump.mainInert && jump.mainAria !== "true" ? "1" : "0");
+  __line("JUMP_BODY_MODAL_CLEARED", !jump.bodyModal ? "1" : "0");
+  __line("JUMP_TAB_OPEN", jump.tabId ? "1" : "0");
+  __line("JUMP_TAB_CARD", jump.tabCardId === "card-177" ? "1" : "0");
+
+  // (b) "Jump into reviewer session" (drawer-review-session-btn)
+  openDrawerState();
+  const beforeReview = observableState();
+  __line("REVIEW_SETUP_MAIN_INERT", beforeReview.mainInert ? "1" : "0");
+  await __drawerReviewSessionClick();
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  const rev = observableState();
+  __line("REVIEW_DRAWER_CLOSED", rev.drawerHidden ? "1" : "0");
+  __line("REVIEW_BACKDROP_CLOSED", rev.backdropHidden ? "1" : "0");
+  __line("REVIEW_MAIN_NOT_INERT", !rev.mainInert && rev.mainAria !== "true" ? "1" : "0");
+  __line("REVIEW_BODY_MODAL_CLEARED", !rev.bodyModal ? "1" : "0");
+  __line("REVIEW_TAB_OPEN", rev.tabId ? "1" : "0");
+  __line("REVIEW_TAB_CARD", rev.tabCardId === "card-177" ? "1" : "0");
+  __line("REVIEW_TAB_SESSION", rev.tabSessionId === "rev-177" ? "1" : "0");
+})();
+"###;
+
+#[tokio::test]
+async fn drawer_jump_into_session_buttons_close_drawer_and_reveal_chat_frame() {
+    let js = served_app_js().await;
+    let view_handler = js_wire_click_handler_body(&js, "drawer-view-session-btn");
+    let review_handler = js_wire_click_handler_body(&js, "drawer-review-session-btn");
+    let driver = DRAWER_CHAT_FRAME_DRIVER
+        .replace(
+            "__VIEW_HANDLER_BODY__",
+            &format!("async function __drawerViewSessionClick() {view_handler}"),
+        )
+        .replace(
+            "__REVIEW_HANDLER_BODY__",
+            &format!("async function __drawerReviewSessionClick() {review_handler}"),
+        );
+    let output = run_harness(&js, &driver);
+    if output.is_empty() {
+        return;
+    }
+    for (key, expected) in [
+        ("SETUP_MAIN_INERT", "1"),
+        ("SETUP_DRAWER_OPEN", "1"),
+        ("JUMP_DRAWER_CLOSED", "1"),
+        ("JUMP_BACKDROP_CLOSED", "1"),
+        ("JUMP_MAIN_NOT_INERT", "1"),
+        ("JUMP_BODY_MODAL_CLEARED", "1"),
+        ("JUMP_TAB_OPEN", "1"),
+        ("JUMP_TAB_CARD", "1"),
+        ("REVIEW_SETUP_MAIN_INERT", "1"),
+        ("REVIEW_DRAWER_CLOSED", "1"),
+        ("REVIEW_BACKDROP_CLOSED", "1"),
+        ("REVIEW_MAIN_NOT_INERT", "1"),
+        ("REVIEW_BODY_MODAL_CLEARED", "1"),
+        ("REVIEW_TAB_OPEN", "1"),
+        ("REVIEW_TAB_CARD", "1"),
+        ("REVIEW_TAB_SESSION", "1"),
+    ] {
+        assert_eq!(
+            harness_line(&output, key),
+            expected,
+            "{key} should be {expected}; harness output:\n{output}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Review round 2 (2): a gates fetch from a background tab must not paint
+//    stale Allow/Reject boxes or inline questions into the newly active tab.
+// ---------------------------------------------------------------------------
+
+const DEFERRED_GATES_DRIVER: &str = r###"
+(async function () {
+  __initTabs();
+  let permissionFetches = 0;
+  let questionFetches = 0;
+  let deferQuestions = false;
+  let resolvePermissions = null;
+  let resolveQuestions = null;
+  const permissionsPending = new Promise((resolve) => { resolvePermissions = resolve; });
+  const permA = {
+    id: "perm-card-a", sessionID: "sess-a", action: "ALLOW_A_ONLY"
+  };
+  const questionA = {
+    id: "quest-card-a", sessionID: "sess-a", title: "QUESTION_A_ONLY",
+    questions: [{ header: "Proceed?", question: "Confirm A", options: ["yes", "no"] }]
+  };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.indexOf("/api/cards/card-a/messages") === 0) {
+      return __jsonResponse([
+        { id: "msg-a", type: "user", text: "A_TRANSCRIPT", time: { created: 1 } }
+      ]);
+    }
+    if (u.indexOf("/api/cards/card-b/messages") === 0) {
+      return __jsonResponse([
+        { id: "msg-b", type: "user", text: "B_TRANSCRIPT", time: { created: 2 } }
+      ]);
+    }
+    if (u.indexOf("/api/cards/card-a/session-permissions") === 0) {
+      permissionFetches += 1;
+      return permissionsPending;
+    }
+    if (u.indexOf("/api/opencode/questions") === 0) {
+      questionFetches += 1;
+      if (deferQuestions && questionFetches > 1) {
+        return new Promise((resolve) => { resolveQuestions = resolve; });
+      }
+      return __jsonResponse([]);
+    }
+    return __jsonResponse([]);
+  };
+
+  openChatTab({
+    id: "tab-a", kind: "session", cardId: "card-a", sessionId: "sess-a",
+    title: "A", card: { id: "card-a", session_id: "sess-a", title: "A" }
+  });
+  openChatTab({
+    id: "tab-b", kind: "session", cardId: "card-b", sessionId: "sess-b",
+    title: "B", card: { id: "card-b", session_id: "sess-b", title: "B" }
+  });
+  await loadSessionMessages("card-b");
+  activateChatTab("tab-a");
+  deferQuestions = true;
+  const inflight = loadSessionMessages("card-a");
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  __line("GATES_IN_FLIGHT", permissionFetches === 1 ? "1" : "0");
+
+  // Switch to B while A's permissions/questions fetches are still pending.
+  activateChatTab("tab-b");
+  const generationAtSwitch = sessionLoadGeneration;
+  let permissionRendersAfterSwitch = 0;
+  let questionRendersAfterSwitch = 0;
+  const origRenderPermissions = renderSessionPermissions;
+  const origRenderQuestions = renderSessionQuestions;
+  renderSessionPermissions = function (...args) {
+    permissionRendersAfterSwitch += 1;
+    return origRenderPermissions.apply(this, args);
+  };
+  renderSessionQuestions = function (...args) {
+    questionRendersAfterSwitch += 1;
+    return origRenderQuestions.apply(this, args);
+  };
+
+  // Resolve A's gates now that B is active. (A generation guard may bail
+  // before the second questions fetch starts, so resolve only if pending.)
+  resolvePermissions(__jsonResponse([permA]));
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  if (typeof resolveQuestions === "function") {
+    resolveQuestions(__jsonResponse([questionA]));
+  }
+  await inflight;
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+
+  __line("PERM_LEAK", __text("session-permissions").indexOf("ALLOW_A_ONLY") >= 0 ? "1" : "0");
+  __line("QUEST_LEAK", __text("session-inline-questions").indexOf("QUESTION_A_ONLY") >= 0 ? "1" : "0");
+  __line("PERM_RENDERS_AFTER_SWITCH", permissionRendersAfterSwitch);
+  __line("QUEST_RENDERS_AFTER_SWITCH", questionRendersAfterSwitch);
+  __line("GENERATION_UNCHANGED", sessionLoadGeneration === generationAtSwitch ? "1" : "0");
+  const active = chatTabsActive(chatTabsState);
+  __line("ACTIVE_TAB", active ? String(active.id) : "");
+  __line("B_TRANSCRIPT_VISIBLE", __text("session-viewer-body").indexOf("B_TRANSCRIPT") >= 0 ? "1" : "0");
+})();
+"###;
+
+#[tokio::test]
+async fn inflight_gates_fetch_does_not_leak_into_active_tab() {
+    let output = run_harness(&served_app_js().await, DEFERRED_GATES_DRIVER);
+    if output.is_empty() {
+        return;
+    }
+    for (key, expected) in [
+        ("GATES_IN_FLIGHT", "1"),
+        ("PERM_LEAK", "0"),
+        ("QUEST_LEAK", "0"),
+        ("PERM_RENDERS_AFTER_SWITCH", "0"),
+        ("QUEST_RENDERS_AFTER_SWITCH", "0"),
+        ("GENERATION_UNCHANGED", "1"),
+        ("ACTIVE_TAB", "tab-b"),
+        ("B_TRANSCRIPT_VISIBLE", "1"),
+    ] {
+        assert_eq!(
+            harness_line(&output, key),
+            expected,
+            "{key} should be {expected}; harness output:\n{output}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn load_session_gates_guards_rendering_with_expected_generation() {
+    let js = served_app_js().await;
+    let gates = js_function_body(&js, "loadSessionGates");
+    let guard_pos = gates
+        .find("sessionLoadGeneration")
+        .or_else(|| gates.find("activeSessionChatCard"))
+        .or_else(|| gates.find("activeSessionChatTab"))
+        .unwrap_or_else(|| {
+            panic!(
+                "loadSessionGates must bail before rendering when the expected \
+                 load generation no longer matches sessionLoadGeneration (or check \
+                 that the gate's card/tab is still active); body was:\n{}",
+                snippet(gates)
+            )
+        });
+    let has_generation_check = gates.contains("!== sessionLoadGeneration")
+        || gates.contains("!= sessionLoadGeneration")
+        || gates.contains("sessionLoadGeneration !==")
+        || gates.contains("sessionLoadGeneration !=");
+    let has_active_card_check = gates.contains("activeSessionChatCard")
+        || gates.contains("activeSessionChatTab")
+        || gates.contains("activeSessionChatCardId");
+    assert!(
+        gates[guard_pos..].contains("return") && (has_generation_check || has_active_card_check),
+        "loadSessionGates must compare the expected generation against \
+         sessionLoadGeneration (or verify the card/tab is still active) and \
+         return before painting stale gates; body was:\n{}",
+        snippet(gates)
+    );
+    let first_render = gates
+        .find("renderSessionPermissions(")
+        .or_else(|| gates.find("renderSessionQuestions("))
+        .expect("loadSessionGates should still render permissions/questions for the active tab");
+    assert!(
+        guard_pos < first_render,
+        "the generation guard in loadSessionGates must precede gate rendering; body was:\n{}",
+        snippet(gates)
+    );
+
+    // The other gate refresh path must go through the guarded loader rather
+    // than painting shared gate containers itself.
+    let refresh = js_function_body(&js, "scheduleSessionGatesRefresh");
+    assert_contains_all(
+        refresh,
+        "scheduleSessionGatesRefresh()",
+        &["loadSessionGates("],
+    );
+    assert!(
+        !refresh.contains("renderSessionPermissions(")
+            && !refresh.contains("renderSessionQuestions("),
+        "scheduleSessionGatesRefresh must delegate rendering to the guarded \
+         loadSessionGates; body was:\n{}",
+        snippet(refresh)
     );
 }

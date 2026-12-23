@@ -3984,13 +3984,15 @@ function resyncChatStreamAfterLoad(state, watermark, arrivals) {
 function scheduleSessionGatesRefresh(cardId) {
   if (!cardId) return;
   if (sessionGatesRefreshTimer) clearTimeout(sessionGatesRefreshTimer);
+  const expectedGeneration = sessionLoadGeneration;
   sessionGatesRefreshTimer = setTimeout(async () => {
     sessionGatesRefreshTimer = null;
     const viewer = $("session-viewer");
     if (!viewer || viewer.hidden) return;
+    if (expectedGeneration !== sessionLoadGeneration) return;
     const cardForHeader =
       currentCard && String(currentCard.id) === String(cardId) ? currentCard : null;
-    await loadSessionGates(cardId, cardForHeader).catch(() => {});
+    await loadSessionGates(cardId, cardForHeader, expectedGeneration).catch(() => {});
   }, 250);
 }
 
@@ -13083,9 +13085,19 @@ function renderSessionQuestions(questions) {
   renderSessionInlineQuestions(questions);
 }
 
-async function loadSessionGates(cardId, cardForHeader) {
+async function loadSessionGates(cardId, cardForHeader, expectedGeneration) {
+  // Gates render into shared containers, so a fetch started for one tab must
+  // never paint after a tab switch bumped sessionLoadGeneration: check the
+  // expected generation before fetching, between the two fetches and before
+  // each render.
+  const guardedGeneration =
+    typeof expectedGeneration === "number" ? expectedGeneration : null;
+  const isStale = () =>
+    guardedGeneration !== null && guardedGeneration !== sessionLoadGeneration;
+  const emptyGates = () => ({ sessionPermissions: [], sessionQuestions: [] });
+  if (isStale()) return emptyGates();
   const id = cardId || lastSessionCardId || (currentCard && currentCard.id);
-  if (!id) return { sessionPermissions: [], sessionQuestions: [] };
+  if (!id) return emptyGates();
   const card =
     cardForHeader ||
     (currentCard && String(currentCard.id) === String(id) ? currentCard : null);
@@ -13098,6 +13110,7 @@ async function loadSessionGates(cardId, cardForHeader) {
   } catch (e) {
     sessionPermissions = [];
   }
+  if (isStale()) return emptyGates();
   renderSessionPermissions(sessionPermissions, id);
   // Inline agent questions for this session (chat parity 4/6); the
   // sidebar inbox keeps working from the same endpoint.
@@ -13113,6 +13126,7 @@ async function loadSessionGates(cardId, cardForHeader) {
   } catch (e) {
     sessionQuestions = [];
   }
+  if (isStale()) return emptyGates();
   renderSessionQuestions(sessionQuestions);
   return { sessionPermissions, sessionQuestions };
 }
@@ -13310,7 +13324,7 @@ async function loadSessionMessages(cardId, options) {
   updateSessionViewNav();
   // Gates load even when the transcript fetch failed: a pending
   // permission/question is exactly what the user needs to see.
-  const gates = await loadSessionGates(id, cardForHeader);
+  const gates = await loadSessionGates(id, cardForHeader, loadGeneration);
   if (loadGeneration !== sessionLoadGeneration) return;
   const sessionPermissions = gates.sessionPermissions || [];
   const sessionQuestions = gates.sessionQuestions || [];
@@ -15359,7 +15373,13 @@ function wireEvents() {
     viewSessionBtn.textContent = "Jump into session";
     viewSessionBtn.addEventListener("click", () => {
       if (!currentCard) return;
-      openCardSessionChat(currentCard);
+      // Close the modal first: while it is open #main-layout (which holds
+      // #chat-frame) is inert, so the opened tab would be invisible and
+      // unfocusable. Keep the card in a local because closeDrawer() clears
+      // currentCard.
+      const card = currentCard;
+      closeDrawer();
+      return openCardSessionChat(card);
     });
   }
 
@@ -15367,7 +15387,11 @@ function wireEvents() {
   if (reviewSessionBtn) {
     reviewSessionBtn.addEventListener("click", () => {
       if (!currentCard) return;
-      openReviewerSessionChat(currentCard).catch(() => {});
+      // Same ordering as "Jump into session": leave the inert drawer state
+      // before switching to the reviewer session tab.
+      const card = currentCard;
+      closeDrawer();
+      return openReviewerSessionChat(card).catch(() => {});
     });
   }
 
