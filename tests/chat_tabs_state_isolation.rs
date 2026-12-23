@@ -491,8 +491,20 @@ globalThis.__intervalIds = 0;
 globalThis.__intervals = {};
 globalThis.setInterval = () => { globalThis.__intervalIds += 1; return globalThis.__intervalIds; };
 globalThis.clearInterval = (id) => { globalThis.__intervals[id] = false; };
-globalThis.setTimeout = () => 1;
-globalThis.clearTimeout = () => {};
+// Controllable timer capture so scenarios can assert that a pending reload
+// timer is cancelled on tab switch and can fire a captured callback after a
+// switch to prove the generation guard prevents cross-tab painting.
+globalThis.__timers = {};
+globalThis.__timerSeq = 0;
+globalThis.setTimeout = (fn, delay) => {
+  globalThis.__timerSeq += 1;
+  const id = globalThis.__timerSeq;
+  globalThis.__timers[id] = { id, fn, delay, cleared: false };
+  return id;
+};
+globalThis.clearTimeout = (id) => {
+  if (globalThis.__timers[id]) globalThis.__timers[id].cleared = true;
+};
 "###;
 
 /// Shared driver utilities prepended to every scenario.
@@ -1247,5 +1259,312 @@ async fn load_session_gates_guards_rendering_with_expected_generation() {
         "scheduleSessionGatesRefresh must delegate rendering to the guarded \
          loadSessionGates; body was:\n{}",
         snippet(refresh)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Review round 3 follow-ups: cross-tab isolation of pending reload timers,
+//    global session activity state, and card vs reviewer/standalone tabs.
+// ---------------------------------------------------------------------------
+
+/// (1) Pending `session_update` and stream-resync reload timers must be
+/// cancelled on tab activation/open/close, and a captured callback must never
+/// paint the outgoing tab's transcript/header/gates over the active tab.
+const STALE_RELOAD_TIMER_DRIVER: &str = r###"
+(async function () {
+  __initTabs();
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.indexOf("/api/cards/card-a/messages") === 0) {
+      return __jsonResponse([
+        { id: "m-a", type: "user", text: "A_TRANSCRIPT", time: { created: 1 } }
+      ]);
+    }
+    if (u.indexOf("/api/cards/card-b/messages") === 0) {
+      return __jsonResponse([
+        { id: "m-b", type: "user", text: "B_TRANSCRIPT", time: { created: 2 } }
+      ]);
+    }
+    return __jsonResponse([]);
+  };
+  openChatTab({
+    id: "tab-a", kind: "session", cardId: "card-a", sessionId: "sess-a",
+    title: "A", ticket_key: "A-1",
+    card: { id: "card-a", session_id: "sess-a", title: "A", ticket_key: "A-1" }
+  });
+  openChatTab({
+    id: "tab-b", kind: "session", cardId: "card-b", sessionId: "sess-b",
+    title: "B", ticket_key: "B-1",
+    card: { id: "card-b", session_id: "sess-b", title: "B", ticket_key: "B-1" }
+  });
+  activateChatTab("tab-b");
+  await loadSessionMessages("card-b");
+  activateChatTab("tab-a");
+  await loadSessionMessages("card-a");
+  __line("SETUP_A_TRANSCRIPT", __text("session-viewer-body").indexOf("A_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("SETUP_A_TITLE", __text("session-viewer-title").indexOf("A-1") >= 0 ? "1" : "0");
+
+  handleSessionUpdate({ type: "session_update", session_id: "sess-a" });
+  const timerEntry = globalThis.__timers[sessionUpdateReloadTimer];
+  __line("SETUP_UPDATE_TIMER", timerEntry && !timerEntry.cleared ? "1" : "0");
+  activateChatTab("tab-b");
+  __line("UPDATE_TIMER_CLEARED_ON_ACTIVATE", timerEntry && timerEntry.cleared ? "1" : "0");
+  const genAtSwitch = sessionLoadGeneration;
+  if (timerEntry && typeof timerEntry.fn === "function") {
+    await timerEntry.fn();
+    for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  }
+  const bodyText = __text("session-viewer-body");
+  __line("UPDATE_A_LEAK_IN_B_BODY", bodyText.indexOf("A_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("UPDATE_B_TRANSCRIPT_VISIBLE", bodyText.indexOf("B_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("UPDATE_B_TITLE_INTACT", __text("session-viewer-title").indexOf("B-1") >= 0 ? "1" : "0");
+  __line("UPDATE_GENERATION_UNCHANGED", sessionLoadGeneration === genAtSwitch ? "1" : "0");
+
+  // Stream resync branch has the same stale-timer hazard via sessionCardId.
+  activateChatTab("tab-a");
+  await loadSessionMessages("card-a");
+  viewedSessionId = "sess-a";
+  viewedSessionCardId = "card-a";
+  document.getElementById("session-viewer-session-id").textContent = "sess-a";
+  sessionStreamState = Object.assign(
+    chatStreamStateForSession(sessionStreamState, "sess-a"),
+    { epoch: "e1", lastSeq: 0, maxSeq: 0 }
+  );
+  handleSessionStreamEvent({
+    type: "session_event", session_id: "sess-a", epoch: "e1", seq: 7,
+    part_type: "text", status: "running"
+  });
+  const resyncEntry = globalThis.__timers[sessionUpdateReloadTimer];
+  __line("SETUP_RESYNC_TIMER", resyncEntry && !resyncEntry.cleared ? "1" : "0");
+  activateChatTab("tab-b");
+  __line("RESYNC_TIMER_CLEARED_ON_ACTIVATE", resyncEntry && resyncEntry.cleared ? "1" : "0");
+  const genAtResyncSwitch = sessionLoadGeneration;
+  if (resyncEntry && typeof resyncEntry.fn === "function") {
+    await resyncEntry.fn();
+    for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  }
+  __line("RESYNC_A_LEAK_IN_B", __text("session-viewer-body").indexOf("A_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("RESYNC_B_TRANSCRIPT_VISIBLE", __text("session-viewer-body").indexOf("B_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("RESYNC_GENERATION_UNCHANGED", sessionLoadGeneration === genAtResyncSwitch ? "1" : "0");
+
+  // openChatTab and closeChatTab must clear pending reload timers too.
+  activateChatTab("tab-a");
+  await loadSessionMessages("card-a");
+  handleSessionUpdate({ type: "session_update", session_id: "sess-a" });
+  const openEntry = globalThis.__timers[sessionUpdateReloadTimer];
+  openChatTab({ id: "tab-b" });
+  __line("UPDATE_TIMER_CLEARED_ON_OPEN", openEntry && openEntry.cleared ? "1" : "0");
+
+  activateChatTab("tab-a");
+  await loadSessionMessages("card-a");
+  handleSessionUpdate({ type: "session_update", session_id: "sess-a" });
+  const closeEntry = globalThis.__timers[sessionUpdateReloadTimer];
+  closeChatTab("tab-a");
+  __line("UPDATE_TIMER_CLEARED_ON_CLOSE", closeEntry && closeEntry.cleared ? "1" : "0");
+})();
+"###;
+
+/// (2) `sessionChatActivityState` must not leak a running tab's activity row
+/// or ticker into an idle tab after a switch.
+const SESSION_ACTIVITY_ISOLATION_DRIVER: &str = r###"
+(function () {
+  __initTabs();
+  openChatTab({
+    id: "tab-a", kind: "session", cardId: "card-a", sessionId: "sess-a",
+    title: "A", card: { id: "card-a", session_id: "sess-a", title: "A" }
+  });
+  openChatTab({
+    id: "tab-b", kind: "session", cardId: "card-b", sessionId: "sess-b",
+    title: "B", card: { id: "card-b", session_id: "sess-b", title: "B" }
+  });
+  activateChatTab("tab-a");
+  updateSessionChatStatus({ running: true, step: "Working…" });
+  const activityEl = document.getElementById("session-chat-activity");
+  __line("SETUP_A_ACTIVITY", !activityEl.hidden && __text("session-chat-activity").indexOf("Working") >= 0 ? "1" : "0");
+  __line("SETUP_A_TICKER", chatActivityTicker ? "1" : "0");
+
+  activateChatTab("tab-b");
+  const bActivityCleared = activityEl.hidden || __text("session-chat-activity").indexOf("Working") < 0;
+  __line("B_ACTIVITY_CLEARED", bActivityCleared ? "1" : "0");
+  __line("B_TICKER_STOPPED", !chatActivityTicker ? "1" : "0");
+  __line("B_RUNNING_CLEARED", !sessionChatRunning ? "1" : "0");
+  tickChatActivityIndicators();
+  __line("B_ACTIVITY_AFTER_TICK", (activityEl.hidden || __text("session-chat-activity").indexOf("Working") < 0) ? "1" : "0");
+  __line("B_TICKER_AFTER_TICK", !chatActivityTicker ? "1" : "0");
+
+  // Switching back to the running tab must restore its running state (or
+  // re-render it from the tab's saved sessionRunning/statusText).
+  activateChatTab("tab-a");
+  const activityRestored = !activityEl.hidden && __text("session-chat-activity").indexOf("Working") >= 0;
+  const statusReRendered = __text("session-viewer-status").indexOf("Working") >= 0;
+  __line("A_BACK_SANE", (sessionChatRunning && (activityRestored || statusReRendered)) ? "1" : "0");
+})();
+"###;
+
+/// (3) A card's session tab and its reviewer/standalone tab must be distinct
+/// tabs, in either opening order, while the reviewer tab keeps card context.
+const CARD_VS_REVIEWER_TAB_DRIVER: &str = r###"
+(async function () {
+  __initTabs();
+  const card = {
+    id: "card-177", title: "Card A", ticket_key: "OPENCO-177",
+    session_id: "sess-177", list_kind: "review",
+    review_session: { session_id: "rev-177", agent: "review" }
+  };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "/api/cards/card-177") return __jsonResponse(card);
+    if (u.indexOf("/api/cards/card-177/messages") === 0) {
+      return __jsonResponse([
+        { id: "m-card", type: "user", text: "CARD_TRANSCRIPT", time: { created: 1 } }
+      ]);
+    }
+    if (u.indexOf("/api/session/rev-177/messages") === 0) {
+      return __jsonResponse([
+        { id: "m-rev", type: "user", text: "REVIEWER_TRANSCRIPT", time: { created: 2 } }
+      ]);
+    }
+    return __jsonResponse([]);
+  };
+  currentCard = card;
+
+  // Order 1: card session first, then reviewer session, then card again.
+  await openCardSessionChat(card);
+  __line("ORDER1_CARD_TRANSCRIPT", __text("session-viewer-body").indexOf("CARD_TRANSCRIPT") >= 0 ? "1" : "0");
+  await openReviewerSessionChat(card);
+  const tabs1 = chatTabsState.tabs || [];
+  const cardTab1 = tabs1.find((t) => t && t.id === "card:card-177");
+  const revTab1 = tabs1.find((t) => t && String(t.viewedSessionId || "") === "rev-177");
+  __line("ORDER1_TWO_TABS", tabs1.length >= 2 ? "1" : "0");
+  __line("ORDER1_REVIEWER_VIEWED", viewedSessionId === "rev-177" ? "1" : "0");
+  __line("ORDER1_REVIEWER_TRANSCRIPT", __text("session-viewer-body").indexOf("REVIEWER_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("ORDER1_CARD_TAB_DISTINCT", !!cardTab1 && !!revTab1 && cardTab1 !== revTab1 ? "1" : "0");
+  __line("ORDER1_CARD_TAB_NOT_REVIEWER", !!cardTab1 && String(cardTab1.viewedSessionId || "") !== "rev-177" ? "1" : "0");
+
+  await openCardSessionChat(card);
+  const active1 = chatTabsActive(chatTabsState);
+  __line("ORDER1_ACTIVE_IS_CARD_TAB", !!active1 && active1.id === "card:card-177" ? "1" : "0");
+  __line("ORDER1_ACTIVE_VIEWED_NOT_REVIEWER", viewedSessionId !== "rev-177" ? "1" : "0");
+  __line("ORDER1_CARD_TRANSCRIPT_RESTORED", __text("session-viewer-body").indexOf("CARD_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("ORDER1_CARD_HEADER", __text("session-viewer-title").indexOf("Card A") >= 0 && __text("session-viewer-title").indexOf("Reviewer") < 0 ? "1" : "0");
+
+  // Order 2: reviewer session first, then card session, then close the card tab.
+  __initTabs();
+  await openReviewerSessionChat(card);
+  __line("ORDER2_REVIEWER_VIEWED", viewedSessionId === "rev-177" ? "1" : "0");
+  __line("ORDER2_REVIEWER_TRANSCRIPT", __text("session-viewer-body").indexOf("REVIEWER_TRANSCRIPT") >= 0 ? "1" : "0");
+  await openCardSessionChat(card);
+  const tabs2 = chatTabsState.tabs || [];
+  const cardTab2 = tabs2.find((t) => t && t.id === "card:card-177");
+  const revTab2 = tabs2.find((t) => t && String(t.viewedSessionId || "") === "rev-177");
+  const active2 = chatTabsActive(chatTabsState);
+  __line("ORDER2_TWO_TABS", tabs2.length >= 2 ? "1" : "0");
+  __line("ORDER2_CARD_TAB_SEPARATE", !!cardTab2 && !!revTab2 && cardTab2 !== revTab2 ? "1" : "0");
+  __line("ORDER2_ACTIVE_VIEWED_NOT_REVIEWER", viewedSessionId !== "rev-177" ? "1" : "0");
+  __line("ORDER2_CARD_TRANSCRIPT", __text("session-viewer-body").indexOf("CARD_TRANSCRIPT") >= 0 ? "1" : "0");
+  __line("ORDER2_CARD_HEADER", __text("session-viewer-title").indexOf("Card A") >= 0 && __text("session-viewer-title").indexOf("Reviewer") < 0 ? "1" : "0");
+  if (active2 && cardTab2) closeChatTab(active2.id);
+  __line("ORDER2_BACK_TO_REVIEWER", viewedSessionId === "rev-177" && __text("session-viewer-body").indexOf("REVIEWER_TRANSCRIPT") >= 0 ? "1" : "0");
+})();
+"###;
+
+#[tokio::test]
+async fn review_round_three_cross_tab_isolation_regressions() {
+    let js = served_app_js().await;
+    let mut failures: Vec<String> = Vec::new();
+
+    // (1) Executable stale reload timer scenario (session_update + stream
+    // resync, activate/open/close cancellation + generation guard).
+    let out = run_harness(&js, STALE_RELOAD_TIMER_DRIVER);
+    if !out.is_empty() {
+        for (key, expected) in [
+            ("SETUP_A_TRANSCRIPT", "1"),
+            ("SETUP_A_TITLE", "1"),
+            ("SETUP_UPDATE_TIMER", "1"),
+            ("UPDATE_TIMER_CLEARED_ON_ACTIVATE", "1"),
+            ("UPDATE_A_LEAK_IN_B_BODY", "0"),
+            ("UPDATE_B_TRANSCRIPT_VISIBLE", "1"),
+            ("UPDATE_B_TITLE_INTACT", "1"),
+            ("UPDATE_GENERATION_UNCHANGED", "1"),
+            ("SETUP_RESYNC_TIMER", "1"),
+            ("RESYNC_TIMER_CLEARED_ON_ACTIVATE", "1"),
+            ("RESYNC_A_LEAK_IN_B", "0"),
+            ("RESYNC_B_TRANSCRIPT_VISIBLE", "1"),
+            ("RESYNC_GENERATION_UNCHANGED", "1"),
+            ("UPDATE_TIMER_CLEARED_ON_OPEN", "1"),
+            ("UPDATE_TIMER_CLEARED_ON_CLOSE", "1"),
+        ] {
+            let actual = harness_line(&out, key);
+            if actual != expected {
+                failures.push(format!("(1) {key} was `{actual}`, expected `{expected}`"));
+            }
+        }
+    }
+    // Narrow static contract: tab activation/open/close cancel pending
+    // `sessionUpdateReloadTimer` rather than leaving a cross-tab reload armed.
+    for name in ["activateChatTab", "openChatTab", "closeChatTab"] {
+        let body = js_function_body(&js, name);
+        if !(body.contains("sessionUpdateReloadTimer") && body.contains("clearTimeout")) {
+            failures.push(format!(
+                "(1) {name} must clear sessionUpdateReloadTimer (via clearTimeout); body was:\n{}",
+                snippet(body)
+            ));
+        }
+    }
+
+    // (2) Executable session activity isolation scenario.
+    let out = run_harness(&js, SESSION_ACTIVITY_ISOLATION_DRIVER);
+    if !out.is_empty() {
+        for (key, expected) in [
+            ("SETUP_A_ACTIVITY", "1"),
+            ("SETUP_A_TICKER", "1"),
+            ("B_ACTIVITY_CLEARED", "1"),
+            ("B_TICKER_STOPPED", "1"),
+            ("B_RUNNING_CLEARED", "1"),
+            ("B_ACTIVITY_AFTER_TICK", "1"),
+            ("B_TICKER_AFTER_TICK", "1"),
+            ("A_BACK_SANE", "1"),
+        ] {
+            let actual = harness_line(&out, key);
+            if actual != expected {
+                failures.push(format!("(2) {key} was `{actual}`, expected `{expected}`"));
+            }
+        }
+    }
+
+    // (3) Executable card vs reviewer/standalone tab separation scenario.
+    let out = run_harness(&js, CARD_VS_REVIEWER_TAB_DRIVER);
+    if !out.is_empty() {
+        for (key, expected) in [
+            ("ORDER1_CARD_TRANSCRIPT", "1"),
+            ("ORDER1_TWO_TABS", "1"),
+            ("ORDER1_REVIEWER_VIEWED", "1"),
+            ("ORDER1_REVIEWER_TRANSCRIPT", "1"),
+            ("ORDER1_CARD_TAB_DISTINCT", "1"),
+            ("ORDER1_CARD_TAB_NOT_REVIEWER", "1"),
+            ("ORDER1_ACTIVE_IS_CARD_TAB", "1"),
+            ("ORDER1_ACTIVE_VIEWED_NOT_REVIEWER", "1"),
+            ("ORDER1_CARD_TRANSCRIPT_RESTORED", "1"),
+            ("ORDER1_CARD_HEADER", "1"),
+            ("ORDER2_REVIEWER_VIEWED", "1"),
+            ("ORDER2_REVIEWER_TRANSCRIPT", "1"),
+            ("ORDER2_TWO_TABS", "1"),
+            ("ORDER2_CARD_TAB_SEPARATE", "1"),
+            ("ORDER2_ACTIVE_VIEWED_NOT_REVIEWER", "1"),
+            ("ORDER2_CARD_TRANSCRIPT", "1"),
+            ("ORDER2_CARD_HEADER", "1"),
+            ("ORDER2_BACK_TO_REVIEWER", "1"),
+        ] {
+            let actual = harness_line(&out, key);
+            if actual != expected {
+                failures.push(format!("(3) {key} was `{actual}`, expected `{expected}`"));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Review round 3 cross-tab isolation regressions failed:\n{}",
+        failures.join("\n")
     );
 }

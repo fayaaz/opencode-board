@@ -2362,6 +2362,21 @@ function handleBoardChanged(event) {
   }, 250);
 }
 
+// A pending session reload is stale once the user switched tabs: the load
+// generation moved on, or the active tab no longer owns the scheduled card.
+// Standalone (session-id) reloads pass no card id and only check the
+// generation.
+function sessionReloadTimerIsStale(scheduledGeneration, scheduledCardId) {
+  if (scheduledGeneration !== sessionLoadGeneration) return true;
+  if (!scheduledCardId) return false;
+  const activeTab = activeSessionChatTab();
+  return (
+    !!activeTab &&
+    String(activeTab.cardId || (activeTab.card && activeTab.card.id) || "") !==
+      String(scheduledCardId)
+  );
+}
+
 function handleSessionUpdate(data) {
   if (!data || data.type !== "session_update") return;
   const viewer = $("session-viewer");
@@ -2383,8 +2398,10 @@ function handleSessionUpdate(data) {
     : (activeSessionChatCardId() || (sessionCard && sessionCard.id) || lastSessionCardId);
   if (viewingStandalone) {
     if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+    const scheduledGeneration = sessionLoadGeneration;
     sessionUpdateReloadTimer = setTimeout(async () => {
       sessionUpdateReloadTimer = null;
+      if (sessionReloadTimerIsStale(scheduledGeneration)) return;
       if (viewedSessionId && !viewedSessionCardId && viewedSessionId === sid) {
         await openSessionById(sid).catch(() => {});
       }
@@ -2393,9 +2410,14 @@ function handleSessionUpdate(data) {
   }
   if (!targetCardId) return;
   if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+  const scheduledGeneration = sessionLoadGeneration;
+  const scheduledCardId = targetCardId;
   sessionUpdateReloadTimer = setTimeout(async () => {
     sessionUpdateReloadTimer = null;
-    await loadSessionMessages(targetCardId).catch(() => {});
+    // The timer is stale if the user switched tabs while it was armed: never
+    // reload the outgoing card over the active tab (nor bump the generation).
+    if (sessionReloadTimerIsStale(scheduledGeneration, scheduledCardId)) return;
+    await loadSessionMessages(scheduledCardId).catch(() => {});
     // Slow fallback only: live per-part session_event merges drive the
     // fast path, so a bare session_update just reconciles eventually.
   }, chatStreamFallbackDelayMs());
@@ -4085,6 +4107,38 @@ function stopChatActivityTicker() {
   chatActivityTicker = null;
 }
 
+function cloneSessionChatActivityState(state) {
+  const s = state && typeof state === "object" ? state : {};
+  return {
+    active: !!s.active,
+    kind: s.kind || "",
+    label: s.label || "",
+    startedAt: Number(s.startedAt) || 0,
+    lastActivityAt: Number(s.lastActivityAt) || 0,
+    reconnectOnly: !!s.reconnectOnly,
+  };
+}
+
+// Keep the single shared ticker alive only while an activity indicator is
+// actually active, so switching to an idle tab stops the leaked interval.
+function syncChatActivityTickerState() {
+  if (coordinatorChatActivityState.active || sessionChatActivityState.active) {
+    startChatActivityTicker();
+  } else {
+    stopChatActivityTicker();
+  }
+}
+
+function restoreSessionChatActivityForTab(tab) {
+  const saved =
+    tab && tab.kind === "session" && tab.activityState
+      ? tab.activityState
+      : null;
+  sessionChatActivityState = cloneSessionChatActivityState(saved);
+  renderChatActivityIndicator("session");
+  syncChatActivityTickerState();
+}
+
 function tickChatActivityIndicators() {
   const now = Date.now();
   renderChatActivityIndicator("coordinator", now);
@@ -4256,15 +4310,20 @@ function handleSessionStreamEvent(data) {
       updateChatActivity("session", { running: true, label: "Refreshing transcript…", kind: "refreshing", touch: false });
       if (sessionCardId) {
         if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+        const scheduledGeneration = sessionLoadGeneration;
+        const scheduledCardId = sessionCardId;
         sessionUpdateReloadTimer = setTimeout(async () => {
           sessionUpdateReloadTimer = null;
-          await loadSessionMessages(sessionCardId).catch(() => {});
+          if (sessionReloadTimerIsStale(scheduledGeneration, scheduledCardId)) return;
+          await loadSessionMessages(scheduledCardId).catch(() => {});
         }, 300);
       } else if (viewedSessionId) {
         const standaloneId = viewedSessionId;
         if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
+        const scheduledGeneration = sessionLoadGeneration;
         sessionUpdateReloadTimer = setTimeout(async () => {
           sessionUpdateReloadTimer = null;
+          if (sessionReloadTimerIsStale(scheduledGeneration)) return;
           if (viewedSessionId && !viewedSessionCardId && viewedSessionId === standaloneId) {
             await openSessionById(standaloneId).catch(() => {});
           }
@@ -4515,7 +4574,9 @@ function findChatTabById(id) {
 function findChatTabByCardId(cardId) {
   if (!cardId) return null;
   for (const tab of chatTabsState.tabs || []) {
-    if (!tab || tab.kind !== "session") continue;
+    // Standalone/reviewer tabs may keep card context for headers/gates, but
+    // they are not the card's own session tab.
+    if (!tab || tab.kind !== "session" || tab.standalone) continue;
     if (String(tab.cardId || "") === String(cardId)) return tab;
     if (tab.card && String(tab.card.id || "") === String(cardId)) return tab;
   }
@@ -4525,8 +4586,22 @@ function findChatTabByCardId(cardId) {
 function findChatTabBySessionId(sessionId) {
   if (!sessionId) return null;
   for (const tab of chatTabsState.tabs || []) {
-    if (!tab || tab.kind !== "session") continue;
+    if (!tab || tab.kind !== "session" || tab.standalone) continue;
     if (String(tab.sessionId || "") === String(sessionId)) return tab;
+  }
+  return null;
+}
+
+function findStandaloneChatTabBySessionId(sessionId) {
+  if (!sessionId) return null;
+  for (const tab of chatTabsState.tabs || []) {
+    if (!tab || tab.kind !== "session" || !tab.standalone) continue;
+    if (
+      String(tab.viewedSessionId || "") === String(sessionId) ||
+      String(tab.sessionId || "") === String(sessionId)
+    ) {
+      return tab;
+    }
   }
   return null;
 }
@@ -4723,6 +4798,7 @@ function saveActiveSessionTabState() {
     ? active.questions.slice()
     : [];
   active.lastSessionCardId = lastSessionCardId || active.lastSessionCardId || null;
+  active.activityState = cloneSessionChatActivityState(sessionChatActivityState);
   const statusEl = $("session-viewer-status");
   if (statusEl) active.statusText = String(statusEl.textContent || "");
   if (!active.cardId && active.card && active.card.id) {
@@ -4760,6 +4836,7 @@ function syncActiveChatTabState(expectedCardId) {
   active.viewedSessionDescriptor = viewedSessionDescriptor;
   active.viewStack = sessionViewStack.slice();
   active.lastSessionCardId = lastSessionCardId || active.lastSessionCardId || null;
+  active.activityState = cloneSessionChatActivityState(sessionChatActivityState);
   active.sessionRunning = !!sessionChatRunning;
   active.sendInFlight = !!sessionChatSendInFlight;
   active.permissions = Array.isArray(active.permissions)
@@ -4781,6 +4858,7 @@ function restoreActiveChatTab() {
     // active session in the shared container.
     renderSessionPermissions([], undefined);
     renderSessionQuestions([]);
+    restoreSessionChatActivityForTab(null);
     return;
   }
   const card = active.card || null;
@@ -4807,6 +4885,7 @@ function restoreActiveChatTab() {
     : [];
   sessionChatRunning = !!active.sessionRunning;
   sessionChatSendInFlight = !!active.sendInFlight;
+  restoreSessionChatActivityForTab(active);
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) {
     sessionIdEl.textContent = active.viewedSessionId || baseSessionId || "";
@@ -4852,14 +4931,23 @@ function restoreActiveChatTab() {
     );
   }
   const statusEl = $("session-viewer-status");
-  if (statusEl && typeof active.statusText === "string") {
-    statusEl.textContent = active.statusText;
+  if (statusEl) {
+    if (typeof active.statusText === "string") {
+      statusEl.textContent = active.statusText;
+    } else {
+      statusEl.textContent = active.sessionRunning ? "● running" : "idle";
+    }
   }
 }
 
 function openChatTab(tabSpec) {
   const spec = Object.assign({}, tabSpec || {});
   spec.kind = spec.kind || "session";
+  const standaloneSpec = !!spec.standalone;
+  if (sessionUpdateReloadTimer) {
+    clearTimeout(sessionUpdateReloadTimer);
+    sessionUpdateReloadTimer = null;
+  }
   if (!spec.id) {
     if (spec.cardId) spec.id = chatTabIdForCard(spec.cardId);
     else if (spec.card && spec.card.id) spec.id = chatTabIdForCard(spec.card.id);
@@ -4867,17 +4955,24 @@ function openChatTab(tabSpec) {
   }
   if (!spec.id) return null;
   let existing = findChatTabById(spec.id);
-  if (!existing && spec.cardId) existing = findChatTabByCardId(spec.cardId);
-  if (!existing && spec.card && spec.card.id) {
+  if (!existing && !standaloneSpec && spec.cardId) {
+    existing = findChatTabByCardId(spec.cardId);
+  }
+  if (!existing && !standaloneSpec && spec.card && spec.card.id) {
     existing = findChatTabByCardId(spec.card.id);
   }
-  if (!existing && spec.sessionId) existing = findChatTabBySessionId(spec.sessionId);
+  if (!existing && spec.sessionId) {
+    existing = standaloneSpec
+      ? findStandaloneChatTabBySessionId(spec.sessionId)
+      : findChatTabBySessionId(spec.sessionId);
+  }
   if (existing) {
     if (spec.title) existing.title = spec.title;
     if (spec.ticket_key) existing.ticket_key = spec.ticket_key;
     if (spec.card) existing.card = spec.card;
     if (spec.cardId) existing.cardId = String(spec.cardId);
     if (spec.sessionId) existing.sessionId = String(spec.sessionId);
+    if (spec.standalone !== undefined) existing.standalone = !!spec.standalone;
     if (spec.viewedSessionId !== undefined) {
       existing.viewedSessionId = spec.viewedSessionId;
     }
@@ -4900,6 +4995,7 @@ function openChatTab(tabSpec) {
   saveActiveSessionTabState();
   const opened = chatTabsOpen(chatTabsState, spec);
   if (!opened) return null;
+  opened.standalone = standaloneSpec;
   opened.cardId = spec.cardId
     ? String(spec.cardId)
     : (spec.card && spec.card.id ? String(spec.card.id) : "");
@@ -4926,6 +5022,7 @@ function openChatTab(tabSpec) {
   opened.scrollTop = typeof spec.scrollTop === "number" ? spec.scrollTop : 0;
   opened.sessionRunning = false;
   opened.sendInFlight = false;
+  opened.activityState = cloneSessionChatActivityState(null);
   opened.lastSessionCardId = opened.cardId || null;
   opened.label = chatTabsLabel(opened);
   if (!previous || String(previous.id) !== String(opened.id)) {
@@ -4954,6 +5051,10 @@ function openChatTab(tabSpec) {
 function activateChatTab(id) {
   const target = findChatTabById(id);
   if (!target) return chatTabsActive(chatTabsState);
+  if (sessionUpdateReloadTimer) {
+    clearTimeout(sessionUpdateReloadTimer);
+    sessionUpdateReloadTimer = null;
+  }
   const outgoing = chatTabsActive(chatTabsState);
   const switching = !outgoing || String(outgoing.id) !== String(target.id);
   const outgoingPendingLoad =
@@ -5015,6 +5116,10 @@ function closeChatTab(id) {
   const closed = chatTabsClose(chatTabsState, target.id);
   if (!closed) return false;
   if (closingActive) {
+    if (sessionUpdateReloadTimer) {
+      clearTimeout(sessionUpdateReloadTimer);
+      sessionUpdateReloadTimer = null;
+    }
     sessionLoadGeneration += 1;
     sessionLoadPendingGeneration = 0;
     if (target.kind === "session") {
@@ -12245,10 +12350,11 @@ async function openSessionById(sessionId, options) {
   const opts = options && typeof options === "object" ? options : {};
   const descriptor = sessionViewDescriptor(target, opts);
   const from = currentSessionViewId();
-  const existingTab = findChatTabBySessionId(target);
+  const existingTab = findStandaloneChatTabBySessionId(target);
   const opened = openChatTab({
     id: existingTab ? existingTab.id : chatTabIdForSession(target),
     kind: "session",
+    standalone: true,
     cardId: existingTab && existingTab.cardId ? existingTab.cardId : "",
     card: existingTab && existingTab.card ? existingTab.card : (opts.card || null),
     sessionId: target,
@@ -13349,6 +13455,7 @@ async function loadSessionMessages(cardId, options) {
     activeTab.viewStack = sessionViewStack.slice();
     activeTab.lastSessionCardId = lastSessionCardId;
     activeTab.sessionRunning = sessionChatRunning;
+    activeTab.activityState = cloneSessionChatActivityState(sessionChatActivityState);
     activeTab.permissions = sessionPermissions;
     activeTab.questions = sessionQuestions;
     if (!activeTab.sessionId && targetSessionId) {
