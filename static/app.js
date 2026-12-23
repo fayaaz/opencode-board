@@ -10,6 +10,7 @@ let currentBoard = null;
 // the move is dropped instead of rendering over it.
 const boardLoadsInFlight = new Map();
 let boardLoadGeneration = 0;
+let allProjectsBoardGeneration = 0;
 let currentCard = null;
 let currentCardKind = null;
 let allProviders = [];
@@ -57,6 +58,7 @@ let coordinatorChatInboxSessionId = null;
 // project's transcript/globals into another project's chat.
 let coordinatorChatGeneration = 0;
 let providersModelsGeneration = 0;
+const providersModelsInFlight = new Map();
 let coordinatorChatSessions = [];
 let activeCoordinatorSessionId = null;
 let coordinatorChatSessionFilter = "";
@@ -503,6 +505,9 @@ const BOARD_LIST_KINDS = [
 let isAllProjectsView = false;
 let boardViewMode = "project"; // "project" | "all-projects"
 let allProjects = [];
+let projectsLoadInFlight = null;
+let projectsLoadGeneration = 0;
+let projectSelectionGeneration = 0;
 let allProjectsBoard = null;
 let projectNameById = {};
 let projectDirectoryById = {};
@@ -2510,15 +2515,18 @@ async function init() {
   $("current-user").textContent = me && me.email ? me.email : "";
   const usersSection = $("users-section");
   if (usersSection) usersSection.hidden = !(me && me.is_admin);
-  await loadProjects();
-  await loadCoordinatorStatus();
-  await loadDefaultModel();
-  await loadOpencodeHealth();
-  await loadPermissions();
-  await loadQuestions();
-  if (me && me.is_admin) {
-    await loadUsers();
-  }
+  // These loaders are independent. Start them together so a slow project or
+  // OpenCode request does not serialize the rest of the initial UI.
+  const startupLoads = [
+    loadProjects(),
+    loadCoordinatorStatus(),
+    loadDefaultModel(),
+    loadOpencodeHealth(),
+    loadPermissions(),
+    loadQuestions(),
+  ];
+  if (me && me.is_admin) startupLoads.push(loadUsers());
+  await Promise.all(startupLoads);
   connectLive();
   return true;
 }
@@ -2541,15 +2549,38 @@ function rememberProjectLookup(project) {
   if (project.directory) projectDirectoryById[id] = project.directory;
 }
 
-async function loadProjects() {
-  let data;
+function fetchProjects(options = {}) {
+  const force = options && options.force === true;
+  // Ordinary callers share one request. A forced refresh starts a new
+  // generation so a response started before a mutation cannot satisfy it.
+  if (!force && projectsLoadInFlight) return projectsLoadInFlight;
+  const generation = ++projectsLoadGeneration;
+  const request = fetchJson("/api/projects")
+    .then((data) => {
+      if (generation !== projectsLoadGeneration) return null;
+      return asArray(data, ["projects"]);
+    })
+    .finally(() => {
+      if (projectsLoadInFlight === request) projectsLoadInFlight = null;
+    });
+  projectsLoadInFlight = request;
+  return request;
+}
+
+async function loadProjects(options = {}) {
+  const request = fetchProjects(options);
+  const generation = projectsLoadGeneration;
+  let projects;
   try {
-    data = await fetchJson("/api/projects");
+    projects = await request;
   } catch (e) {
-    setMessage("Failed to load projects: " + e.message);
+    if (generation === projectsLoadGeneration) {
+      setMessage("Failed to load projects: " + e.message);
+    }
     return;
   }
-  const projects = asArray(data, ["projects"]);
+  // A newer refresh (or a forced post-mutation refresh) supersedes this one.
+  if (!projects || generation !== projectsLoadGeneration) return;
   allProjects = projects;
   projectNameById = {};
   projectDirectoryById = {};
@@ -2589,7 +2620,28 @@ async function loadProjects() {
   }
 }
 
+function setProjectSettingsStatus(text) {
+  const el = $("project-settings-status");
+  if (el) el.textContent = text || "";
+}
+
+function storedProjectSettings(projectId) {
+  const project = (allProjects || []).find(
+    (entry) => entry && String(entry.id) === String(projectId)
+  );
+  if (!project) return null;
+  const stored = project.settings || {};
+  return {
+    ...stored,
+    ticket_start: project.ticket_start || stored.ticket_start || {},
+    landing: project.landing_settings || stored.landing || {},
+    review: project.review || project.review_settings || stored.review || {},
+    workflow_setup: project.workflow_setup || stored.workflow_setup || {},
+  };
+}
+
 async function selectProject(projectId) {
+  const selectionGeneration = ++projectSelectionGeneration;
   // Stash + clear the OLD project's composer/transcript and invalidate
   // in-flight coordinator-chat loads BEFORE currentProjectId moves.
   beginCoordinatorChatProjectSwitch();
@@ -2600,22 +2652,9 @@ async function selectProject(projectId) {
   const allBtn = $("all-projects-btn");
   if (allBtn) allBtn.classList.remove("active");
   currentProjectId = projectId;
-  // Refresh active highlight.
-  const raw = await fetchJson("/api/projects").catch(() => null);
-  // A newer project selection (or the All-projects view) superseded
-  // this call while it was awaiting: drop its remaining loads.
-  if (String(projectId) !== String(currentProjectId || "") || isAllProjectsView) return;
-  const projects = asArray(raw, ["projects"]);
-  if (projects.length) {
-    allProjects = projects;
-    projectNameById = {};
-    for (const project of projects) {
-      if (project && project.id) {
-        projectNameById[String(project.id)] =
-          project.name || project.directory || String(project.id);
-      }
-    }
-  }
+  // loadProjects has already fetched and cached this payload. Reuse it for
+  // the title/highlight instead of issuing a second project-list request.
+  const projects = Array.isArray(allProjects) ? allProjects : [];
   const current = projects.find((p) => p.id === projectId);
   $("board-title").textContent = current
     ? (current.name || "Board") + (current.is_git === false ? " — not a git repo" : "")
@@ -2627,17 +2666,21 @@ async function selectProject(projectId) {
         (!btn.dataset.projectId && !!current && btn.textContent === current.name)
     );
   }
-  await loadBoard(projectId);
-  await loadAgents(projectId);
-  await loadProvidersAndModels(projectId);
-  await loadProjectSettings(projectId);
+  // Independent loaders run together; stored settings avoid host discovery.
+  // Reuse this exact promise when coordinator-chat settings need the same
+  // provider/model payload, avoiding a second sequential request pair.
+  const providersModelsPromise = loadProvidersAndModels(projectId);
+  await Promise.all([
+    loadBoard(projectId),
+    loadAgents(projectId),
+    providersModelsPromise,
+  ]);
+  if (selectionGeneration !== projectSelectionGeneration) return;
   if (!coordinatorChatIsCurrent(projectId)) return;
-  await loadCoordinatorChat(projectId);
-}
-
-function setProjectSettingsStatus(text) {
-  const el = $("project-settings-status");
-  if (el) el.textContent = text || "";
+  await Promise.all([
+    loadProjectSettings(projectId, { storedOnly: true }),
+    loadCoordinatorChat(projectId, providersModelsPromise),
+  ]);
 }
 
 async function loadProjectAgentsForSettings(projectId) {
@@ -2703,16 +2746,19 @@ function populateProjectDefaultAgentSelect(agents, selected) {
 
 async function loadProjectSettings(projectId, options = {}) {
   const force = options && options.force === true;
+  const storedOnly = options && options.storedOnly === true;
   const pid = projectId || currentProjectId;
   if (!pid || (isAllProjectsView && !force)) return;
-  let settings;
-  try {
-    settings = await fetchJson(`/api/projects/${pid}/settings`);
-  } catch (e) {
-    if (String(currentProjectId || "") === String(pid)) {
-      setProjectSettingsStatus("Failed to load project settings: " + e.message);
+  let settings = storedOnly ? storedProjectSettings(pid) : null;
+  if (!settings) {
+    try {
+      settings = await fetchJson(`/api/projects/${pid}/settings`);
+    } catch (e) {
+      if (String(currentProjectId || "") === String(pid)) {
+        setProjectSettingsStatus("Failed to load project settings: " + e.message);
+      }
+      return;
     }
-    return;
   }
   if (!force && (String(currentProjectId || "") !== String(pid) || isAllProjectsView)) return;
   const agentsForDefault = await loadProjectAgentsForSettings(pid);
@@ -2766,7 +2812,8 @@ async function loadProjectSettings(projectId, options = {}) {
     const workflowSetup = (settings && settings.workflow_setup) || {};
     const workflowBanner = $("workflow-setup-banner");
     if (workflowBanner) {
-      const showWorkflowPrompt = workflowSetup.needs_setup === true || workflowSetup.review_prompt_required === true;
+      const showWorkflowPrompt = workflowSetup.review_prompt_required === true ||
+        (workflowSetup.discovery_pending !== true && workflowSetup.needs_setup === true);
       workflowBanner.hidden = !showWorkflowPrompt;
       workflowBanner.dataset.projectId = pid;
     }
@@ -2894,9 +2941,23 @@ async function openProjectSettingsModal(mode = "settings", cardId = null) {
     setMessage("Select a project first.");
     return;
   }
+  const selectionGeneration = projectSelectionGeneration;
+  // Opening the editor is the explicit lazy-discovery boundary. Initial
+  // project selection uses the stored payload instead of host-file reads.
+  if (isApprove) {
+    await loadProjectSettings(pid, { force: true });
+  } else {
+    await loadProjectSettings(pid);
+  }
+  // Do not open a stale editor after the user changes project or card.
+  if (selectionGeneration !== projectSelectionGeneration) return;
+  if (
+    !isApprove &&
+    (isAllProjectsView || String(currentProjectId || "") !== String(pid))
+  ) return;
+  if (isApprove && String(activeLandingProjectId() || "") !== String(pid)) return;
   projectSettingsApprovalCardId = isApprove ? cardId : null;
   projectSettingsApprovalProjectId = isApprove ? pid : null;
-  if (isApprove) await loadProjectSettings(pid, { force: true });
   modal.hidden = false;
   const firstField = $("project-ticket-worktree");
   const title = $("project-settings-title");
@@ -6546,6 +6607,8 @@ async function loadOlderCoordinatorTranscript() {
 }
 
 async function loadCoordinatorChat(projectId) {
+  // The optional second argument reuses the initial provider/model request.
+  const providersModelsPromise = arguments.length > 1 ? arguments[1] : null;
   const pid = projectId || currentProjectId;
   if (!pid) return;
   // Never load into the All-projects view, and never for a project
@@ -6722,7 +6785,7 @@ async function loadCoordinatorChat(projectId) {
   // Active session is known now: re-render so only this target's chips show.
   renderCoordinatorChatQueue();
   refreshCoordinatorChatInbox(pid).catch(() => {});
-  await loadCoordinatorChatSettings(pid, generation);
+  await loadCoordinatorChatSettings(pid, generation, providersModelsPromise);
   if (!isCurrent()) return;
   if (!loadFailed) clearChatFailedSend("coordinator");
   restoreCoordinatorDraft();
@@ -6862,12 +6925,17 @@ function populateChatAgentSelect(selected) {
 }
 
 async function loadCoordinatorChatSettings(projectId, generation) {
+  const providersModelsPromise = arguments.length > 2 ? arguments[2] : null;
   const pid = projectId || currentProjectId;
   if (!pid || !coordinatorChatIsCurrent(pid, generation)) return;
   try {
     const settings = await fetchJson(`/api/projects/${pid}/coordinator-chat/settings`);
     if (!coordinatorChatIsCurrent(pid, generation)) return;
-    await loadProvidersAndModels(pid);
+    if (providersModelsPromise) {
+      await providersModelsPromise;
+    } else {
+      await loadProvidersAndModels(pid);
+    }
     if (!coordinatorChatIsCurrent(pid, generation)) return;
     populateChatProviderSelect(settings.provider_id || "");
     populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
@@ -7841,32 +7909,53 @@ function groupCardsByKind(boards) {
 }
 
 async function loadAllProjectsBoard() {
-  // Refresh the project lookup so per-card project badges resolve.
+  const boardGeneration = ++allProjectsBoardGeneration;
+  const selectionGeneration = projectSelectionGeneration;
+  const isCurrent = () =>
+    boardGeneration === allProjectsBoardGeneration &&
+    selectionGeneration === projectSelectionGeneration &&
+    isAllProjectsView;
+  // Refresh the project lookup so per-card project badges resolve, sharing
+  // any in-flight startup/sync project-list request. A forced refresh may
+  // supersede this request; in that case keep the board load but do not apply
+  // the older project payload.
+  const projectsRequest = fetchProjects();
+  const projectsGeneration = projectsLoadGeneration;
   try {
-    const data = await fetchJson("/api/projects");
-    const projects = asArray(data, ["projects"]);
-    if (projects.length) {
+    const projects = await projectsRequest;
+    if (!isCurrent()) return;
+    if (projects && projectsGeneration === projectsLoadGeneration && projects.length) {
       allProjects = projects;
       projectNameById = {};
       projectDirectoryById = {};
       for (const project of projects) rememberProjectLookup(project);
     }
-  } catch (e) { /* fall through: badges degrade to project_id */ }
+  } catch (e) {
+    if (!isCurrent()) return;
+    // Fall through: badges degrade to project_id.
+  }
+  if (!isCurrent()) return;
 
   let aggregated = null;
   try {
     // Preferred: the server-side aggregated board (GET /api/board). Its
     // cards already carry project_id and project_name.
     const data = await fetchJson("/api/board");
+    if (!isCurrent()) return;
     if (data && Array.isArray(data.lists)) {
       aggregated = data;
-      if (Array.isArray(data.projects)) {
+      if (
+        Array.isArray(data.projects) &&
+        projectsGeneration === projectsLoadGeneration
+      ) {
         for (const project of data.projects) rememberProjectLookup(project);
       }
     }
   } catch (e) {
+    if (!isCurrent()) return;
     aggregated = null; // fall back to client-side aggregation below
   }
+  if (!isCurrent()) return;
 
   if (aggregated) {
     // Re-group client-side too, so flattened per-project lists (if a server
@@ -7884,8 +7973,10 @@ async function loadAllProjectsBoard() {
         }
       })
     );
+    if (!isCurrent()) return;
     currentBoard = mergeBoardsByKind(boards.filter(Boolean));
   }
+  if (!isCurrent()) return;
   allProjectsBoard = currentBoard;
   loadBoardSortForCurrentScope();
   renderBoard(currentBoard);
@@ -7895,6 +7986,7 @@ async function loadAllProjectsBoard() {
 }
 
 async function selectAllProjects() {
+  projectSelectionGeneration += 1;
   // Stash + clear the current project's composer/transcript and
   // invalidate its in-flight chat loads BEFORE entering the
   // All-projects view (coordinator chat is per-project there).
@@ -7951,18 +8043,30 @@ function confirmCrossProjectMove(card, targetProjectId) {
 
 // ---------------------------------------------------------------- board
 
-async function fetchAndRenderBoard(pid, generation) {
+async function fetchAndRenderBoard(pid, generation, selectionGeneration = projectSelectionGeneration) {
   let boardData;
   try {
     boardData = await fetchJson(`/api/projects/${pid}/board`);
   } catch (e) {
-    setMessage("Failed to load board: " + e.message);
+    if (
+      generation === boardLoadGeneration &&
+      selectionGeneration === projectSelectionGeneration &&
+      !isAllProjectsView &&
+      String(currentProjectId || "") === String(pid)
+    ) {
+      setMessage("Failed to load board: " + e.message);
+    }
     return;
   }
-  // A mutation happened while this snapshot was in flight: rendering it
-  // would visually undo the optimistic move, so drop it. The reload that
-  // follows the mutation fetches a fresh snapshot instead.
-  if (generation !== boardLoadGeneration) return;
+  // A mutation or project switch happened while this snapshot was in flight:
+  // rendering it would overwrite the newer view, so drop it. The reload that
+  // follows the mutation/selection fetches a fresh snapshot instead.
+  if (
+    generation !== boardLoadGeneration ||
+    selectionGeneration !== projectSelectionGeneration ||
+    isAllProjectsView ||
+    String(currentProjectId || "") !== String(pid)
+  ) return;
   currentBoard = boardData;
   renderBoard(boardData);
   refreshBoardFilterControls();
@@ -7978,25 +8082,40 @@ async function loadBoard(projectId) {
   if (!pid) return;
   loadBoardSortForCurrentScope();
   const generation = boardLoadGeneration;
+  const selectionGeneration = projectSelectionGeneration;
   const existing = boardLoadsInFlight.get(pid);
-  if (existing && existing.generation === generation) {
+  if (
+    existing &&
+    existing.generation === generation &&
+    existing.selectionGeneration === selectionGeneration
+  ) {
     // Coalesce duplicate reloads (WS board_changed plus the post-PATCH
     // refresh, …): queue exactly one trailing fetch so every caller still
     // gets a snapshot at least as new as its request.
     existing.rerun = true;
     return existing.promise;
   }
-  const entry = { generation, rerun: false, promise: null };
+  const entry = { generation, selectionGeneration, rerun: false, promise: null };
   entry.promise = (async () => {
     do {
       entry.rerun = false;
-      await fetchAndRenderBoard(pid, generation);
-    } while (entry.rerun && generation === boardLoadGeneration);
+      await fetchAndRenderBoard(pid, generation, selectionGeneration);
+    } while (
+      entry.rerun &&
+      generation === boardLoadGeneration &&
+      selectionGeneration === projectSelectionGeneration
+    );
   })();
   boardLoadsInFlight.set(pid, entry);
   try {
     const result = await entry.promise;
-    renderNotifications();
+    if (
+      selectionGeneration === projectSelectionGeneration &&
+      !isAllProjectsView &&
+      String(currentProjectId || "") === String(pid)
+    ) {
+      renderNotifications();
+    }
     return result;
   } finally {
     if (boardLoadsInFlight.get(pid) === entry) boardLoadsInFlight.delete(pid);
@@ -13859,13 +13978,21 @@ async function drawerAction(url, options, reload) {
 async function loadAgents(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid) return;
+  const selectionGeneration = projectSelectionGeneration;
+  const isCurrent = () =>
+    selectionGeneration === projectSelectionGeneration &&
+    !isAllProjectsView &&
+    String(currentProjectId || "") === String(pid);
   let data;
   try {
     data = await fetchJson(`/api/projects/${pid}/agents`);
   } catch (e) {
-    setMessage("Failed to load agents: " + e.message);
+    if (isCurrent()) setMessage("Failed to load agents: " + e.message);
     return;
   }
+  // A late response for a previously selected project must not replace the
+  // current project's agent panel or coordinator-chat agent choices.
+  if (!isCurrent()) return;
   const agents = asArray(data, ["agents"]);
   // Remember this project's agents so the assigned-agent board filter can
   // offer them even for cards that are not currently on screen.
@@ -14018,27 +14145,45 @@ function renderAgent(agent, projectId) {
 async function loadProvidersAndModels(projectId) {
   const pid = projectId || currentProjectId;
   if (!pid) return;
-  // A newer call supersedes this one: a late providers/models response
-  // for a previous project must not clobber the globals or selects of
-  // the currently selected project.
+  const selectionGeneration = projectSelectionGeneration;
+  // A newer call or project selection supersedes this one. The selection
+  // generation also covers explicit card-project loads from the All-projects
+  // drawer, where currentProjectId is not the card's project.
   const generation = ++providersModelsGeneration;
-  try {
-    const providersData = await fetchJson(`/api/projects/${pid}/opencode/providers`);
-    if (generation !== providersModelsGeneration) return;
-    allProviders = asArray(providersData, ["providers"]);
-  } catch (e) {
-    if (generation !== providersModelsGeneration) return;
-    allProviders = [];
+  const isCurrent = () =>
+    generation === providersModelsGeneration &&
+    selectionGeneration === projectSelectionGeneration;
+
+  // Share only the in-flight request. A later call fetches fresh data rather
+  // than reusing a resolved payload that may already be stale.
+  let load = providersModelsInFlight.get(pid);
+  if (!load) {
+    load = Promise.allSettled([
+      fetchJson(`/api/projects/${pid}/opencode/providers`)
+        .then((data) => asArray(data, ["providers"])),
+      fetchJson(`/api/projects/${pid}/opencode/models`)
+        .then((data) => asArray(data, ["models"])),
+    ]).then(([providersResult, modelsResult]) => ({
+      providers: providersResult.status === "fulfilled" ? providersResult.value : null,
+      models: modelsResult.status === "fulfilled" ? modelsResult.value : null,
+    })).finally(() => {
+      if (providersModelsInFlight.get(pid) === load) {
+        providersModelsInFlight.delete(pid);
+      }
+    });
+    providersModelsInFlight.set(pid, load);
   }
+
   try {
-    const modelsData = await fetchJson(`/api/projects/${pid}/opencode/models`);
-    if (generation !== providersModelsGeneration) return;
-    allModels = asArray(modelsData, ["models"]);
+    const payload = await load;
+    if (!isCurrent()) return;
+    allProviders = payload.providers || [];
+    allModels = payload.models || [];
   } catch (e) {
-    if (generation !== providersModelsGeneration) return;
+    if (!isCurrent()) return;
+    allProviders = [];
     allModels = [];
   }
-  if (generation !== providersModelsGeneration) return;
   // allProviders/allModels now feed the ticket-model picker only;
   // agents themselves are file-defined (no agent form to populate).
 }
@@ -14567,6 +14712,7 @@ function wireEvents() {
     disconnectLive();
     currentUser = null;
     currentProjectId = null;
+    projectSelectionGeneration += 1;
     isAllProjectsView = false;
     boardViewMode = "project";
     allProjectsBoard = null;
@@ -14578,7 +14724,7 @@ function wireEvents() {
   $("sync-projects-btn").addEventListener("click", async () => {
     try {
       await fetchJson("/api/projects/sync", { method: "POST" });
-      await loadProjects();
+      await loadProjects({ force: true });
     } catch (e) {
       setMessage("Sync failed: " + e.message);
     }
@@ -14592,7 +14738,7 @@ function wireEvents() {
         directory: $("project-directory").value.trim(),
       }));
       event.target.reset();
-      await loadProjects();
+      await loadProjects({ force: true });
     } catch (e) {
       setMessage("Failed to create project: " + e.message);
     }

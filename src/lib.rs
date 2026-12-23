@@ -4221,15 +4221,12 @@ fn review_setup_info_json(settings: &ProjectSettings) -> Value {
     })
 }
 
-async fn workflow_setup_info_json(
-    state: &AppState,
-    main_dir: Option<&str>,
+fn workflow_setup_info_json_with_landing(
     settings: &ProjectSettings,
+    landing_configured: bool,
+    discovered: Value,
 ) -> Value {
     let ticket_start_configured = ticket_start_is_configured(&settings.ticket_start);
-    let landing_plan_configured = settings.landing.is_plan_configured();
-    let landing_file_present = landing_file_configured(state, main_dir).await;
-    let landing_configured = landing_plan_configured || landing_file_present;
     let review_configured = settings.review.is_configured();
     // Every section must be covered for the workflow to count as configured:
     // a ticket-start policy, an explicit landing plan (stored plan or
@@ -4249,13 +4246,6 @@ async fn workflow_setup_info_json(
     let prompt_required = needs_setup && !prompted;
     let review_prompt_required =
         !review_configured && !review_acknowledged && !settings.review_prompted;
-    let discovered = match main_dir {
-        Some(dir) => landing_setup_discovered_json(state, dir, None, settings).await,
-        None => json!({
-            "available": false,
-            "reason": "project directory unavailable",
-        }),
-    };
     json!({
         "configured": configured,
         "ticket_start_configured": ticket_start_configured,
@@ -4274,6 +4264,50 @@ async fn workflow_setup_info_json(
         "review_setup": review_setup_info_json(settings),
         "discovered": discovered,
     })
+}
+
+/// Project-list serialization must not touch host files. Keep the stored
+/// workflow metadata, but explicitly mark file-based discovery as deferred;
+/// the settings/setup endpoints perform the full discovery on demand.
+fn workflow_setup_info_json_stored(settings: &ProjectSettings) -> Value {
+    let mut value = workflow_setup_info_json_with_landing(
+        settings,
+        settings.landing.is_plan_configured(),
+        json!({
+            "available": false,
+            "unknown": true,
+            "deferred": true,
+            "reason": "host-file discovery is deferred until project settings or workflow setup is requested",
+        }),
+    );
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("discovery_pending".to_owned(), Value::Bool(true));
+        // Preserve the established boolean fields for API compatibility.
+        // The accompanying unknown flags identify values that still depend
+        // on file-based landing discovery.
+        for field in ["configured", "landing_configured", "needs_setup", "prompt_required"] {
+            obj.insert(format!("{field}_unknown"), Value::Bool(true));
+        }
+    }
+    value
+}
+
+async fn workflow_setup_info_json(
+    state: &AppState,
+    main_dir: Option<&str>,
+    settings: &ProjectSettings,
+) -> Value {
+    let landing_plan_configured = settings.landing.is_plan_configured();
+    let landing_file_present = landing_file_configured(state, main_dir).await;
+    let landing_configured = landing_plan_configured || landing_file_present;
+    let discovered = match main_dir {
+        Some(dir) => landing_setup_discovered_json(state, dir, None, settings).await,
+        None => json!({
+            "available": false,
+            "reason": "project directory unavailable",
+        }),
+    };
+    workflow_setup_info_json_with_landing(settings, landing_configured, discovered)
 }
 
 async fn workflow_setup_prompt_body(
@@ -4363,6 +4397,24 @@ async fn workflow_setup_prompt_body(
     )
 }
 
+fn landing_setup_info_json_from_workflow(
+    settings: &ProjectSettings,
+    workflow_setup: &Value,
+) -> Value {
+    let plan_configured = settings.landing.is_plan_configured();
+    let explicitly_configured = workflow_setup
+        .get("landing_configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(plan_configured);
+    json!({
+        "acknowledged": settings.acknowledged,
+        "configured": explicitly_configured,
+        "plan_configured": plan_configured,
+        "prompt_required": !settings.acknowledged && !explicitly_configured,
+        "discovered": workflow_setup.get("discovered").cloned().unwrap_or(Value::Null),
+    })
+}
+
 async fn project_settings_api_json(
     state: &AppState,
     project_id: Option<&str>,
@@ -4378,14 +4430,18 @@ async fn project_settings_api_json(
         obj.insert("start".to_owned(), ticket_start);
         obj.insert("landing_settings".to_owned(), landing);
         obj.insert("review_settings".to_owned(), review);
-        obj.insert(
-            "landing_setup".to_owned(),
-            landing_setup_info_json(state, main_dir, settings).await,
-        );
-        obj.insert(
-            "workflow_setup".to_owned(),
-            workflow_setup_info_json(state, main_dir, settings).await,
-        );
+        // Both sections describe the same discovery. Compute it once so the
+        // explicit settings endpoint does not repeat the host-file fan-out.
+        let workflow_setup = workflow_setup_info_json(state, main_dir, settings).await;
+        let landing_setup = if main_dir.is_none() {
+            // With no main directory there is no host discovery to share;
+            // retain the standalone builder's unavailable-directory reason.
+            landing_setup_info_json(state, main_dir, settings).await
+        } else {
+            landing_setup_info_json_from_workflow(settings, &workflow_setup)
+        };
+        obj.insert("landing_setup".to_owned(), landing_setup);
+        obj.insert("workflow_setup".to_owned(), workflow_setup);
         obj.insert("review_setup".to_owned(), review_setup_info_json(settings));
         obj.insert(
             "acknowledged".to_owned(),
@@ -4409,7 +4465,7 @@ fn derive_prefix(name: &str) -> String {
     }
 }
 
-async fn project_json(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value {
+fn project_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let directory: String = row.get::<String, _>("directory");
     let is_git = row
         .try_get::<Option<i64>, _>("is_git")
@@ -4420,7 +4476,10 @@ async fn project_json(state: &AppState, row: &sqlx::sqlite::SqliteRow) -> Value 
     let name: String = row.get::<String, _>("name");
     let settings = project_settings_from_row(row);
     let mut settings_json = settings.to_api_json();
-    let workflow_setup = workflow_setup_info_json(state, Some(&directory), &settings).await;
+    // Project rows are a hot path. Use the persisted settings and git metadata
+    // here; host-file workflow/landing discovery belongs to the explicit
+    // settings/setup endpoints, not to list/board serialization.
+    let workflow_setup = workflow_setup_info_json_stored(&settings);
     if let Some(obj) = settings_json.as_object_mut() {
         obj.insert("workflow_setup".to_owned(), workflow_setup.clone());
     }
@@ -6712,7 +6771,7 @@ async fn list_projects(
     };
     let mut projects = Vec::with_capacity(rows.len());
     for row in &rows {
-        projects.push(project_json(&state, row).await);
+        projects.push(project_json(row));
     }
     Ok(Json(projects))
 }
@@ -7203,7 +7262,7 @@ async fn all_projects_board_response(
     .map_err(internal_error)?;
     let mut projects = Vec::with_capacity(project_rows.len());
     for row in &project_rows {
-        projects.push(project_json(state, row).await);
+        projects.push(project_json(row));
     }
 
     let list_rows = sqlx::query(
@@ -7372,7 +7431,7 @@ async fn get_board(
     let Some(project_row) = project_row else {
         return Err(not_found());
     };
-    let project = project_json(&state, &project_row).await;
+    let project = project_json(&project_row);
 
     let list_rows = sqlx::query(
         "SELECT id, project_id, name, kind, position, created_at FROM lists \

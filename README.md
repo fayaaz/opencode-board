@@ -621,6 +621,19 @@ by the coordinator through the `update_project_settings` board action
 others; explicit `null` resets a section/field (and `reset: ["review"]`
 or `reset: ["all"]` resets sections).
 
+`GET /api/projects` and the project payloads embedded in board responses use the
+persisted `projects.settings_json` metadata without host-file discovery. Their
+`workflow_setup.discovery_pending` flag marks file-based workflow/landing
+discovery as deferred. The existing boolean fields retain their stored-metadata
+values for API compatibility. While it is true,
+`configured_unknown`, `landing_configured_unknown`, `needs_setup_unknown`, and `prompt_required_unknown` are true,
+marking their file-dependent values as unknown. Review-only prompt fields
+remain available.
+`GET /api/projects/{id}/settings` (and the workflow/landing setup aliases)
+performs that discovery on demand; the Project settings cog is the UI boundary
+for it. Initial frontend project selection reuses the project payload, and
+provider/model requests are shared in flight and fetched concurrently.
+
 `GET /api/projects/{id}/settings` returns (and `PUT`/`PATCH
 /api/projects/{id}/settings` updates) JSON shaped like:
 
