@@ -84,7 +84,7 @@ let sessionChatNextCursor = null;
 // The transcript URL the session cursor belongs to (card, child session or
 // standalone session) so a cursor is never applied to a different view.
 let sessionChatCursorUrl = null;
-// Bumped for every session-viewer transcript load (and when the modal
+// Bumped for every session-viewer transcript load (and when its chat tab
 // closes): a late response from a card/session the viewer has left must
 // never overwrite the transcript/stream state of the new view.
 let sessionLoadGeneration = 0;
@@ -112,11 +112,196 @@ let sessionChatActivityState = { active: false, kind: "", label: "", startedAt: 
 // here (visible + removable) and flush in order once idle.
 let sessionChatQueue = [];
 let sessionChatSendDepth = 0;
-let sessionModalReturnFocusEl = null;
-let sessionModalInertEntries = null;
 let cardDrawerReturnFocusEl = null;
 let cardDrawerInertEntries = null;
 let lastSessionDraftCardId = null;
+
+// BEGIN chat-tabs-pure
+// Pure, DOM-free tab state for the always-visible top chat frame. This block
+// is extracted and executed by tests/chat_tabs_layout.rs under node/gjs, so
+// keep it self-contained (no DOM, no app.js globals).
+function chatTabsString() {
+  for (let i = 0; i < arguments.length; i += 1) {
+    const value = arguments[i];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function chatTabsLabel(tab) {
+  if (!tab || typeof tab !== "object") return "";
+  const id = chatTabsString(tab.id);
+  const kind = chatTabsString(tab.kind);
+  if (kind === "coordinator" || id === "coordinator") return "Coordinator";
+  const key = chatTabsString(tab.ticket_key, tab.ticketKey);
+  const title = chatTabsString(tab.title);
+  if (key && title) return key + " · " + title;
+  if (key) return key;
+  if (title) return title;
+  const label = chatTabsString(tab.label);
+  if (label) return label;
+  return id;
+}
+
+function chatTabsStateInit() {
+  return {
+    tabs: [{
+      id: "coordinator",
+      kind: "coordinator",
+      label: "Coordinator",
+      closable: false,
+      active: true,
+      messages: [],
+      draft: "",
+      attachments: [],
+      scrollTop: 0,
+    }],
+    activeId: "coordinator",
+  };
+}
+
+function chatTabsActive(state) {
+  const tabs = state && Array.isArray(state.tabs) ? state.tabs : [];
+  if (!tabs.length) return null;
+  const id = state && state.activeId != null ? String(state.activeId) : "";
+  for (let i = 0; i < tabs.length; i += 1) {
+    if (tabs[i] && String(tabs[i].id) === id) return tabs[i];
+  }
+  for (let i = 0; i < tabs.length; i += 1) {
+    if (tabs[i] && tabs[i].active) return tabs[i];
+  }
+  return tabs[0] || null;
+}
+
+function chatTabsSetActive(state, id) {
+  const targetId = String(id == null ? "" : id);
+  const tabs = state && Array.isArray(state.tabs) ? state.tabs : [];
+  let chosen = null;
+  for (let i = 0; i < tabs.length; i += 1) {
+    if (tabs[i] && String(tabs[i].id) === targetId) {
+      chosen = tabs[i];
+      break;
+    }
+  }
+  if (!chosen) return chatTabsActive(state);
+  for (let i = 0; i < tabs.length; i += 1) {
+    if (tabs[i]) tabs[i].active = tabs[i] === chosen;
+  }
+  state.activeId = chosen.id;
+  return chosen;
+}
+
+function chatTabsOpen(state, tab) {
+  if (!state || typeof state !== "object") return null;
+  if (!Array.isArray(state.tabs)) state.tabs = [];
+  const raw = tab && typeof tab === "object" ? tab : {};
+  const id = chatTabsString(raw.id);
+  if (!id) return chatTabsActive(state);
+  let existing = null;
+  for (let i = 0; i < state.tabs.length; i += 1) {
+    if (state.tabs[i] && String(state.tabs[i].id) === id) {
+      existing = state.tabs[i];
+      break;
+    }
+  }
+  if (existing) {
+    // Reopening focuses the live tab and only refreshes metadata/label;
+    // runtime state (messages/draft/attachments/scrollTop) is preserved.
+    ["kind", "ticket_key", "ticketKey", "title"].forEach((field) => {
+      if (raw[field] !== undefined) existing[field] = raw[field];
+    });
+    if (raw.closable !== undefined) existing.closable = !!raw.closable;
+    existing.label = chatTabsLabel(existing);
+    return chatTabsSetActive(state, existing.id);
+  }
+  const kind = chatTabsString(raw.kind) || "session";
+  const closable =
+    raw.closable !== undefined
+      ? !!raw.closable
+      : kind !== "coordinator" && id !== "coordinator";
+  const created = {
+    id: id,
+    kind: kind,
+    label: chatTabsLabel(raw),
+    closable: closable,
+    active: false,
+    messages: Array.isArray(raw.messages) ? raw.messages : [],
+    draft: typeof raw.draft === "string" ? raw.draft : "",
+    attachments: Array.isArray(raw.attachments) ? raw.attachments : [],
+    scrollTop: typeof raw.scrollTop === "number" ? raw.scrollTop : 0,
+  };
+  Object.keys(raw).forEach((key) => {
+    if (!(key in created) && key !== "active") created[key] = raw[key];
+  });
+  state.tabs.push(created);
+  return chatTabsSetActive(state, created.id);
+}
+
+function chatTabsActivate(state, id) {
+  if (!state || !Array.isArray(state.tabs)) return null;
+  const target = chatTabsString(id);
+  if (!target) return chatTabsActive(state);
+  let found = null;
+  for (let i = 0; i < state.tabs.length; i += 1) {
+    if (state.tabs[i] && String(state.tabs[i].id) === target) {
+      found = state.tabs[i];
+      break;
+    }
+  }
+  if (!found) return chatTabsActive(state);
+  return chatTabsSetActive(state, target);
+}
+
+function chatTabsClose(state, id) {
+  if (!state || !Array.isArray(state.tabs)) return false;
+  const target = chatTabsString(id);
+  if (!target) return false;
+  let index = -1;
+  for (let i = 0; i < state.tabs.length; i += 1) {
+    if (state.tabs[i] && String(state.tabs[i].id) === target) {
+      index = i;
+      break;
+    }
+  }
+  if (index < 0) return false;
+  const tab = state.tabs[index];
+  if (
+    !tab ||
+    tab.closable === false ||
+    tab.kind === "coordinator" ||
+    tab.id === "coordinator"
+  ) {
+    return false;
+  }
+  const wasActive = state.activeId === tab.id || tab.active === true;
+  state.tabs.splice(index, 1);
+  if (wasActive) {
+    let fallback = null;
+    // Prefer the left neighbor, then the right neighbor, then coordinator.
+    for (let i = index - 1; i >= 0; i -= 1) {
+      if (state.tabs[i]) {
+        fallback = state.tabs[i];
+        break;
+      }
+    }
+    if (!fallback && state.tabs[index]) fallback = state.tabs[index];
+    if (!fallback) {
+      for (let i = 0; i < state.tabs.length; i += 1) {
+        if (state.tabs[i] && String(state.tabs[i].id) === "coordinator") {
+          fallback = state.tabs[i];
+          break;
+        }
+      }
+    }
+    if (!fallback) fallback = state.tabs[0] || null;
+    if (fallback) chatTabsSetActive(state, fallback.id);
+    else state.activeId = "";
+  }
+  return true;
+}
+// END chat-tabs-pure
+
+let chatTabsState = chatTabsStateInit();
 
 function loadChatDraftsFromStorage() {
   try {
@@ -165,7 +350,7 @@ function clearChatDraft(key) {
 }
 
 function sessionDraftKey(cardId) {
-  const id = cardId || (currentCard && currentCard.id) || lastSessionCardId;
+  const id = cardId || activeSessionChatCardId() || (currentCard && currentCard.id) || lastSessionCardId;
   return id ? "session:" + id : null;
 }
 
@@ -1212,17 +1397,21 @@ async function forkChatMessage(surface, messageId) {
       setMessage("Forked coordinator session from message.");
       return true;
     }
-    if (!currentCard || !currentCard.id) {
+    const activeCard = activeSessionChatCard() || currentCard;
+    if (!activeCard || !activeCard.id) {
       setMessage("Open a card session first.");
       return false;
     }
-    const cardId = currentCard.id;
+    const cardId = activeCard.id;
     const result = await fetchJson(
       `/api/cards/${cardId}/session-fork`,
       jsonOptions("POST", payload)
     );
     if (result && result.session_id) {
-      currentCard.session_id = result.session_id;
+      activeCard.session_id = result.session_id;
+      if (currentCard && String(currentCard.id) === String(cardId)) {
+        currentCard.session_id = result.session_id;
+      }
     }
     resetSessionViewNavigation();
     await loadSessionMessages(cardId).catch(() => {});
@@ -1268,11 +1457,12 @@ async function revertChatMessage(surface, messageId) {
       setMessage("Reverted coordinator session to message.");
       return true;
     }
-    if (!currentCard || !currentCard.id) {
+    const activeCard = activeSessionChatCard() || currentCard;
+    if (!activeCard || !activeCard.id) {
       setMessage("Open a card session first.");
       return false;
     }
-    const cardId = currentCard.id;
+    const cardId = activeCard.id;
     await fetchJson(
       `/api/cards/${cardId}/session-revert`,
       jsonOptions("POST", payload)
@@ -1908,11 +2098,12 @@ function renderCoordinatorChatQueue() {
 }
 
 function renderSessionChatQueue() {
+  const activeCardId = activeSessionChatCardId();
   const visible = sessionChatQueue
     .map((q, i) => ({ q, i }))
     .filter(
       ({ q }) =>
-        !!currentCard && !!q.cardId && String(q.cardId) === String(currentCard.id)
+        !!activeCardId && !!q.cardId && String(q.cardId) === String(activeCardId)
     );
   renderChatQueuedList(
     "session-chat-queue",
@@ -2173,7 +2364,8 @@ function handleSessionUpdate(data) {
   if (!viewer || viewer.hidden) return;
   const sid = String(data.session_id || data.sessionID || data.sessionId || "");
   if (!sid) return;
-  const currentSessionId = currentCard ? String(currentCard.session_id || "") : "";
+  const sessionCard = activeSessionChatCard() || currentCard;
+  const currentSessionId = sessionCard ? String(sessionCard.session_id || "") : "";
   const viewerSessionEl = $("session-viewer-session-id");
   const viewerSessionId =
     String(currentSessionViewId() || "").trim() ||
@@ -2184,7 +2376,7 @@ function handleSessionUpdate(data) {
   const viewingStandalone = !viewedSessionCardId && !!viewedSessionId;
   const targetCardId = viewingStandalone
     ? null
-    : (currentCard && currentCard.id) || lastSessionCardId;
+    : (activeSessionChatCardId() || (sessionCard && sessionCard.id) || lastSessionCardId);
   if (viewingStandalone) {
     if (sessionUpdateReloadTimer) clearTimeout(sessionUpdateReloadTimer);
     sessionUpdateReloadTimer = setTimeout(async () => {
@@ -3523,7 +3715,7 @@ function transcriptPageMessages(payload) {
 // transcripts; full refetches stay as a slow fallback and on gap/epoch.
 
 // Clear the cached live stream state for one surface ("session",
-// "coordinator" or "all"). Called when the session modal closes and when
+// "coordinator" or "all"). Called when a session chat tab closes and when
 // the coordinator-chat project switches so no transcript from one card or
 // project can leak into another.
 function resetChatStreamCaches(surface) {
@@ -3811,7 +4003,7 @@ function chatActivityElementFor(surface) {
   // Each surface renders exactly one status/activity row: the shared
   // .chat-activity-indicator element. The legacy uppercase
   // #session-streaming-indicator banner and the #session-chat-typing row
-  // were removed so the session modal never shows two rows for one state.
+  // were removed so the session chat never shows two rows for one state.
   return surface === "session" ? $("session-chat-activity") : $("coordinator-chat-activity");
 }
 
@@ -3972,8 +4164,34 @@ function handleSessionStreamEvent(data) {
   const isInboxEvent =
     String(data.event_type || "").indexOf("session.inbox.") === 0;
   if (isInboxEvent) handleCoordinatorInboxEvent(data);
-  // Card session surface: only the modal, and only for the exact
-  // session id it is showing — the card's parent session, a child
+  // Route live part updates into every matching background session tab's
+  // own state so switching back to it shows the current transcript even
+  // while another tab is active.
+  const activeTabForStream = chatTabsActive(chatTabsState);
+  const activeSessionTabVisible =
+    !!activeTabForStream &&
+    activeTabForStream.kind === "session" &&
+    !!($("session-viewer") && !$("session-viewer").hidden);
+  const streamTabs =
+    chatTabsState && Array.isArray(chatTabsState.tabs) ? chatTabsState.tabs : [];
+  for (const tab of streamTabs) {
+    if (!tab || tab.kind !== "session") continue;
+    if (activeSessionTabVisible && tab === activeTabForStream) continue;
+    const tabSessionId = String(tab.viewedSessionId || tab.sessionId || "");
+    if (!tabSessionId || !chatStreamMatchesSession(data, tabSessionId)) continue;
+    tab.streamState = chatStreamStateForSession(tab.streamState, tabSessionId);
+    const observedTab = chatStreamStateObserve(tab.streamState, data);
+    tab.streamState = observedTab.state;
+    if (observedTab.kind === "apply" && !isInboxEvent) {
+      if (!Array.isArray(tab.messages)) tab.messages = [];
+      chatStreamMergePart(tab.messages, data, tab.streamState);
+      tab.sessionRunning = chatStreamEventRunning(data);
+      tab.statusText = chatStreamStepLabel(data);
+    }
+    if (chatStreamResyncKind(observedTab.kind)) tab.needsRefresh = true;
+  }
+  // Card session surface: only the active session tab, and only for the
+  // exact session id it is showing — the card's parent session, a child
   // session opened via "Jump into session", or a standalone subagent
   // session opened by bare id (coordinator chat).
   const viewer = $("session-viewer");
@@ -3986,7 +4204,9 @@ function handleSessionStreamEvent(data) {
   const viewingStandalone = !viewedSessionCardId && !!viewedSessionId;
   const sessionCardId = viewingStandalone
     ? null
-    : viewedSessionCardId || (currentCard && currentCard.id) || lastSessionCardId;
+    : viewedSessionCardId ||
+      activeSessionChatCardId() ||
+      lastSessionCardId;
   if (
     viewer &&
     !viewer.hidden &&
@@ -4010,7 +4230,7 @@ function handleSessionStreamEvent(data) {
       renderSessionTranscript(
         sessionTranscriptMessages,
         $("session-viewer-body"),
-        currentCard
+        activeSessionChatCard() || currentCard
       );
       const stepLabel = chatStreamStepLabel(data);
       updateSessionChatStatus({
@@ -4045,6 +4265,16 @@ function handleSessionStreamEvent(data) {
         }, 300);
       }
     }
+  }
+  // Keep the active session tab's cached runtime state aligned with the
+  // live globals updated above.
+  const activeStreamTab = activeSessionChatTab();
+  if (activeStreamTab && viewer && !viewer.hidden) {
+    activeStreamTab.messages = sessionTranscriptMessages;
+    activeStreamTab.streamState = sessionStreamState;
+    activeStreamTab.viewedSessionId = viewedSessionId;
+    activeStreamTab.viewedSessionCardId = viewedSessionCardId;
+    activeStreamTab.sessionRunning = sessionChatRunning;
   }
   // Coordinator chat surface: only when the event belongs to the
   // transcript currently on screen (explicit upstream session id match).
@@ -4252,13 +4482,505 @@ function mountChatShells() {
   return { coordinatorChatShell, sessionChatShell };
 }
 
-// Card-face entry point into the session chat modal (parity 2/6).
+// --- Top chat frame tabs (OPENCO-177) -----------------------------------
+// Multiple chat tabs share one top frame: the coordinator chat is a
+// non-closable tab and each opened card/session chat is its own tab. The
+// single shared session DOM is reused; every session tab stores its own
+// transcript, stream reducer, cursor, draft, attachments, child-session
+// navigation and scroll position so switching tabs preserves them.
+
+function chatTabIdForCard(cardOrId) {
+  const id = typeof cardOrId === "object" && cardOrId ? cardOrId.id : cardOrId;
+  return id ? "card:" + String(id) : "";
+}
+
+function chatTabIdForSession(sessionId) {
+  return sessionId ? "session:" + String(sessionId) : "";
+}
+
+function findChatTabById(id) {
+  if (!id) return null;
+  for (const tab of chatTabsState.tabs || []) {
+    if (tab && String(tab.id) === String(id)) return tab;
+  }
+  return null;
+}
+
+function findChatTabByCardId(cardId) {
+  if (!cardId) return null;
+  for (const tab of chatTabsState.tabs || []) {
+    if (!tab || tab.kind !== "session") continue;
+    if (String(tab.cardId || "") === String(cardId)) return tab;
+    if (tab.card && String(tab.card.id || "") === String(cardId)) return tab;
+  }
+  return null;
+}
+
+function findChatTabBySessionId(sessionId) {
+  if (!sessionId) return null;
+  for (const tab of chatTabsState.tabs || []) {
+    if (!tab || tab.kind !== "session") continue;
+    if (String(tab.sessionId || "") === String(sessionId)) return tab;
+  }
+  return null;
+}
+
+function activeSessionChatTab() {
+  const active = chatTabsActive(chatTabsState);
+  return active && active.kind === "session" ? active : null;
+}
+
+function activeSessionChatCard() {
+  const tab = activeSessionChatTab();
+  return tab && tab.card ? tab.card : null;
+}
+
+function activeSessionChatCardId() {
+  const tab = activeSessionChatTab();
+  if (tab) {
+    return String(tab.cardId || (tab.card && tab.card.id) || "");
+  }
+  return currentCard && currentCard.id ? String(currentCard.id) : "";
+}
+
+function sessionCardForChat(cardId) {
+  if (!cardId) return null;
+  const tab = findChatTabByCardId(cardId);
+  if (tab && tab.card) return tab.card;
+  if (currentCard && String(currentCard.id) === String(cardId)) return currentCard;
+  return null;
+}
+
+function chatTabSpecForCard(card, options) {
+  const opts = options || {};
+  if (!card || !card.id) return null;
+  const cardId = String(card.id);
+  const sessionId = String(
+    opts.sessionId !== undefined ? opts.sessionId : (card.session_id || "")
+  );
+  return {
+    id: chatTabIdForCard(cardId),
+    kind: "session",
+    cardId: cardId,
+    card: card,
+    sessionId: sessionId,
+    ticket_key: card.ticket_key || "",
+    title: opts.tabTitle || card.title || "Session",
+    closable: true,
+  };
+}
+
+function applyChatTabPanels() {
+  const active = chatTabsActive(chatTabsState);
+  const coordinatorPanel = $("coordinator-chat-section");
+  const sessionPanel = $("session-viewer");
+  const coordinatorActive =
+    !active || active.kind === "coordinator" || active.id === "coordinator";
+  if (coordinatorPanel) coordinatorPanel.hidden = !coordinatorActive;
+  if (sessionPanel) sessionPanel.hidden = coordinatorActive;
+}
+
+function renderChatTabs() {
+  const tabsEl = $("chat-tabs");
+  const focusedEl = typeof document !== "undefined" ? document.activeElement : null;
+  const focusKey =
+    tabsEl && focusedEl && tabsEl.contains(focusedEl)
+      ? focusedEl.getAttribute("data-chat-tab-close") !== null
+        ? { attr: "data-chat-tab-close", value: focusedEl.getAttribute("data-chat-tab-close") }
+        : { attr: "data-chat-tab", value: focusedEl.getAttribute("data-chat-tab") }
+      : null;
+  if (tabsEl) {
+    tabsEl.innerHTML = "";
+    for (const tab of chatTabsState.tabs || []) {
+      if (!tab) continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chat-tab" + (tab.active ? " is-active" : "");
+      btn.id =
+        tab.id === "coordinator"
+          ? "chat-tab-coordinator"
+          : "chat-tab-" + String(tab.id).replace(/[^a-zA-Z0-9_-]/g, "_");
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("data-chat-tab", tab.id);
+      btn.setAttribute("aria-selected", tab.active ? "true" : "false");
+      btn.setAttribute(
+        "aria-controls",
+        tab.kind === "coordinator" ? "coordinator-chat-section" : "session-viewer"
+      );
+      btn.setAttribute("tabindex", tab.active ? "0" : "-1");
+      btn.textContent = tab.label || chatTabsLabel(tab);
+      const tabId = tab.id;
+      btn.addEventListener("click", () => activateChatTab(tabId));
+      btn.addEventListener("keydown", (event) => {
+        if (!event) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          activateChatTab(tabId);
+        } else if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+          event.preventDefault();
+          cycleChatTab(tabId, event.key === "ArrowRight" ? 1 : -1);
+        } else if (event.key === "Home" || event.key === "End") {
+          event.preventDefault();
+          const tabs = chatTabsState.tabs || [];
+          if (tabs.length) {
+            activateChatTab(event.key === "Home" ? tabs[0].id : tabs[tabs.length - 1].id);
+          }
+        } else if (event.key === "Delete" && tab.closable) {
+          event.preventDefault();
+          closeChatTab(tabId);
+        }
+      });
+      tabsEl.appendChild(btn);
+      if (tab.closable) {
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "chat-tab-close";
+        closeBtn.setAttribute("aria-label", "Close tab " + (tab.label || ""));
+        closeBtn.setAttribute("data-chat-tab-close", tab.id);
+        closeBtn.textContent = "×";
+        closeBtn.addEventListener("click", (event) => {
+          if (event && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+          closeChatTab(tabId);
+        });
+        tabsEl.appendChild(closeBtn);
+      }
+    }
+  }
+  applyChatTabPanels();
+  if (focusKey && tabsEl) {
+    // Re-rendering replaces the buttons, so restore keyboard focus to the
+    // equivalent tab/close control (or the active tab when it disappeared).
+    const next =
+      tabsEl.querySelector("[" + focusKey.attr + '="' + focusKey.value + '"]') ||
+      tabsEl.querySelector(".chat-tab.is-active");
+    if (next && next.focus) {
+      try { next.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+  return chatTabsState;
+}
+
+function cycleChatTab(fromId, delta) {
+  const tabs = chatTabsState.tabs || [];
+  if (!tabs.length) return chatTabsActive(chatTabsState);
+  let index = tabs.findIndex((t) => t && String(t.id) === String(fromId));
+  if (index < 0) index = 0;
+  const step = delta < 0 ? -1 : 1;
+  for (let tries = 0; tries < tabs.length; tries += 1) {
+    index = (index + step + tabs.length) % tabs.length;
+    if (tabs[index]) return activateChatTab(tabs[index].id);
+  }
+  return chatTabsActive(chatTabsState);
+}
+
+function saveActiveSessionTabState() {
+  const active = chatTabsActive(chatTabsState);
+  if (!active || active.kind !== "session") return;
+  active.messages = Array.isArray(sessionTranscriptMessages)
+    ? sessionTranscriptMessages
+    : (active.messages || []);
+  active.streamState = sessionStreamState;
+  active.nextCursor = sessionChatNextCursor;
+  active.cursorUrl = sessionChatCursorUrl;
+  active.viewedSessionId = viewedSessionId;
+  active.viewedSessionCardId = viewedSessionCardId;
+  active.viewedSessionDescriptor = viewedSessionDescriptor;
+  active.viewStack = sessionViewStack.slice();
+  const inputEl = $("session-chat-input");
+  active.draft = inputEl
+    ? String(inputEl.value || "")
+    : (typeof active.draft === "string" ? active.draft : "");
+  active.attachments = Array.isArray(pendingSessionAttachments)
+    ? pendingSessionAttachments.slice()
+    : [];
+  const bodyEl = $("session-viewer-body");
+  active.scrollTop =
+    bodyEl && typeof bodyEl.scrollTop === "number"
+      ? bodyEl.scrollTop
+      : active.scrollTop;
+  active.sessionRunning = !!sessionChatRunning;
+  active.sendInFlight = !!sessionChatSendInFlight;
+  active.lastSessionCardId = lastSessionCardId || active.lastSessionCardId || null;
+  const statusEl = $("session-viewer-status");
+  if (statusEl) active.statusText = String(statusEl.textContent || "");
+  if (!active.cardId && active.card && active.card.id) {
+    active.cardId = String(active.card.id);
+  }
+  if (!active.sessionId && viewedSessionId) {
+    active.sessionId = String(viewedSessionId);
+  }
+  if (!active.sessionId && active.card && active.card.session_id) {
+    active.sessionId = String(active.card.session_id);
+  }
+  if (!active.lastSessionCardId && active.cardId) {
+    active.lastSessionCardId = active.cardId;
+  }
+}
+
+function syncActiveChatTabState(expectedCardId) {
+  const active = activeSessionChatTab();
+  if (!active) return;
+  if (expectedCardId) {
+    const cardMatch = active.cardId && String(active.cardId) === String(expectedCardId);
+    const sessionMatch =
+      active.sessionId && viewedSessionId &&
+      String(active.sessionId) === String(viewedSessionId);
+    if (!cardMatch && !sessionMatch) return;
+  }
+  active.messages = Array.isArray(sessionTranscriptMessages)
+    ? sessionTranscriptMessages
+    : [];
+  active.streamState = sessionStreamState;
+  active.nextCursor = sessionChatNextCursor;
+  active.cursorUrl = sessionChatCursorUrl;
+  active.viewedSessionId = viewedSessionId;
+  active.viewedSessionCardId = viewedSessionCardId;
+  active.viewedSessionDescriptor = viewedSessionDescriptor;
+  active.viewStack = sessionViewStack.slice();
+  active.lastSessionCardId = lastSessionCardId || active.lastSessionCardId || null;
+  active.sessionRunning = !!sessionChatRunning;
+  active.sendInFlight = !!sessionChatSendInFlight;
+  if (!active.sessionId && active.card && active.card.session_id) {
+    active.sessionId = String(active.card.session_id);
+  }
+}
+
+function restoreActiveChatTab() {
+  applyChatTabPanels();
+  const active = chatTabsActive(chatTabsState);
+  if (!active || active.kind !== "session") return;
+  const card = active.card || null;
+  const cardId = active.cardId || (card && card.id) || "";
+  const baseSessionId = active.sessionId || (card && card.session_id) || "";
+  sessionTranscriptMessages = Array.isArray(active.messages)
+    ? active.messages
+    : [];
+  sessionStreamState =
+    active.streamState ||
+    chatStreamStateForSession(sessionStreamState, active.viewedSessionId || baseSessionId);
+  sessionChatNextCursor = active.nextCursor || null;
+  sessionChatCursorUrl = active.cursorUrl || null;
+  sessionChatLoadingOlder = false;
+  viewedSessionId = active.viewedSessionId || null;
+  viewedSessionCardId = active.viewedSessionCardId || null;
+  viewedSessionDescriptor = active.viewedSessionDescriptor || null;
+  sessionViewStack.length = 0;
+  (active.viewStack || []).forEach((id) => sessionViewStack.push(id));
+  lastSessionCardId = active.lastSessionCardId || cardId || null;
+  lastSessionDraftCardId = cardId || null;
+  pendingSessionAttachments = Array.isArray(active.attachments)
+    ? active.attachments.slice()
+    : [];
+  sessionChatRunning = !!active.sessionRunning;
+  sessionChatSendInFlight = !!active.sendInFlight;
+  const sessionIdEl = $("session-viewer-session-id");
+  if (sessionIdEl) {
+    sessionIdEl.textContent = active.viewedSessionId || baseSessionId || "";
+  }
+  const titleEl = $("session-viewer-title");
+  if (titleEl) {
+    const key = active.ticket_key || (card && card.ticket_key) || "";
+    const title = active.title || (card && card.title) || active.label || "Session";
+    titleEl.textContent = key ? key + " · " + title : title;
+  }
+  const agentModelEl = $("session-viewer-agent-model");
+  if (agentModelEl && card) {
+    const slug = card.agent_slug || card.agent_id || "";
+    const modelLabel = card.agent_model_id
+      ? formatProviderModel(
+          card.agent_provider_id,
+          card.agent_model_id,
+          card.agent_variant
+        )
+      : "";
+    agentModelEl.textContent = [slug, modelLabel].filter(Boolean).join(" · ");
+  }
+  const inputEl = $("session-chat-input");
+  if (inputEl) inputEl.value = typeof active.draft === "string" ? active.draft : "";
+  renderSessionAttachmentChips();
+  renderSessionChatQueue();
+  if (typeof updateSessionViewNav === "function") updateSessionViewNav();
+  if (typeof updateSessionComposerState === "function") updateSessionComposerState();
+  if (Array.isArray(active.permissions) || Array.isArray(active.questions)) {
+    renderSessionPermissions(active.permissions || [], cardId || undefined);
+    renderSessionQuestions(active.questions || []);
+  }
+  const bodyEl = $("session-viewer-body");
+  if (bodyEl) {
+    renderSessionTranscript(sessionTranscriptMessages, bodyEl, card);
+    if (typeof active.scrollTop === "number" && active.scrollTop > 0) {
+      bodyEl.scrollTop = active.scrollTop;
+    }
+    bodyEl.setAttribute(
+      "aria-busy",
+      active.sessionRunning || active.sendInFlight ? "true" : "false"
+    );
+  }
+  const statusEl = $("session-viewer-status");
+  if (statusEl && typeof active.statusText === "string") {
+    statusEl.textContent = active.statusText;
+  }
+}
+
+function openChatTab(tabSpec) {
+  const spec = Object.assign({}, tabSpec || {});
+  spec.kind = spec.kind || "session";
+  if (!spec.id) {
+    if (spec.cardId) spec.id = chatTabIdForCard(spec.cardId);
+    else if (spec.card && spec.card.id) spec.id = chatTabIdForCard(spec.card.id);
+    else if (spec.sessionId) spec.id = chatTabIdForSession(spec.sessionId);
+  }
+  if (!spec.id) return null;
+  let existing = findChatTabById(spec.id);
+  if (!existing && spec.cardId) existing = findChatTabByCardId(spec.cardId);
+  if (!existing && spec.card && spec.card.id) {
+    existing = findChatTabByCardId(spec.card.id);
+  }
+  if (!existing && spec.sessionId) existing = findChatTabBySessionId(spec.sessionId);
+  saveActiveSessionTabState();
+  if (existing) {
+    if (spec.title) existing.title = spec.title;
+    if (spec.ticket_key) existing.ticket_key = spec.ticket_key;
+    if (spec.card) existing.card = spec.card;
+    if (spec.cardId) existing.cardId = String(spec.cardId);
+    if (spec.sessionId) existing.sessionId = String(spec.sessionId);
+    if (spec.viewedSessionId !== undefined) {
+      existing.viewedSessionId = spec.viewedSessionId;
+    }
+    if (spec.viewedSessionCardId !== undefined) {
+      existing.viewedSessionCardId = spec.viewedSessionCardId;
+    }
+    if (spec.viewedSessionDescriptor !== undefined) {
+      existing.viewedSessionDescriptor = spec.viewedSessionDescriptor;
+    }
+    if (Array.isArray(spec.viewStack)) existing.viewStack = spec.viewStack.slice();
+    existing.label = chatTabsLabel(existing);
+    chatTabsActivate(chatTabsState, existing.id);
+    renderChatTabs();
+    restoreActiveChatTab();
+    return existing;
+  }
+  const opened = chatTabsOpen(chatTabsState, spec);
+  if (!opened) return null;
+  opened.cardId = spec.cardId
+    ? String(spec.cardId)
+    : (spec.card && spec.card.id ? String(spec.card.id) : "");
+  opened.card = spec.card || null;
+  opened.sessionId = spec.sessionId ? String(spec.sessionId) : "";
+  opened.viewedSessionId = spec.viewedSessionId || null;
+  opened.viewedSessionCardId = spec.viewedSessionCardId || null;
+  opened.viewedSessionDescriptor = spec.viewedSessionDescriptor || null;
+  opened.viewStack = Array.isArray(spec.viewStack) ? spec.viewStack.slice() : [];
+  const savedDraft = opened.cardId
+    ? loadChatDraft("session:" + opened.cardId)
+    : { text: "", attachments: [] };
+  opened.draft =
+    typeof spec.draft === "string" ? spec.draft : (savedDraft.text || "");
+  opened.attachments = Array.isArray(spec.attachments)
+    ? spec.attachments.slice()
+    : (savedDraft.attachments || []);
+  opened.messages = Array.isArray(spec.messages) ? spec.messages : [];
+  opened.streamState =
+    spec.streamState ||
+    chatStreamStateInit("", opened.viewedSessionId || opened.sessionId || "");
+  opened.nextCursor = spec.nextCursor || null;
+  opened.cursorUrl = spec.cursorUrl || null;
+  opened.scrollTop = typeof spec.scrollTop === "number" ? spec.scrollTop : 0;
+  opened.sessionRunning = false;
+  opened.sendInFlight = false;
+  opened.lastSessionCardId = opened.cardId || null;
+  opened.label = chatTabsLabel(opened);
+  renderChatTabs();
+  restoreActiveChatTab();
+  return opened;
+}
+
+function activateChatTab(id) {
+  const target = findChatTabById(id);
+  if (!target) return chatTabsActive(chatTabsState);
+  saveActiveSessionTabState();
+  chatTabsActivate(chatTabsState, target.id);
+  renderChatTabs();
+  const active = chatTabsActive(chatTabsState);
+  // Restore the target tab's composer text, attachments and scroll state.
+  restoreActiveChatTab();
+  if (active && active.kind === "session") {
+    const inputEl = $("session-chat-input");
+    if (inputEl) inputEl.value = active.draft || "";
+  }
+  refreshChatTabIfStale(active);
+  return active;
+}
+
+// A background tab that saw a stream gap/reset is marked needsRefresh; a
+// full reload on activation reconciles it instead of showing a stale
+// transcript until the safety poll catches up.
+function refreshChatTabIfStale(tab) {
+  if (!tab || tab.kind !== "session" || !tab.needsRefresh) return;
+  tab.needsRefresh = false;
+  const cardId = tab.cardId || (tab.card && tab.card.id) || "";
+  if (cardId) {
+    loadSessionMessages(cardId).catch(() => {});
+  } else if (tab.viewedSessionId) {
+    openSessionById(tab.viewedSessionId).catch(() => {});
+  }
+}
+
+function closeChatTab(id) {
+  const target = findChatTabById(id);
+  if (!target) return false;
+  const active = chatTabsActive(chatTabsState);
+  const closingActive = !!active && String(active.id) === String(target.id);
+  if (closingActive) saveActiveSessionTabState();
+  const closed = chatTabsClose(chatTabsState, target.id);
+  if (!closed) return false;
+  if (closingActive && target.kind === "session") {
+    resetChatStreamCaches("session");
+    clearSessionChatOptimistic();
+  }
+  renderChatTabs();
+  if (closingActive) restoreActiveChatTab();
+  const hasSessionTabs = (chatTabsState.tabs || []).some(
+    (tab) => tab && tab.kind === "session"
+  );
+  if (!hasSessionTabs) stopSessionViewerAutoRefresh();
+  return true;
+}
+
+// Card-face / drawer entry point into a session chat tab (parity 2/6).
 async function openCardSessionChat(card) {
-  return openSessionViewerForCard(card);
+  if (!card || !card.id) return null;
+  const startedFresh = !findChatTabByCardId(card.id);
+  let fresh = card;
+  try {
+    const fetched = await fetchJson(`/api/cards/${card.id}`);
+    if (fetched && fetched.id) fresh = fetched;
+  } catch (e) { /* fall back to the board card */ }
+  const tab = openChatTab(chatTabSpecForCard(fresh));
+  if (startedFresh) {
+    await loadSessionMessages(fresh.id).catch(() => {});
+    startSessionViewerAutoRefresh();
+    const bodyEl = $("session-viewer-body");
+    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+    const inputEl = $("session-chat-input");
+    if (inputEl) {
+      try { inputEl.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+  return tab;
 }
 
 function openSessionChatModal() {
-  openSessionViewer();
+  if (!currentCard || !currentCard.id) return null;
+  const existing = findChatTabByCardId(currentCard.id);
+  const tab = openChatTab(chatTabSpecForCard(currentCard));
+  if (!existing) {
+    loadSessionMessages(currentCard.id).catch(() => {});
+    startSessionViewerAutoRefresh();
+  }
+  return tab;
 }
 
 // ---------------------------------------------------------------- Coordinator Chat
@@ -6961,7 +7683,6 @@ async function loadAllProjectsBoard() {
   allProjectsBoard = currentBoard;
   loadBoardSortForCurrentScope();
   renderBoard(currentBoard);
-  renderBoardNowStrip(currentBoard);
   refreshBoardFilterControls();
   renderNotifications();
   return currentBoard;
@@ -7038,7 +7759,6 @@ async function fetchAndRenderBoard(pid, generation) {
   if (generation !== boardLoadGeneration) return;
   currentBoard = boardData;
   renderBoard(boardData);
-  renderBoardNowStrip(boardData);
   refreshBoardFilterControls();
 }
 
@@ -7049,10 +7769,7 @@ async function loadBoard(projectId) {
     return loadAllProjectsBoard();
   }
   const pid = projectId || currentProjectId;
-  if (!pid) {
-    renderBoardNowStrip(null);
-    return;
-  }
+  if (!pid) return;
   loadBoardSortForCurrentScope();
   const generation = boardLoadGeneration;
   const existing = boardLoadsInFlight.get(pid);
@@ -7400,14 +8117,12 @@ function renderBoard(data) {
         draggedCardId = null;
         boardLoadGeneration += 1;
         renderBoard(currentBoard);
-        renderBoardNowStrip(currentBoard);
       }
       try {
         await fetchJson(`/api/cards/${cardId}`, jsonOptions("PATCH", { list_id: list.id }));
       } catch (e) {
         if (optimistic && boardOptimisticMoveRestore(currentBoard, optimistic)) {
           renderBoard(currentBoard);
-          renderBoardNowStrip(currentBoard);
         }
         setMessage("Failed to move card: " + e.message);
         return;
@@ -7650,110 +8365,6 @@ function quickViewTreeRunning(nodes) {
   });
 }
 // END quick-view-pure
-
-function nowAgentNodeHtml(node, reducedMotion) {
-  if (!node) return "";
-  const logo = node.logo || modelLogoInfo(node.provider_id, node.model_id);
-  const classes = ["now-agent-node"];
-  const motion = quickViewMotionClass(node.running, reducedMotion);
-  if (motion) classes.push.apply(classes, motion.split(" "));
-  const label = (node.role_label || quickViewRoleLabel(node.role)) + ": " +
-    (node.agent || "agent") + " · " + (node.model_label || "default model") +
-    (node.running ? " · running" : " · idle");
-  let html = '<span class="' + classes.join(" ") + '" data-role="' + escapeHtml(node.role || "agent") +
-    '" data-session-id="' + escapeHtml(node.id || "") + '" title="' + escapeHtml(label) +
-    '" aria-label="' + escapeHtml(label) + '">' +
-    '<span class="now-agent-connector" aria-hidden="true"></span>' +
-    '<span class="model-logo' + (logo.fallback ? " model-logo-fallback" : "") +
-    '" style="--model-logo-color:' + escapeHtml(logo.color) + '" title="' + escapeHtml(logo.label) +
-    '" aria-label="' + escapeHtml(logo.label) + '">' +
-    (logo.svg || escapeHtml(logo.initials)) +
-    "</span>" +
-    '<span class="now-agent-meta">' +
-    '<span class="now-agent-role">' + escapeHtml(node.role_label || quickViewRoleLabel(node.role)) + "</span>" +
-    '<span class="now-agent-name">' + escapeHtml(node.agent || "agent") + "</span>" +
-    '<span class="now-agent-model">' + escapeHtml(node.model_label || "default model") + "</span>" +
-    (node.round ? '<span class="now-agent-round">round ' + escapeHtml(String(node.round)) + "</span>" : "") +
-    "</span>" +
-    (node.running ? '<span class="now-agent-running-dot" aria-label="running"></span>' : "") +
-    "</span>";
-  if (node.children && node.children.length) {
-    html += '<span class="now-agent-children">' +
-      node.children.map((child) => nowAgentNodeHtml(child, reducedMotion)).join("") +
-      "</span>";
-  }
-  return html;
-}
-
-function renderBoardNowStrip(board) {
-  const strip = $("board-now-strip");
-  if (!strip) return;
-  if (!board) {
-    strip.innerHTML = "";
-    strip.hidden = true;
-    return;
-  }
-  const lists = boardLists(board);
-  const allCards = [];
-  for (const list of lists) {
-    const cards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
-    for (const card of cards) allCards.push(card);
-  }
-  const groups = [
-    { kind: "ready", label: "Ready" },
-    { kind: "in_progress", label: "In Progress" },
-    { kind: "review", label: "Review" },
-  ];
-  let html = "";
-  for (const group of groups) {
-    const groupCards = [];
-    for (const list of lists) {
-      if ((list.kind || "") !== group.kind) continue;
-      const cards = Array.isArray(list.cards) ? list.cards : asArray(list, ["cards"]);
-      for (const card of cards) groupCards.push(card);
-    }
-    html += '<section class="board-now-strip-group" data-kind="' + escapeHtml(group.kind) + '">';
-    html += '<h3 class="board-now-strip-group-title">' + escapeHtml(group.label) +
-      ' <span class="badge board-now-strip-count">' + escapeHtml(String(groupCards.length)) + "</span></h3>";
-    if (groupCards.length === 0) {
-      html += '<span class="board-now-strip-empty now-strip-empty muted">none</span>';
-    } else {
-      const reducedMotion = typeof window !== "undefined" && window.matchMedia
-        ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        : false;
-      for (const card of groupCards) {
-        const title = String(card.title || "(untitled)").trim() || "(untitled)";
-        const ticket = quickViewTicketKey(card);
-        const tree = quickViewTree(card);
-        const running = quickViewTreeRunning(tree);
-        const chipClasses = ["now-chip"];
-        if (running) chipClasses.push("running");
-        const starting = group.kind === "ready" && card.session_id ? " · starting…" : "";
-        html += '<button type="button" class="' + chipClasses.join(" ") +
-          '" data-card-id="' + escapeHtml(card.id) + '" data-running="' + (running ? "true" : "false") + '">' +
-          '<span class="now-chip-head">' +
-          (ticket ? '<span class="now-chip-ticket">' + escapeHtml(ticket) + "</span>" : "") +
-          '<span class="now-chip-title">' + escapeHtml(title) + "</span>" +
-          (starting ? '<span class="now-chip-starting">' + escapeHtml(starting.trim()) + "</span>" : "") +
-          "</span>" +
-          '<span class="now-agent-tree">' +
-          tree.map((node) => nowAgentNodeHtml(node, reducedMotion)).join("") +
-          "</span>" +
-          "</button>";
-      }
-    }
-    html += "</section>";
-  }
-  strip.innerHTML = html;
-  strip.hidden = false;
-  for (const chip of strip.querySelectorAll(".now-chip")) {
-    chip.addEventListener("click", () => {
-      const cardId = chip.getAttribute("data-card-id");
-      const card = allCards.find((c) => String(c.id) === String(cardId));
-      if (card) openDrawer(card);
-    });
-  }
-}
 
 function landingShortCommit(card) {
   return ((card && card.landing_commit) || "").slice(0, 7);
@@ -8188,6 +8799,7 @@ function renderCard(card, options) {
   if (card.agent_slug || card.agent_id || card.pinned_agent_id || card.model_id || card.pinned_model_id) {
     const badge = document.createElement("span");
     badge.className = "badge agent-model-badge";
+    badge.setAttribute("data-indicator", "agent_model_badge");
     const slug =
       card.agent_slug ||
       (card.pinned_agent_id ? "pinned agent" : card.agent_id) ||
@@ -8298,6 +8910,87 @@ function renderCard(card, options) {
     meta.appendChild(sourceBadge);
   }
   el.appendChild(meta);
+
+  // Agent / subagent indicators folded into the ticket card itself:
+  // implementer/reviewer roots plus nested subagent children (only on In
+  // Progress cards — stale liveness stored on Review/etc never surfaces).
+  const quickInProgress = cardIsInProgress(card);
+  const reducedMotion =
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false;
+  const hasAgentTreeData = !!(
+    card.session_id ||
+    card.agent_slug ||
+    card.agent_id ||
+    card.review_session_id ||
+    card.review_agent ||
+    card.review_status ||
+    card.review_session ||
+    (Array.isArray(card.live_child_session_ids) &&
+      card.live_child_session_ids.length > 0) ||
+    (Array.isArray(card.live_session_tree) && card.live_session_tree.length > 0) ||
+    (card.quick_view &&
+      (card.quick_view.implementer ||
+        card.quick_view.reviewer ||
+        (Array.isArray(card.quick_view.tree) && card.quick_view.tree.length > 0)))
+  );
+  function cardAgentNodeHtml(node) {
+    if (!node) return "";
+    const logo = modelLogoInfo(node.provider_id, node.model_id);
+    const roleLabel = quickViewRoleLabel(node.role);
+    const nodeRunning = quickInProgress && node.running === true;
+    const motionClass = quickViewMotionClass(nodeRunning, reducedMotion);
+    const classes = "card-agent-node" + (motionClass ? " " + motionClass : "");
+    const agentName = node.agent || "agent";
+    const modelLabel = node.model_label || "default model";
+    const label =
+      roleLabel + ": " + agentName + " · " + modelLabel +
+      (nodeRunning ? " · running" : " · idle");
+    let html =
+      '<span class="' + classes + '" data-role="' +
+      escapeHtml(node.role || "agent") + '" data-session-id="' +
+      escapeHtml(node.id || "") + '" title="' + escapeHtml(label) +
+      '" aria-label="' + escapeHtml(label) + '">' +
+      '<span class="card-agent-connector" aria-hidden="true"></span>' +
+      '<span class="model-logo' + (logo.fallback ? " model-logo-fallback" : "") +
+      '" style="--model-logo-color:' + escapeHtml(logo.color) +
+      '" title="' + escapeHtml(logo.label) + '" aria-label="' +
+      escapeHtml(logo.label) + '">' +
+      (logo.svg || escapeHtml(logo.initials)) + "</span>" +
+      '<span class="card-agent-meta">' +
+      '<span class="card-agent-role">' + escapeHtml(roleLabel) + "</span>" +
+      '<span class="card-agent-name">' + escapeHtml(agentName) + "</span>" +
+      '<span class="card-agent-model">' + escapeHtml(modelLabel) + "</span>" +
+      (node.round
+        ? '<span class="card-agent-round">round ' + escapeHtml(String(node.round)) + "</span>"
+        : "") +
+      "</span>" +
+      (nodeRunning
+        ? '<span class="card-agent-running-dot" aria-label="running"></span>'
+        : "");
+    const children =
+      quickInProgress && Array.isArray(node.children) ? node.children : [];
+    if (children.length > 0) {
+      html +=
+        '<span class="card-agent-children">' +
+        children.map((child) => cardAgentNodeHtml(child)).join("") +
+        "</span>";
+    }
+    html += "</span>";
+    return html;
+  }
+  if (hasAgentTreeData) {
+    const quickTree = quickViewTree(card);
+    if (quickTree.length > 0) {
+      const quickTicketKey = quickViewTicketKey(card);
+      const treeEl = document.createElement("div");
+      treeEl.className = "card-agent-tree";
+      treeEl.title = quickTicketKey ? "Agents · " + quickTicketKey : "Agents";
+      treeEl.innerHTML = quickTree.map((node) => cardAgentNodeHtml(node)).join("");
+      el.appendChild(treeEl);
+    }
+  }
 
   if (card.description) {
     // Render a short Markdown preview (escaped first inside markdownLite) so
@@ -8823,13 +9516,8 @@ async function openDrawer(card) {
     currentCardKind === "in_progress" || pendingAcceptance
   );
 
-  stopSessionViewerAutoRefresh();
-  lastSessionCardId = null;
-  closeSessionViewer();
   const sessionMessagesEl = $("session-messages");
   if (sessionMessagesEl) sessionMessagesEl.textContent = "";
-  const sessionPermissionsEl = $("session-permissions");
-  if (sessionPermissionsEl) sessionPermissionsEl.innerHTML = "";
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
   $("card-drawer").hidden = false;
@@ -9277,8 +9965,6 @@ function closeDrawer() {
   // generation so a late result can never reopen the form unexpectedly.
   cancelCreateTaskFromSession();
   pendingCreateFromSession = null;
-  stopSessionViewerAutoRefresh();
-  closeSessionViewer();
   $("card-drawer").hidden = true;
   const drawerBackdrop = $("card-drawer-backdrop");
   if (drawerBackdrop) drawerBackdrop.hidden = true;
@@ -11091,7 +11777,7 @@ function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
       !!normalizedText &&
       (alreadyVisibleUserTexts || []).some((seen) => normalizedText.includes(seen));
     if (alreadyVisible) seenMsgIds.add(key);
-    html = '<div class="sv-user' + (alreadyVisible ? "" : msgEnter(key)) + '"><div class="sv-user-bubble"><div class="sv-text">' +
+    html = '<div class="sv-user' + (alreadyVisible ? "" : msgEnter(key)) + '"><div class="sv-user-bubble"><div class="chat-message-role">User</div><div class="sv-text">' +
       markdownLite(text) + "</div>";
     const files = sessionFileParts(msg);
     if (files.length > 0) {
@@ -11134,6 +11820,8 @@ function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
     html += "</div>";
   } else if (kind === "assistant") {
     html = '<div class="sv-assistant' + msgEnter(key) + '">';
+    html += '<div class="chat-message-role">' +
+      escapeHtml(sessionAgentLabel(msg) || "Assistant") + "</div>";
     const meta = sessionMetaSpan("sv-meta-agent", sessionAgentLabel(msg)) +
       sessionMetaSpan("sv-meta-model", sessionModelRef(msg, effectiveCard)) +
       sessionMetaSpan("sv-meta-time", sessionTimeLabel(msg)) +
@@ -11450,17 +12138,31 @@ function sessionViewDescriptor(sessionId, options) {
 // closing/backing out returns to the preserved coordinator transcript.
 async function openSessionById(sessionId, options) {
   const target = String(sessionId || "").trim();
-  if (!target) return;
+  if (!target) return null;
   const viewer = $("session-viewer");
-  if (!viewer) return;
-  const descriptor = sessionViewDescriptor(target, options);
-  viewedSessionDescriptor = descriptor;
+  if (!viewer) return null;
+  const opts = options && typeof options === "object" ? options : {};
+  const descriptor = sessionViewDescriptor(target, opts);
   const from = currentSessionViewId();
-  sessionModalReturnFocusEl = document.activeElement;
-  viewer.hidden = false;
-  setSessionModalBackgroundInert(true);
-  showSessionChatBackdrop();
-  document.body.classList.add("chat-modal-open");
+  const existingTab = findChatTabBySessionId(target);
+  const opened = openChatTab({
+    id: existingTab ? existingTab.id : chatTabIdForSession(target),
+    kind: "session",
+    cardId: existingTab && existingTab.cardId ? existingTab.cardId : "",
+    card: existingTab && existingTab.card ? existingTab.card : (opts.card || null),
+    sessionId: target,
+    viewedSessionId: target,
+    viewedSessionCardId: existingTab ? existingTab.viewedSessionCardId : null,
+    viewedSessionDescriptor: descriptor,
+    viewStack:
+      existingTab && Array.isArray(existingTab.viewStack)
+        ? existingTab.viewStack
+        : [],
+    ticket_key: opts.ticketKey || (existingTab && existingTab.ticket_key) || "",
+    title: opts.tabTitle || descriptor.title || "Subagent session",
+    closable: true,
+  });
+  viewedSessionDescriptor = descriptor;
   stopSessionViewerAutoRefresh();
   resetChatStreamCaches("session");
   // Leaving the card transcript for a standalone session: no optimistic
@@ -11469,11 +12171,19 @@ async function openSessionById(sessionId, options) {
   const loadGeneration = ++sessionLoadGeneration;
   if (from && from !== target) sessionViewStack.push(from);
   viewedSessionId = target;
-  viewedSessionCardId = null;
+  viewedSessionCardId = existingTab ? existingTab.viewedSessionCardId : null;
   // Re-key the live-stream reducer to the standalone session so its
   // per-session seq starts fresh (no stale lastSeq/versions from the
   // previous session drops seq 1 as duplicate).
   sessionStreamState = chatStreamStateForSession(sessionStreamState, target);
+  if (opened) {
+    opened.sessionId = target;
+    opened.viewedSessionId = target;
+    opened.viewedSessionCardId = viewedSessionCardId;
+    opened.viewedSessionDescriptor = descriptor;
+    opened.messages = sessionTranscriptMessages;
+    opened.streamState = sessionStreamState;
+  }
   const sessionIdEl = $("session-viewer-session-id");
   if (sessionIdEl) sessionIdEl.textContent = target;
   const titleEl = $("session-viewer-title");
@@ -11490,7 +12200,7 @@ async function openSessionById(sessionId, options) {
   );
   try {
     const data = await fetchJson(sessionMessagesUrl);
-    if (loadGeneration !== sessionLoadGeneration) return;
+    if (loadGeneration !== sessionLoadGeneration) return opened;
     const messages = Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
     const arrivals = mergeChatLiveArrivals(
       messages,
@@ -11508,7 +12218,7 @@ async function openSessionById(sessionId, options) {
       arrivals
     );
   } catch (e) {
-    if (loadGeneration !== sessionLoadGeneration) return;
+    if (loadGeneration !== sessionLoadGeneration) return opened;
     if (descriptor.unavailableMessage) {
       renderSessionMessagesError(bodyEl, descriptor.unavailableMessage);
       const statusEl = $("session-viewer-status");
@@ -11520,7 +12230,9 @@ async function openSessionById(sessionId, options) {
     }
   }
   updateSessionViewNav();
+  syncActiveChatTabState();
   if (bodyEl) bodyEl.scrollTop = 0;
+  return opened;
 }
 
 async function openReviewerSessionChat(card) {
@@ -11546,6 +12258,9 @@ async function openReviewerSessionChat(card) {
     title: "Reviewer session",
     meta: reviewerSessionMeta(fresh),
     kind: "reviewer",
+    ticketKey: fresh.ticket_key || "",
+    tabTitle: fresh.title ? "Reviewer · " + fresh.title : "Reviewer session",
+    card: fresh,
     unavailableMessage:
       "Reviewer session unavailable — reviewer session not found or expired (it may have been removed). The card still holds the latest review verdict and comments.",
   });
@@ -11560,7 +12275,8 @@ async function loadSessionInfo() {
   const updatedEl = $("session-info-updated");
   if (panel) panel.hidden = false;
   const sessionId = String(currentSessionViewId() || "").trim();
-  const cardId = String((currentCard && currentCard.id) || lastSessionCardId || "").trim();
+  const activeCard = activeSessionChatCard() || currentCard;
+  const cardId = String((activeCard && activeCard.id) || lastSessionCardId || "").trim();
   if (!sessionId && !cardId) {
     if (titleEl) titleEl.textContent = "No session selected.";
     if (agentEl) agentEl.textContent = "";
@@ -11612,7 +12328,7 @@ async function loadSessionInfo() {
 async function openChildSession(childSessionId) {
   const target = String(childSessionId || "").trim();
   if (!target) return;
-  const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+  const cardId = activeSessionChatCardId() || (currentCard && currentCard.id) || lastSessionCardId;
   if (!cardId) return openSessionById(target);
   const from = currentSessionViewId();
   if (from && from !== target) sessionViewStack.push(from);
@@ -11625,11 +12341,11 @@ async function openChildSession(childSessionId) {
 }
 
 async function backToParentSession() {
-  const cardId = (currentCard && currentCard.id) || lastSessionCardId;
+  const activeCard = activeSessionChatCard() || currentCard;
+  const cardId = activeSessionChatCardId() || (activeCard && activeCard.id) || lastSessionCardId;
   if (!cardId || !viewedSessionCardId) {
     // Standalone subagent view (opened by session id, no card): backing
-    // out closes the shared viewer, returning to the preserved
-    // coordinator transcript underneath.
+    // out closes the active session tab, returning to the coordinator tab.
     if (viewedSessionId && !viewedSessionCardId) {
       sessionViewStack.length = 0;
       closeSessionViewer();
@@ -11638,7 +12354,7 @@ async function backToParentSession() {
   }
   const previous = sessionViewStack.pop() || null;
   const cardSessionId =
-    currentCard && currentCard.session_id ? String(currentCard.session_id) : "";
+    activeCard && activeCard.session_id ? String(activeCard.session_id) : "";
   viewedSessionId = previous && previous !== cardSessionId ? previous : null;
   viewedSessionCardId = cardId;
   updateSessionViewNav();
@@ -11858,7 +12574,7 @@ function renderSessionTranscript(messages, container, card) {
 function sessionMessagesRunning(messages) {
   // In a child-session view the card's own running flag describes
   // the parent session; it does not determine the viewed transcript.
-  if (!viewedSessionId && cardSessionRunning(currentCard)) return true;
+  if (!viewedSessionId && cardSessionRunning(activeSessionChatCard() || currentCard)) return true;
   // The transcript is intentionally not scanned: stale live_child_session_ids
   // on settled cards and historical running/streaming/pending tool parts
   // (OPENCO-70 async subagent parts stay `running` forever) are not current
@@ -12043,7 +12759,7 @@ function appendOptimisticSessionMessage(text, files) {
     text: text || "",
     files: (files || []).map((f) => ({ name: f.name, mime: f.mime })),
   };
-  const el = sessionMessageElement(msg, currentCard);
+  const el = sessionMessageElement(msg, activeSessionChatCard() || currentCard);
   if (!el) return null;
   el.setAttribute("data-chat-optimistic", "true");
   el.setAttribute("data-chat-preserve", "true");
@@ -12063,7 +12779,8 @@ function markSessionChatSendFailed(optimisticEl, text, files, cardId, errorMessa
   if (!bodyEl) return null;
   // The row belongs to the card whose send failed: never inject it into
   // another card's transcript after the user switched away mid-send.
-  if (String(cardId || "") !== String(currentCard ? currentCard.id : "")) return null;
+  const activeCardId = activeSessionChatCardId();
+  if (String(cardId || "") !== String(activeCardId)) return null;
   const row = document.createElement("div");
   row.className = "sv-send-error";
   row.setAttribute("data-chat-failed", "true");
@@ -12095,7 +12812,7 @@ function queueSessionChatMessage(text, files, cardId) {
     id: newCoordinatorQueueEntryId(),
     text: String(text || ""),
     files: (files || []).slice(),
-    cardId: cardId || (currentCard ? currentCard.id : null),
+    cardId: cardId || activeSessionChatCardId() || (currentCard ? currentCard.id : null),
   });
   saveSessionChatQueue();
   renderSessionChatQueue();
@@ -12106,12 +12823,13 @@ async function flushSessionChatQueue() {
   // flush (that send's finally would clobber the flushed send's flag);
   // the send itself flushes from its finally once depth reaches zero.
   if (sessionChatSendDepth > 0 || sessionChatSendInFlight || sessionChatRunning || sessionChatQueue.length === 0) return;
-  // Only flush an entry belonging to the card currently open; another
+  // Only flush an entry belonging to the active session tab's card; another
   // card's queued follow-ups wait (intact) until its session is opened
   // again — they are neither sent to this card nor dropped behind it.
-  if (!currentCard) return;
+  const activeCard = activeSessionChatCard() || currentCard;
+  if (!activeCard) return;
   const index = sessionChatQueue.findIndex(
-    (q) => q && q.cardId && String(q.cardId) === String(currentCard.id)
+    (q) => q && q.cardId && String(q.cardId) === String(activeCard.id)
   );
   if (index < 0) return;
   const next = sessionChatQueue[index];
@@ -12122,7 +12840,8 @@ async function flushSessionChatQueue() {
 }
 
 async function sendSessionChat() {
-  if (!currentCard) return;
+  const activeCard = activeSessionChatCard() || currentCard;
+  if (!activeCard) return;
   if (viewedSessionId) {
     setMessage("Go back to the card session before sending a message.");
     return;
@@ -12131,7 +12850,7 @@ async function sendSessionChat() {
   const text = inputEl ? inputEl.value.trim() : "";
   const files = pendingSessionAttachments.slice();
   if (!text && files.length === 0) return;
-  const cardId = currentCard.id;
+  const cardId = activeCard.id;
   // Slash commands route to the command endpoint (known names only);
   // unknown ones are explained and the draft is kept.
   const slash = parseChatSlashCommand(text);
@@ -12178,40 +12897,67 @@ async function sendSessionChatWith(text, files, cardId, clearComposer) {
     if (files.length) payload.files = files;
     await fetchJson(`/api/cards/${cardId}/session-prompt`, jsonOptions("POST", payload));
     ok = true;
-    if (clearComposer && inputEl && String(cardId) === String(currentCard ? currentCard.id : "")) inputEl.value = "";
-    if (clearComposer && String(cardId) === String(currentCard ? currentCard.id : "")) {
+    const sendCardIsActive = String(cardId) === activeSessionChatCardId();
+    if (clearComposer && sendCardIsActive) {
+      if (inputEl) inputEl.value = "";
       pendingSessionAttachments = [];
       renderSessionAttachmentChips();
+    } else if (clearComposer) {
+      // The user switched tabs while the send was in flight: clear the
+      // sending tab's saved draft instead of another tab's composer.
+      const sendTab = findChatTabByCardId(cardId);
+      if (sendTab) {
+        sendTab.draft = "";
+        sendTab.attachments = [];
+      }
     }
     clearChatDraft(sessionDraftKey(cardId));
-    await loadSessionMessages(cardId);
-    const bodyEl = $("session-viewer-body");
-    if (bodyEl && chatShellNearBottom(bodyEl)) chatShellScrollToBottom(bodyEl);
+    if (String(cardId) === activeSessionChatCardId()) {
+      await loadSessionMessages(cardId);
+      const bodyEl = $("session-viewer-body");
+      if (bodyEl && chatShellNearBottom(bodyEl)) chatShellScrollToBottom(bodyEl);
+    } else {
+      // Reloading a background tab's card would overwrite the active tab's
+      // transcript: mark it for a refresh when the user switches back.
+      const sendTab = findChatTabByCardId(cardId);
+      if (sendTab) sendTab.needsRefresh = true;
+    }
   } catch (e) {
     // Failed sends restore the draft (text + attachments), replace the
     // optimistic bubble with an inline failed-send row + Retry, and show
     // the error.
     markSessionChatSendFailed(optimisticEl, text, files, cardId, e?.message || e);
-    if (inputEl && !inputEl.value && String(cardId) === String(currentCard ? currentCard.id : "")) {
-      inputEl.value = text;
+    if (String(cardId) === activeSessionChatCardId()) {
+      if (inputEl && !inputEl.value) inputEl.value = text;
+      if (pendingSessionAttachments.length === 0) pendingSessionAttachments = files;
+      renderSessionAttachmentChips();
+      saveSessionDraft();
+      showChatFailedSend("session", {
+        kind: "send",
+        text,
+        files: files || [],
+        cardId,
+        clearComposer: clearComposer !== false,
+      }, "Failed to send session message: " + e.message);
+      if (inputEl) inputEl.focus();
+    } else {
+      // Another tab is active now: keep the failed message with the tab it
+      // was sent from so switching back restores it.
+      const sendTab = findChatTabByCardId(cardId);
+      if (sendTab) {
+        if (!sendTab.draft) sendTab.draft = text;
+        if (!sendTab.attachments || sendTab.attachments.length === 0) {
+          sendTab.attachments = (files || []).slice();
+        }
+      }
     }
-    if (pendingSessionAttachments.length === 0) pendingSessionAttachments = files;
-    renderSessionAttachmentChips();
-    saveSessionDraft();
     setMessage("Failed to send session message: " + e.message);
-    showChatFailedSend("session", {
-      kind: "send",
-      text,
-      files: files || [],
-      cardId,
-      clearComposer: clearComposer !== false,
-    }, "Failed to send session message: " + e.message);
-    if (inputEl) inputEl.focus();
   } finally {
     sessionChatSendDepth = Math.max(0, sessionChatSendDepth - 1);
     sessionChatSendInFlight = sessionChatSendDepth > 0;
     updateSessionComposerState();
   }
+  syncActiveChatTabState(cardId);
   // Deliver the next queued follow-up once this turn is idle.
   if (!sessionChatRunning) await flushSessionChatQueue();
   return ok;
@@ -12306,8 +13052,13 @@ async function loadOlderSessionTranscript() {
       sessionTranscriptMessages,
       transcriptPageMessages(page)
     );
-    renderSessionTranscript(sessionTranscriptMessages, bodyEl, currentCard);
+    renderSessionTranscript(
+      sessionTranscriptMessages,
+      bodyEl,
+      activeSessionChatCard() || currentCard
+    );
     bodyEl.scrollTop = prependScrollTop(prevTop, prevHeight, bodyEl.scrollHeight);
+    syncActiveChatTabState();
   } catch (e) {
     if (sessionChatCursorUrl === baseUrl) {
       setMessage("Failed to load older session messages: " + e.message);
@@ -12343,16 +13094,12 @@ async function loadSessionMessages(cardId, options) {
       ? viewedSessionId
       : null;
   const viewer = $("session-viewer");
-  if (viewer && !viewer.hidden) {
-    const backdrop = $("session-chat-backdrop");
-    if (backdrop) backdrop.hidden = false;
-  }
   if (cardChanged && viewer && !viewer.hidden) {
     // Switching cards must not leak the previous card's draft.
     lastSessionDraftCardId = null;
     restoreSessionDraft();
   }
-  const cardForHeader = (currentCard && String(currentCard.id) === String(id)) ? currentCard : null;
+  const cardForHeader = sessionCardForChat(id);
   const sessionIdEl = $("session-viewer-session-id");
   const targetSessionId = viewingChildId
     ? String(viewingChildId)
@@ -12436,7 +13183,11 @@ async function loadSessionMessages(cardId, options) {
     sessionTranscriptMessages = messages;
     sessionChatNextCursor = chatPageNextCursor(data);
     sessionChatCursorUrl = messagesUrl;
-    renderSessionTranscript(sessionTranscriptMessages, bodyEl, cardForHeader || currentCard);
+    renderSessionTranscript(
+      sessionTranscriptMessages,
+      bodyEl,
+      cardForHeader || activeSessionChatCard() || currentCard
+    );
     // A full fetch reconciles the reducer only up to what the snapshot
     // reflects; see resyncChatStreamAfterLoad.
     sessionStreamState = resyncChatStreamAfterLoad(
@@ -12464,6 +13215,28 @@ async function loadSessionMessages(cardId, options) {
     waitingPermission: sessionPermissions.length > 0,
     waitingQuestion: sessionQuestions.length > 0,
   });
+  const activeTab = activeSessionChatTab();
+  if (
+    activeTab &&
+    ((activeTab.cardId && String(activeTab.cardId) === String(id)) ||
+      (activeTab.sessionId && String(activeTab.sessionId) === String(targetSessionId)))
+  ) {
+    activeTab.messages = sessionTranscriptMessages;
+    activeTab.streamState = sessionStreamState;
+    activeTab.nextCursor = sessionChatNextCursor;
+    activeTab.cursorUrl = sessionChatCursorUrl;
+    activeTab.viewedSessionId = viewedSessionId;
+    activeTab.viewedSessionCardId = viewedSessionCardId;
+    activeTab.viewedSessionDescriptor = viewedSessionDescriptor;
+    activeTab.viewStack = sessionViewStack.slice();
+    activeTab.lastSessionCardId = lastSessionCardId;
+    activeTab.sessionRunning = sessionChatRunning;
+    activeTab.permissions = sessionPermissions;
+    activeTab.questions = sessionQuestions;
+    if (!activeTab.sessionId && targetSessionId) {
+      activeTab.sessionId = String(targetSessionId);
+    }
+  }
 }
 
 function stopSessionViewerAutoRefresh() {
@@ -12478,27 +13251,28 @@ function startSessionViewerAutoRefresh() {
   sessionViewerTimer = setInterval(() => {
     const viewer = $("session-viewer");
     if (!viewer || viewer.hidden) return;
-    if (!lastSessionCardId) return;
-    if (currentCard && String(currentCard.id) !== String(lastSessionCardId)) return;
-    loadSessionMessages(lastSessionCardId);
+    const activeTab = activeSessionChatTab();
+    const activeCardId = activeTab
+      ? String(activeTab.cardId || (activeTab.card && activeTab.card.id) || "")
+      : "";
+    const targetId = activeCardId || lastSessionCardId;
+    if (!targetId) return;
+    // Child/standalone session views reload through openSessionById and live
+    // stream merges; this safety poll only covers the card's own transcript.
+    if (viewedSessionId) return;
+    loadSessionMessages(targetId);
     // Slow safety-net poll: live per-part session_event merges drive the
     // fast path, so this only guards against missed events.
   }, chatStreamFallbackDelayMs());
 }
 
-function showSessionChatBackdrop() {
-  const backdrop = $("session-chat-backdrop");
-  if (backdrop) backdrop.hidden = false;
-}
-
 // While the card drawer modal is open, the rest of #app is inert and hidden
-// from assistive technology; the drawer, its backdrop and the session viewer
-// modal that can layer above it are skipped. Closing restores each element's
-// previous inert/aria-hidden state.
+// from assistive technology; the drawer and its backdrop are skipped.
+// Closing restores each element's previous inert/aria-hidden state.
 function setCardDrawerBackgroundInert(inert) {
   const appEl = $("app");
   if (!appEl) return;
-  const skipIds = ["card-drawer", "card-drawer-backdrop", "session-chat-modal"];
+  const skipIds = ["card-drawer", "card-drawer-backdrop"];
   if (inert) {
     if (cardDrawerInertEntries) return;
     const entries = [];
@@ -12527,11 +13301,7 @@ function setCardDrawerBackgroundInert(inert) {
 function handleCardDrawerKeydown(event) {
   const drawer = $("card-drawer");
   if (!drawer || drawer.hidden) return;
-  // The session viewer can open on top of the drawer and handles its own
-  // keydown first (registered earlier); never close both layers at once.
   if (event.defaultPrevented) return;
-  const viewer = $("session-viewer");
-  if (viewer && !viewer.hidden) return;
   if (event.key === "Escape") {
     event.preventDefault();
     closeDrawer();
@@ -12555,46 +13325,16 @@ function handleCardDrawerKeydown(event) {
   }
 }
 
-// While the session viewer modal is open, everything under #app except
-// the modal container is inert and hidden from assistive technology;
-// closing restores each element's previous inert/aria-hidden state.
-function setSessionModalBackgroundInert(inert) {
-  const appEl = $("app");
-  if (!appEl) return;
-  if (inert) {
-    if (sessionModalInertEntries) return;
-    const entries = [];
-    for (const child of Array.from(appEl.children)) {
-      if (child.id === "session-chat-modal") continue;
-      entries.push({
-        el: child,
-        inert: !!child.inert,
-        ariaHidden: child.getAttribute("aria-hidden"),
-      });
-      child.inert = true;
-      child.setAttribute("aria-hidden", "true");
-    }
-    sessionModalInertEntries = entries;
+function closeSessionViewer() {
+  const active = chatTabsActive(chatTabsState);
+  if (active && active.kind === "session") {
+    saveSessionDraft();
+    closeChatTab(active.id);
     return;
   }
-  if (!sessionModalInertEntries) return;
-  for (const entry of sessionModalInertEntries) {
-    entry.el.inert = entry.inert;
-    if (entry.ariaHidden === null) entry.el.removeAttribute("aria-hidden");
-    else entry.el.setAttribute("aria-hidden", entry.ariaHidden);
-  }
-  sessionModalInertEntries = null;
-}
-
-function closeSessionViewer() {
   const viewer = $("session-viewer");
   resetSessionViewNavigation();
-  saveSessionDraft();
   if (viewer) viewer.hidden = true;
-  const backdrop = $("session-chat-backdrop");
-  if (backdrop) backdrop.hidden = true;
-  document.body.classList.remove("chat-modal-open");
-  stopSessionViewerAutoRefresh();
   if (sessionUpdateReloadTimer) {
     clearTimeout(sessionUpdateReloadTimer);
     sessionUpdateReloadTimer = null;
@@ -12602,74 +13342,6 @@ function closeSessionViewer() {
   if (sessionGatesRefreshTimer) {
     clearTimeout(sessionGatesRefreshTimer);
     sessionGatesRefreshTimer = null;
-  }
-  // Nothing from this card's live stream may leak into the next modal.
-  resetChatStreamCaches("session");
-  setSessionModalBackgroundInert(false);
-  if (sessionModalReturnFocusEl && document.contains(sessionModalReturnFocusEl)) {
-    try { sessionModalReturnFocusEl.focus(); } catch (e) { /* ignore */ }
-  }
-  sessionModalReturnFocusEl = null;
-}
-
-function openSessionViewer() {
-  if (!currentCard) return;
-  const viewer = $("session-viewer");
-  sessionModalReturnFocusEl = document.activeElement;
-  if (viewer) viewer.hidden = false;
-  setSessionModalBackgroundInert(true);
-  showSessionChatBackdrop();
-  document.body.classList.add("chat-modal-open");
-  // A fresh open always starts at the card's own session.
-  resetSessionViewNavigation();
-  lastSessionDraftCardId = String(currentCard.id);
-  restoreSessionDraft();
-  loadSessionMessages(currentCard.id);
-  startSessionViewerAutoRefresh();
-  const bodyEl = $("session-viewer-body");
-  if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
-  const input = $("session-chat-input");
-  if (input) input.focus();
-}
-
-// Card-face entry point (chat parity 1/6): jump straight into the agent
-// chat modal without opening the drawer first. Fetches a fresh card so
-// header/session state is current, then opens the modal.
-async function openSessionViewerForCard(card) {
-  if (!card || !card.id) return;
-  let fresh = card;
-  try {
-    const fetched = await fetchJson(`/api/cards/${card.id}`);
-    if (fetched && fetched.id) fresh = fetched;
-  } catch (e) { /* fall back to the board card */ }
-  currentCard = fresh;
-  currentCardKind = cardKindOf(fresh);
-  openSessionViewer();
-}
-
-function handleSessionModalKeydown(event) {
-  const viewer = $("session-viewer");
-  if (!viewer || viewer.hidden) return;
-  if (event.key === "Escape") {
-    event.preventDefault();
-    closeSessionViewer();
-    return;
-  }
-  if (event.key !== "Tab") return;
-  const focusable = Array.from(
-    viewer.querySelectorAll(
-      'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
-    )
-  ).filter((el) => !el.hidden && el.offsetParent !== null);
-  if (focusable.length === 0) return;
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
   }
 }
 
@@ -12835,10 +13507,8 @@ function openNewCardForm(prefill) {
       : "New task in Backlog.";
   }
 
-  stopSessionViewerAutoRefresh();
   stopLandingPoll();
   updateDrawerLandingRow(null);
-  closeSessionViewer();
   if ($("card-drawer").hidden) cardDrawerReturnFocusEl = document.activeElement;
   $("session-diff").textContent = "";
   $("drawer-output").textContent = "";
@@ -12853,11 +13523,12 @@ function openNewCardForm(prefill) {
 }
 
 async function createTaskFromSession() {
-  if (!currentCard || !currentCard.session_id) {
+  const activeSourceCard = activeSessionChatCard() || currentCard;
+  if (!activeSourceCard || !activeSourceCard.session_id) {
     setMessage("No session to create a task from.");
     return;
   }
-  const sourceCard = currentCard;
+  const sourceCard = activeSourceCard;
   const sourceCardId = sourceCard.id;
   const sourceSessionId = sourceCard.session_id;
   const btn = $("session-viewer-create-task-btn");
@@ -13616,6 +14287,7 @@ async function startCardApproval(cardId) {
 // ---------------------------------------------------------------- wiring
 
 function wireEvents() {
+  renderChatTabs();
   const notificationsBtn = $("notifications-btn");
   if (notificationsBtn) {
     notificationsBtn.addEventListener("click", () => toggleNotifications());
@@ -13775,28 +14447,32 @@ function wireEvents() {
       wrap.hidden = !wrap.hidden;
       const section = $("coordinator-chat-section");
       if (section) section.classList.toggle("chat-collapsed", wrap.hidden);
+      const frame = $("chat-frame");
+      if (frame) frame.classList.toggle("chat-collapsed", wrap.hidden);
       coordinatorChatToggleBtn.textContent = wrap.hidden ? "Show chat" : "Hide chat";
       coordinatorChatToggleBtn.setAttribute("aria-expanded", wrap.hidden ? "false" : "true");
     });
   }
 
-  // Resizable coordinator chat: drag (or keyboard-adjust) the handle at the
-  // bottom edge of the fixed-height frame to make it taller/shorter; the
-  // chosen height persists in localStorage across reloads. Double-clicking
-  // the handle resets the default height.
+  // Resizable top chat frame: drag (or keyboard-adjust) the handle at the
+  // bottom edge of the frame to make it taller/shorter; the chosen height
+  // persists in localStorage across reloads. Double-clicking the handle
+  // resets the default height.
   function initCoordinatorChatResize() {
+    const frame = $("chat-frame");
     const section = $("coordinator-chat-section");
     const handle = $("coordinator-chat-resize-handle");
-    if (!section || !handle) return;
+    const target = frame || section;
+    if (!target || !handle) return;
     const STORAGE_KEY = "opencode-board-coordinator-chat-height";
     const MIN_HEIGHT = 200;
-    const DEFAULT_HEIGHT = 360;
+    const DEFAULT_HEIGHT = 420;
     const maxHeight = () => Math.max(MIN_HEIGHT, Math.floor(window.innerHeight * 0.85));
     const clampHeight = (height) =>
       Math.min(maxHeight(), Math.max(MIN_HEIGHT, Math.round(height)));
     function applyHeight(height, persist) {
       const clamped = clampHeight(height);
-      section.style.setProperty("--coordinator-chat-height", `${clamped}px`);
+      target.style.setProperty("--chat-frame-height", `${clamped}px`);
       handle.setAttribute("aria-valuemax", String(maxHeight()));
       handle.setAttribute("aria-valuenow", String(clamped));
       if (persist) {
@@ -13812,11 +14488,13 @@ function wireEvents() {
     let dragging = false;
     let dragStartY = 0;
     let dragStartHeight = 0;
+    const targetHeight = () =>
+      target.getBoundingClientRect ? target.getBoundingClientRect().height : target.offsetHeight || DEFAULT_HEIGHT;
     handle.addEventListener("pointerdown", (event) => {
       if (event.button !== undefined && event.button !== 0) return;
       dragging = true;
       dragStartY = event.clientY;
-      dragStartHeight = section.getBoundingClientRect().height;
+      dragStartHeight = targetHeight();
       handle.classList.add("chat-resize-dragging");
       if (handle.setPointerCapture) {
         try { handle.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
@@ -13834,13 +14512,13 @@ function wireEvents() {
       if (handle.releasePointerCapture && event && event.pointerId !== undefined) {
         try { handle.releasePointerCapture(event.pointerId); } catch (e) { /* ignore */ }
       }
-      applyHeight(section.getBoundingClientRect().height, true);
+      applyHeight(targetHeight(), true);
     };
     handle.addEventListener("pointerup", endDrag);
     handle.addEventListener("pointercancel", endDrag);
     handle.addEventListener("dblclick", () => applyHeight(DEFAULT_HEIGHT, true));
     handle.addEventListener("keydown", (event) => {
-      const current = section.getBoundingClientRect().height;
+      const current = targetHeight();
       const step = event.shiftKey ? 48 : 16;
       let next = null;
       if (event.key === "ArrowDown") next = current + step;
@@ -14574,7 +15252,7 @@ function wireEvents() {
     viewSessionBtn.textContent = "Jump into session";
     viewSessionBtn.addEventListener("click", () => {
       if (!currentCard) return;
-      openSessionChatModal();
+      openCardSessionChat(currentCard);
     });
   }
 
@@ -14602,7 +15280,7 @@ function wireEvents() {
         await openSessionById(viewedSessionId);
         return;
       }
-      const id = lastSessionCardId || (currentCard && currentCard.id);
+      const id = activeSessionChatCardId() || lastSessionCardId || (currentCard && currentCard.id);
       if (!id) return;
       await loadSessionMessages(id);
       const bodyEl = $("session-viewer-body");
@@ -14631,13 +15309,6 @@ function wireEvents() {
     });
   }
 
-  const sessionBackdrop = $("session-chat-backdrop");
-  if (sessionBackdrop) {
-    sessionBackdrop.addEventListener("click", () => {
-      closeSessionViewer();
-    });
-  }
-  document.addEventListener("keydown", handleSessionModalKeydown);
   document.addEventListener("keydown", handleCardDrawerKeydown);
   document.addEventListener("keydown", handleProjectSettingsModalKeydown);
 
@@ -14717,16 +15388,18 @@ function wireEvents() {
   const sessionChatStopBtn = $("session-chat-stop-btn");
   if (sessionChatStopBtn) {
     sessionChatStopBtn.addEventListener("click", async () => {
-      if (!currentCard) return;
+      const stopCard = activeSessionChatCard() || currentCard;
+      if (!stopCard || !stopCard.id) return;
+      const stopCardId = stopCard.id;
       try {
         await fetchJson(
-          `/api/cards/${currentCard.id}/session-interrupt`,
+          `/api/cards/${stopCardId}/session-interrupt`,
           jsonOptions("POST", {})
         );
         setMessage("Session stopped.");
         sessionChatRunning = false;
         updateSessionComposerState();
-        await loadSessionMessages(currentCard.id).catch(() => {});
+        await loadSessionMessages(stopCardId).catch(() => {});
       } catch (e) {
         setMessage("Failed to stop session: " + e.message);
       }

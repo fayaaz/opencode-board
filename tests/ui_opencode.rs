@@ -69,10 +69,25 @@ async fn style_css_uses_opencode_dark_palette() {
         ".session-viewer",
         ".sv-tool",
         ".sv-reasoning",
-        ".now-chip",
-        "#board-now-strip",
+        ".chat-frame",
+        ".chat-terminal",
+        ".chat-tabs",
+        ".chat-tab.is-active",
+        ".card-agent-tree",
+        ".card-agent-node",
     ] {
         assert!(body.contains(needle), "style.css should contain {needle:?}");
+    }
+    for stale in [
+        ".now-chip",
+        "#board-now-strip",
+        ".session-chat-modal",
+        ".session-chat-backdrop",
+    ] {
+        assert!(
+            !body.contains(stale),
+            "style.css should no longer contain {stale:?}"
+        );
     }
 }
 

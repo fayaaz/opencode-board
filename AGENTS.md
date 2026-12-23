@@ -291,16 +291,20 @@ whole UI while the backend still serves fine, so `tests/js_syntax.rs`
 any `app.js` edit.
 
 Chat has one frontend shell: `#chat-shell-template` in `index.html` is cloned
-by `mountChatShell()` for both the coordinator chat (at the top of the board
-area, in a fixed-height frame whose transcript scrolls) and the
-card-session modal (`#session-chat-modal`, opened from a card's **Chat** button
-or the drawer's **Jump into session**). Both surfaces therefore share the same
+by `mountChatShell()` for both the coordinator chat and card sessions. Both
+surfaces live in the always-visible top `#chat-frame` as tabs (`#chat-tabs`,
+`role="tablist"`): the coordinator chat is a non-closable tab and every opened
+card/session chat is its own closable tab (opened from a card's **Chat**
+button or the drawer's **Jump into session**). Each session tab keeps its own
+transcript, draft, attachments, scroll position and child-session navigation,
+so switching tabs preserves state. Both surfaces share the same
 transcript renderer (`renderChatMessages` / `renderChatMessageElement`) and
 composer behaviour (Enter/Shift+Enter, attachments, Stop, inline errors,
 near-bottom scrolling). The session mount rewrites the template ids via an id
 map; keep the legacy coordinator ids in the template so existing tests/CSS keep
 working. Agent/model/variant controls live in the compact shell header.
-`tests/chat_parity_shell.rs` pins this shared-shell contract.
+`tests/chat_parity_shell.rs` pins this shared-shell contract and
+`tests/chat_tabs_layout.rs` the tab frame.
 
 ## 4. Data model & migrations
 

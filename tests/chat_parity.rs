@@ -2,9 +2,9 @@
 //!
 //! Pins the frontend contract for bringing every board chat to parity with
 //! the OpenCode webui chat:
-//! 1/6 "Jump into session" opens a focused modal (backdrop + dialog panel,
-//!     Esc/backdrop close, focus management) instead of scrolling to an
-//!     inline viewer at the bottom of the drawer.
+//! 1/6 "Jump into session" opens/focuses a session tab in the always-visible
+//!     top `#chat-frame` (tabs for coordinator + each session) instead of a
+//!     separate session-chat modal or scrolling to an inline drawer viewer.
 //! 2/6 One shared chat shell/composer/transcript for coordinator chat and
 //!     card sessions (`.chat-shell`, `.chat-composer`, shared JS helpers).
 //! 3/6 Transcripts patch incrementally (`patchChatMessageList`) instead of
@@ -94,18 +94,21 @@ async fn assets() -> (String, String, String) {
     (index, js, css)
 }
 
-/// 1/6: the focused chat modal markup + shell classes.
+/// 1/6: the top tabbed chat frame markup + shell classes.
 #[tokio::test]
-async fn modal_and_shared_shell_markup() {
+async fn tab_frame_and_shared_shell_markup() {
     let (index, _js, _css) = assets().await;
     assert_contains_all(
         &index,
         "GET / (index.html)",
         &[
+            r#"id="chat-frame""#,
+            r#"class="chat-frame chat-terminal""#,
+            r#"id="chat-tabs""#,
+            r#"role="tablist""#,
+            r#"id="chat-tab-coordinator""#,
+            r#"data-chat-tab="coordinator""#,
             r#"id="session-viewer""#,
-            r#"id="session-chat-backdrop""#,
-            r#"role="dialog""#,
-            r#"aria-modal="true""#,
             r#"id="session-viewer-status""#,
             r#"id="session-viewer-jump-latest""#,
             r#"id="coordinator-chat-jump-latest""#,
@@ -123,22 +126,40 @@ async fn modal_and_shared_shell_markup() {
             r#"id="coordinator-chat-interrupt-btn""#,
         ],
     );
+    assert_contains_none(
+        &index,
+        "GET / (index.html)",
+        &[
+            r#"id="session-chat-modal""#,
+            r#"id="session-chat-backdrop""#,
+            r#"id="board-now-strip""#,
+        ],
+    );
+    let viewer_pos = index
+        .find(r#"id="session-viewer""#)
+        .expect("session-viewer tab panel should exist");
+    let viewer_tag = &index[index[..viewer_pos].rfind('<').unwrap_or(0)..];
+    let viewer_tag = &viewer_tag[..viewer_tag.find('>').unwrap_or(viewer_tag.len()) + 1];
+    assert!(
+        !viewer_tag.contains(r#"role="dialog""#) && !viewer_tag.contains(r#"aria-modal="true""#),
+        "#session-viewer should be a non-modal tab panel; tag was {viewer_tag:?}"
+    );
 }
 
-/// 1/6 + 2/6 + 3/6: modal open/close behaviour and incremental patching.
+/// 1/6 + 2/6 + 3/6: tab open/switch/close behaviour and incremental patching.
 #[tokio::test]
-async fn modal_behaviour_and_incremental_patch_hooks() {
+async fn tab_behaviour_and_incremental_patch_hooks() {
     let (_index, js, _css) = assets().await;
     assert_contains_all(
         &js,
         "GET /app.js",
         &[
-            "openSessionViewer",
-            "closeSessionViewer",
-            "session-chat-backdrop",
-            // Esc / focus handling for the modal.
-            "Escape",
-            "sessionModalReturnFocusEl",
+            "renderChatTabs",
+            "activateChatTab",
+            "closeChatTab",
+            "chatTabsState",
+            "// BEGIN chat-tabs-pure",
+            "// END chat-tabs-pure",
             // Incremental transcript patching (no full re-renders).
             "patchChatMessageList",
             "chatShellNearBottom",
@@ -146,8 +167,20 @@ async fn modal_behaviour_and_incremental_patch_hooks() {
             "chat-jump-latest",
         ],
     );
-    // "Jump into session" no longer scrolls the inline drawer viewer.
-    assert_contains_none(&js, "GET /app.js", &["viewer.scrollIntoView"]);
+    assert!(
+        js.contains("openChatTab") || js.contains("openSessionTab"),
+        "GET /app.js should expose openChatTab or openSessionTab"
+    );
+    // Modal backdrop / focus trap and inline drawer scroll are gone.
+    assert_contains_none(
+        &js,
+        "GET /app.js",
+        &[
+            "session-chat-backdrop",
+            "sessionModalReturnFocusEl",
+            "viewer.scrollIntoView",
+        ],
+    );
 }
 
 /// 4/6: rich transcript fidelity hooks.
@@ -195,11 +228,19 @@ async fn composer_parity_hooks() {
     );
 }
 
-/// 2/6: card-face entry point into the session chat.
+/// 2/6: card-face entry point into the session chat tab.
 #[tokio::test]
 async fn card_face_session_entry_point() {
     let (_index, js, _css) = assets().await;
-    assert_contains_all(&js, "GET /app.js", &["card-session-jump-btn"]);
+    assert_contains_all(
+        &js,
+        "GET /app.js",
+        &[
+            "card-session-jump-btn",
+            "openCardSessionChat",
+            "renderChatTabs",
+        ],
+    );
 }
 
 /// 6/6: the duplicated coordinator transcript section is removed; the
@@ -221,7 +262,7 @@ async fn duplicated_coordinator_transcript_removed() {
     assert_contains_all(&js, "GET /app.js", &["/coordinator-chat/transcript"]);
 }
 
-/// CSS: modal, shared shell, jump-to-latest, diffs, inline prompts.
+/// CSS: top chat frame/tabs/terminal, shared shell, jump-to-latest, diffs, inline prompts.
 #[tokio::test]
 async fn parity_css() {
     let (_index, _js, css) = assets().await;
@@ -229,8 +270,12 @@ async fn parity_css() {
         &css,
         "GET /style.css",
         &[
-            ".session-chat-backdrop",
-            ".session-chat-modal",
+            ".chat-frame",
+            ".chat-tabs",
+            ".chat-tab.is-active",
+            ".chat-tab-close",
+            ".chat-tab-panel[hidden]",
+            ".chat-terminal",
             ".chat-shell",
             ".chat-jump-latest",
             ".sv-diff",
@@ -239,7 +284,17 @@ async fn parity_css() {
             ".chat-inline-permission",
             ".chat-inline-question",
             ".card-session-jump-btn",
+            ".card-agent-tree",
             ".chat-composer-hint",
+        ],
+    );
+    assert_contains_none(
+        &css,
+        "GET /style.css",
+        &[
+            ".session-chat-backdrop",
+            ".session-chat-modal",
+            "#board-now-strip",
         ],
     );
     let _headers: HeaderMap = HeaderMap::new();

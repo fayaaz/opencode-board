@@ -1,7 +1,8 @@
 //! RED-phase static-contract + JS-harness tests for chat parity
 //! accessibility: unique live DOM ids / labelled jump controls, live
-//! status roles, inert modal background, and combobox/listbox semantics
-//! for the composer slash/@ menus.
+//! status roles, tablist/tab/tabpanel semantics for the always-visible
+//! top chat frame (no modal background inert), and combobox/listbox
+//! semantics for the composer slash/@ menus.
 //!
 //! These tests follow the in-process Axum harness pattern of
 //! `tests/chat_parity_shell.rs`: `Config::for_test(<temp sqlite>)` +
@@ -15,11 +16,12 @@
 //!   labelled `id="session-viewer-jump-latest"` button, one labelled
 //!   `id="coordinator-chat-jump-latest"` button; `role="status"` +
 //!   `aria-live="polite"` on `#session-viewer-status` and
-//!   `#live-indicator`; `#session-viewer` stays `role="dialog"` /
-//!   `aria-modal="true"`.
-//! - JS: `setSessionModalBackgroundInert(true|false)` called from
-//!   `openSessionViewer` / `openSessionById` / `closeSessionViewer`;
-//!   `aria-busy` managed on the session status/streaming path; a
+//!   `#live-indicator`; `#session-viewer` is a non-modal `role="region"` /
+//!   `role="tabpanel"` inside `#chat-frame`; `#chat-tabs` is a
+//!   `role="tablist"` with `aria-selected` / `aria-controls` tabs and
+//!   hidden inactive panels.
+//! - JS: `renderChatTabs` / `activateChatTab` / `closeChatTab` manage
+//!   tab ARIA state; `aria-busy` managed on the session status/streaming path; a
 //!   `// BEGIN chat-composer-aria-pure` … `// END chat-composer-aria-pure`
 //!   pure block exposing `chatComposerOptionId` and
 //!   `chatComposerAriaState`.
@@ -84,6 +86,18 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
         "{uri} should contain all of {needles:?}; missing: {missing:?} \
          (body is {} chars)",
         body.chars().count()
+    );
+}
+
+fn assert_contains_none(body: &str, uri: &str, needles: &[&str]) {
+    let present: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|needle| body.contains(needle))
+        .collect();
+    assert!(
+        present.is_empty(),
+        "{uri} should NOT contain any of {needles:?}; present: {present:?}"
     );
 }
 
@@ -313,65 +327,75 @@ async fn session_and_live_status_regions_have_status_role_and_aria_busy() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Modal background inert on open, restored on close
+// 3. Non-modal tablist/tab/tabpanel semantics (no background inert)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn session_modal_background_inert_on_open_restored_on_close() {
+async fn chat_tablist_and_tabpanel_aria_semantics() {
     let app = test_app().await;
     let js = get_ok_text(app.clone(), "/app.js").await;
+    let body = get_ok_text(app, "/").await;
 
+    let tabs_tag = tag_containing_id(&body, "chat-tabs");
     assert!(
-        js.contains("function setSessionModalBackgroundInert("),
-        "app.js should define function setSessionModalBackgroundInert( \
-         to inert/aria-hide the app background while #session-viewer is open"
+        tabs_tag.contains(r#"role="tablist""#),
+        "#chat-tabs should carry role=\"tablist\"; tag was {tabs_tag:?}"
     );
 
-    let open_viewer_body = extract_function_body(&js, "openSessionViewer");
+    let coordinator_tab = tag_containing_id(&body, "chat-tab-coordinator");
+    for needle in [
+        r#"data-chat-tab="coordinator""#,
+        r#"role="tab""#,
+        r#"aria-selected="true""#,
+        r#"aria-controls="coordinator-chat-section""#,
+    ] {
+        assert!(
+            coordinator_tab.contains(needle),
+            "coordinator tab should carry {needle}; tag was {coordinator_tab:?}"
+        );
+    }
     assert!(
-        open_viewer_body.contains("setSessionModalBackgroundInert(true)"),
-        "openSessionViewer should call setSessionModalBackgroundInert(true); \
-         function body was:\n{open_viewer_body}"
+        !coordinator_tab.contains("chat-tab-close"),
+        "coordinator chat tab must not be closable; tag was {coordinator_tab:?}"
     );
 
-    // openSessionById shows the same viewer without going through
-    // openSessionViewer, so it must inert the background itself.
-    let open_by_id_body = extract_function_body(&js, "openSessionById");
+    // The session surface is a tab panel/region, not a modal dialog; no
+    // backdrop or inert-background handling remains.
+    let viewer_tag = tag_containing_id(&body, "session-viewer");
     assert!(
-        open_by_id_body.contains("setSessionModalBackgroundInert(true)"),
-        "openSessionById should call setSessionModalBackgroundInert(true); \
-         function body was:\n{open_by_id_body}"
+        viewer_tag.contains(r#"role="region""#) || viewer_tag.contains(r#"role="tabpanel""#),
+        "#session-viewer should be a non-modal tab panel/region; tag was {viewer_tag:?}"
+    );
+    assert!(
+        !viewer_tag.contains(r#"role="dialog""#) && !viewer_tag.contains(r#"aria-modal="true""#),
+        "#session-viewer must not be a modal dialog; tag was {viewer_tag:?}"
+    );
+    assert!(
+        !body.contains(r#"id="session-chat-backdrop""#),
+        "index.html should no longer contain the modal backdrop"
     );
 
-    let close_body = extract_function_body(&js, "closeSessionViewer");
-    assert!(
-        close_body.contains("setSessionModalBackgroundInert(false)"),
-        "closeSessionViewer should call setSessionModalBackgroundInert(false) \
-         to restore the background; function body was:\n{close_body}"
-    );
-
-    // The helper sets inert + aria-hidden on background elements and
-    // restores the previous state on close.
     assert_contains_all(
         &js,
         "GET /app.js",
         &[
-            ".inert = true",
-            "setAttribute(\"aria-hidden\", \"true\")",
-            "removeAttribute(\"aria-hidden\")",
+            "renderChatTabs",
+            "activateChatTab",
+            "closeChatTab",
+            "aria-selected",
+            "aria-controls",
         ],
     );
-
-    // The viewer itself remains a modal dialog.
-    let body = get_ok_text(app, "/").await;
-    let viewer_tag = tag_containing_id(&body, "session-viewer");
-    assert!(
-        viewer_tag.contains(r#"role="dialog""#),
-        "#session-viewer should have role=\"dialog\"; tag was {viewer_tag:?}"
+    assert_contains_none(
+        &js,
+        "GET /app.js",
+        &["setSessionModalBackgroundInert", "session-chat-backdrop"],
     );
+
+    let tabs_body = extract_function_body(&js, "renderChatTabs");
     assert!(
-        viewer_tag.contains(r#"aria-modal="true""#),
-        "#session-viewer should have aria-modal=\"true\"; tag was {viewer_tag:?}"
+        tabs_body.contains("aria-selected") || tabs_body.contains("aria-controls"),
+        "renderChatTabs should maintain tab ARIA state; body was:\n{tabs_body}"
     );
 }
 

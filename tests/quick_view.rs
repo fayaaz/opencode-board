@@ -665,12 +665,18 @@ async fn ui_exposes_quick_view_richness() {
         "modelLogoInfo",
         "quickViewRoleLabel",
         "quickViewMotionClass",
-        "now-chip-ticket",
-        "now-agent-tree",
-        "now-agent-node",
+        "card-agent-tree",
+        "card-agent-node",
+        "card-agent-running-dot",
+        "data-role",
+        "data-session-id",
+        "running-badge",
+        "child-session-badge",
+        "cardIsInProgress",
         "model-logo",
         "Implementer",
         "Reviewer",
+        "Subagent",
         "prefers-reduced-motion",
     ] {
         assert!(
@@ -678,18 +684,34 @@ async fn ui_exposes_quick_view_richness() {
             "GET /app.js should contain {needle:?}"
         );
     }
+    for stale in [
+        "renderBoardNowStrip",
+        "board-now-strip",
+        "now-chip",
+        "now-agent-node",
+    ] {
+        assert!(
+            !body.contains(stale),
+            "GET /app.js should no longer contain {stale:?}"
+        );
+    }
     let (status, css) = get_text(s.app, "/style.css").await;
     assert_eq!(status, StatusCode::OK);
     for needle in [
-        ".now-agent-node",
+        ".card-agent-tree",
+        ".card-agent-node",
+        ".card-agent-running-dot",
         ".model-logo",
         "prefers-reduced-motion",
-        "@keyframes now-agent-glow",
-        "@keyframes now-agent-pulse",
+        "@keyframes card-agent-",
     ] {
         assert!(
             css.contains(needle),
             "GET /style.css should contain {needle:?}"
         );
     }
+    assert!(
+        !css.contains(".now-agent-node"),
+        "GET /style.css should no longer contain .now-agent-node"
+    );
 }

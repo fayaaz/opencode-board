@@ -3,8 +3,9 @@
 //! Feature: coordinator chat and card-session chat are two instances of the
 //! same `<template id="chat-shell-template">` markup, driven by shared
 //! render/composer helpers (`mountChatShell`, `renderChatMessages`). The
-//! card-session surface is a focused modal (also reachable from the card
-//! face) and the agent/model/variant controls live in its compact header.
+//! card-session surface is a tab panel in the top `#chat-frame` (also
+//! reachable from the card face) and the agent/model/variant controls live
+//! in its compact header.
 //!
 //! These tests only pin the static frontend contract; backend behaviour is
 //! covered by the existing coordinator/session suites.
@@ -84,11 +85,23 @@ async fn index_html_has_one_shared_chat_shell_template() {
             r#"class="chat-shell-send""#,
             r#"class="chat-shell-stop""#,
             r#"class="chat-shell-file""#,
-            // The card-session surface is a focused modal, not an inline drawer
-            // section.
-            r#"id="session-chat-modal""#,
+            // The single-page top chat frame hosts tabbed coordinator and
+            // session surfaces, not a separate session-chat modal.
+            r#"id="chat-frame""#,
+            r#"id="chat-tabs""#,
+            r#"id="session-viewer""#,
         ],
     );
+    for stale in [
+        r#"id="session-chat-modal""#,
+        r#"id="session-chat-backdrop""#,
+        r#"id="board-now-strip""#,
+    ] {
+        assert!(
+            !body.contains(stale),
+            "index.html should no longer contain {stale}"
+        );
+    }
     // The old permanent model form row above coordinator chat is gone; the
     // controls now live in the shared compact header.
     assert!(
@@ -143,7 +156,8 @@ async fn css_styles_shared_shell_and_keeps_legacy_surface_styles() {
             ".chat-shell-transcript",
             ".chat-shell-composer",
             ".chat-shell-stop",
-            ".chat-modal",
+            ".chat-frame",
+            ".chat-tab-panel[hidden]",
             ".session-viewer[hidden]",
             ".coordinator-chat-message",
             ".sv-tool",
@@ -157,7 +171,7 @@ async fn card_face_chat_entry_point_without_opening_the_drawer() {
     let app = test_app().await;
     let body = get_ok_text(app, "/app.js").await;
     // The card-face button stops the card's click-to-drawer handler and opens
-    // the session modal directly.
+    // / focuses a session tab in the top chat frame.
     assert_contains_all(
         &body,
         "GET /app.js",
@@ -165,7 +179,11 @@ async fn card_face_chat_entry_point_without_opening_the_drawer() {
             "card-chat-btn",
             "openCardSessionChat",
             "stopPropagation",
-            "openSessionChatModal",
+            "renderChatTabs",
         ],
+    );
+    assert!(
+        body.contains("openChatTab") || body.contains("openSessionTab"),
+        "GET /app.js should open/focus a session tab from openCardSessionChat"
     );
 }

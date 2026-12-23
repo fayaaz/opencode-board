@@ -181,11 +181,9 @@ The same aggregation is available as `GET /api/board`, and the board
 endpoints accept optional `?q=`, `?label=`/`?labels=` and `?agent_id=`
 query filters mirroring the client-side semantics.
 
-## Quick view (the Now strip)
+## Agent and subagent indicators on cards
 
-The strip above the columns summarises what is Ready, In Progress and in
-Review right now. Each entry shows the card's ticket key/slug (e.g.
-`OPENCO-156`), its title, and an agent tree: the **Implementer** node
+In Progress ticket cards show a compact agent tree: the **Implementer** node
 (assigned agent + effective model), the **Reviewer** node when an AI review
 session exists (reviewer agent/model, review status and round), and any live
 **Subagent** child/grandchild sessions nested under the implementer with
@@ -193,7 +191,8 @@ their own agent/model identity. A local provider/model logo registry renders
 a small mark per node (with initials fallback for unknown providers), and
 nodes that are running right now glow and pulse; the glow stops when the
 session goes idle and honours `prefers-reduced-motion` with a static ring.
-Clicking an entry opens the card drawer as before.
+The tree is only shown while the card is In Progress, so stale liveness from
+a card that has moved on never surfaces.
 
 The data is additive on card JSON: `quick_view` carries
 `ticket_key`, `running`, `implementer`, `reviewer` and a nested `tree`, while
@@ -398,7 +397,7 @@ the child session id in its metadata) render as **Jump into session**
 links showing the run's live status (running / completed / error); from
 a card session they swap the viewer into the child session's transcript
 (`GET /api/cards/{id}/sessions/{sessionID}/messages`, human auth only),
-and from coordinator chat they open the same shared session viewer by
+and from coordinator chat they open the same shared session chat tab by
 bare session id (`GET /api/session/{sessionID}/messages`, human auth
 only) without disturbing coordinator-chat state; when the upstream
 session is missing/expired both routes answer HTTP 404 with
@@ -414,8 +413,8 @@ options plus a free-text answer. While one is pending, the session header and
 composer say so (e.g. “Waiting for permission”). The sidebar inboxes remain
 available for board-wide monitoring.
 
-The shared chat header (card session modal, Coordinator Chat and the subagent
-session viewer) has an **Open in OpenCode** menu: **Open in Desktop** navigates
+The shared chat header (card session tab, Coordinator Chat and the subagent
+session tab) has an **Open in OpenCode** menu: **Open in Desktop** navigates
 to `opencode://session/<session-id>` (OpenCode Desktop 2.4.4+ registers the
 `opencode` scheme; the desktop app must be connected to the same OpenCode
 server as this session, otherwise it reports "session not found"); the menu

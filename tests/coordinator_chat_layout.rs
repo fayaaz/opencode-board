@@ -4,11 +4,12 @@
 //! conversation, pushing the composer and the rest of the page around. This
 //! contract pins the layout change:
 //!
-//! - `GET /` places `#coordinator-chat-section` above the board filters and
-//!   the board columns (the top of the board area), not below them.
-//! - The section is a fixed-height frame (`height:` on the shell) and its
-//!   transcript scrolls inside that frame (`overflow-y: auto`) instead of the
-//!   page growing with every message.
+//! - `GET /` places `#chat-frame` (containing `#chat-tabs` and
+//!   `#coordinator-chat-section`) above the board filters and the board
+//!   columns (the top of the board area), not below them.
+//! - The frame is a fixed/resizable height (`height: var(--chat-frame-height,
+//!   420px)`) and the coordinator panel fills it with a scrolling transcript
+//!   (`overflow-y: auto`) instead of the page growing with every message.
 //! - The collapsible body wrapper still hides correctly when the toggle adds
 //!   the `hidden` attribute (an author `display: flex` must not defeat it).
 
@@ -79,6 +80,26 @@ fn css_rule<'a>(css: &'a str, selector: &str) -> &'a str {
     panic!("missing CSS rule for selector {selector}");
 }
 
+fn css_rule_any<'a>(css: &'a str, selectors: &[&str]) -> &'a str {
+    let mut search_from = 0;
+    while let Some(open_rel) = css[search_from..].find('{') {
+        let open = search_from + open_rel;
+        // Skip declaration blocks (the selector list is before the brace).
+        let block_start = css[..open].rfind('}').map(|p| p + 1).unwrap_or(0);
+        let selector_list = css[block_start..open].trim();
+        let matched = selector_list
+            .split(',')
+            .any(|part| selectors.contains(&part.trim()));
+        if matched {
+            if let Some(close_rel) = css[open..].find('}') {
+                return &css[open + 1..open + close_rel];
+            }
+        }
+        search_from = open + 1;
+    }
+    panic!("missing CSS rule for any of {selectors:?}");
+}
+
 fn has_declaration(block: &str, property: &str, value: &str) -> bool {
     block
         .split(';')
@@ -91,9 +112,15 @@ async fn coordinator_chat_sits_above_the_board() {
     let app = test_app().await;
     let html = get_ok_text(app, "/").await;
 
+    let frame = html
+        .find(r#"id="chat-frame""#)
+        .expect("index.html should define #chat-frame at the top of the board area");
     let chat = html
         .find(r#"id="coordinator-chat-section""#)
-        .expect("index.html should keep #coordinator-chat-section");
+        .expect("index.html should keep #coordinator-chat-section inside #chat-frame");
+    let tabs = html
+        .find(r#"id="chat-tabs""#)
+        .expect("index.html should define #chat-tabs inside #chat-frame");
     let filters = html
         .find(r#"id="board-filters""#)
         .expect("index.html should keep #board-filters");
@@ -102,8 +129,12 @@ async fn coordinator_chat_sits_above_the_board() {
         .expect("index.html should keep #board-columns");
 
     assert!(
-        chat < filters,
-        "coordinator chat must sit above the board filters (chat at {chat}, filters at {filters})"
+        tabs < chat,
+        "#chat-tabs should precede the coordinator chat panel inside #chat-frame (tabs at {tabs}, chat at {chat})"
+    );
+    assert!(
+        frame < chat && chat < filters,
+        "the top chat frame must sit above the board filters (frame at {frame}, chat at {chat}, filters at {filters})"
     );
     assert!(
         chat < columns,
@@ -114,6 +145,11 @@ async fn coordinator_chat_sits_above_the_board() {
         1,
         "there should be exactly one live coordinator chat section"
     );
+    assert_eq!(
+        html.matches(r#"id="chat-frame""#).count(),
+        1,
+        "there should be exactly one top chat frame"
+    );
 }
 
 #[tokio::test]
@@ -121,36 +157,35 @@ async fn coordinator_chat_frame_has_fixed_height_and_scrolling_transcript() {
     let app = test_app().await;
     let css = get_ok_text(app, "/style.css").await;
 
-    let section = css_rule(&css, "#coordinator-chat-section.chat-shell");
-    let height_line = section
+    let frame = css_rule(&css, ".chat-frame");
+    let height_line = frame
         .split(';')
         .map(str::trim)
         .find(|decl| decl.starts_with("height:"))
-        .unwrap_or_else(|| {
-            panic!(
-                "#coordinator-chat-section.chat-shell must declare a fixed height; rule: {section}"
-            )
-        });
+        .unwrap_or_else(|| panic!(".chat-frame must declare a fixed height; rule: {frame}"));
     let height = height_line
         .trim_start_matches("height:")
         .trim()
         .trim_end_matches(';');
-    // Resizable frame (OPENCO-58): height comes from the
-    // `--coordinator-chat-height` custom property (set by the drag /
-    // keyboard resize handle in app.js and persisted in localStorage),
-    // falling back to the original explicit 360px default and clamped
-    // between a 200px floor and 85vh so it can never cover the board.
-    assert_eq!(
-        height, "var(--coordinator-chat-height, 360px)",
-        "coordinator chat frame height should be the resizable var with a 360px default, got {height:?}"
+    // Resizable top frame (OPENCO-58 / OPENCO-177): height comes from a
+    // custom property (set by the drag / keyboard resize handle in app.js),
+    // falling back to an explicit px default and clamped between a 200px
+    // floor and 85vh so it can never cover the board.
+    assert!(
+        height.starts_with("var(--") && height.contains("px"),
+        "the top chat frame height should be a resizable var with a px fallback, got {height:?}"
     );
     assert!(
-        has_declaration(section, "min-height", "200px"),
-        "resizable coordinator chat frame needs a minimum height; rule: {section}"
+        has_declaration(frame, "min-height", "200px"),
+        "resizable chat frame needs a minimum height; rule: {frame}"
     );
     assert!(
-        has_declaration(section, "max-height", "85vh"),
-        "resizable coordinator chat frame needs a viewport-relative maximum height; rule: {section}"
+        has_declaration(frame, "max-height", "85vh"),
+        "resizable chat frame needs a viewport-relative maximum height; rule: {frame}"
+    );
+    assert!(
+        has_declaration(frame, "resize", "vertical"),
+        "the top chat frame should be vertically resizable; rule: {frame}"
     );
     let handle = css_rule(&css, ".coordinator-chat-resize-handle, .chat-resize-handle");
     assert!(
@@ -171,12 +206,25 @@ async fn coordinator_chat_frame_has_fixed_height_and_scrolling_transcript() {
         css.contains("#coordinator-chat-section .chat-shell-body-wrap[hidden]"),
         "hidden coordinator chat body must still collapse despite the flex display"
     );
-    let collapsed = css_rule(&css, "#coordinator-chat-section.chat-shell.chat-collapsed");
+    let collapsed = css_rule_any(
+        &css,
+        &[
+            ".chat-frame.chat-collapsed",
+            "#coordinator-chat-section.chat-shell.chat-collapsed",
+        ],
+    );
     assert!(
         has_declaration(collapsed, "height", "auto"),
         "collapsing the chat body should shrink the fixed frame back to its header; rule: {collapsed}"
     );
 
+    let frame_transcript = css_rule(&css, ".chat-frame .chat-shell-transcript");
+    assert!(
+        has_declaration(frame_transcript, "flex", "1")
+            && has_declaration(frame_transcript, "min-height", "0")
+            && has_declaration(frame_transcript, "overflow-y", "auto"),
+        "the top chat frame transcript should fill the frame and scroll internally; rule: {frame_transcript}"
+    );
     let transcript = css_rule(&css, "#coordinator-chat-section .coordinator-chat-messages");
     assert!(
         has_declaration(transcript, "flex", "1"),

@@ -1,8 +1,9 @@
 //! Pure quick-view helpers in `static/app.js`.
 //!
-//! The quick view ("Now" strip) renders ticket keys, an implementer/reviewer
-//! role tree with model logos and a running glow. The DOM-free decision
-//! helpers live between two marker comments in `static/app.js`:
+//! The quick-view helpers render ticket keys, an implementer/reviewer role
+//! tree with model logos and a running glow directly on ticket cards (the
+//! old "Now" strip is gone). The DOM-free decision helpers live between two
+//! marker comments in `static/app.js`:
 //!
 //! ```text
 //! // BEGIN quick-view-pure
@@ -72,8 +73,9 @@ fn quick_view_pure_helpers_contract() {
 
     let block = extract_pure_block(&source);
 
-    // The helpers must be wired into the now-strip renderer, not just
-    // defined: definition + at least one call site.
+    // The helpers must be wired into the ticket-card indicator renderer
+    // (renderCard / card indicator renderer), not just defined: definition +
+    // at least one call site.
     for name in [
         "quickViewTicketKey(",
         "quickViewTree(",
@@ -84,10 +86,14 @@ fn quick_view_pure_helpers_contract() {
         let count = source.matches(name).count();
         assert!(
             count >= 2,
-            "static/app.js must call {name} from renderBoardNowStrip (definition + call \
-             site), found {count} occurrence(s)"
+            "static/app.js must call {name} from the card indicator renderer \
+             (definition + call site), found {count} occurrence(s)"
         );
     }
+    assert!(
+        !source.contains("renderBoardNowStrip") && !source.contains("board-now-strip"),
+        "static/app.js should no longer render the removed in-play now strip"
+    );
 
     let harness = format!("{block}\n{HARNESS_JS}\n");
     let harness_path = unique_harness_path();

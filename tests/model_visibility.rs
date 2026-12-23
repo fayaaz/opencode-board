@@ -473,8 +473,6 @@ struct Setup {
     app: Router,
     cookie: String,
     #[allow(dead_code)]
-    root: PathBuf,
-    #[allow(dead_code)]
     dir: PathBuf,
     project_id: String,
     db_url: String,
@@ -530,7 +528,6 @@ async fn setup() -> Setup {
     Setup {
         app,
         cookie,
-        root,
         dir,
         project_id,
         db_url,

@@ -422,11 +422,24 @@ async fn card_drawer_is_modal_dialog_with_backdrop_and_preview_default() {
         "#drawer-delete-btn should keep class=\"danger\"; tag was {delete_tag:?}"
     );
 
-    // The session viewer keeps its own modal dialog semantics.
+    // The session viewer is now a non-modal tab panel/region inside the
+    // top #chat-frame, not a second dialog competing with the card drawer.
     let viewer_tag = tag_containing_id(&body, "session-viewer");
     assert!(
-        viewer_tag.contains(r#"role="dialog""#) && viewer_tag.contains(r#"aria-modal="true""#),
-        "#session-viewer should stay role=\"dialog\" aria-modal=\"true\"; tag was {viewer_tag:?}"
+        (viewer_tag.contains(r#"role="region""#) || viewer_tag.contains(r#"role="tabpanel""#))
+            && !viewer_tag.contains(r#"role="dialog""#)
+            && !viewer_tag.contains(r#"aria-modal="true""#),
+        "#session-viewer should be a non-modal tab panel/region; tag was {viewer_tag:?}"
+    );
+    let frame_pos = body
+        .find(r#"id="chat-frame""#)
+        .expect("#chat-frame should exist");
+    let viewer_pos = body
+        .find(r#"id="session-viewer""#)
+        .expect("#session-viewer should exist");
+    assert!(
+        frame_pos < viewer_pos,
+        "#session-viewer should live inside the top #chat-frame"
     );
 }
 

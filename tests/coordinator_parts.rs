@@ -452,8 +452,6 @@ async fn get_text(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, 
 struct Setup {
     app: Router,
     cookie: String,
-    #[allow(dead_code)]
-    root: PathBuf,
     db_url: String,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
@@ -492,7 +490,6 @@ async fn setup_with_chat_timeout(chat_reply_timeout_secs: u64, stall: bool) -> S
     Setup {
         app,
         cookie,
-        root,
         db_url,
         project_id,
         fake,

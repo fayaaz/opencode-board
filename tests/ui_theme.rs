@@ -20,7 +20,9 @@
 //!   coordinator chat creates `.coordinator-chat-message` elements, and
 //!   `loadComments` renders `.comment-bubble` elements.
 //! - Regression guards (existing classes that must be preserved):
-//!   `sv-tool`, `comment-bubble`, `now-chip` in app.js.
+//!   `sv-tool`, `comment-bubble` in app.js, plus the OPENCO-177
+//!   `card-agent-tree` / `card-agent-node` ticket indicators and
+//!   `chat-frame` / `chat-tabs` top chat frame.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -88,6 +90,18 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
         "{uri} should contain all of {needles:?}; missing: {missing:?} \
          (body is {} chars)",
         body.chars().count()
+    );
+}
+
+fn assert_contains_none(body: &str, uri: &str, needles: &[&str]) {
+    let present: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|needle| body.contains(needle))
+        .collect();
+    assert!(
+        present.is_empty(),
+        "{uri} should NOT contain any of {needles:?}; present: {present:?}"
     );
 }
 
@@ -161,6 +175,19 @@ async fn regression_guards() {
     assert_contains_all(
         &body,
         "GET /app.js",
-        &["sv-tool", "comment-bubble", "now-chip"],
+        &[
+            "sv-tool",
+            "comment-bubble",
+            "chat-frame",
+            "chat-tabs",
+            "card-agent-tree",
+            "card-agent-node",
+            "card-agent-running-dot",
+        ],
+    );
+    assert_contains_none(
+        &body,
+        "GET /app.js",
+        &["board-now-strip", "now-chip", "now-agent-node"],
     );
 }

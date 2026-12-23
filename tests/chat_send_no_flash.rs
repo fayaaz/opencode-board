@@ -553,7 +553,7 @@ function __resetSession(oldMsg) {
     "session-chat-stop-btn", "session-chat-waiting-note",
     "session-permissions", "session-inline-questions",
     "session-viewer-nav", "session-viewer-back-btn",
-    "session-viewer-nav-title", "session-chat-backdrop",
+    "session-viewer-nav-title", "chat-tabs", "chat-tab-coordinator",
     "session-jump-latest", "session-viewer-jump-latest",
     "session-chat-queue", "session-chat-attach-chips", "app-message",
   ]);

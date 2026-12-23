@@ -415,8 +415,6 @@ struct Setup {
     /// Board SQLite URL, for rebuilding the board app and forcing
     /// preconditions (backdated timestamps, crashed finalizing leases).
     db_url: String,
-    #[allow(dead_code)]
-    root: PathBuf,
     _dir: PathBuf,
 }
 
@@ -482,7 +480,6 @@ async fn setup(chat_reply_timeout_secs: u64, observe_turns: bool, reply_text: &s
         fake,
         fake_url,
         db_url,
-        root,
         _dir: dir,
     }
 }

@@ -74,6 +74,18 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
     );
 }
 
+fn assert_contains_none(body: &str, uri: &str, needles: &[&str]) {
+    let present: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|needle| body.contains(needle))
+        .collect();
+    assert!(
+        present.is_empty(),
+        "{uri} should NOT contain any of {needles:?}; present: {present:?}"
+    );
+}
+
 async fn assets() -> (String, String, String) {
     let app = test_app().await;
     let index = get_text(app.clone(), "/").await;
@@ -202,6 +214,42 @@ async fn revert_chat_message_hook() {
             "/coordinator-chat/sessions/",
             "setMessage",
             "e.message",
+        ],
+    );
+}
+
+/// OPENCO-177: the per-message fork/revert hooks remain functional in the
+/// single-page top chat frame (coordinator tab + session tabs); no modal
+/// backdrop/dialog flow remains to gate access to them.
+#[tokio::test]
+async fn chat_message_actions_work_in_top_tab_frame() {
+    let (index, js, _css) = assets().await;
+    assert_contains_all(
+        &index,
+        "GET / (index.html)",
+        &[r#"id="chat-frame""#, r#"id="chat-tabs""#],
+    );
+    assert_contains_none(
+        &index,
+        "GET / (index.html)",
+        &[
+            r#"id="session-chat-modal""#,
+            r#"id="session-chat-backdrop""#,
+        ],
+    );
+    assert_contains_none(
+        &js,
+        "GET /app.js",
+        &["session-chat-modal", "session-chat-backdrop"],
+    );
+    assert_contains_all(
+        &js,
+        "GET /app.js",
+        &[
+            "renderChatTabs",
+            "activateChatTab",
+            "sessionMessageElement",
+            "chatMessageActions",
         ],
     );
 }

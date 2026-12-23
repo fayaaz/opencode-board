@@ -279,15 +279,22 @@ async fn coordinator_project_switch_resets_stream_caches() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Closing the session modal clears stream caches
+// 10. Closing a session chat tab clears stream caches
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn close_session_viewer_resets_stream_caches() {
+async fn close_session_tab_resets_stream_caches() {
     let app = test_app().await;
     let body = get_ok_text(app, "/app.js").await;
-    let region = function_region(&body, "closeSessionViewer");
-    assert_contains_all(region, "closeSessionViewer", &["resetChatStreamCaches"]);
+    let (name, region) = if body.contains("function closeChatTab(") {
+        ("closeChatTab", function_region(&body, "closeChatTab"))
+    } else {
+        (
+            "closeSessionViewer",
+            function_region(&body, "closeSessionViewer"),
+        )
+    };
+    assert_contains_all(region, name, &["resetChatStreamCaches"]);
 }
 
 // ---------------------------------------------------------------------------
