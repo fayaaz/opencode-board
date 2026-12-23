@@ -163,7 +163,7 @@ async fn setup_spawned() -> Setup {
         listener.local_addr().expect("listener addr").port()
     );
 
-    let mut config = Config::for_test(&db_url);
+    let config = Config::for_test(&db_url);
     let app = build_app(config).await.expect("build_app should succeed");
 
     let serve_app = app.clone();

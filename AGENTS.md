@@ -118,7 +118,13 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
    (built-in `build` unless overridden). The Project settings UI edits
    `default_agent` (`build (built-in default)` plus project agents), and the
    new-card drawer preselects and clearly displays the project default pinned
-   agent (default built-in `build`).
+   agent (default built-in `build`). Per-project `ticket_start.max_in_progress`
+   (default unset/null = unlimited; positive integer >= 1) caps active
+   tickets project-wide across all agents: while N cards are `in_progress`
+   or `ready` with a session (pending acceptance), dispatch leaves further
+   Ready cards queued without a session; N=1 is strictly serial. The cap is
+   checked per Ready card before agent selection, applies per project
+   independently, and leaves per-agent `max_concurrent` behavior intact.
 3. **Reconcile** (each tick): a session seen active in this In Progress
    residency and now gone finishes the card → **Review** — but only after
    stage-0 liveness, corroborated against live session state: no
@@ -665,8 +671,13 @@ project with no configured plan keeps the local-file -> AGENTS.md ->
 inference -> ask-the-user fallback above, and ambiguous/missing
 configuration still asks (`needs-input`) rather than guessing. Separate per-project ticket-start settings
 (`ticket_start`: `worktree`, `branch`, `branch_template`, `prompt`,
-`auto_finalize`, `commit_message`, `pre_worktree_command`, `default_agent`)
-control dispatch/reconcile behavior; `pre_worktree_command` is an
+`auto_finalize`, `commit_message`, `pre_worktree_command`, `default_agent`,
+`max_in_progress`) control dispatch/reconcile behavior; `max_in_progress`
+(positive integer >= 1, or null/unset = unlimited) caps how many tickets a
+project has active at once across all agents (in_progress plus ready with a
+session / pending acceptance), checked per Ready card before agent selection
+so N=1 is strictly serial; invalid values (0, negative, fractional,
+non-numeric) are rejected with 400; `pre_worktree_command` is an
 optional freeform multiline string (default unset/`null`, no commands run)
 stored in `projects.settings_json` and editable via the project settings
 API/UI and the coordinator `update_project_settings` action; at card start

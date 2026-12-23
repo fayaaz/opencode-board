@@ -897,7 +897,7 @@ struct Setup {
     fake: Arc<Mutex<FakeState>>,
 }
 
-async fn bootstrap(root: PathBuf, worktree_dir: String, edit: impl FnOnce(&mut Config)) -> Setup {
+async fn bootstrap(_root: PathBuf, worktree_dir: String, edit: impl FnOnce(&mut Config)) -> Setup {
     let (fake_url, fake) = spawn_fake_opencode(&worktree_dir).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

@@ -2561,3 +2561,82 @@ async fn coordinator_prompt_advertises_send_to_agent_on_failure() {
          card agent, default off); missing from schema segment: {schema}"
     );
 }
+
+#[tokio::test]
+async fn chat_update_project_settings_persists_max_in_progress_and_advertises_it() {
+    let s = setup().await;
+    queue_replies(
+        &s.fake,
+        vec![
+            reply_with_actions(
+                "Configured the project-wide In Progress cap.",
+                json!([{
+                    "op": "update_project_settings",
+                    "ticket_start": { "max_in_progress": 1 }
+                }]),
+            ),
+            "Noted.".to_owned(),
+        ],
+    );
+
+    let (status, body) =
+        post_chat(&s, &s.project_id, "Only one ticket in progress at a time").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "coordinator-chat should succeed: {body}"
+    );
+    let applied = actions_applied(&body);
+    assert_eq!(applied.len(), 1, "actions_applied: {applied:?}");
+    assert_eq!(applied[0]["op"], json!("update_project_settings"));
+    assert_eq!(applied[0]["status"], json!("ok"), "applied: {applied:?}");
+    assert_eq!(
+        applied[0]["ticket_start"]["max_in_progress"],
+        json!(1),
+        "update_project_settings action result should expose max_in_progress: {applied:?}"
+    );
+
+    // First-turn priming prompt advertises the new update_project_settings key.
+    let prompts = fake_prompt_texts(&s.fake);
+    let first = prompts.first().cloned().unwrap_or_default();
+    let start = first.find("update_project_settings{").unwrap_or_else(|| {
+        panic!("coordinator prompt should advertise update_project_settings: {first}")
+    });
+    let end = first[start..]
+        .find("\nProject:")
+        .map(|offset| start + offset)
+        .unwrap_or(first.len());
+    let schema = &first[start..end];
+    assert!(
+        schema.contains("max_in_progress"),
+        "coordinator update_project_settings schema should advertise \
+         ticket_start.max_in_progress (project-wide In Progress dispatch cap); \
+         missing from schema segment: {schema}"
+    );
+
+    // Persisted via the settings API.
+    let (status, _h, settings) = get_json(
+        s.app.clone(),
+        &format!("/api/projects/{}/settings", s.project_id),
+        Some(&s.cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "GET settings: {settings}");
+    assert_eq!(
+        settings["ticket_start"]["max_in_progress"],
+        json!(1),
+        "coordinator update_project_settings must persist max_in_progress: {settings}"
+    );
+
+    // The next coordinator turn's context includes the persisted cap.
+    let (status, body2) = post_chat(&s, &s.project_id, "Confirm the cap").await;
+    assert_eq!(status, StatusCode::OK, "second chat: {body2}");
+    let prompts = fake_prompt_texts(&s.fake);
+    let second = prompts.get(1).cloned().unwrap_or_default();
+    let second_compact: String = second.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        second.contains("Project settings:") && second_compact.contains("\"max_in_progress\":1"),
+        "coordinator context should include the persisted max_in_progress cap \
+         inside the Project settings block: {second}"
+    );
+}

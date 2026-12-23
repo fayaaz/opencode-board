@@ -151,7 +151,7 @@ fn assert_contains_all(body: &str, uri: &str, needles: &[&str]) {
 /// Returns `(app, cookie, project_root, project_dir, project_id)`.
 async fn setup() -> (Router, String, PathBuf, PathBuf, String) {
     let root = temp_project_root();
-    let mut config = Config::for_test(&temp_database_url());
+    let config = Config::for_test(&temp_database_url());
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(
@@ -775,7 +775,7 @@ Late body.
 
 #[tokio::test]
 async fn agents_ui_is_read_only_directory_with_sync_and_file_errors() {
-    let mut config = Config::for_test(&temp_database_url());
+    let config = Config::for_test(&temp_database_url());
     let app = build_app(config).await.expect("build_app should succeed");
 
     let app_js = get_ok_text(app.clone(), "/app.js").await;

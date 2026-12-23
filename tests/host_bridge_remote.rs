@@ -176,8 +176,8 @@ fn execute_host_operation(operation: &str, params: &Value) -> (bool, Value, Opti
                 );
             }
             let local = Path::new(path);
-            let synthetic =
-                path.starts_with(HOST_PROJECT_ROOT) || path.trim_end_matches('/') == HOST_ANYWHERE_DIR;
+            let synthetic = path.starts_with(HOST_PROJECT_ROOT)
+                || path.trim_end_matches('/') == HOST_ANYWHERE_DIR;
             let exists = local.exists() || synthetic;
             let is_dir = local.is_dir() || synthetic;
             let is_git = local.join(".git").exists() || synthetic;

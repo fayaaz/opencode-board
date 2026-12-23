@@ -138,7 +138,7 @@ async fn get_text(app: Router, uri: &str) -> (StatusCode, String) {
 
 async fn setup() -> (Router, String, PathBuf) {
     let root = temp_project_root();
-    let mut config = Config::for_test(&temp_database_url());
+    let config = Config::for_test(&temp_database_url());
     let app = build_app(config).await.expect("build_app should succeed");
     let (status, headers, _body) = post_json(
         app.clone(),

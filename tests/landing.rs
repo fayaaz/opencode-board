@@ -1245,7 +1245,7 @@ struct Setup {
 /// Spawn the fake, build the app (optionally overriding the landing
 /// test command), and bootstrap the admin user.
 async fn bootstrap(
-    root: PathBuf,
+    _root: PathBuf,
     worktree_dir: String,
     landing_test_command: Option<&str>,
 ) -> Setup {

@@ -586,7 +586,7 @@ fn assert_contains_all(context: &str, body: &str, needles: &[&str]) {
 
 #[tokio::test]
 async fn static_assets_have_column_controls_preview_and_running_card() {
-    let mut config = Config::for_test(&temp_database_url());
+    let config = Config::for_test(&temp_database_url());
     let app = build_app(config).await.expect("build_app should succeed");
 
     // Column header controls: collapse (persisted), rename, reorder.

@@ -117,7 +117,7 @@ async fn delete_json(
 /// Returns `(app, cookie, project_root, project_dir, project_id)`.
 async fn setup() -> (Router, String, PathBuf, PathBuf, String) {
     let root = temp_project_root();
-    let mut config = Config::for_test(&temp_database_url());
+    let config = Config::for_test(&temp_database_url());
     let app = build_app(config).await.expect("build_app should succeed");
 
     let (status, headers, body) = post_json(

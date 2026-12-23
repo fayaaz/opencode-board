@@ -472,6 +472,7 @@ async fn login_cookie(app: Router) -> String {
 struct Setup {
     app: Router,
     cookie: String,
+    #[allow(dead_code)]
     root: PathBuf,
     #[allow(dead_code)]
     dir: PathBuf,

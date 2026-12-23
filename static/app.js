@@ -2513,6 +2513,7 @@ async function loadProjectSettings(projectId, options = {}) {
   setValue("project-ticket-auto-finalize", ticket.auto_finalize || "none");
   setValue("project-ticket-commit-message", ticket.commit_message || "");
   setValue("project-ticket-pre-worktree-command", ticket.pre_worktree_command || "");
+  setValue("project-ticket-max-in-progress", ticket.max_in_progress == null ? "" : ticket.max_in_progress);
   populateProjectDefaultAgentSelect(agentsForDefault, ticket.default_agent);
   setValue("project-landing-strategy", landing.strategy || "");
   const commands = Array.isArray(landing.test_commands) ? landing.test_commands : [];
@@ -2589,6 +2590,12 @@ async function saveProjectSettings(event) {
       commit_message: ($("project-ticket-commit-message")?.value || "").trim() || null,
       pre_worktree_command: ($("project-ticket-pre-worktree-command")?.value || "").trim() || null,
       default_agent: $("project-ticket-default-agent")?.value || "build",
+      max_in_progress: (() => {
+        const raw = ($("project-ticket-max-in-progress")?.value || "").trim();
+        if (!raw) return null;
+        const parsed = parseInt(raw, 10);
+        return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
+      })(),
     },
     landing: {
       strategy: $("project-landing-strategy")?.value || null,

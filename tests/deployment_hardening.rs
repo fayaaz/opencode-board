@@ -122,7 +122,12 @@ fn project_roots_allowlist_is_removed_end_to_end() {
             "{name} must not document/configure the removed BOARD_PROJECT_ROOTS allowlist"
         );
     }
-    for name in ["src/main.rs", "src/lib.rs", "src/host_bridge.rs", "tools/board"] {
+    for name in [
+        "src/main.rs",
+        "src/lib.rs",
+        "src/host_bridge.rs",
+        "tools/board",
+    ] {
         let content = read_repo_file(name);
         for forbidden in [
             "BOARD_PROJECT_ROOTS",

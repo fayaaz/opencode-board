@@ -1852,6 +1852,10 @@ struct TicketStartSettings {
     /// and preferred for unpinned cards at dispatch. The built-in `build`
     /// agent is the default and is always accepted.
     default_agent: String,
+    /// Optional project-wide cap on how many tickets may be active at once
+    /// across all agents: cards `in_progress` plus `ready` cards with a
+    /// session (pending acceptance). `None` (default) means unlimited.
+    max_in_progress: Option<i64>,
 }
 
 impl Default for TicketStartSettings {
@@ -1865,6 +1869,7 @@ impl Default for TicketStartSettings {
             commit_message: None,
             pre_worktree_command: None,
             default_agent: "build".to_owned(),
+            max_in_progress: None,
         }
     }
 }
@@ -1927,6 +1932,7 @@ impl TicketStartSettings {
             "commit_message": self.commit_message,
             "pre_worktree_command": self.pre_worktree_command,
             "default_agent": self.default_agent,
+            "max_in_progress": self.max_in_progress,
         })
     }
 
@@ -1955,6 +1961,7 @@ impl TicketStartSettings {
             "commit_message": self.commit_message,
             "pre_worktree_command": self.pre_worktree_command,
             "default_agent": self.default_agent,
+            "max_in_progress": self.max_in_progress,
         })
     }
 }
@@ -2797,6 +2804,18 @@ fn parse_default_agent_setting(value: &Value) -> Result<String, String> {
     Ok(normalize_default_agent(text).to_owned())
 }
 
+fn parse_max_in_progress_setting(value: &Value) -> Result<Option<i64>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    match value.as_i64() {
+        Some(limit) if limit >= 1 => Ok(Some(limit)),
+        _ => {
+            Err("max_in_progress must be a positive integer (>= 1) or null (unlimited)".to_owned())
+        }
+    }
+}
+
 fn normalize_ticket_start_settings(
     base: &TicketStartSettings,
     value: &Value,
@@ -2971,6 +2990,15 @@ fn normalize_ticket_start_settings(
         "agent_slug",
     ]) {
         next.default_agent = parse_default_agent_setting(raw)?;
+    }
+    if let Some(raw) = get(&[
+        "max_in_progress",
+        "max-in-progress",
+        "maxInProgress",
+        "max_active",
+        "max_active_tickets",
+    ]) {
+        next.max_in_progress = parse_max_in_progress_setting(raw)?;
     }
     Ok(next)
 }
@@ -3505,7 +3533,7 @@ const REVIEW_FIELD_KEYS: &[&str] = &[
     "reviewer",
     "human_final_gate",
 ];
-const TICKET_START_FIELD_KEYS: [&str; 44] = [
+const TICKET_START_FIELD_KEYS: [&str; 49] = [
     "worktree",
     "worktree_mode",
     "worktree_prepare",
@@ -3550,6 +3578,11 @@ const TICKET_START_FIELD_KEYS: [&str; 44] = [
     "defaultAgentId",
     "agent",
     "agent_slug",
+    "max_in_progress",
+    "max-in-progress",
+    "maxInProgress",
+    "max_active",
+    "max_active_tickets",
 ];
 const LANDING_FIELD_KEYS: [&str; 71] = [
     "strategy",
@@ -4279,6 +4312,10 @@ async fn workflow_setup_prompt_body(
         .as_deref()
         .map(|cmd| format!("{cmd:?}"))
         .unwrap_or_else(|| "null (unset; no commands run)".to_owned());
+    let max_in_progress = ticket_start
+        .max_in_progress
+        .map(|limit| limit.to_string())
+        .unwrap_or_else(|| "null".to_owned());
     format!(
         "This project's ticket workflow isn't configured yet — choose how tickets should \
          start (worktree/branch/commit behavior) and how they should land (strategy, test \
@@ -4290,7 +4327,8 @@ async fn workflow_setup_prompt_body(
          (template {template}); dispatch prompt={prompt}; auto-finalize={auto_finalize}; \
          pre_worktree_command={pre_worktree_command} (optional freeform command run in the \
          main checkout before dispatch; unset means no commands run).\n\
-         default agent={default_agent}.\n\
+         default agent={default_agent}; max_in_progress={max_in_progress} (project-wide \
+         active ticket cap across all agents; null means unlimited).\n\
          Discovered landing defaults: {landing_defaults}; clean ticket worktree {clean}; \
          at least one commit ahead of main {commits}.\n\
          Review defaults: human review (a human reviews every finished ticket in \
@@ -4303,7 +4341,7 @@ async fn workflow_setup_prompt_body(
          coordinator via the update_project_settings action): PUT /api/projects/{project_id}/settings \
          with {{\"ticket_start\":{{\"worktree\":\"opencode|none\",\"branch\":\"none|ticket\",\
          \"branch_template\":\"board/{{card_id8}}\",\"prompt\":\"none|commit\",\
-         \"auto_finalize\":\"none|commit\",\"pre_worktree_command\":\"<optional multiline command>\",\"default_agent\":\"build|<agent-slug-or-id>\"}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
+         \"auto_finalize\":\"none|commit\",\"pre_worktree_command\":\"<optional multiline command>\",\"default_agent\":\"build|<agent-slug-or-id>\",\"max_in_progress\":null}},\"landing\":{{\"strategy\":\"merge|squash|rebase-ff|\
          mark-done-only\",\"test_commands\":[\"<command>\"],\"conflict_policy\":\"<policy>\"}},\
          \"review\":{{\"mode\":\"human|ai|hybrid\",\"reviewer_agent_slug\":\"<slug>\",\
          \"reviewer_model\":\"<provider/model>\",\"request_changes\":\"human|agent|comment\",\
@@ -4321,6 +4359,7 @@ async fn workflow_setup_prompt_body(
         auto_finalize = ticket_start.auto_finalize,
         pre_worktree_command = pre_worktree_command,
         default_agent = ticket_start.default_agent,
+        max_in_progress = max_in_progress,
     )
 }
 
@@ -8431,8 +8470,7 @@ async fn sync_projects(
             Some(vcs) => vcs.eq_ignore_ascii_case("git"),
             None => match state.host_bridge {
                 HostBridgeMode::Local => {
-                    let host_ctx =
-                        HostOperationContext::for_project("", &directory);
+                    let host_ctx = HostOperationContext::for_project("", &directory);
                     host_bridge::project_probe(&state, &host_ctx, &directory)
                         .await
                         .map(|probe| probe.is_git)
@@ -14800,6 +14838,13 @@ async fn reset_card_review_generation(
     Ok(())
 }
 
+/// SQL predicate (over `cards c JOIN lists l`) matching a card that occupies
+/// a dispatch slot: In Progress, or Ready with a session (dispatched but not
+/// yet accepted). Shared by the per-agent and project-wide dispatch caps so
+/// both count the same thing.
+const ACTIVE_TICKET_PREDICATE: &str =
+    "(l.kind = 'in_progress' OR (l.kind = 'ready' AND c.session_id IS NOT NULL))";
+
 async fn coordinator_tick_inner(
     state: &AppState,
 ) -> Result<(u64, u64, u64, u64), (StatusCode, Json<Value>)> {
@@ -15736,6 +15781,23 @@ async fn coordinator_tick_inner(
             .unwrap_or_default();
         let ticket_start = project_settings.ticket_start;
 
+        // Project-wide active-ticket cap (across all agents): in_progress
+        // cards plus Ready cards with a session (pending acceptance). Re-check
+        // per Ready card so multiple dispatches in one tick obey the cap.
+        if let Some(limit) = ticket_start.max_in_progress {
+            let active_count: i64 = sqlx::query_scalar(&format!(
+                "SELECT COUNT(*) FROM cards c JOIN lists l ON l.id = c.list_id \
+                 WHERE c.project_id = ? AND {ACTIVE_TICKET_PREDICATE}"
+            ))
+            .bind(&project_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal_error)?;
+            if active_count >= limit {
+                continue;
+            }
+        }
+
         // Enabled custom agents for this project, ordered by current
         // in-progress count ASC (ties keep created_at order from the query).
         // Subagent-mode agents are not board dispatch candidates.
@@ -15754,11 +15816,10 @@ async fn coordinator_tick_inner(
                 continue;
             }
             let agent_id: String = agent_row.get("id");
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = sqlx::query_scalar(&format!(
                 "SELECT COUNT(*) FROM cards c JOIN lists l ON l.id = c.list_id \
-                 WHERE c.agent_id = ? AND (l.kind = 'in_progress' \
-                 OR (l.kind = 'ready' AND c.session_id IS NOT NULL))",
-            )
+                 WHERE c.agent_id = ? AND {ACTIVE_TICKET_PREDICATE}"
+            ))
             .bind(&agent_id)
             .fetch_one(&state.pool)
             .await
@@ -31341,7 +31402,7 @@ fn coordinator_board_delta_lines(
     }
     if previous.settings != current.settings {
         lines.push(format!(
-            "Project settings changed: {}",
+            "Project settings: changed {}",
             current.settings.to_storage_json()
         ));
     }
@@ -32050,7 +32111,7 @@ async fn post_coordinator_chat(
              unlink_cards{card_id,link_id} (remove a card link by link id; `card_id` is either card involved in the link), \
              mark_landed{card_id,landing_commit?,landing_branch?,reason?} (use when automatic landing failed but the work actually landed in another commit, e.g. merged or cherry-picked by hand: flips the card's landing pill to Landed, records the commit/branch and moves the card to Done — Approve starts the board landing job itself, it does not trigger you or the card agent to hand-land, so never promise a manual rebase/merge/push on approval; mark_landed is only this human-directed correction for work that has already landed), \
              update_landing_status{card_id,landing_status,landing_commit?,landing_branch?,reason?} (landing_status is \"landed\", \"failed\" or null to clear the pill), \
-             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,post_landing_prompt?:string,post_landing_session?:\"existing\"|\"fresh\",test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string,send_to_agent_on_failure?:bool},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs in the main checkout after a completed landing (failure logged, never rolls back), post_landing_prompt optionally sends an agent follow-up prompt via the host OpenCode service after a completed landing (post_landing_session \"existing\" default continues the card's existing implementation session preserving context, \"fresh\" explicitly opens a new OpenCode session; logged as a non-fatal post-landing-agent step with a fresh card-scoped board token restricted to allowlisted routes, never approve/landing-choice; custom/pr-only commands and post_landing_command receive BOARD_LANDING_COMMIT and BOARD_LANDING_STRATEGY), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; landing.send_to_agent_on_failure (default false) keeps landing failures as unsent human-facing comments in Review by default, and when true auto-sends the failure to the card's existing session (fresh card-scoped token, Review back to In Progress) while never auto-sending needs-input, successful or non-fatal post-landing outcomes; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
+             update_project_settings{ticket_start?:{worktree?:\"opencode\"|\"none\",branch?:\"none\"|\"ticket\",branch_template?:string,prompt?:\"none\"|\"commit\",auto_finalize?:\"none\"|\"commit\",commit_message?:string,pre_worktree_command?:string,default_agent?:string,max_in_progress?:number|null},landing?:{strategy?:\"merge\"|\"squash\"|\"rebase-ff\"|\"mark-done-only\"|\"custom\"|\"pr-only\"|null,test_commands?:[string],conflict_policy?:string,require_clean_worktree?:bool,require_commits_ahead?:bool,pre_landing_command?:string,post_landing_command?:string,post_landing_prompt?:string,post_landing_session?:\"existing\"|\"fresh\",test_working_directory?:string,dirty_main_policy?:\"block\"|\"stash\"|\"clean\",custom_command?:string,pr_command?:string,send_to_agent_on_failure?:bool},review?:{mode?:\"human\"|\"ai\"|\"hybrid\",reviewer_agent?:string,reviewer_agent_slug?:string,reviewer_provider_id?:string,reviewer_model?:string,reviewer_variant?:string,prompt?:string,context?:\"transcript\"|\"fresh\",on_request_changes?:\"auto\"|\"human\",request_changes?:\"auto\"|\"human\",max_rounds?:number,auto_approve?:bool},use_defaults?:true} (project-wide persisted configuration; defaults are permissive/no git side effects; landing strategy null/empty falls back to local .opencode/landing.md / AGENTS.md discovery and optional landing.pre_landing_command runs arbitrary shell commands in main before preflight/merge, post_landing_command runs in the main checkout after a completed landing (failure logged, never rolls back), post_landing_prompt optionally sends an agent follow-up prompt via the host OpenCode service after a completed landing (post_landing_session \"existing\" default continues the card's existing implementation session preserving context, \"fresh\" explicitly opens a new OpenCode session; logged as a non-fatal post-landing-agent step with a fresh card-scoped board token restricted to allowlisted routes, never approve/landing-choice; custom/pr-only commands and post_landing_command receive BOARD_LANDING_COMMIT and BOARD_LANDING_STRATEGY), test_working_directory overrides the landing test cwd, dirty_main_policy block/stash/clean handles overlapping dirty files in main before fast-forward, and custom/pr-only strategies run custom_command/pr_command in main instead of merging; landing.send_to_agent_on_failure (default false) keeps landing failures as unsent human-facing comments in Review by default, and when true auto-sends the failure to the card's existing session (fresh card-scoped token, Review back to In Progress) while never auto-sending needs-input, successful or non-fatal post-landing outcomes; review mode defaults to human (current human gate), ai runs an AI reviewer on Review and auto-lands approved cards when auto_approve is true, hybrid keeps final human approval; on_request_changes auto-sends feedback to the card session up to max_rounds then leaves for human; saving settings acknowledges the first-run landing/workflow setup prompts, saving a review section acknowledges the first-review review prompt, and use_defaults:true records use of discovered defaults including human review; partial updates preserve other fields; update_review_settings is an alias for review-only updates). \
              Valid list_kind values backlog,ready,in_progress,review,done,blocked.\n",
         );
         coordinator_instructions_end = Some(prompt.len());
@@ -32636,7 +32697,7 @@ async fn post_coordinator_chat(
                 // seen": keep the pre-turn settings in the persisted
                 // snapshot so a change made during this turn (by its own
                 // actions or an external edit) is surfaced once on the next
-                // turn as a compact "Project settings changed" delta
+                // turn as a compact "Project settings: changed" delta
                 // instead of being silently dropped.
                 fresh_snapshot.settings = board_snapshot.settings.clone();
             }

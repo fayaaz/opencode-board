@@ -452,6 +452,7 @@ async fn get_text(app: Router, uri: &str, cookie: Option<&str>) -> (StatusCode, 
 struct Setup {
     app: Router,
     cookie: String,
+    #[allow(dead_code)]
     root: PathBuf,
     db_url: String,
     project_id: String,

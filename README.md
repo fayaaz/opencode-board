@@ -299,6 +299,19 @@ custom candidates, the built-in `build` agent is used. Newly created cards
 without an explicit pin adopt the project default as their pinned agent
 (built-in `build` when unset).
 
+**Project-wide In Progress cap.** Independently of per-agent
+`max_concurrent`, `ticket_start.max_in_progress` caps how many tickets a
+project has active at once across **all** agents (including pinned agents
+and the built-in `build`): cards in `in_progress` plus `ready` cards with a
+session (pending acceptance). When set to `N` (positive integer >= 1),
+dispatch leaves further Ready cards queued with no session while `N` tickets
+are active; set it to `1` for strictly serial work. Unset/`null` (the
+default) means unlimited and preserves existing behavior. The cap applies
+per project independently and is editable via `GET/PUT/PATCH
+/api/projects/{id}/settings` (nested under `ticket_start` or flat
+`max_in_progress`), the Project settings UI, and the coordinator
+`update_project_settings` action.
+
 Dispatch (`dispatch_to_opencode`) then:
 
 - `POST /api/worktree` — creates a worktree named `task-<card-id-prefix>`
@@ -622,7 +635,8 @@ or `reset: ["all"]` resets sections).
     "auto_finalize": "none",
     "commit_message": null,
     "pre_worktree_command": null,
-    "default_agent": "build"
+    "default_agent": "build",
+    "max_in_progress": null
   },
   "landing": {
     "strategy": null,
@@ -728,6 +742,18 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   when no override is configured. In the Project settings UI this is the
   **Default agent** select; the new-card drawer preselects it and displays
   the resolved default in the pinned-agent hint.
+
+- `max_in_progress`: optional project-wide dispatch cap (`null`/unset by
+  default = unlimited; positive integer >= 1 otherwise). When set to `N`,
+  the coordinator does not dispatch another Ready card for that project
+  while `N` cards are `in_progress` or `ready` with a non-null `session_id`
+  (pending acceptance). The cap spans all agents (pinned custom agents,
+  project default custom agent, built-in `build`) and applies per project
+  independently; Ready cards without a session remain queued. Set `1` for
+  strictly serial work. Accepts nested `ticket_start.max_in_progress` or the
+  flat top-level `max_in_progress` alias; `0`, negative, fractional or
+  non-numeric values are rejected with `400`. The Project settings UI exposes
+  it as a number input in the Ticket start section (blank = unlimited).
 
 **Pre-dispatch preparation.** At pre-dispatch the board performs the
 structured `ticket_start` preparation above — creating the OpenCode
@@ -1922,10 +1948,13 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
   or configured default is busy still tries the other candidates, and only
   waits when all are at cap; with no default override unpinned cards go
   straight to built-in `build`, and a missing/disabled/subagent-only
-  default or pin also falls back to `build`). Dispatch failures go to
+  default or pin also falls back to `build`), or the project's
+  `ticket_start.max_in_progress` cap is reached (N cards already
+  `in_progress` or Ready-pending acceptance). Dispatch failures go to
   Blocked, so a card remaining in Ready usually means the coordinator never
   attempted it. Check `GET /api/coordinator/status`, the project's
-  `ticket_start.default_agent` setting, the logs, and try **Tick now**.
+  `ticket_start.default_agent` and `ticket_start.max_in_progress` settings,
+  the logs, and try **Tick now**.
 - **Card stuck in In Progress.** Its OpenCode session may still be active, or
   reconciliation was skipped because `/api/session/active` was unreachable.
   Check the session in OpenCode, or Interrupt the card to send it back to Ready.

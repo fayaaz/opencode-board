@@ -263,11 +263,7 @@ async fn login_cookie(app: Router) -> String {
     session_cookie_pair(&headers)
 }
 
-async fn app_with(
-    db_url: &str,
-    opencode_url: &str,
-    opencode_password: Option<&str>,
-) -> Router {
+async fn app_with(db_url: &str, opencode_url: &str, opencode_password: Option<&str>) -> Router {
     let mut config = Config::for_test(db_url);
     config.opencode_url = opencode_url.to_owned();
     config.opencode_password = opencode_password.map(str::to_owned);
@@ -425,9 +421,7 @@ async fn sync_imports_all_opencode_projects_idempotent_and_seeds_board() {
         "beta should be listed once, got: {projects:?}"
     );
     assert!(
-        projects
-            .iter()
-            .any(|p| directory_of(p) == "/etc/outside"),
+        projects.iter().any(|p| directory_of(p) == "/etc/outside"),
         "every OpenCode project should be synced, including /etc/outside, got: {projects:?}"
     );
 

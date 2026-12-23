@@ -14,7 +14,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use opencode_board::{build_app, Config};
-use std::path::PathBuf;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -24,15 +23,6 @@ fn temp_database_url() -> String {
         Uuid::new_v4()
     ));
     format!("sqlite://{}?mode=rwc", path.display())
-}
-
-fn temp_project_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-card-description-markdown-root-{}",
-        Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&root).expect("project root should be creatable");
-    std::fs::canonicalize(&root).expect("project root should canonicalize")
 }
 
 async fn get_text_unauthenticated(app: axum::Router, uri: &str) -> String {
@@ -68,7 +58,7 @@ fn render_card_source(js: &str) -> &str {
 
 #[tokio::test]
 async fn card_face_description_is_rendered_markdown() {
-    let mut config = Config::for_test(&temp_database_url());
+    let config = Config::for_test(&temp_database_url());
     let app = build_app(config).await.expect("build_app should succeed");
 
     let js = get_text_unauthenticated(app, "/app.js").await;
