@@ -1,0 +1,917 @@
+//! OPENCO-177 follow-up review changes: cross-tab state isolation in the
+//! single-page tabbed chat frame (`static/app.js`).
+//!
+//! The AI reviewer found four gaps in the committed tabbed-chat frame:
+//!
+//! 1. Inline gates (`permissions` / `questions`) were written onto active tabs
+//!    by `loadSessionMessages` but never saved/synced by
+//!    `saveActiveSessionTabState` / `syncActiveChatTabState`, and
+//!    `restoreActiveChatTab` only re-rendered the shared
+//!    `#session-permissions` / `#session-inline-questions` containers when one
+//!    of those arrays existed. Switching to a tab without gates (or closing a
+//!    tab with a pending permission) left the previous tab's Allow/Reject boxes
+//!    in the DOM; replying then targeted the wrong card's session.
+//! 2. `activateChatTab` did not clear `[data-chat-optimistic]` nodes, which
+//!    `patchChatMessageList` keeps via `data-chat-preserve`, so switching tabs
+//!    mid-send showed another tab's optimistic user bubble.
+//! 3. Tab switches did not invalidate `sessionLoadGeneration`, so an in-flight
+//!    `loadSessionMessages` / `openSessionById` could render into the shared
+//!    session body after a different tab became active; the outgoing tab was
+//!    also not marked `needsRefresh`.
+//! 4. `openSessionById` stopped the auto-refresh timer but tab activation
+//!    never restarted it; `openChatTab`'s existing-tab branch skipped
+//!    `refreshChatTabIfStale`; `renderCard` appended `.card-agent-tree` even
+//!    for cards outside In Progress.
+//!
+//! Coverage: the repo's in-process Axum `Config::for_test` + `build_app` +
+//! `oneshot` static-asset harness fetches the served `/app.js`, and a
+//! `node`/`gjs` DOM-stub harness executes the real functions from that served
+//! script (same pattern as `tests/chat_parity_card_session_optimistic.rs`),
+//! alongside function-scoped static contracts on the served JS.
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use opencode_board::{build_app, Config};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+fn temp_database_url() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "opencode-board-chat-tabs-state-isolation-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    format!("sqlite://{}?mode=rwc", path.display())
+}
+
+async fn test_app() -> Router {
+    let config = Config::for_test(&temp_database_url());
+    build_app(config).await.expect("build_app should succeed")
+}
+
+async fn served_app_js() -> String {
+    let app = test_app().await;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/app.js")
+        .body(Body::empty())
+        .expect("request should build");
+    let response = app.oneshot(request).await.expect("service should respond");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "GET /app.js should be 200 unauthenticated"
+    );
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body should be readable")
+        .to_bytes()
+        .to_vec();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Extract `function <name>(...) { ... }` with brace matching that ignores
+/// braces inside JS string literals and comments.
+fn js_function_body<'a>(js: &'a str, name: &str) -> &'a str {
+    let marker = format!("function {name}(");
+    let start = js
+        .find(&marker)
+        .unwrap_or_else(|| panic!("expected `{marker}` in /app.js"));
+    let open = start
+        + js[start..]
+            .find('{')
+            .unwrap_or_else(|| panic!("expected a body for {name}"));
+    let bytes = js.as_bytes();
+    let mut i = open;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &js[open..i + 1];
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    panic!("unterminated body for {name}");
+}
+
+fn snippet(region: &str) -> String {
+    let trimmed = region.trim();
+    if trimmed.chars().count() > 1200 {
+        format!("{}…", trimmed.chars().take(1200).collect::<String>())
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn assert_contains_all(region: &str, context: &str, needles: &[&str]) {
+    let missing: Vec<&str> = needles
+        .iter()
+        .copied()
+        .filter(|needle| !region.contains(needle))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{context} should contain all of {needles:?}; missing: {missing:?} \
+         (region excerpt:\n{})",
+        snippet(region)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// DOM-stub harness executing the real served app.js under node / gjs.
+// Adapted from tests/chat_parity_card_session_optimistic.rs.
+// ---------------------------------------------------------------------------
+
+const HARNESS_STUB: &str = r###"
+globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+function __camelData(attr) {
+  return attr.slice(5).replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
+}
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.dataset = {};
+    this.style = { setProperty: () => {}, getPropertyValue: () => "", removeProperty: () => {} };
+    this._className = "";
+    this._text = "";
+    this._html = "";
+    this._attrs = {};
+    this._first = null;
+    this.parentNode = null;
+    this.parentElement = null;
+    this.id = "";
+    this.hidden = false;
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 100;
+    this.clientHeight = 100;
+    this.nodeValue = null;
+    this.onclick = null;
+    this._listeners = {};
+    const self = this;
+    const setOf = () => new Set(self._className.split(/\s+/).filter(Boolean));
+    this.classList = {
+      add: (...cs) => { const s = setOf(); cs.forEach((c) => s.add(c)); self._className = [...s].join(" "); },
+      remove: (...cs) => { const s = setOf(); cs.forEach((c) => s.delete(c)); self._className = [...s].join(" "); },
+      toggle: (c, force) => {
+        const s = setOf();
+        if (force === undefined) { if (s.has(c)) s.delete(c); else s.add(c); }
+        else if (force) s.add(c); else s.delete(c);
+        self._className = [...s].join(" ");
+        return s.has(c);
+      },
+      contains: (c) => setOf().has(c),
+    };
+  }
+  get className() { return this._className; }
+  set className(v) { this._className = String(v || ""); }
+  get textContent() { return this._text + this.children.map((c) => c.textContent).join(""); }
+  set textContent(v) {
+    this._text = String(v == null ? "" : v);
+    this.children.forEach((c) => { c.parentNode = null; c.parentElement = null; });
+    this.children = [];
+    this._first = null;
+    if (this.tagName === "#TEXT") this.nodeValue = this._text;
+  }
+  get innerHTML() { return this._html; }
+  set innerHTML(v) {
+    this._html = String(v == null ? "" : v);
+    this.children.forEach((c) => { c.parentNode = null; c.parentElement = null; });
+    this.children = [];
+    this._first = null;
+    if (this._html === "") { this._text = ""; return; }
+    this._text = this._html.replace(/<[^>]*>/g, " ");
+    const tagM = this._html.match(/<([a-zA-Z][\w-]*)[^>]*>/);
+    if (tagM) {
+      const child = new FakeEl(tagM[1]);
+      child._html = this._html;
+      child._text = this._text;
+      const tagStr = tagM[0];
+      const clsM = tagStr.match(/class="([^"]*)"/);
+      if (clsM) child._className = clsM[1];
+      const idM = tagStr.match(/\bid="([^"]*)"/);
+      if (idM) child.id = idM[1];
+      const attrRe = /(data-[\w-]+)="([^"]*)"/g;
+      let am;
+      while ((am = attrRe.exec(tagStr)) !== null) {
+        child._attrs[am[1]] = am[2];
+        child.dataset[__camelData(am[1])] = am[2];
+      }
+      this._first = child;
+      this.children.push(child);
+      child.parentNode = this;
+      child.parentElement = this;
+    }
+  }
+  get outerHTML() {
+    if (this._html) return this._html;
+    const cls = this._className ? ' class="' + this._className + '"' : "";
+    return "<" + this.tagName.toLowerCase() + cls + ">" + this.textContent + "</" + this.tagName.toLowerCase() + ">";
+  }
+  get firstElementChild() {
+    if (this._first) return this._first;
+    for (const c of this.children) { if (c.tagName !== "#TEXT") return c; }
+    return null;
+  }
+  get firstChild() { return this.children.length ? this.children[0] : null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1] : null;
+  }
+  get previousSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i > 0 ? this.parentNode.children[i - 1] : null;
+  }
+  _detach() {
+    if (this.parentNode) {
+      const i = this.parentNode.children.indexOf(this);
+      if (i >= 0) this.parentNode.children.splice(i, 1);
+      this.parentNode = null;
+      this.parentElement = null;
+    }
+  }
+  appendChild(child) {
+    if (!child) return child;
+    if (child.tagName === "#FRAGMENT") {
+      child.children.slice().forEach((c) => this.appendChild(c));
+      return child;
+    }
+    child._detach();
+    child.parentNode = this;
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child, ref) {
+    if (!child) return child;
+    if (child === ref) return child;
+    if (child.tagName === "#FRAGMENT") {
+      child.children.slice().forEach((c) => this.insertBefore(c, ref));
+      return child;
+    }
+    child._detach();
+    child.parentNode = this;
+    child.parentElement = this;
+    if (!ref) { this.children.push(child); return child; }
+    const i = this.children.indexOf(ref);
+    if (i < 0) this.children.push(child);
+    else this.children.splice(i, 0, child);
+    return child;
+  }
+  prepend(child) { return this.insertBefore(child, this.children.length ? this.children[0] : null); }
+  removeChild(child) {
+    const i = this.children.indexOf(child);
+    if (i >= 0) { this.children.splice(i, 1); child.parentNode = null; child.parentElement = null; }
+    return child;
+  }
+  replaceChild(newChild, oldChild) {
+    const i = this.children.indexOf(oldChild);
+    this.removeChild(oldChild);
+    this.insertBefore(newChild, i >= 0 && i < this.children.length ? this.children[i] : null);
+    return oldChild;
+  }
+  after(node) { if (this.parentNode) this.parentNode.insertBefore(node, this.nextSibling); }
+  before(node) { if (this.parentNode) this.parentNode.insertBefore(node, this); }
+  remove() { this._detach(); }
+  setAttribute(k, v) {
+    this._attrs[k] = String(v);
+    if (k === "class") this.className = String(v);
+    if (k === "id") this.id = String(v);
+    if (String(k).indexOf("data-") === 0) this.dataset[__camelData(String(k))] = String(v);
+  }
+  getAttribute(k) {
+    if (k in this._attrs) return this._attrs[k];
+    if (k === "class" && this._className) return this._className;
+    if (k === "id" && this.id) return this.id;
+    if (String(k).indexOf("data-") === 0) {
+      const camel = __camelData(String(k));
+      if (camel in this.dataset) return String(this.dataset[camel]);
+    }
+    return null;
+  }
+  hasAttribute(k) {
+    if (k in this._attrs) return true;
+    if (k === "class" && this._className) return true;
+    if (k === "id" && this.id) return true;
+    if (String(k).indexOf("data-") === 0) return __camelData(String(k)) in this.dataset;
+    return false;
+  }
+  removeAttribute(k) {
+    delete this._attrs[k];
+    if (k === "class") this._className = "";
+    if (k === "id") this.id = "";
+    if (String(k).indexOf("data-") === 0) delete this.dataset[__camelData(String(k))];
+  }
+  addEventListener(type, fn) {
+    if (!this._listeners[type]) this._listeners[type] = [];
+    this._listeners[type].push(fn);
+  }
+  removeEventListener() {}
+  focus() {}
+  blur() {}
+  scrollIntoView() {}
+  click() {
+    const ev = { preventDefault: () => {}, stopPropagation: () => {}, target: this };
+    const hs = (this._listeners.click || []).slice();
+    let result;
+    for (const h of hs) { result = h(ev); }
+    if (typeof this.onclick === "function") result = this.onclick(ev);
+    return result;
+  }
+  closest(sel) {
+    let el = this;
+    while (el) {
+      const parsed = el._parseSelectorPart(String(sel).trim());
+      if (el._matchesParsed(parsed)) return el;
+      el = el.parentNode;
+    }
+    return null;
+  }
+  _walk(out) { for (const c of this.children) { out.push(c); c._walk(out); } return out; }
+  _parseSelectorPart(part) {
+    let s = String(part || "").trim();
+    let tag = null;
+    const classes = [];
+    const attrs = [];
+    let id = null;
+    const tagM = s.match(/^([a-zA-Z][\w-]*|\*)/);
+    if (tagM && tagM[1] !== "*") { tag = tagM[1]; s = s.slice(tagM[1].length); }
+    else if (tagM) { s = s.slice(1); }
+    const re = /\.([\w-]+)|#([\w-]+)|\[\s*([^\]\s=]+)(?:\s*=\s*"([^"]*)"|\s*=\s*'([^']*)'|\s*=\s*([^\]\s]+))?\s*\]|::?[a-zA-Z-]+(?:\([^)]*\))?/g;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      if (m[1]) classes.push(m[1]);
+      else if (m[2]) id = m[2];
+      else if (m[3]) attrs.push({ name: m[3], value: m[4] !== undefined ? m[4] : (m[5] !== undefined ? m[5] : m[6]) });
+    }
+    return { tag, classes, attrs, id };
+  }
+  _matchesParsed(parsed) {
+    if (parsed.tag && this.tagName !== String(parsed.tag).toUpperCase()) return false;
+    for (const c of parsed.classes) { if (!(this.classList && this.classList.contains(c))) return false; }
+    for (const a of parsed.attrs) {
+      if (a.value === undefined) { if (!this.hasAttribute(a.name)) return false; }
+      else if (this.getAttribute(a.name) !== String(a.value)) return false;
+    }
+    if (parsed.id && this.id !== parsed.id) return false;
+    return true;
+  }
+  querySelectorAll(sel) {
+    if (!sel) return [];
+    const results = [];
+    for (const rawPart of String(sel).split(",")) {
+      let part = rawPart.trim();
+      if (!part) continue;
+      let direct = false;
+      if (part.indexOf(":scope") === 0) {
+        direct = true;
+        part = part.replace(/^:scope\s*>\s*/, "").replace(/^:scope\s+/, "");
+      }
+      if (!/^\[[^\]]*\]\s*$/.test(part)) {
+        const segs = part.split(/\s*>\s*|\s+/).filter(Boolean);
+        if (segs.length > 1) { direct = false; part = segs[segs.length - 1]; }
+      }
+      const parsed = this._parseSelectorPart(part);
+      const pool = direct ? this.children.slice() : this._walk([]);
+      for (const el of pool) {
+        if (el._matchesParsed(parsed) && results.indexOf(el) < 0) results.push(el);
+      }
+    }
+    return results;
+  }
+  querySelector(sel) { const r = this.querySelectorAll(sel); return r.length ? r[0] : null; }
+  normalize() {}
+}
+const __byId = {};
+globalThis.document = {
+  createElement: (t) => new FakeEl(t),
+  createTextNode: (t) => {
+    const e = new FakeEl("#text");
+    e._text = String(t == null ? "" : t);
+    e.nodeValue = e._text;
+    return e;
+  },
+  createDocumentFragment: () => new FakeEl("#fragment"),
+  getElementById: (id) => {
+    if (!__byId[id]) { __byId[id] = new FakeEl("div"); __byId[id].id = id; }
+    return __byId[id];
+  },
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  body: new FakeEl("body"),
+  documentElement: new FakeEl("html"),
+  activeElement: null,
+  execCommand: () => false,
+};
+try { globalThis.window = globalThis; } catch (e) { /* gjs module scope */ }
+try { if (!globalThis.navigator) globalThis.navigator = { userAgent: "harness" }; } catch (e) {}
+try { globalThis.location = { href: "http://127.0.0.1/", search: "", pathname: "/" }; } catch (e) {}
+globalThis.fetch = async () => { throw new Error("no fetch configured in harness"); };
+globalThis.WebSocket = function () {};
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
+globalThis.requestAnimationFrame = (fn) => { try { fn(); } catch (e) {} return 1; };
+globalThis.matchMedia = () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} });
+globalThis.ResizeObserver = function () { return { observe: () => {}, disconnect: () => {} }; };
+globalThis.IntersectionObserver = function () { return { observe: () => {}, disconnect: () => {} }; };
+globalThis.NodeFilter = { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 3 };
+globalThis.__intervalIds = 0;
+globalThis.__intervals = {};
+globalThis.setInterval = () => { globalThis.__intervalIds += 1; return globalThis.__intervalIds; };
+globalThis.clearInterval = (id) => { globalThis.__intervals[id] = false; };
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {};
+"###;
+
+/// Shared driver utilities prepended to every scenario.
+const HARNESS_HELPERS: &str = r###"
+function __line(label, value) { console.log(label + "=" + value); }
+function __walk(el, out) { (el.children || []).forEach((c) => { out.push(c); __walk(c, out); }); return out; }
+function __all(root) { return __walk(root, []); }
+function __text(id) { return String(document.getElementById(id).textContent || ""); }
+function __gateMarkers() {
+  return {
+    perm: __text("session-permissions"),
+    questions: __text("session-inline-questions")
+  };
+}
+function __jsonResponse(data) {
+  return { ok: true, status: 200, statusText: "OK", text: async () => JSON.stringify(data) };
+}
+function __initTabs() {
+  chatTabsState = chatTabsStateInit();
+  sessionLoadGeneration = 0;
+  stopSessionViewerAutoRefresh();
+  document.getElementById("session-viewer").hidden = false;
+}
+"###;
+
+fn run_harness(js: &str, driver: &str) -> String {
+    let stripped = js
+        .replace("\nmountChatShells();\n", "\n")
+        .replace("\nsetupOpenInOpenCodeMenus();\n", "\n")
+        .replace("\nwireEvents();\n", "\n")
+        .replace("\nboot();\n", "\n");
+    let script = format!("{HARNESS_STUB}\n{stripped}\n{HARNESS_HELPERS}\n{driver}\n");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is before the unix epoch")
+        .as_nanos();
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "opencode_board_chat_tabs_state_isolation_{}_{}.js",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::write(&path, &script)
+        .unwrap_or_else(|e| panic!("failed to write harness {}: {e}", path.display()));
+
+    let run = |program: &str| -> Result<std::process::Output, std::io::Error> {
+        Command::new(program).arg(&path).output()
+    };
+    let result = match run("node") {
+        Ok(output) => output,
+        Err(e) if e.kind() == ErrorKind::NotFound => match run("gjs") {
+            Ok(output) => output,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                eprintln!("skipping DOM harness: neither `node` nor `gjs` found in PATH");
+                let _ = std::fs::remove_file(&path);
+                return String::new();
+            }
+            Err(e) => panic!("failed to spawn `gjs` for the harness: {e}"),
+        },
+        Err(e) => panic!("failed to spawn `node` for the harness: {e}"),
+    };
+    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        result.status.success(),
+        "DOM harness should run cleanly (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        result.status
+    );
+    format!("{stdout}\n{stderr}")
+}
+
+fn harness_line<'a>(output: &'a str, key: &str) -> &'a str {
+    let needle = format!("{key}=");
+    output
+        .lines()
+        .find_map(|line| line.find(&needle).map(|idx| &line[idx + needle.len()..]))
+        .unwrap_or_else(|| panic!("DOM harness did not emit `{key}`; output:\n{output}"))
+        .trim()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Inline permission/question gates must be per-tab and cleared on switch,
+//    restore and close (executable DOM harness).
+// ---------------------------------------------------------------------------
+
+const GATES_DRIVER: &str = r###"
+(async function () {
+  __initTabs();
+  const permA = { id: "perm-card-a", sessionID: "sess-a", action: "bash", message: "ALLOW_A_ONLY" };
+  const questionA = {
+    id: "quest-card-a", sessionID: "sess-a", title: "QUESTION_A_ONLY",
+    questions: [{ header: "Proceed?", question: "Confirm A", options: ["yes", "no"] }]
+  };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.indexOf("/api/cards/card-a/messages") === 0) {
+      return __jsonResponse([
+        { id: "msg-a", type: "user", text: "A transcript", time: { created: 1 } }
+      ]);
+    }
+    if (u.indexOf("/api/cards/card-a/session-permissions") === 0) return __jsonResponse([permA]);
+    if (u.indexOf("/api/opencode/questions") === 0) return __jsonResponse([questionA]);
+    return __jsonResponse([]);
+  };
+  const tabA = openChatTab({
+    id: "tab-a", kind: "session", cardId: "card-a", sessionId: "sess-a",
+    title: "A", card: { id: "card-a", session_id: "sess-a", title: "A" }
+  });
+  await loadSessionMessages("card-a");
+  __line("A_PERM_LOADED", __text("session-permissions").indexOf("ALLOW_A_ONLY") >= 0 ? "1" : "0");
+  __line("A_QUEST_LOADED", __text("session-inline-questions").indexOf("QUESTION_A_ONLY") >= 0 ? "1" : "0");
+
+  // Switching to a standalone tab without stored gates must clear inherited
+  // DOM gates instead of leaving A's Allow/Reject boxes on screen.
+  const tabB = openChatTab({
+    id: "tab-b", kind: "session", cardId: "card-b", sessionId: "sess-b",
+    title: "B"
+  });
+  __line("B_PERM_LEAK", __text("session-permissions").indexOf("ALLOW_A_ONLY") >= 0 ? "1" : "0");
+  __line("B_QUEST_LEAK", __text("session-inline-questions").indexOf("QUESTION_A_ONLY") >= 0 ? "1" : "0");
+
+  // Simulate B's gate fetch returning empty lists, then switch back to A:
+  // A's pending gates must be restored from its own saved tab state.
+  document.getElementById("session-permissions").innerHTML = "";
+  document.getElementById("session-inline-questions").innerHTML = "";
+  activateChatTab("tab-a");
+  __line("A_PERM_RESTORED", __text("session-permissions").indexOf("ALLOW_A_ONLY") >= 0 ? "1" : "0");
+  __line("A_QUEST_RESTORED", __text("session-inline-questions").indexOf("QUESTION_A_ONLY") >= 0 ? "1" : "0");
+
+  // Closing a tab with pending gates must clear both shared gate containers.
+  closeChatTab("tab-a");
+  __line("CLOSE_PERM_LEAK", __text("session-permissions").indexOf("ALLOW_A_ONLY") >= 0 ? "1" : "0");
+  __line("CLOSE_QUEST_LEAK", __text("session-inline-questions").indexOf("QUESTION_A_ONLY") >= 0 ? "1" : "0");
+})();
+"###;
+
+#[tokio::test]
+async fn inline_gates_are_per_tab_and_clear_on_switch_restore_and_close() {
+    let output = run_harness(&served_app_js().await, GATES_DRIVER);
+    if output.is_empty() {
+        return;
+    }
+    for (key, expected) in [
+        ("A_PERM_LOADED", "1"),
+        ("A_QUEST_LOADED", "1"),
+        ("A_PERM_RESTORED", "1"),
+        ("A_QUEST_RESTORED", "1"),
+        ("B_PERM_LEAK", "0"),
+        ("B_QUEST_LEAK", "0"),
+        ("CLOSE_PERM_LEAK", "0"),
+        ("CLOSE_QUEST_LEAK", "0"),
+    ] {
+        assert_eq!(
+            harness_line(&output, key),
+            expected,
+            "{key} should be {expected}; harness output:\n{output}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Static contracts on the tab state save/sync/restore/close helpers.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tab_state_helpers_persist_and_unconditionally_restore_inline_gates() {
+    let js = served_app_js().await;
+
+    for name in ["saveActiveSessionTabState", "syncActiveChatTabState"] {
+        let body = js_function_body(&js, name);
+        assert!(
+            body.contains("permissions") && body.contains("questions"),
+            "{name} must persist the active tab's inline permissions/questions; body was:\n{}",
+            snippet(body)
+        );
+    }
+
+    let restore = js_function_body(&js, "restoreActiveChatTab");
+    assert!(
+        !restore
+            .contains("if (Array.isArray(active.permissions) || Array.isArray(active.questions))"),
+        "restoreActiveChatTab must not guard gate re-rendering behind stored gate arrays \
+         (an empty/absent array must clear the shared containers); body was:\n{}",
+        snippet(restore)
+    );
+    assert!(
+        restore.contains("renderSessionPermissions(")
+            && restore.contains("renderSessionQuestions("),
+        "restoreActiveChatTab must always re-render both inline permission and question \
+         containers for the active session tab; body was:\n{}",
+        snippet(restore)
+    );
+    assert!(
+        restore.contains("active.permissions") && restore.contains("active.questions"),
+        "restoreActiveChatTab should restore the active tab's permissions/questions \
+         (with an empty fallback when absent) so a tab with no gates clears \
+         inherited DOM gates; body was:\n{}",
+        snippet(restore)
+    );
+
+    let close = js_function_body(&js, "closeChatTab");
+    assert_contains_all(
+        close,
+        "closeChatTab()",
+        &["session-permissions", "session-inline-questions"],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tab activation clears optimistic bubbles, invalidates in-flight loads,
+//    marks the outgoing tab stale and manages auto-refresh (executable).
+// ---------------------------------------------------------------------------
+
+const ACTIVATION_DRIVER: &str = r###"
+(async function () {
+  __initTabs();
+  let resolveDeferred = null;
+  const deferred = new Promise((resolve) => { resolveDeferred = resolve; });
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.indexOf("/api/cards/card-a/messages") === 0) return deferred;
+    if (u.indexOf("/api/cards/card-a/session-permissions") === 0) return __jsonResponse([]);
+    if (u.indexOf("/api/opencode/questions") === 0) return __jsonResponse([]);
+    return __jsonResponse([]);
+  };
+  const tabA = openChatTab({
+    id: "tab-a", kind: "session", cardId: "card-a", sessionId: "sess-a",
+    title: "A", card: { id: "card-a", session_id: "sess-a", title: "A" }
+  });
+  const tabB = openChatTab({
+    id: "tab-b", kind: "session", cardId: "card-b", sessionId: "sess-b",
+    title: "B", card: { id: "card-b", session_id: "sess-b", title: "B" }
+  });
+  tabA.messages = [{ id: "m-a", type: "user", text: "A_TRANSCRIPT", time: { created: 1 } }];
+  tabB.messages = [{ id: "m-b", type: "user", text: "B_TRANSCRIPT", time: { created: 2 } }];
+  activateChatTab("tab-a");
+  appendOptimisticSessionMessage("UNSENT_BUBBLE_A", []);
+  const bodyEl = document.getElementById("session-viewer-body");
+  __line("OPT_BEFORE", __all(bodyEl).filter((n) => n.hasAttribute("data-chat-optimistic")).length);
+
+  // Start an in-flight load for A, then switch to B mid-load.
+  const inflight = loadSessionMessages("card-a");
+  const genBefore = sessionLoadGeneration;
+  activateChatTab("tab-b");
+  __line("GEN_INVALIDATED", sessionLoadGeneration > genBefore ? "1" : "0");
+  __line("A_MARKED_STALE", tabA.needsRefresh === true ? "1" : "0");
+  __line("OPT_LEAK", __all(bodyEl).filter((n) => n.hasAttribute("data-chat-optimistic")).length);
+  __line("AUTO_REFRESH_SESSION", sessionViewerTimer ? "1" : "0");
+
+  resolveDeferred(__jsonResponse([
+    { id: "msg-stale-a", type: "user", text: "STALE_A_MESSAGE", time: { created: 3 } }
+  ]));
+  await inflight;
+  const bodyText = String(bodyEl.textContent || "");
+  __line("STALE_RENDER_LEAK", bodyText.indexOf("STALE_A_MESSAGE") >= 0 ? "1" : "0");
+  __line("B_TRANSCRIPT_VISIBLE", bodyText.indexOf("B_TRANSCRIPT") >= 0 ? "1" : "0");
+
+  activateChatTab("coordinator");
+  __line("AUTO_REFRESH_COORDINATOR", sessionViewerTimer ? "1" : "0");
+})();
+"###;
+
+#[tokio::test]
+async fn activating_tab_clears_optimistic_bubbles_and_invalidates_stale_loads() {
+    let output = run_harness(&served_app_js().await, ACTIVATION_DRIVER);
+    if output.is_empty() {
+        return;
+    }
+    for (key, expected) in [
+        ("OPT_BEFORE", "1"),
+        ("GEN_INVALIDATED", "1"),
+        ("A_MARKED_STALE", "1"),
+        ("OPT_LEAK", "0"),
+        ("AUTO_REFRESH_SESSION", "1"),
+        ("STALE_RENDER_LEAK", "0"),
+        ("B_TRANSCRIPT_VISIBLE", "1"),
+        ("AUTO_REFRESH_COORDINATOR", "0"),
+    ] {
+        assert_eq!(
+            harness_line(&output, key),
+            expected,
+            "{key} should be {expected}; harness output:\n{output}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Static contracts on activation/open/close race and refresh wiring.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn activation_and_open_close_invalidate_loads_and_manage_refresh() {
+    let js = served_app_js().await;
+    // The tab-switch flow (activateChatTab plus any helper it calls) must
+    // clear optimistic nodes, invalidate in-flight loads, mark the outgoing
+    // session tab stale and manage the auto-refresh timer.
+    let switch_flow = [
+        "activateChatTab",
+        "cycleChatTab",
+        "openChatTab",
+        "closeChatTab",
+        "refreshChatTabIfStale",
+    ]
+    .iter()
+    .map(|name| js_function_body(&js, name))
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert_contains_all(
+        &switch_flow,
+        "chat tab switch flow",
+        &[
+            "clearSessionChatOptimistic",
+            "sessionLoadGeneration",
+            "needsRefresh",
+            "startSessionViewerAutoRefresh",
+            "stopSessionViewerAutoRefresh",
+        ],
+    );
+
+    let open = js_function_body(&js, "openChatTab");
+    assert!(
+        open.contains("refreshChatTabIfStale"),
+        "openChatTab must call refreshChatTabIfStale when focusing an existing stale tab; \
+         body was:\n{}",
+        snippet(open)
+    );
+
+    let close = js_function_body(&js, "closeChatTab");
+    assert!(
+        close.contains("sessionLoadGeneration"),
+        "closeChatTab should invalidate in-flight loads when closing a tab; body was:\n{}",
+        snippet(close)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. openChatTab refreshes an existing stale tab (executable).
+// ---------------------------------------------------------------------------
+
+const STALE_TAB_DRIVER: &str = r###"
+(async function () {
+  __initTabs();
+  let messageFetches = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.indexOf("/api/cards/card-a/messages") === 0) {
+      messageFetches += 1;
+      return __jsonResponse([
+        { id: "fresh-a", type: "user", text: "FRESH_A", time: { created: 9 } }
+      ]);
+    }
+    if (u.indexOf("/api/cards/card-a/session-permissions") === 0) return __jsonResponse([]);
+    if (u.indexOf("/api/opencode/questions") === 0) return __jsonResponse([]);
+    return __jsonResponse([]);
+  };
+  const tabA = openChatTab({
+    id: "tab-a", kind: "session", cardId: "card-a", sessionId: "sess-a",
+    title: "A", card: { id: "card-a", session_id: "sess-a", title: "A" }
+  });
+  activateChatTab("coordinator");
+  tabA.needsRefresh = true;
+  const before = messageFetches;
+  openChatTab({ id: "tab-a" });
+  await Promise.resolve();
+  await Promise.resolve();
+  __line("STALE_CLEARED", tabA.needsRefresh === true ? "0" : "1");
+  __line("STALE_RELOAD", messageFetches > before ? "1" : "0");
+})();
+"###;
+
+#[tokio::test]
+async fn open_chat_tab_refreshes_existing_stale_tab() {
+    let output = run_harness(&served_app_js().await, STALE_TAB_DRIVER);
+    if output.is_empty() {
+        return;
+    }
+    for (key, expected) in [("STALE_CLEARED", "1"), ("STALE_RELOAD", "1")] {
+        assert_eq!(
+            harness_line(&output, key),
+            expected,
+            "{key} should be {expected}; harness output:\n{output}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. renderCard only shows .card-agent-tree for In Progress cards.
+// ---------------------------------------------------------------------------
+
+const AGENT_TREE_DRIVER: &str = r###"
+(function () {
+  function cardWith(listKind) {
+    return {
+      id: "card-177", title: "Tabbed chat", ticket_key: "OPENCO-177",
+      list_kind: listKind, session_id: "sess-177", session_running: listKind === "in_progress",
+      agent_slug: "build", model_id: "claude",
+      live_session_tree: [{
+        id: "sess-177", role: "implementer", agent: "build",
+        model_id: "claude", running: true,
+        children: [{ id: "child-1", role: "subagent", agent: "review", running: true }]
+      }]
+    };
+  }
+  const reviewEl = renderCard(cardWith("review"), {});
+  __line("REVIEW_TREE", __all(reviewEl).filter((n) => n.classList && n.classList.contains("card-agent-tree")).length);
+  const ipEl = renderCard(cardWith("in_progress"), {});
+  const ipTrees = __all(ipEl).filter((n) => n.classList && n.classList.contains("card-agent-tree"));
+  __line("IP_TREE", ipTrees.length);
+  __line("IP_RUNNING_DOT", ipTrees.length && ipTrees[0].innerHTML.indexOf("card-agent-running-dot") >= 0 ? "1" : "0");
+  const readyEl = renderCard(cardWith("ready"), {});
+  __line("READY_TREE", __all(readyEl).filter((n) => n.classList && n.classList.contains("card-agent-tree")).length);
+})();
+"###;
+
+#[tokio::test]
+async fn render_card_gates_agent_tree_behind_in_progress() {
+    let output = run_harness(&served_app_js().await, AGENT_TREE_DRIVER);
+    if output.is_empty() {
+        return;
+    }
+    for (key, expected) in [
+        ("REVIEW_TREE", "0"),
+        ("READY_TREE", "0"),
+        ("IP_TREE", "1"),
+        ("IP_RUNNING_DOT", "1"),
+    ] {
+        assert_eq!(
+            harness_line(&output, key),
+            expected,
+            "{key} should be {expected}; harness output:\n{output}"
+        );
+    }
+
+    let js = served_app_js().await;
+    let render_card = js_function_body(&js, "renderCard");
+    assert!(
+        render_card.contains("quickInProgress && hasAgentTreeData")
+            || render_card.contains("hasAgentTreeData && quickInProgress"),
+        "renderCard must gate `.card-agent-tree` rendering behind quickInProgress \
+         (cardIsInProgress) so non-In-Progress cards never get a stale tree; \
+         body was:\n{}",
+        snippet(render_card)
+    );
+}
