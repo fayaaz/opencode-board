@@ -1656,11 +1656,13 @@ function bindChatFind(rootId, prefix) {
 // `onMenuKey` (slash/@-mention menus) gets first refusal of every key:
 // when it consumes the event (arrows/Enter/Escape on an open menu) the
 // send path never sees it.
-function bindChatComposerKeys(inputEl, onSend, onMenuKey) {
+function bindChatComposerKeys(inputEl, onSend, onMenuKey, surface) {
   if (!inputEl || inputEl.dataset.chatKeysBound) return;
   inputEl.dataset.chatKeysBound = "1";
   inputEl.addEventListener("keydown", (event) => {
     if (onMenuKey && onMenuKey(event)) return;
+    if (surface && handleChatComposerHistoryKeydown(surface, event)) return;
+    if (surface && handleChatComposerAgentCycle(surface, event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       onSend();
@@ -2137,12 +2139,508 @@ async function executeChatShellCommand(surface, command) {
   }
 }
 
+// BEGIN chat-command-palette-pure
+// DOM-free catalog, filtering, grouping, navigation and ARIA state for the
+// board chat command palette (OpenCode TUI Ctrl+P parity). Extracted and
+// executed by tests/chat_terminal_palette.rs under node/gjs; keep it
+// self-contained (no DOM, no app.js globals).
+function chatPaletteActionsForSurface(surface) {
+  const isSession = surface === "session";
+  const navigation = [
+    {
+      id: "switch-chat-tab",
+      label: "Switch chat tab",
+      group: "Navigation",
+      shortcut: "Ctrl+Tab",
+      keywords: "tab next previous",
+    },
+  ];
+  if (!isSession) {
+    navigation.push({
+      id: "switch-coordinator-session",
+      label: "Switch coordinator session",
+      group: "Navigation",
+      shortcut: "Ctrl+Shift+S",
+      keywords: "conversation archive",
+    });
+  }
+  navigation.push(
+    { id: "refresh", label: "Refresh", group: "Navigation", shortcut: "F5", keywords: "reload" },
+    { id: "jump-latest", label: "Jump to latest", group: "Navigation", shortcut: "End", keywords: "bottom scroll" },
+    { id: "help", label: "Help", group: "Navigation", shortcut: "/help", keywords: "commands manual" }
+  );
+  const model = [
+    { id: "switch-agent", label: "Switch agent", group: "Model & agent", shortcut: "Ctrl+Shift+A", keywords: "agent" },
+    { id: "switch-model", label: "Switch model", group: "Model & agent", shortcut: "Ctrl+M", keywords: "provider variant" },
+  ];
+  const board = [
+    { id: "project-settings", label: "Project settings", group: "Board", shortcut: "Ctrl+,", keywords: "config landing ticket start review" },
+  ];
+  if (isSession) {
+    board.push({
+      id: "card-diff",
+      label: "Open card diff",
+      group: "Board",
+      shortcut: "Ctrl+Shift+D",
+      keywords: "changes patch",
+    });
+  }
+  const session = [
+    { id: "new-session", label: "New session", group: "Session", shortcut: "Ctrl+Shift+N", keywords: "clear start fresh" },
+    { id: "compact", label: "Compact conversation", group: "Session", shortcut: "/compact", keywords: "summarize context" },
+    { id: "undo", label: "Undo last message", group: "Session", shortcut: "/undo", keywords: "revert" },
+    { id: "redo", label: "Redo last message", group: "Session", shortcut: "/redo", keywords: "restore" },
+    {
+      id: "shell-mode",
+      label: "Shell mode cue",
+      group: "Session",
+      shortcut: "!",
+      keywords: "shell command terminal",
+      unsupported: true,
+      reason: "Shell mode is an OpenCode TUI feature; board chat does not execute ! shell commands.",
+    },
+    { id: "copy-session-id", label: "Copy session ID", group: "Session", shortcut: "", keywords: "clipboard" },
+    { id: "open-in-opencode", label: "Open in OpenCode", group: "Session", shortcut: "", keywords: "desktop cli" },
+  ];
+  if (isSession) {
+    session.push({
+      id: "session-info",
+      label: "Session info",
+      group: "Session",
+      shortcut: "",
+      keywords: "metadata details",
+    });
+  }
+  const tui = [
+    {
+      id: "tui-theme",
+      label: "Change TUI theme",
+      group: "TUI",
+      shortcut: "",
+      keywords: "theme colour color",
+      unsupported: true,
+      reason: "TUI-only action: OpenCode TUI themes do not apply in the board's embedded web UI.",
+    },
+  ];
+  return navigation.concat(model, board, session, tui);
+}
+
+function chatPaletteFilterActions(actions, query) {
+  const list = Array.isArray(actions) ? actions : [];
+  const normalized = String(query == null ? "" : query).trim().toLowerCase();
+  if (!normalized) return list.slice();
+  const terms = normalized.split(" ").filter(Boolean);
+  return list.filter((action) => {
+    if (!action) return false;
+    const haystack = [action.id, action.label, action.group, action.keywords]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return terms.every((term) => haystack.indexOf(term) >= 0);
+  });
+}
+
+function chatPaletteGroupActions(actions) {
+  const list = Array.isArray(actions) ? actions : [];
+  const groups = [];
+  const indexByGroup = {};
+  for (let i = 0; i < list.length; i += 1) {
+    const action = list[i];
+    if (!action) continue;
+    const label = String(action.group || "Actions");
+    if (!Object.prototype.hasOwnProperty.call(indexByGroup, label)) {
+      indexByGroup[label] = groups.length;
+      groups.push({ group: label, items: [] });
+    }
+    groups[indexByGroup[label]].items.push(action);
+  }
+  return groups;
+}
+
+function chatPaletteNavigate(index, key, count, pageSize) {
+  const total = Number(count);
+  if (!isFinite(total) || total <= 0) return -1;
+  const size = Math.floor(total);
+  if (size <= 0) return -1;
+  let page = Number(pageSize);
+  if (!isFinite(page) || page < 1) page = 8;
+  page = Math.floor(page);
+  const raw = Number(index);
+  const current = isFinite(raw) ? Math.floor(raw) : -1;
+  if (key === "ArrowDown") {
+    if (current < 0) return 0;
+    return (Math.min(current, size - 1) + 1) % size;
+  }
+  if (key === "ArrowUp") {
+    if (current < 0) return size - 1;
+    const clamped = Math.min(current, size - 1);
+    return (clamped - 1 + size) % size;
+  }
+  if (key === "Home") return 0;
+  if (key === "End") return size - 1;
+  if (key === "PageDown") {
+    const base = current < 0 ? 0 : Math.min(current, size - 1);
+    return Math.min(size - 1, base + page);
+  }
+  if (key === "PageUp") {
+    const base = current < 0 ? size - 1 : Math.min(current, size - 1);
+    return Math.max(0, base - page);
+  }
+  return current;
+}
+
+function chatPaletteAriaState(listId, count, activeIndex, open) {
+  const id = String(listId == null ? "" : listId);
+  let total = Number(count);
+  if (!isFinite(total) || total < 0) total = 0;
+  total = Math.floor(total);
+  const optionIds = [];
+  for (let i = 0; i < total; i += 1) optionIds.push(id + "-option-" + i);
+  const expanded = !!open && total > 0;
+  let activeDescendant = "";
+  if (expanded) {
+    let raw = Number(activeIndex);
+    if (!isFinite(raw)) raw = 0;
+    raw = raw < 0 ? Math.ceil(raw) : Math.floor(raw);
+    const wrapped = ((raw % total) + total) % total;
+    activeDescendant = id + "-option-" + wrapped;
+  }
+  return { expanded: expanded, activeDescendant: activeDescendant, optionIds: optionIds };
+}
+// END chat-command-palette-pure
+
+// BEGIN chat-prompt-history-pure
+// DOM-free prompt-history scoping/navigation and primary-agent cycling
+// helpers shared by the coordinator and card-session composers. Extracted
+// and executed by tests/chat_terminal_keyboard_ui.rs under node/gjs; keep
+// this block self-contained (no DOM, no app.js globals).
+function chatPromptHistoryKey(scope) {
+  if (!scope || typeof scope !== "object") return null;
+  const surface = String(scope.surface || "");
+  if (surface === "coordinator") {
+    const projectId = String(scope.projectId || "");
+    if (!projectId) return null;
+    const sessionId = scope.coordinatorSessionId ? String(scope.coordinatorSessionId) : "";
+    return sessionId
+      ? "coordinator:" + projectId + ":" + sessionId
+      : "coordinator:" + projectId;
+  }
+  if (surface === "session") {
+    const cardId = String(scope.cardId || "");
+    if (!cardId) return null;
+    return "session:" + cardId;
+  }
+  return null;
+}
+
+function chatPromptHistoryPush(history, key, prompt, limit) {
+  const source = history && typeof history === "object" ? history : {};
+  const next = {};
+  Object.keys(source).forEach((name) => {
+    next[name] = Array.isArray(source[name]) ? source[name].slice() : [];
+  });
+  const text = typeof prompt === "string" ? prompt : String(prompt == null ? "" : prompt);
+  if (!key || !text.trim()) return next;
+  const cap =
+    typeof limit === "number" && isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+  const entries = Array.isArray(next[key]) ? next[key].slice() : [];
+  if (entries.length && entries[entries.length - 1] === text) {
+    next[key] = entries;
+    return next;
+  }
+  entries.push(text);
+  while (entries.length > cap) entries.shift();
+  next[key] = entries;
+  return next;
+}
+
+function chatPromptHistoryStep(state, key, entries, action, currentValue) {
+  const source = state && typeof state === "object" ? state : {};
+  const base = {
+    activeKey: typeof source.activeKey === "string" ? source.activeKey : "",
+    browsing: !!source.browsing,
+    index:
+      typeof source.index === "number" && isFinite(source.index)
+        ? Math.floor(source.index)
+        : 0,
+    draft: typeof source.draft === "string" ? source.draft : "",
+  };
+  const value =
+    typeof currentValue === "string"
+      ? currentValue
+      : (currentValue == null ? "" : String(currentValue));
+  const scope = typeof key === "string" ? key : "";
+  const list = Array.isArray(entries) ? entries : [];
+  const copyState = () => ({
+    activeKey: base.activeKey,
+    browsing: base.browsing,
+    index: base.index,
+    draft: base.draft,
+  });
+  if (action === "ArrowUp") {
+    if (!scope || list.length === 0) {
+      return { state: copyState(), value, handled: false };
+    }
+    const browsingSame = base.browsing && base.activeKey === scope;
+    if (!browsingSame) {
+      if (value !== "" && base.activeKey !== scope) {
+        const blocked = copyState();
+        blocked.draft = value;
+        return { state: blocked, value, handled: false };
+      }
+      const next = {
+        activeKey: scope,
+        browsing: true,
+        index: list.length - 1,
+        // Capture the composer's current text as the draft to restore. Preserve
+        // a previously stashed draft only when no scope has been recorded yet
+        // (the composer was cleared after a non-hijacked ArrowUp); never carry
+        // a draft over from a different scope.
+        draft: !base.activeKey && value === "" ? base.draft : value,
+      };
+      return { state: next, value: String(list[next.index]), handled: true };
+    }
+    const nextIndex = Math.max(0, Math.min(list.length - 1, base.index - 1));
+    return {
+      state: {
+        activeKey: scope,
+        browsing: true,
+        index: nextIndex,
+        draft: base.draft,
+      },
+      value: String(list[nextIndex]),
+      handled: true,
+    };
+  }
+  if (action === "ArrowDown") {
+    if (!base.browsing || base.activeKey !== scope) {
+      return { state: copyState(), value, handled: false };
+    }
+    if (list.length === 0) {
+      const exited = copyState();
+      exited.browsing = false;
+      exited.index = 0;
+      return { state: exited, value: base.draft, handled: true };
+    }
+    if (base.index < list.length - 1) {
+      const nextIndex = base.index + 1;
+      return {
+        state: {
+          activeKey: scope,
+          browsing: true,
+          index: nextIndex,
+          draft: base.draft,
+        },
+        value: String(list[nextIndex]),
+        handled: true,
+      };
+    }
+    return {
+      state: { activeKey: scope, browsing: false, index: 0, draft: base.draft },
+      value: base.draft,
+      handled: true,
+    };
+  }
+  if (action === "Escape") {
+    if (!base.browsing || base.activeKey !== scope) {
+      return { state: copyState(), value, handled: false };
+    }
+    return {
+      state: { activeKey: scope, browsing: false, index: 0, draft: base.draft },
+      value: base.draft,
+      handled: true,
+    };
+  }
+  return { state: copyState(), value, handled: false };
+}
+
+function chatAgentCycleOptions(options, currentValue, direction) {
+  const source = Array.isArray(options) ? options : [];
+  const values = [];
+  source.forEach((option) => {
+    if (!option) return;
+    if (option.disabled) return;
+    const value = String(option.value || "");
+    if (!value) return;
+    values.push(value);
+  });
+  if (values.length === 0) return null;
+  const step = Number(direction) < 0 ? -1 : 1;
+  const current = String(currentValue == null ? "" : currentValue);
+  const index = values.indexOf(current);
+  if (index < 0) return step > 0 ? values[0] : values[values.length - 1];
+  const nextIndex = (index + step + values.length) % values.length;
+  return values[nextIndex];
+}
+// END chat-prompt-history-pure
+
+const CHAT_PROMPT_HISTORY_STORAGE_KEY = "opencode-board-chat-history";
+const CHAT_PROMPT_HISTORY_LIMIT = 50;
+let chatPromptHistory = {};
+const chatPromptHistoryState = {
+  coordinator: { activeKey: "", browsing: false, index: 0, draft: "" },
+  session: { activeKey: "", browsing: false, index: 0, draft: "" },
+};
+
+function loadChatPromptHistoryFromStorage() {
+  try {
+    const raw = localStorage.getItem(CHAT_PROMPT_HISTORY_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    Object.keys(parsed).forEach((key) => {
+      if (!key || !Array.isArray(parsed[key])) return;
+      const entries = parsed[key]
+        .filter((entry) => typeof entry === "string" && entry.trim() !== "")
+        .slice(-CHAT_PROMPT_HISTORY_LIMIT);
+      if (entries.length > 0) chatPromptHistory[key] = entries;
+    });
+  } catch (e) { /* storage unavailable or corrupted: in-memory history only */ }
+}
+
+function saveChatPromptHistory() {
+  try {
+    localStorage.setItem(
+      CHAT_PROMPT_HISTORY_STORAGE_KEY,
+      JSON.stringify(chatPromptHistory)
+    );
+  } catch (e) { /* storage unavailable: in-memory history only */ }
+}
+
+function chatComposerHistoryScope(surface) {
+  if (surface === "session") {
+    const cardId =
+      activeSessionChatCardId() ||
+      (currentCard && currentCard.id) ||
+      lastSessionCardId ||
+      "";
+    return chatPromptHistoryKey({ surface: "session", cardId: cardId });
+  }
+  return chatPromptHistoryKey({
+    surface: "coordinator",
+    projectId: currentProjectId || "",
+    coordinatorSessionId: activeCoordinatorSessionId || "",
+  });
+}
+
+function recordChatPromptHistory(key, text) {
+  if (!key) return;
+  const trimmed = typeof text === "string" ? text : String(text == null ? "" : text);
+  if (!trimmed.trim()) return;
+  chatPromptHistory = chatPromptHistoryPush(
+    chatPromptHistory,
+    key,
+    trimmed,
+    CHAT_PROMPT_HISTORY_LIMIT
+  );
+  saveChatPromptHistory();
+}
+
+function resetChatPromptHistoryState(surface) {
+  const blank = (scopeKey) => ({
+    activeKey: scopeKey || "",
+    browsing: false,
+    index: 0,
+    draft: "",
+  });
+  if (surface && chatPromptHistoryState[surface]) {
+    chatPromptHistoryState[surface] = blank(chatComposerHistoryScope(surface));
+    return;
+  }
+  chatPromptHistoryState.coordinator = blank("");
+  chatPromptHistoryState.session = blank("");
+}
+
+function handleChatComposerHistoryKeydown(surface, event) {
+  if (!event || event.isComposing) return false;
+  if (chatCommandPaletteState.open) return false;
+  if (!chatShellModeStateFor(surface).historyEnabled) return false;
+  const menu = chatComposerMenus[surface];
+  const menuEl = chatComposerMenuEl(surface);
+  const menuOpen =
+    !!menuEl &&
+    !menuEl.hidden &&
+    !!menu &&
+    Array.isArray(menu.items) &&
+    menu.items.length > 0;
+  if (menuOpen) return false;
+  const key = event.key;
+  if (key !== "ArrowUp" && key !== "ArrowDown" && key !== "Escape") return false;
+  const input = chatComposerInputEl(surface);
+  if (!input) return false;
+  const scopeKey = chatComposerHistoryScope(surface);
+  if (!scopeKey) return false;
+  const entries = Array.isArray(chatPromptHistory[scopeKey])
+    ? chatPromptHistory[scopeKey]
+    : [];
+  const state =
+    chatPromptHistoryState[surface] ||
+    { activeKey: "", browsing: false, index: 0, draft: "" };
+  const result = chatPromptHistoryStep(state, scopeKey, entries, key, input.value);
+  chatPromptHistoryState[surface] = result.state;
+  if (!result.handled) return false;
+  event.preventDefault();
+  input.value = result.value;
+  if (surface === "session") {
+    if (typeof updateSessionComposerState === "function") updateSessionComposerState();
+  } else if (typeof updateCoordinatorComposerState === "function") {
+    updateCoordinatorComposerState();
+  }
+  return true;
+}
+
+function handleChatComposerAgentCycle(surface, event) {
+  if (!event || !event.shiftKey || event.key !== "Tab") return false;
+  event.preventDefault();
+  if (surface === "coordinator") {
+    const select = $("chat-agent-select");
+    if (!select) {
+      setMessage("No Coordinator Chat agent selector is available.");
+      return true;
+    }
+    const options = Array.from(select.options || []).map((option) => ({
+      value: String(option.value || ""),
+      disabled: !!option.disabled,
+    }));
+    const next = chatAgentCycleOptions(options, String(select.value || ""), 1);
+    if (!next) {
+      setMessage("No enabled Coordinator Chat agent is available to cycle to.");
+      return true;
+    }
+    select.value = next;
+    const saveBtn = $("chat-model-save-btn");
+    if (saveBtn) saveBtn.click();
+    setMessage("Coordinator Chat agent: " + next);
+    return true;
+  }
+  if (surface === "session") {
+    setMessage(
+      "Shift+Tab agent cycling is only available in Coordinator Chat; " +
+        "card session agent switching is not supported."
+    );
+    return true;
+  }
+  setMessage("Shift+Tab agent cycling is only available in Coordinator Chat.");
+  return true;
+}
+
+loadChatPromptHistoryFromStorage();
+
+const chatCommandPaletteState = {
+  open: false,
+  surface: "coordinator",
+  query: "",
+  index: 0,
+  items: [],
+};
+
+
 const chatComposerMenus = {
   coordinator: { items: [], index: 0, kind: null },
   session: { items: [], index: 0, kind: null },
 };
 const chatMentionRequestSeq = { coordinator: 0, session: 0 };
-const CHAT_COMPOSER_HINT_DEFAULT = "Enter to send · Shift+Enter for a new line";
+const CHAT_COMPOSER_HINT_DEFAULT = "Enter to send · Shift+Enter for a new line · Shift+Tab cycle agent · Ctrl+P command palette";
 const CHAT_COMPOSER_HINT_SLASH = "↑↓ navigate · Tab complete · Enter run · Esc close";
 const CHAT_COMPOSER_HINT_MENTION = "↑↓ navigate · Tab complete · Enter insert · Esc close";
 
@@ -2347,6 +2845,462 @@ function handleChatComposerMenuKeydown(surface, event) {
     return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Board chat command palette (OpenCode TUI Ctrl+P parity). Opened with Ctrl+P
+// for the active chat tab/surface, it searches grouped board-relevant actions,
+// reuses the existing board flows in executeChatCommandPaletteAction, and
+// explains TUI-only actions honestly via #chat-command-palette-status.
+function activeChatPaletteSurface() {
+  const active = chatTabsActive(chatTabsState);
+  if (active && active.kind === "session") return "session";
+  return "coordinator";
+}
+
+function openChatCommandPalette(surface) {
+  const palette = $("chat-command-palette");
+  if (!palette) return;
+  const chosen =
+    surface === "session" || surface === "coordinator"
+      ? surface
+      : activeChatPaletteSurface();
+  chatCommandPaletteState.open = true;
+  chatCommandPaletteState.surface = chosen;
+  chatCommandPaletteState.query = "";
+  chatCommandPaletteState.index = 0;
+  chatCommandPaletteState.items = [];
+  palette.hidden = false;
+  const statusEl = $("chat-command-palette-status");
+  if (statusEl) statusEl.textContent = "";
+  const search = $("chat-command-palette-search");
+  if (search) {
+    search.value = "";
+    search.setAttribute("aria-expanded", "true");
+  }
+  renderChatCommandPalette();
+  if (search && typeof search.focus === "function") {
+    try { search.focus(); } catch (e) { /* ignore */ }
+  }
+}
+
+function closeChatCommandPalette(options) {
+  const palette = $("chat-command-palette");
+  const opts = options || {};
+  if (palette) palette.hidden = true;
+  chatCommandPaletteState.open = false;
+  chatCommandPaletteState.query = "";
+  chatCommandPaletteState.index = 0;
+  chatCommandPaletteState.items = [];
+  const search = $("chat-command-palette-search");
+  if (search) {
+    search.setAttribute("aria-expanded", "false");
+    search.removeAttribute("aria-activedescendant");
+  }
+  if (opts.restoreFocus === false) return;
+  const surface = activeChatPaletteSurface();
+  const composer = chatComposerInputEl(surface);
+  if (composer && typeof composer.focus === "function") {
+    try { composer.focus(); } catch (e) { /* ignore */ }
+  }
+}
+
+function renderChatCommandPalette() {
+  const palette = $("chat-command-palette");
+  const listEl = $("chat-command-palette-list");
+  const searchEl = $("chat-command-palette-search");
+  if (!listEl) return;
+  const surface = chatCommandPaletteState.surface || activeChatPaletteSurface();
+  const actions = chatPaletteActionsForSurface(surface);
+  const query =
+    searchEl && searchEl.value !== undefined
+      ? searchEl.value
+      : chatCommandPaletteState.query;
+  chatCommandPaletteState.query = String(query == null ? "" : query);
+  const filtered = chatPaletteFilterActions(actions, chatCommandPaletteState.query);
+  const groups = chatPaletteGroupActions(filtered);
+  const items = [];
+  for (let g = 0; g < groups.length; g += 1) {
+    for (let i = 0; i < groups[g].items.length; i += 1) {
+      items.push(groups[g].items[i]);
+    }
+  }
+  chatCommandPaletteState.items = items;
+  if (!items.length) {
+    chatCommandPaletteState.index = -1;
+  } else if (
+    chatCommandPaletteState.index < 0 ||
+    chatCommandPaletteState.index >= items.length
+  ) {
+    chatCommandPaletteState.index = 0;
+  }
+  const open = !!(palette && !palette.hidden) && chatCommandPaletteState.open;
+  const listId = listEl.id || "chat-command-palette-list";
+  const ariaState = chatPaletteAriaState(
+    listId,
+    items.length,
+    chatCommandPaletteState.index,
+    open
+  );
+  if (searchEl) {
+    searchEl.setAttribute("aria-expanded", ariaState.expanded ? "true" : "false");
+    if (ariaState.activeDescendant) {
+      searchEl.setAttribute("aria-activedescendant", ariaState.activeDescendant);
+    } else {
+      searchEl.removeAttribute("aria-activedescendant");
+    }
+  }
+  listEl.innerHTML = "";
+  let optionIndex = 0;
+  groups.forEach((group) => {
+    const groupEl = document.createElement("div");
+    groupEl.className = "chat-palette-group";
+    groupEl.setAttribute("role", "group");
+    groupEl.setAttribute("aria-label", group.group);
+    const heading = document.createElement("div");
+    heading.className = "chat-palette-group-label";
+    heading.textContent = group.group;
+    groupEl.appendChild(heading);
+    group.items.forEach((action) => {
+      const idx = optionIndex;
+      optionIndex += 1;
+      const option = document.createElement("button");
+      option.type = "button";
+      option.id = ariaState.optionIds[idx];
+      option.className =
+        "chat-palette-option" +
+        (idx === chatCommandPaletteState.index ? " is-active" : "") +
+        (action.unsupported ? " is-unsupported" : "");
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", idx === chatCommandPaletteState.index ? "true" : "false");
+      option.setAttribute("data-chat-palette-action", action.id);
+      const label = document.createElement("span");
+      label.className = "chat-palette-label";
+      label.textContent = action.label;
+      option.appendChild(label);
+      if (action.unsupported) {
+        const badge = document.createElement("span");
+        badge.className = "chat-palette-unsupported";
+        badge.textContent = "TUI-only";
+        option.appendChild(badge);
+      }
+      const shortcut = document.createElement("span");
+      shortcut.className = "chat-palette-shortcut";
+      shortcut.textContent = action.shortcut || "";
+      option.appendChild(shortcut);
+      option.addEventListener("mousedown", (event) => event.preventDefault());
+      option.addEventListener("click", () => {
+        executeChatCommandPaletteAction(action, surface);
+      });
+      groupEl.appendChild(option);
+    });
+    listEl.appendChild(groupEl);
+  });
+}
+
+function handleChatCommandPaletteKeydown(event) {
+  const palette = $("chat-command-palette");
+  if (!palette || palette.hidden) return false;
+  const key = event && event.key;
+  if (key === "Escape") {
+    event.preventDefault();
+    closeChatCommandPalette();
+    return true;
+  }
+  if (key === "Tab") {
+    const focusable = Array.from(
+      palette.querySelectorAll(
+        'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => !el.hidden && el.offsetParent !== null);
+    if (focusable.length === 0) {
+      event.preventDefault();
+      return true;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    } else if (!palette.contains(document.activeElement)) {
+      event.preventDefault();
+      first.focus();
+    }
+    return true;
+  }
+  if (
+    key === "ArrowUp" ||
+    key === "ArrowDown" ||
+    key === "Home" ||
+    key === "End" ||
+    key === "PageUp" ||
+    key === "PageDown"
+  ) {
+    event.preventDefault();
+    const items = chatCommandPaletteState.items || [];
+    chatCommandPaletteState.index = chatPaletteNavigate(
+      chatCommandPaletteState.index,
+      key,
+      items.length,
+      8
+    );
+    renderChatCommandPalette();
+    return true;
+  }
+  if (key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    const items = chatCommandPaletteState.items || [];
+    const action = items[chatCommandPaletteState.index];
+    if (action) {
+      executeChatCommandPaletteAction(
+        action,
+        chatCommandPaletteState.surface || activeChatPaletteSurface()
+      );
+    }
+    return true;
+  }
+  return false;
+}
+
+async function executeChatCommandPaletteAction(actionOrId, surfaceOverride) {
+  const surface = surfaceOverride || chatCommandPaletteState.surface || activeChatPaletteSurface();
+  const action =
+    typeof actionOrId === "string"
+      ? chatPaletteActionsForSurface(surface).find((item) => item.id === actionOrId)
+      : actionOrId;
+  if (!action || !action.id) return false;
+  const statusEl = $("chat-command-palette-status");
+  const explain = (reason) => {
+    if (statusEl) statusEl.textContent = reason;
+    setMessage(reason);
+    return false;
+  };
+  if (action.unsupported) {
+    return explain(action.reason || "TUI-only action: not available in the board chat UI.");
+  }
+  if (
+    surface === "session" &&
+    (action.id === "switch-agent" || action.id === "switch-model")
+  ) {
+    return explain(
+      action.id === "switch-agent"
+        ? "Agent switching is available in Coordinator Chat, not from a card-session tab."
+        : "Model switching is available in Coordinator Chat, not from a card-session tab."
+    );
+  }
+  if (surface === "session" && action.id === "new-session") {
+    return explain(
+      "New card sessions are started by dispatching a card; board chat cannot create a new session from a card-session tab. Use New session on the Coordinator tab for a fresh coordinator chat."
+    );
+  }
+  closeChatCommandPalette();
+  if (statusEl) statusEl.textContent = "";
+  switch (action.id) {
+    case "switch-chat-tab": {
+      const tabs = (chatTabsState.tabs || []).filter(Boolean);
+      if (tabs.length > 1) {
+        const active = chatTabsActive(chatTabsState);
+        const idx = tabs.findIndex(
+          (tab) => tab && active && String(tab.id) === String(active.id)
+        );
+        const next = tabs[(idx + 1 + tabs.length) % tabs.length];
+        if (next) {
+          activateChatTab(next.id);
+          const nextComposer = chatComposerInputEl(activeChatPaletteSurface());
+          if (nextComposer && typeof nextComposer.focus === "function") {
+            try { nextComposer.focus(); } catch (e) { /* ignore */ }
+          }
+        }
+      } else if (currentCard && currentCard.id) {
+        openChatTab(chatTabSpecForCard(currentCard));
+        const nextComposer = chatComposerInputEl(activeChatPaletteSurface());
+        if (nextComposer && typeof nextComposer.focus === "function") {
+          try { nextComposer.focus(); } catch (e) { /* ignore */ }
+        }
+      } else {
+        setMessage("Only the Coordinator chat tab is open. Open a card session to add another tab.");
+      }
+      return true;
+    }
+    case "switch-coordinator-session": {
+      const sessions = Array.isArray(coordinatorChatSessions) ? coordinatorChatSessions : [];
+      if (!sessions.length) {
+        setMessage("No coordinator chat sessions to switch to.");
+        return true;
+      }
+      const currentIdx = sessions.findIndex(
+        (item) =>
+          item &&
+          String(item.id || "") === String(activeCoordinatorSessionId || "")
+      );
+      const next = sessions[(currentIdx + 1 + sessions.length) % sessions.length];
+      if (next) await activateCoordinatorChatSession(next.id);
+      return true;
+    }
+    case "switch-agent":
+    case "switch-model": {
+      if (action.id === "switch-model") {
+        const providerEl = $("chat-provider-select");
+        const currentModelEl = $("chat-model-select");
+        populateChatModelSelect(
+          providerEl ? String(providerEl.value || "").trim() : "",
+          currentModelEl ? currentModelEl.value : ""
+        );
+      }
+      const select = $(
+        action.id === "switch-agent" ? "chat-agent-select" : "chat-model-select"
+      );
+      if (!select) {
+        setMessage(
+          "No chat " + (action.id === "switch-agent" ? "agent" : "model") + " selector is available."
+        );
+        return true;
+      }
+      const optionCount = select.options ? select.options.length : 0;
+      if (optionCount > 1) {
+        select.selectedIndex = (select.selectedIndex + 1) % optionCount;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      try { select.focus(); } catch (e) { /* ignore */ }
+      const saveBtn = $("chat-model-save-btn");
+      if (saveBtn) saveBtn.click();
+      return true;
+    }
+    case "project-settings":
+      await openProjectSettingsModal();
+      return true;
+    case "card-diff": {
+      const card = activeSessionCommandCard();
+      if (!card) {
+        setMessage("Open a card session to view its diff.");
+        return true;
+      }
+      if (!currentCard || String(currentCard.id) !== String(card.id)) {
+        await openDrawer(card);
+      }
+      const diffBtn = $("drawer-view-diff-btn");
+      if (diffBtn) diffBtn.click();
+      return true;
+    }
+    case "session-info": {
+      const panel = $("session-viewer-session-info");
+      if (panel) panel.hidden = false;
+      await loadSessionInfo();
+      return true;
+    }
+    case "refresh": {
+      if (surface === "session") {
+        // Standalone subagent view: reload by bare session id (reflects
+        // completion) without touching coordinator-chat state, matching the
+        // session viewer Refresh button.
+        if (viewedSessionId && !viewedSessionCardId) {
+          try {
+            await openSessionById(viewedSessionId);
+          } catch (e) {
+            setMessage("Failed to refresh the standalone session.");
+            return false;
+          }
+          return true;
+        }
+        const cardId =
+          activeSessionChatCardId() || lastSessionCardId || (currentCard && currentCard.id) || "";
+        if (!cardId) {
+          setMessage("No card session to refresh.");
+          return true;
+        }
+        await loadSessionMessages(cardId).catch(() => {});
+        const bodyEl = $("session-viewer-body");
+        if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+        setMessage("Refreshed session.");
+        return true;
+      }
+      if (!currentProjectId || isAllProjectsView) {
+        setMessage("Select a project first to refresh Coordinator Chat.");
+        return true;
+      }
+      await loadCoordinatorChat(currentProjectId).catch(() => {});
+      await loadBoard(currentProjectId).catch(() => {});
+      setMessage("Refreshed chat.");
+      return true;
+    }
+    case "new-session": {
+      const clearBtn = $("coordinator-chat-clear-btn");
+      if (clearBtn) clearBtn.click();
+      else setMessage("Coordinator chat New session is unavailable.");
+      return true;
+    }
+    case "compact":
+    case "undo":
+    case "redo":
+    case "help": {
+      if (surface === "session") {
+        const sessionCard = activeSessionCommandCard();
+        if (!sessionCard || !sessionCard.id) {
+          return explain("/" + action.id + " needs an open card session.");
+        }
+        if (viewedSessionId) {
+          return explain(
+            "Go back to the card session before running /" + action.id + "."
+          );
+        }
+      } else if (!currentProjectId || isAllProjectsView) {
+        return explain(
+          "Select a project first to run /" + action.id + " in Coordinator Chat."
+        );
+      }
+      await submitChatSlashCommand(surface, { name: action.id, text: "" }, []);
+      return true;
+    }
+    case "shell-mode": {
+      return explain(
+        "Shell mode is an OpenCode TUI feature; board chat does not execute ! shell commands."
+      );
+    }
+    case "copy-session-id": {
+      const sessionId = openInOpenCodeSessionId(surface);
+      if (!sessionId) {
+        setMessage("No session ID to copy yet.");
+        return true;
+      }
+      const copied = await copyChatText(sessionId);
+      setMessage(copied ? "Copied session ID." : "Copy failed.");
+      return true;
+    }
+    case "open-in-opencode": {
+      const menu =
+        document.querySelector(
+          '[data-open-in-opencode][data-surface="' + surface + '"]'
+        ) || document.querySelector("[data-open-in-opencode]");
+      if (menu) {
+        await handleOpenInOpenCodeAction(menu, "desktop");
+      } else {
+        const sessionId = openInOpenCodeSessionId(surface);
+        if (sessionId) {
+          const copied = await copyChatText(sessionId);
+          setMessage(copied ? "Copied session ID." : "No OpenCode session menu is available.");
+        } else {
+          setMessage("No OpenCode session is available to open yet.");
+        }
+      }
+      return true;
+    }
+    case "jump-latest": {
+      if (surface === "session") {
+        chatShellScrollToBottom($("session-viewer-body"));
+        setChatJumpLatestVisible("session-viewer-jump-latest", false);
+      } else {
+        chatShellScrollToBottom($("coordinator-chat-messages"));
+        setChatJumpLatestVisible("coordinator-chat-jump-latest", false);
+      }
+      return true;
+    }
+    default:
+      setMessage("Unknown chat command: " + action.id);
+      return false;
+  }
 }
 
 async function chatMentionItems(surface, query) {
@@ -5214,6 +6168,19 @@ function activeSessionChatCardId() {
   return currentCard && currentCard.id ? String(currentCard.id) : "";
 }
 
+// Card behind the active card-session tab, or null for a standalone
+// session tab (no board card). Palette/slash actions use this instead of a
+// possibly stale drawer currentCard.
+function activeSessionCommandCard() {
+  const tab = activeSessionChatTab();
+  if (tab) {
+    if (tab.card) return tab.card;
+    const id = tab.cardId || (tab.card && tab.card.id) || "";
+    return id ? { id: String(id) } : null;
+  }
+  return currentCard && currentCard.id ? currentCard : null;
+}
+
 function sessionCardForChat(cardId) {
   if (!cardId) return null;
   const tab = findChatTabByCardId(cardId);
@@ -5443,6 +6410,7 @@ function syncActiveChatTabState(expectedCardId) {
 function restoreActiveChatTab() {
   applyChatTabPanels();
   const active = chatTabsActive(chatTabsState);
+  resetChatPromptHistoryState("session");
   if (!active || active.kind !== "session") {
     // No active session tab: clear any gates inherited from the previously
     // active session in the shared container.
@@ -5666,6 +6634,7 @@ function activateChatTab(id) {
   saveActiveSessionTabState();
   saveActiveTabComposerState();
   chatTabsActivate(chatTabsState, target.id);
+  resetChatPromptHistoryState("session");
   if (switching) {
     // Composer menus and inline slash-command output are per-tab state too.
     hideChatComposerMenu("coordinator");
@@ -5725,6 +6694,7 @@ function closeChatTab(id) {
   if (closingActive) saveActiveSessionTabState();
   const closed = chatTabsClose(chatTabsState, target.id);
   if (!closed) return false;
+  resetChatPromptHistoryState("session");
   if (closingActive) {
     if (sessionUpdateReloadTimer) {
       clearTimeout(sessionUpdateReloadTimer);
@@ -6427,6 +7397,15 @@ async function submitCoordinatorChatForm() {
     await executeChatShellCommand("coordinator", shellState.command);
     return;
   }
+  const historyKey = chatPromptHistoryKey({
+    surface: "coordinator",
+    projectId: target.projectId,
+    coordinatorSessionId: target.coordinatorSessionId,
+  });
+  if (historyKey) {
+    recordChatPromptHistory(historyKey, message);
+    resetChatPromptHistoryState("coordinator");
+  }
   const files = pendingChatAttachments.slice();
   // Slash commands route to the command endpoint (known names only);
   // unknown ones are explained and the draft is kept.
@@ -7043,6 +8022,7 @@ function stashCoordinatorDraftAndClearComposer() {
 // is still cleared so no text can leak into the next project.
 function beginCoordinatorChatProjectSwitch() {
   coordinatorChatGeneration += 1;
+  resetChatPromptHistoryState("coordinator");
   if (coordinatorChatReloadTimer) {
     clearTimeout(coordinatorChatReloadTimer);
     coordinatorChatReloadTimer = null;
@@ -7103,6 +8083,7 @@ async function activateCoordinatorChatSession(localId) {
   }
   const pid = currentProjectId;
   stashCoordinatorDraftAndClearComposer();
+  resetChatPromptHistoryState("coordinator");
   resetChatStreamCaches("coordinator");
   clearCoordinatorChatProvisional();
   // The old session's inbox items must not render in the new session; the
@@ -14701,6 +15682,11 @@ async function sendSessionChat() {
   const files = pendingSessionAttachments.slice();
   if (!text && files.length === 0) return;
   const cardId = activeCard.id;
+  const historyKey = chatPromptHistoryKey({ surface: "session", cardId: cardId });
+  if (historyKey && text) {
+    recordChatPromptHistory(historyKey, text);
+    resetChatPromptHistoryState("session");
+  }
   // Slash commands route to the command endpoint (known names only);
   // unknown ones are explained and the draft is kept.
   const slash = parseChatSlashCommand(text);
@@ -16192,6 +17178,41 @@ function wireEvents() {
   renderChatTabs();
   initSessionInsightsUi();
   wireComposerStatusControls();
+  const chatCommandPaletteEl = $("chat-command-palette");
+  if (chatCommandPaletteEl) {
+    chatCommandPaletteEl.addEventListener("keydown", (event) => {
+      handleChatCommandPaletteKeydown(event);
+    });
+    const chatCommandPaletteSearchEl = $("chat-command-palette-search");
+    if (chatCommandPaletteSearchEl) {
+      chatCommandPaletteSearchEl.addEventListener("input", () => {
+        chatCommandPaletteState.query = chatCommandPaletteSearchEl.value || "";
+        chatCommandPaletteState.index = 0;
+        const statusEl = $("chat-command-palette-status");
+        if (statusEl) statusEl.textContent = "";
+        renderChatCommandPalette();
+      });
+    }
+    const chatCommandPaletteBackdropEl = $("chat-command-palette-backdrop");
+    if (chatCommandPaletteBackdropEl) {
+      chatCommandPaletteBackdropEl.addEventListener("click", () => {
+        closeChatCommandPalette();
+      });
+    }
+  }
+  document.addEventListener("keydown", (event) => {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      String(event.key || "").toLowerCase() === "p"
+    ) {
+      event.preventDefault();
+      openChatCommandPalette(activeChatPaletteSurface());
+      return;
+    }
+    if (!event.defaultPrevented) handleChatCommandPaletteKeydown(event);
+  });
   const notificationsBtn = $("notifications-btn");
   if (notificationsBtn) {
     notificationsBtn.addEventListener("click", () => toggleNotifications());
@@ -16323,10 +17344,10 @@ function wireEvents() {
   }
   const coordinatorChatInputEl = $("coordinator-chat-input");
   if (coordinatorChatInputEl) {
-    bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); }, (e) => handleChatComposerMenuKeydown("coordinator", e));
+    bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); }, (e) => handleChatComposerMenuKeydown("coordinator", e), "coordinator");
     coordinatorChatInputEl.addEventListener("keydown", (e) => { handleChatShellModeEscape("coordinator", e); });
     const coordinatorChatHint = $("coordinator-chat-hint");
-    if (coordinatorChatHint) coordinatorChatHint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
+    if (coordinatorChatHint) coordinatorChatHint.textContent = "Enter to send · Shift+Enter for a new line · Shift+Tab cycle agent · Ctrl+P command palette";
     coordinatorChatInputEl.addEventListener("input", saveCoordinatorDraft);
     coordinatorChatInputEl.addEventListener("input", () => { updateChatComposerMenu("coordinator"); });
     coordinatorChatInputEl.addEventListener("blur", () => hideChatComposerMenu("coordinator"));
@@ -17277,10 +18298,10 @@ function wireEvents() {
   }
   const sessionChatInput = $("session-chat-input");
   if (sessionChatInput) {
-    bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); }, (e) => handleChatComposerMenuKeydown("session", e));
+    bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); }, (e) => handleChatComposerMenuKeydown("session", e), "session");
     sessionChatInput.addEventListener("keydown", (e) => { handleChatShellModeEscape("session", e); });
     const sessionChatHint = $("session-chat-hint");
-    if (sessionChatHint) sessionChatHint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
+    if (sessionChatHint) sessionChatHint.textContent = "Enter to send · Shift+Enter for a new line · Shift+Tab cycle agent · Ctrl+P command palette";
     sessionChatInput.addEventListener("input", saveSessionDraft);
     sessionChatInput.addEventListener("input", () => { updateChatComposerMenu("session"); });
     sessionChatInput.addEventListener("blur", () => hideChatComposerMenu("session"));

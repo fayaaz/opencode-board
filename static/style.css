@@ -393,6 +393,7 @@ input[type="checkbox"] { width: auto; }
    resizable/fixed height with its own tab strip, scrolling transcript and
    OpenCode-terminal styling. */
 .chat-frame {
+  position: relative;
   height: var(--chat-frame-height, 420px);
   min-height: 200px;
   max-height: 85vh;
@@ -446,6 +447,32 @@ input[type="checkbox"] { width: auto; }
 .chat-frame .chat-resize-handle { flex: 0 0 12px; }
 .chat-frame.chat-collapsed .chat-resize-handle { display: none; }
 .chat-frame.chat-collapsed .chat-tab-panel { flex: 0 0 auto; }
+
+/* Chat command palette (OpenCode TUI Ctrl+P parity): searchable overlay
+   inside #chat-frame with grouped board actions, right-aligned shortcut
+   hints and a polite status line for unsupported TUI-only actions. */
+@keyframes chat-palette-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.chat-palette { position: absolute; inset: 0; z-index: 30; display: flex; align-items: flex-start; justify-content: center; padding: 12px; animation: chat-palette-in 120ms ease-out; }
+.chat-palette-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, .45); }
+.chat-palette-panel { position: relative; z-index: 1; width: min(560px, 100%); max-height: 100%; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, .45); }
+.chat-palette-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.chat-palette-title { margin: 0; font-family: var(--font-mono); font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.chat-palette-hint { font-family: var(--font-mono); font-size: 11px; color: var(--faint); }
+.chat-palette-search { width: 100%; }
+.chat-palette-group { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
+.chat-palette-group-label { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: var(--faint); padding: 2px 8px; }
+.chat-palette-list { overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 4px; }
+.chat-palette-option { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 5px 8px; color: var(--text-body); font-family: var(--font-mono); font-size: 12px; cursor: pointer; }
+.chat-palette-option:hover { background: var(--panel-2); }
+.chat-palette-option.is-active { background: var(--panel-3); border-color: var(--accent); color: var(--text); }
+.chat-palette-option.is-unsupported .chat-palette-label { color: var(--muted); }
+.chat-palette-shortcut { margin-left: auto; color: var(--faint); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; }
+.chat-palette-unsupported { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 6px; }
+.chat-palette-status { margin: 0; min-height: 1em; color: var(--muted); font-size: 12px; }
+.chat-palette[hidden] { display: none; }
 
 /* Minutes of a session transcript rendered in the shared shell. */
 .chat-message { background: transparent; border: none; padding: 0; max-width: 100%; display: flex; flex-direction: column; gap: 6px; }
@@ -730,6 +757,7 @@ body.drawer-modal-open { overflow: hidden; }
 
 @media (prefers-reduced-motion: reduce) {
   .chat-enter, .msg-enter, .drawer, .session-viewer { animation: none; }
+  .chat-palette { animation: none; transition: none; }
   .card.card-running, .card.session-running { animation: none; border-color: var(--accent); }
   button { transition: none; }
   button:active:not(:disabled) { transform: none; }

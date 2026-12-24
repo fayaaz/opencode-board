@@ -335,7 +335,7 @@
             <div id="chat-attach-chips" class="chat-attach-chips"></div>
             <div class="chat-composer-row">
               <input id="chat-attach-input" type="file" multiple aria-label="Attach files">
-              <span id="coordinator-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <span id="coordinator-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line · Shift+Tab cycle agent · Ctrl+P command palette</span>
               <button id="coordinator-chat-send-btn" type="submit">Send</button>
               <button id="coordinator-chat-interrupt-btn" type="button" hidden>Stop</button>
             </div>
@@ -410,7 +410,7 @@
             <p id="session-chat-waiting-note" class="chat-waiting-note" hidden></p>
             <div class="chat-composer-row">
               <span id="session-attach-input"><input id="session-chat-attach-input" type="file" multiple aria-label="Attach files to the session message"></span>
-              <span id="session-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line</span>
+              <span id="session-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line · Shift+Tab cycle agent · Ctrl+P command palette</span>
               <button id="session-chat-stop-btn" type="button" hidden>Stop</button>
               <button id="session-chat-send-btn" type="submit">Send</button>
             </div>
@@ -418,6 +418,20 @@
             <button id="session-chat-retry" class="chat-shell-retry chat-failed-retry" type="button" hidden>Retry</button>
           </form>
         </section>
+        <!-- Chat command palette (Ctrl+P, OpenCode TUI parity): searchable
+             overlay inside #chat-frame with grouped board actions. -->
+        <div id="chat-command-palette" class="chat-palette" hidden role="dialog" aria-modal="true" aria-labelledby="chat-command-palette-title">
+          <div id="chat-command-palette-backdrop" class="chat-palette-backdrop"></div>
+          <div class="chat-palette-panel" role="document">
+            <div class="chat-palette-header">
+              <h3 id="chat-command-palette-title" class="chat-palette-title">Chat commands</h3>
+              <span id="chat-command-palette-hint" class="chat-palette-hint" title="Ctrl+P opens the chat command palette · Esc closes" aria-label="Ctrl+P opens the chat command palette; Escape closes it">Ctrl+P</span>
+            </div>
+            <input id="chat-command-palette-search" class="chat-palette-search" type="search" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="chat-command-palette-list" aria-expanded="false" aria-label="Search chat commands" autocomplete="off" placeholder="Type a command…">
+            <div id="chat-command-palette-list" class="chat-palette-list" role="listbox" aria-label="Chat commands"></div>
+            <p id="chat-command-palette-status" class="chat-palette-status" role="status" aria-live="polite"></p>
+          </div>
+        </div>
         <div id="coordinator-chat-resize-handle" class="chat-resize-handle coordinator-chat-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Resize chat" aria-valuemin="200" aria-valuemax="900" aria-valuenow="420" tabindex="0" title="Drag to resize chat (double-click to reset)"></div>
       </div>
       <div id="board-filters" class="board-filters board-filter-bar" aria-label="Board filters">
@@ -526,7 +540,7 @@
                   <label class="chat-shell-attach" title="Attach an image">Attach
                     <input id="chat-attach-input" class="chat-shell-file" type="file" multiple>
                   </label>
-                  <span id="coordinator-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line</span>
+                  <span id="coordinator-chat-hint" class="chat-composer-hint">Enter to send · Shift+Enter for a new line · Shift+Tab cycle agent · Ctrl+P command palette</span>
                   <button id="coordinator-chat-send-btn" class="chat-shell-send" type="submit">Send</button>
                   <button id="coordinator-chat-interrupt-btn" class="chat-shell-stop" type="button" hidden>Stop</button>
                 </div>

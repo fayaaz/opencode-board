@@ -526,6 +526,27 @@ inline; failures, timeouts and kills also render the command, exit status and
 output inline. Covered by `tests/chat_shell_mode.rs` and
 `tests/chat_shell_mode_ui.rs`.
 
+### Chat keyboard shortcuts
+
+The embedded chat mirrors OpenCode tui terminal conventions wherever the web
+UI can support them, and states honestly when a tui shortcut is unavailable.
+`ctrl+p` opens the command palette for the active chat tab and `esc` closes
+it; shell mode is entered by typing a leading `!` (see "Chat shell mode" above);
+tui-only actions (such as tui theme switching) are listed in the command
+palette with an explicit "not supported" note instead of being faked.
+In Coordinator Chat, `shift+tab` cycles the enabled primary agents (skipping the default placeholder and disabled agents) and persists
+the choice through the existing Coordinator Chat model/agent save flow without
+sending a message. On a card session tab, `shift+tab` is an honest no-op: it
+does not change the Coordinator Chat agent, save settings, or send a message,
+because agent switching is not available for card sessions. The prompt history
+in both composers is walked with `up` and `down` (scoped per project/coordinator
+session or card tab so histories never leak across projects or cards), and
+`escape` or `down` past the newest entry restores the draft you were typing;
+history navigation never sends a message and is paused while the slash/@
+mention menu or command palette is open. The composer footer shows the key
+hints: `enter to send`, `shift+enter` for a new line, `shift+tab` to cycle the
+Coordinator Chat agent, and `ctrl+p` for the command palette.
+
 ### Coordinator chat sessions
 
 Each board (project) can have several coordinator chat sessions. The
