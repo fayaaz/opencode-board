@@ -454,6 +454,16 @@ class FakeEl {
     else this.children.splice(i, 0, child);
     return child;
   }
+  insertAdjacentHTML(pos, html) {
+    const host = new FakeEl("div");
+    host.innerHTML = html;
+    const child = host.firstElementChild;
+    if (!child) return;
+    if (pos === "beforeend") this.appendChild(child);
+    else if (pos === "afterbegin") this.prepend(child);
+    else if (pos === "beforebegin" && this.parentNode) this.parentNode.insertBefore(child, this);
+    else if (pos === "afterend" && this.parentNode) this.parentNode.insertBefore(child, this.nextSibling);
+  }
   prepend(child) { return this.insertBefore(child, this.children.length ? this.children[0] : null); }
   removeChild(child) {
     const i = this.children.indexOf(child);
