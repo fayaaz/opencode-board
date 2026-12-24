@@ -435,12 +435,10 @@ async fn put_json(
 struct Setup {
     app: Router,
     cookie: String,
-    root: PathBuf,
     dir: PathBuf,
     project_id: String,
     fake: Arc<Mutex<FakeState>>,
     fake_url: String,
-    worktree_dir: String,
     db_url: String,
 }
 
@@ -491,12 +489,10 @@ async fn setup() -> Setup {
     Setup {
         app,
         cookie,
-        root,
         dir,
         project_id,
         fake,
         fake_url,
-        worktree_dir,
         db_url,
     }
 }
@@ -1064,9 +1060,27 @@ async fn board_restart_leaves_no_stale_claim() {
     )
     .await;
 
+    // Seed a durable in-flight dispatch claim left behind by a dead board
+    // process (unexpired lease, so only startup reconciliation can clear it).
+    let seeded_pool = db_pool(&s).await;
+    let stale_lease = (chrono::Utc::now() + chrono::Duration::seconds(600)).to_rfc3339();
+    let seeded = sqlx::query(
+        "UPDATE cards SET dispatch_claim = ?, dispatch_claim_owner = ?, \
+         dispatch_lease_expires_at = ? WHERE id = ?",
+    )
+    .bind("stale-claim-token")
+    .bind("dead-process-owner")
+    .bind(&stale_lease)
+    .bind(&card_id)
+    .execute(&seeded_pool)
+    .await
+    .expect("seeding stale dispatch claim should succeed");
+    assert_eq!(seeded.rows_affected(), 1, "stale claim should be seeded");
+    seeded_pool.close().await;
+
     // Build a FRESH app over the SAME database (simulating a board restart).
-    // Any in-memory claim state is gone; any durable (DB-persisted) claim must
-    // be reconciled/cleared so the card is dispatchable again.
+    // Any in-memory claim state is gone; the durable DB claim seeded above must
+    // be cleared on startup so the card is dispatchable again.
     let mut config = Config::for_test(&s.db_url);
     config.opencode_url = s.fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
@@ -1087,6 +1101,25 @@ async fn board_restart_leaves_no_stale_claim() {
     );
     let cookie2 = session_cookie_pair(&headers);
 
+    // Startup reconciliation must have cleared the stale durable claim.
+    let after_restart_pool = db_pool(&s).await;
+    let claim_row = sqlx::query(
+        "SELECT dispatch_claim, dispatch_claim_owner, dispatch_lease_expires_at \
+         FROM cards WHERE id = ?",
+    )
+    .bind(&card_id)
+    .fetch_one(&after_restart_pool)
+    .await
+    .expect("card row should exist after restart");
+    let claim: Option<String> = claim_row.get("dispatch_claim");
+    let claim_owner: Option<String> = claim_row.get("dispatch_claim_owner");
+    let lease: Option<String> = claim_row.get("dispatch_lease_expires_at");
+    after_restart_pool.close().await;
+    assert!(
+        claim.is_none() && claim_owner.is_none() && lease.is_none(),
+        "startup must clear stale dispatch claim columns, got claim={claim:?} owner={claim_owner:?} lease={lease:?}"
+    );
+
     // The card should still be Ready with no session_id (dispatch never ran).
     let card = fetch_card_ok(app2.clone(), &cookie2, &card_id).await;
     assert!(
@@ -1095,9 +1128,8 @@ async fn board_restart_leaves_no_stale_claim() {
     );
 
     // Tick on the restarted app: the card must be dispatchable (no stale claim
-    // blocking it). On current code this passes trivially (no claim mechanism
-    // exists); with a naive durable-claim implementation that never reconciles
-    // on startup, the card would be stuck claimed and this assertion fails.
+    // blocking it). Without startup clearing, the unexpired seeded claim would
+    // keep the card stuck claimed and this assertion would fail.
     let sessions_before = session_create_count(&s.fake);
     let tick = tick_ok(app2.clone(), &cookie2).await;
     assert_eq!(
