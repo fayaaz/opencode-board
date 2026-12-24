@@ -2666,6 +2666,136 @@ const chatCommandPaletteState = {
   items: [],
 };
 
+// BEGIN chat-mention-pure
+// @-mention suggestion ranking/grouping (OpenCode TUI ordering: skills ->
+// agents -> files) plus the composer menu option builder; extracted and
+// executed by tests/chat_mention_skills.rs with node (fallback gjs) over a
+// stub DOM. All user/agent text is assigned via textContent, never HTML.
+function chatMentionMatchScore(text, query) {
+  var t = String(text == null ? "" : text).toLowerCase();
+  var q = String(query == null ? "" : query).trim().toLowerCase();
+  if (q.charAt(0) === "@") q = q.slice(1);
+  if (!q) return 0;
+  if (!t) return -1;
+  var idx = t.indexOf(q);
+  if (idx === 0) return 0; // prefix match ranks first
+  if (idx > 0) return 1; // substring next
+  // Fuzzy subsequence match ranks last.
+  var ti = 0;
+  for (var qi = 0; qi < q.length; qi += 1) {
+    var found = t.indexOf(q.charAt(qi), ti);
+    if (found === -1) return -1;
+    ti = found + 1;
+  }
+  return 2;
+}
+
+function chatMentionTypeLabel(kind) {
+  var k = String(kind == null ? "" : kind).trim().toLowerCase();
+  if (k === "skill" || k === "agent" || k === "file") return k;
+  return "";
+}
+
+function chatMentionDedupeAgents(entries) {
+  var list = Array.isArray(entries) ? entries : [];
+  var seen = new Set();
+  var out = [];
+  for (var i = 0; i < list.length; i += 1) {
+    var entry = list[i] || {};
+    var name = String(entry.name == null ? "" : entry.name).trim();
+    if (!name) continue;
+    var key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+// Rank mention suggestions with the TUI group ordering (skills first, then
+// agents, then files). Skills/agents are filtered and ranked by
+// prefix/substring/fuzzy match on name/description; file results from
+// /api/fs/find are kept (the upstream already matched them) and sorted to
+// the end of their group when they do not match client-side. Agents are
+// stably deduped by name (first occurrence wins). Returns menu items with
+// label/value/description/kind/typeLabel; value is the "@name " insertion.
+function chatMentionRankItems(groups, query, limit) {
+  var q = String(query == null ? "" : query);
+  var items = [];
+  function addGroup(list, kind, fields, keepUnmatched) {
+    var arr = Array.isArray(list) ? list : [];
+    var ranked = [];
+    for (var i = 0; i < arr.length; i += 1) {
+      var entry = arr[i] || {};
+      var name = String(entry.name == null ? "" : entry.name).trim();
+      if (!name) continue;
+      var best = -1;
+      for (var f = 0; f < fields.length; f += 1) {
+        var score = chatMentionMatchScore(entry[fields[f]], q);
+        if (score >= 0 && (best < 0 || score < best)) best = score;
+      }
+      if (best < 0 && !keepUnmatched) continue;
+      ranked.push({ score: best < 0 ? 3 : best, index: i, name: name, entry: entry });
+    }
+    ranked.sort(function (a, b) {
+      if (a.score !== b.score) return a.score - b.score;
+      return a.index - b.index;
+    });
+    for (var j = 0; j < ranked.length; j += 1) {
+      var r = ranked[j];
+      var typeLabel = chatMentionTypeLabel(kind);
+      var description = String(r.entry.description == null ? "" : r.entry.description);
+      items.push({
+        label: "@" + r.name,
+        value: "@" + r.name + " ",
+        description: description || typeLabel,
+        kind: kind,
+        typeLabel: typeLabel,
+      });
+    }
+  }
+  var g = groups || {};
+  addGroup(g.skills, "skill", ["name", "description"], false);
+  addGroup(chatMentionDedupeAgents(g.agents), "agent", ["name", "description"], false);
+  addGroup(g.files, "file", ["name", "description", "path"], true);
+  var cap = Number(limit);
+  if (!isFinite(cap) || cap <= 0) cap = 12;
+  return items.slice(0, Math.floor(cap));
+}
+
+// Build one composer menu option (slash or @-mention): label, optional
+// description and — for mention items — a right-aligned type tag
+// (skill/agent/file). ARIA option semantics stay identical to the previous
+// inline renderer; all text goes through textContent so hostile
+// names/descriptions can never inject markup.
+function chatComposerMenuItemElement(item, optionId, isActive) {
+  var entry = item || {};
+  var btn = document.createElement("button");
+  btn.type = "button";
+  btn.id = String(optionId);
+  btn.className = "chat-composer-menu-item" + (isActive ? " is-active" : "");
+  btn.setAttribute("role", "option");
+  btn.setAttribute("aria-selected", isActive ? "true" : "false");
+  var label = document.createElement("span");
+  label.className = "chat-composer-menu-label";
+  label.textContent = String(entry.label == null ? "" : entry.label);
+  btn.appendChild(label);
+  if (entry.description) {
+    var desc = document.createElement("span");
+    desc.className = "chat-composer-menu-desc";
+    desc.textContent = String(entry.description);
+    btn.appendChild(desc);
+  }
+  var typeLabel = chatMentionTypeLabel(entry.typeLabel || entry.kind);
+  if (typeLabel) {
+    var kind = document.createElement("span");
+    kind.className = "chat-composer-menu-kind";
+    kind.textContent = typeLabel;
+    btn.appendChild(kind);
+  }
+  return btn;
+}
+// END chat-mention-pure
 
 const chatComposerMenus = {
   coordinator: { items: [], index: 0, kind: null },
@@ -2753,28 +2883,13 @@ function renderChatComposerMenu(surface) {
   el.setAttribute("aria-label", "Composer suggestions");
   const ariaState = chatComposerAriaState(el.id, menu.items.length, menu.index, true);
   menu.items.forEach((item, i) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.id = ariaState.optionIds[i];
-    btn.className = "chat-composer-menu-item" + (i === menu.index ? " is-active" : "");
-    btn.setAttribute("role", "option");
-    btn.setAttribute("aria-selected", i === menu.index ? "true" : "false");
+    const btn = chatComposerMenuItemElement(item, ariaState.optionIds[i], i === menu.index);
     // Static markup (no user/agent text): the active-row caret, hidden by
     // CSS until the row is selected.
     btn.insertAdjacentHTML(
-      "beforeend",
+      "afterbegin",
       '<span class="chat-composer-menu-glyph" aria-hidden="true">❯</span>'
     );
-    const label = document.createElement("span");
-    label.className = "chat-composer-menu-label";
-    label.textContent = item.label;
-    btn.appendChild(label);
-    if (item.description) {
-      const desc = document.createElement("span");
-      desc.className = "chat-composer-menu-desc";
-      desc.textContent = item.description;
-      btn.appendChild(desc);
-    }
     btn.addEventListener("mousedown", (e) => e.preventDefault());
     btn.addEventListener("click", () => selectChatComposerMenuItem(surface, i));
     el.appendChild(btn);
@@ -3368,39 +3483,58 @@ async function executeChatCommandPaletteAction(actionOrId, surfaceOverride) {
   }
 }
 
-async function chatMentionItems(surface, query) {
-  const items = [];
-  const q = String(query || "").toLowerCase();
-  // Agents first (built-in + this project's agents): `@slug` mentions.
-  const agentSeen = new Set();
-  const pushAgent = (slug, label) => {
-    const s = String(slug || "").trim();
-    if (!s || agentSeen.has(s)) return;
-    if (q && !s.toLowerCase().includes(q) && !String(label || "").toLowerCase().includes(q)) return;
-    agentSeen.add(s);
-    items.push({ label: "@" + s, value: "@" + s + " ", description: label || "agent", kind: "agent" });
-  };
-  for (const a of coordinatorChatOpencodeAgents || []) pushAgent(a.id || a.slug, a.name || a.description || "");
+async function chatMentionItems(surface, query, seq) {
+  // Stale-request guard: a newer keystroke (or tab/project switch) bumps
+  // chatMentionRequestSeq[surface]; late responses must not render.
+  const stale = () => typeof seq === "number" && seq !== chatMentionRequestSeq[surface];
   let pid = currentProjectId;
   if (surface === "session") {
-    // Follow the active session tab's card (not a stale `currentCard`) so
-    // mentions suggest the right project's agents/files.
+    // Follow the active session tab's card (not a stale currentCard) so
+    // mentions suggest the right project's skills/agents/files.
     const activeCardId = activeSessionChatCardId();
     const activeCard = activeSessionChatCard() || sessionCardForChat(activeCardId);
     pid = (activeCard && activeCard.project_id) || currentProjectId;
   }
-  for (const a of (pid && agentsByProjectId[String(pid)]) || []) pushAgent(a.slug || a.id, a.name || "");
-  if (pid) {
+  // Agents: host-global OpenCode agents plus this project's agents; the
+  // pure ranker stably dedupes them by slug (no duplicate agents).
+  const agents = [];
+  for (const a of coordinatorChatOpencodeAgents || []) {
+    agents.push({
+      name: a.id || a.slug || a.name || "",
+      description: a.description || a.name || "",
+    });
+  }
+  for (const a of (pid && agentsByProjectId[String(pid)]) || []) {
+    agents.push({
+      name: a.slug || a.id || a.name || "",
+      description: a.description || a.name || "",
+    });
+  }
+  const skills = [];
+  const files = [];
+  if (pid && !stale()) {
+    // Skills first (TUI ordering); an unavailable skill API must not break
+    // agent/file suggestions.
+    try {
+      const data = await fetchJson(`/api/projects/${pid}/opencode/skills`);
+      if (stale()) return [];
+      for (const s of asArray(data, ["skills", "data"])) {
+        const name = (s && (s.name || s.slug)) || "";
+        if (!name) continue;
+        skills.push({ name: String(name), description: (s && s.description) || "" });
+      }
+    } catch (e) { /* skill API unavailable: agents/files still offered */ }
     try {
       const data = await fetchJson(`/api/projects/${pid}/opencode/files?q=${encodeURIComponent(query || "")}`);
+      if (stale()) return [];
       for (const f of asArray(data, ["data", "files"])) {
-        const path = f.path || f.name || "";
+        const path = (f && (f.path || f.name)) || "";
         if (!path) continue;
-        items.push({ label: "@" + path, value: "@" + path + " ", description: f.type || "file", kind: "file" });
+        files.push({ name: String(path), description: (f && f.type) || "" });
       }
-    } catch (e) { /* agents still offered */ }
+    } catch (e) { /* skills/agents still offered */ }
   }
-  return items.slice(0, 12);
+  return chatMentionRankItems({ skills: skills, agents: agents, files: files }, query, 12);
 }
 
 async function updateChatComposerMenu(surface) {
@@ -3443,7 +3577,7 @@ async function updateChatComposerMenu(surface) {
 // @-mention menu: file suggestions (upstream /api/fs/find via the board
 // proxy) plus agent mentions for the composer's project.
 async function updateChatMentionMenu(surface, query, seq) {
-  const items = await chatMentionItems(surface, query);
+  const items = await chatMentionItems(surface, query, seq);
   if (seq !== chatMentionRequestSeq[surface]) return;
   const menu = chatComposerMenus[surface];
   menu.kind = "mention";

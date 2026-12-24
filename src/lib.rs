@@ -1059,6 +1059,22 @@ impl AppState {
         self.oc_request(request).await
     }
 
+    /// GET an OpenCode API path scoped to a project directory, returning the
+    /// raw `(status, body)` so callers can tolerate specific upstream
+    /// statuses (an optional capability such as the skill API answering 404
+    /// on older OpenCode versions) instead of failing closed.
+    async fn oc_get_status_in_directory(
+        &self,
+        path: &str,
+        directory: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let mut request = self.oc_client.get(format!("{}{}", self.opencode_url, path));
+        if let Some(directory) = directory {
+            request = request.header("x-opencode-directory", directory);
+        }
+        self.oc_send(request).await
+    }
+
     async fn oc_post(&self, path: &str, body: &Value) -> Result<Value, String> {
         let request = self
             .oc_client
@@ -8615,6 +8631,40 @@ async fn project_opencode_agents(
             .await
             .map_err(bad_gateway)?,
     ))
+}
+
+/// `GET /api/projects/{id}/opencode/skills`: @-mention skill suggestions,
+/// proxied to upstream `GET /api/skill` scoped to the project directory via
+/// the `x-opencode-directory` header (the same scoping `/api/agent` uses —
+/// without it the host only lists global skills). The upstream path is a
+/// constant and the project id is validated against board storage, so
+/// nothing user-controlled is interpolated into the request URL. Response
+/// shapes pass through unchanged (the composer tolerates `{data:[...]}`
+/// envelopes and bare arrays); an upstream 404 or empty body — an OpenCode
+/// without the skill API — answers an empty list so agents/files still
+/// render.
+async fn project_opencode_skills(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(directory) = state.project_directory(&project_id).await? else {
+        return Err(not_found());
+    };
+    let (status, text) = state
+        .oc_get_status_in_directory("/api/skill", Some(&directory))
+        .await
+        .map_err(bad_gateway)?;
+    if status == reqwest::StatusCode::NOT_FOUND || text.trim().is_empty() {
+        return Ok(Json(json!({ "data": [] })));
+    }
+    if !status.is_success() {
+        let truncated: String = text.chars().take(500).collect();
+        return Err(bad_gateway(format!("opencode {status}: {truncated}")));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|err| bad_gateway(format!("opencode returned invalid JSON: {err}")))?;
+    Ok(Json(value))
 }
 
 async fn project_opencode_models(
@@ -34070,6 +34120,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/projects/{id}/opencode/files",
             get(project_opencode_files),
+        )
+        .route(
+            "/api/projects/{id}/opencode/skills",
+            get(project_opencode_skills),
         )
         .route(
             "/api/projects/{id}/coordinator-command",

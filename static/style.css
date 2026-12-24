@@ -1184,6 +1184,7 @@ summary:focus-visible, .chat-shell-transcript:focus-visible { outline: 1px solid
 .chat-composer-menu-item.is-active .chat-composer-menu-glyph {
   visibility: visible;
 }
+.chat-composer-menu-item .chat-composer-menu-kind { margin-left: auto; flex-shrink: 0; color: var(--faint); font-size: 10.5px; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
 .chat-terminal .chat-composer-hint.is-menu-open {
   color: var(--accent);
 }
