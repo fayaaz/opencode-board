@@ -1732,11 +1732,102 @@ function chatComposerAriaState(menuId, itemCount, activeIndex, open) {
 }
 // END chat-composer-aria-pure
 
+// BEGIN chat-terminal-slash-pure
+// DOM-free slash-command helpers shared by the coordinator and session
+// composers; extracted and executed by tests/chat_terminal_ui_parity.rs.
+function chatSlashFilterCommands(commands, query) {
+  var list = Array.isArray(commands) ? commands : [];
+  var q = String(query == null ? "" : query).trim();
+  if (q.charAt(0) === "/") q = q.slice(1);
+  q = q.trim().toLowerCase();
+  if (!q) return list.slice();
+  var ranked = [];
+  for (var i = 0; i < list.length; i += 1) {
+    var cmd = list[i] || {};
+    var name = String(cmd.name || "").toLowerCase();
+    var desc = String(cmd.description || "").toLowerCase();
+    var rank = -1;
+    if (name.indexOf(q) === 0) rank = 0;
+    else if (name.indexOf(q) >= 0) rank = 1;
+    else if (desc.indexOf(q) >= 0) rank = 2;
+    if (rank >= 0) ranked.push({ rank: rank, index: i, command: cmd });
+  }
+  ranked.sort(function (a, b) {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return a.index - b.index;
+  });
+  var out = [];
+  for (var j = 0; j < ranked.length; j += 1) out.push(ranked[j].command);
+  return out;
+}
+
+function chatSlashTokenAt(value, caret) {
+  var text = String(value == null ? "" : value);
+  var pos = typeof caret === "number" && isFinite(caret) ? Math.floor(caret) : text.length;
+  if (pos < 0) pos = 0;
+  if (pos > text.length) pos = text.length;
+  var before = text.slice(0, pos);
+  var m = before.match(/^\/([A-Za-z0-9_-]*)$/);
+  if (!m) return null;
+  return { query: m[1] };
+}
+
+function chatSlashEnterActsAsExecute(menuKind, itemName, value, caret) {
+  if (menuKind !== "slash") return false;
+  var token = chatSlashTokenAt(value, caret);
+  if (!token || !token.query) return false;
+  var name = String(itemName == null ? "" : itemName).trim();
+  if (name.charAt(0) === "/") name = name.slice(1);
+  if (!name) return false;
+  return token.query.toLowerCase() === name.toLowerCase();
+}
+
+function chatSlashResolveCommand(commands, name) {
+  var list = Array.isArray(commands) ? commands : [];
+  var raw = String(name == null ? "" : name).trim();
+  if (raw.charAt(0) === "/") raw = raw.slice(1);
+  raw = raw.trim().toLowerCase();
+  if (!raw) return null;
+  for (var i = 0; i < list.length; i += 1) {
+    var cmd = list[i];
+    if (cmd && String(cmd.name || "").toLowerCase() === raw) return cmd;
+  }
+  return null;
+}
+
+function chatSlashCommandTarget(surface, projectId, cardId, viewedSessionId) {
+  if (surface === "session") {
+    if (viewedSessionId) {
+      return {
+        ok: false,
+        error: "Slash commands run on the card session — go back to the session first.",
+      };
+    }
+    var id = String(cardId == null ? "" : cardId).trim();
+    if (!id) {
+      return { ok: false, error: "No active session card for this chat tab." };
+    }
+    return { ok: true, url: "/api/cards/" + encodeURIComponent(id) + "/session-command" };
+  }
+  if (surface === "coordinator") {
+    var pid = String(projectId == null ? "" : projectId).trim();
+    if (!pid) {
+      return { ok: false, error: "Select a project before running a coordinator slash command." };
+    }
+    return { ok: true, url: "/api/projects/" + encodeURIComponent(pid) + "/coordinator-command" };
+  }
+  return { ok: false, error: "Unknown chat surface for slash commands." };
+}
+// END chat-terminal-slash-pure
+
 const chatComposerMenus = {
   coordinator: { items: [], index: 0, kind: null },
   session: { items: [], index: 0, kind: null },
 };
 const chatMentionRequestSeq = { coordinator: 0, session: 0 };
+const CHAT_COMPOSER_HINT_DEFAULT = "Enter to send · Shift+Enter for a new line";
+const CHAT_COMPOSER_HINT_SLASH = "↑↓ navigate · Tab complete · Enter run · Esc close";
+const CHAT_COMPOSER_HINT_MENTION = "↑↓ navigate · Tab complete · Enter insert · Esc close";
 
 function chatComposerInputEl(surface) {
   return surface === "session" ? $("session-chat-input") : $("coordinator-chat-input");
@@ -1745,6 +1836,35 @@ function chatComposerMenuEl(surface) {
   return surface === "session"
     ? $("session-chat-composer-menu")
     : $("coordinator-chat-composer-menu");
+}
+function chatComposerHintEl(surface) {
+  return surface === "session" ? $("session-chat-hint") : $("coordinator-chat-hint");
+}
+function chatComposerCommandOutputEl(surface) {
+  return surface === "session"
+    ? $("session-chat-command-output")
+    : $("coordinator-chat-command-output");
+}
+
+function renderChatCommandOutput(surface, text, isError) {
+  const el = chatComposerCommandOutputEl(surface);
+  if (!el) return;
+  const content = String(text == null ? "" : text);
+  if (!content) {
+    clearChatCommandOutput(surface);
+    return;
+  }
+  el.textContent = content;
+  el.hidden = false;
+  el.classList.toggle("is-error", !!isError);
+}
+
+function clearChatCommandOutput(surface) {
+  const el = chatComposerCommandOutputEl(surface);
+  if (!el) return;
+  el.textContent = "";
+  el.hidden = true;
+  el.classList.remove("is-error");
 }
 
 // Single place that keeps the combobox's expanded/active-option state in
@@ -1763,6 +1883,11 @@ function hideChatComposerMenu(surface) {
   setChatComposerInputAria(chatComposerInputEl(surface), false, "");
   const el = chatComposerMenuEl(surface);
   if (el) { el.hidden = true; el.innerHTML = ""; }
+  const hint = chatComposerHintEl(surface);
+  if (hint) {
+    hint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
+    hint.classList.remove("is-menu-open");
+  }
 }
 
 function renderChatComposerMenu(surface) {
@@ -1781,6 +1906,12 @@ function renderChatComposerMenu(surface) {
     btn.className = "chat-composer-menu-item" + (i === menu.index ? " is-active" : "");
     btn.setAttribute("role", "option");
     btn.setAttribute("aria-selected", i === menu.index ? "true" : "false");
+    // Static markup (no user/agent text): the active-row caret, hidden by
+    // CSS until the row is selected.
+    btn.insertAdjacentHTML(
+      "beforeend",
+      '<span class="chat-composer-menu-glyph" aria-hidden="true">❯</span>'
+    );
     const label = document.createElement("span");
     label.className = "chat-composer-menu-label";
     label.textContent = item.label;
@@ -1801,6 +1932,12 @@ function renderChatComposerMenu(surface) {
     input.setAttribute("aria-haspopup", "listbox");
     input.setAttribute("aria-autocomplete", "list");
     input.setAttribute("aria-controls", el.id);
+  }
+  const hint = chatComposerHintEl(surface);
+  if (hint) {
+    hint.textContent =
+      menu.kind === "mention" ? CHAT_COMPOSER_HINT_MENTION : CHAT_COMPOSER_HINT_SLASH;
+    hint.classList.add("is-menu-open");
   }
   setChatComposerInputAria(input, ariaState.expanded, ariaState.activeDescendant);
 }
@@ -1833,14 +1970,46 @@ function handleChatComposerMenuKeydown(surface, event) {
   const el = chatComposerMenuEl(surface);
   const menu = chatComposerMenus[surface];
   if (!el || el.hidden || !menu || menu.items.length === 0) return false;
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+  const count = menu.items.length;
+  if (
+    event.key === "ArrowDown" ||
+    event.key === "ArrowUp" ||
+    event.key === "Home" ||
+    event.key === "End" ||
+    event.key === "PageUp" ||
+    event.key === "PageDown"
+  ) {
     event.preventDefault();
-    const delta = event.key === "ArrowDown" ? 1 : -1;
-    menu.index = (menu.index + delta + menu.items.length) % menu.items.length;
+    let next = menu.index;
+    if (event.key === "ArrowDown") next += 1;
+    else if (event.key === "ArrowUp") next -= 1;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = count - 1;
+    else if (event.key === "PageUp") next -= 5;
+    else if (event.key === "PageDown") next += 5;
+    menu.index = ((next % count) + count) % count;
     renderChatComposerMenu(surface);
     return true;
   }
+  if (event.key === "Tab" && !event.shiftKey) {
+    event.preventDefault();
+    selectChatComposerMenuItem(surface, menu.index);
+    return true;
+  }
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    const input = chatComposerInputEl(surface);
+    const activeItem = menu.items[menu.index] || {};
+    const value = input ? input.value : "";
+    const caret = input && typeof input.selectionStart === "number"
+      ? input.selectionStart
+      : value.length;
+    if (
+      menu.kind === "slash" &&
+      chatSlashEnterActsAsExecute(menu.kind, activeItem.name || "", value, caret)
+    ) {
+      hideChatComposerMenu(surface);
+      return false;
+    }
     event.preventDefault();
     selectChatComposerMenuItem(surface, menu.index);
     return true;
@@ -1866,9 +2035,14 @@ async function chatMentionItems(surface, query) {
     items.push({ label: "@" + s, value: "@" + s + " ", description: label || "agent", kind: "agent" });
   };
   for (const a of coordinatorChatOpencodeAgents || []) pushAgent(a.id || a.slug, a.name || a.description || "");
-  const pid = surface === "session"
-    ? (currentCard ? currentCard.project_id : currentProjectId)
-    : currentProjectId;
+  let pid = currentProjectId;
+  if (surface === "session") {
+    // Follow the active session tab's card (not a stale `currentCard`) so
+    // mentions suggest the right project's agents/files.
+    const activeCardId = activeSessionChatCardId();
+    const activeCard = activeSessionChatCard() || sessionCardForChat(activeCardId);
+    pid = (activeCard && activeCard.project_id) || currentProjectId;
+  }
   for (const a of (pid && agentsByProjectId[String(pid)]) || []) pushAgent(a.slug || a.id, a.name || "");
   if (pid) {
     try {
@@ -1890,22 +2064,19 @@ async function updateChatComposerMenu(surface) {
   const value = input.value;
   const caret = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
   const before = value.slice(0, caret);
-  const slash = before.match(/^\/(\S*)$/);
-  if (slash) {
+  const slashToken = chatSlashTokenAt(value, caret);
+  if (slashToken) {
     const commands = await loadChatSlashCommands();
     if (seq !== chatMentionRequestSeq[surface]) return;
-    const q = slash[1].toLowerCase();
     const menu = chatComposerMenus[surface];
     menu.kind = "slash";
-    menu.items = commands
-      .filter((c) => String(c.name || "").toLowerCase().includes(q))
-      .map((c) => ({
-        label: "/" + c.name,
-        value: "/" + c.name + " ",
-        description: c.description || (c.builtin ? "built-in" : "custom command"),
-        kind: "slash",
-        name: c.name,
-      }));
+    menu.items = chatSlashFilterCommands(commands, slashToken.query).map((c) => ({
+      label: "/" + c.name,
+      value: "/" + c.name + " ",
+      description: c.description || (c.builtin ? "built-in" : "custom command"),
+      kind: "slash",
+      name: c.name,
+    }));
     menu.index = 0;
     renderChatComposerMenu(surface);
     return;
@@ -1935,39 +2106,63 @@ async function updateChatMentionMenu(surface, query, seq) {
 // server's explanation. Returns true when the command was dispatched.
 async function submitChatSlashCommand(surface, slash, files) {
   const commands = await loadChatSlashCommands();
-  const known = commands.some((c) => String(c.name || "").toLowerCase() === slash.name.toLowerCase());
-  if (!known) {
+  const resolved = chatSlashResolveCommand(commands, slash && slash.name);
+  const input = chatComposerInputEl(surface);
+  if (!resolved) {
+    const name = slash && slash.name ? slash.name : "";
     const available = commands.map((c) => "/" + c.name).join(", ");
-    setMessage(`Unknown slash command /${slash.name}. Available commands: ${available}. Try /help for details.`);
+    const message = `Unknown slash command /${name}. Available commands: ${available}. Try /help for details.`;
+    hideChatComposerMenu(surface);
+    renderChatCommandOutput(surface, message, true);
+    setMessage(message);
     return false;
   }
-  const input = chatComposerInputEl(surface);
+  const cardId = surface === "session" ? activeSessionChatCardId() : "";
+  const viewed = surface === "session" ? (viewedSessionId || "") : "";
+  const target = chatSlashCommandTarget(surface, currentProjectId, cardId, viewed);
+  if (!target.ok) {
+    renderChatCommandOutput(surface, target.error, true);
+    setMessage(target.error);
+    return false;
+  }
   const busy = surface === "session"
     ? (sessionChatSendInFlight || sessionChatRunning)
     : coordinatorChatSendInFlight;
-  const url = surface === "session"
-    ? `/api/cards/${currentCard.id}/session-command`
-    : `/api/projects/${currentProjectId}/coordinator-command`;
-  const payload = { name: slash.name, text: slash.text || "" };
+  const payload = { name: resolved.name, text: (slash && slash.text) || "" };
   if (files && files.length) payload.files = files;
   if (busy) payload.delivery = "queue";
   if (input) input.value = "";
   hideChatComposerMenu(surface);
+  clearChatCommandOutput(surface);
   try {
-    const result = await fetchJson(url, jsonOptions("POST", payload));
-    if (result && result.help) {
-      setMessage(result.help);
+    const result = await fetchJson(target.url, jsonOptions("POST", payload));
+    const help = result && typeof result.help === "string" && result.help ? result.help : "";
+    const outputText = help
+      || (result && typeof result.output === "string" ? result.output : "")
+      || (result && typeof result.text === "string" ? result.text : "")
+      || (result && typeof result.message === "string" ? result.message : "");
+    if (outputText) renderChatCommandOutput(surface, outputText, false);
+    if (help) {
+      setMessage(help);
     } else if (surface === "coordinator") {
       await loadCoordinatorChat(currentProjectId).catch(() => {});
       await loadBoard(currentProjectId).catch(() => {});
     } else {
-      await loadSessionMessages(currentCard.id).catch(() => {});
+      const activeCardId = activeSessionChatCardId();
+      if (cardId && String(activeCardId) === String(cardId)) {
+        await loadSessionMessages(cardId).catch(() => {});
+      } else {
+        const sendTab = findChatTabByCardId(cardId);
+        if (sendTab) sendTab.needsRefresh = true;
+      }
     }
     return true;
   } catch (e) {
-    setMessage(`Slash command /${slash.name} failed: ${e.message}`);
+    const message = `Slash command /${resolved.name} failed: ${e.message}`;
+    renderChatCommandOutput(surface, message, true);
+    setMessage(message);
     if (input && !input.value) {
-      input.value = "/" + slash.name + (slash.text ? " " + slash.text : "");
+      input.value = "/" + resolved.name + (slash && slash.text ? " " + slash.text : "");
       input.focus();
     }
     return false;
@@ -5124,6 +5319,11 @@ function activateChatTab(id) {
   saveActiveSessionTabState();
   chatTabsActivate(chatTabsState, target.id);
   if (switching) {
+    // Composer menus and inline slash-command output are per-tab state too.
+    hideChatComposerMenu("coordinator");
+    hideChatComposerMenu("session");
+    clearChatCommandOutput("coordinator");
+    clearChatCommandOutput("session");
     // In-flight loads from the outgoing tab must not render into the newly
     // active tab; reload it when the user returns if one was interrupted.
     if (outgoing && outgoing.kind === "session" && outgoingPendingLoad) {
@@ -5186,6 +5386,7 @@ function closeChatTab(id) {
     if (target.kind === "session") {
       resetChatStreamCaches("session");
       clearSessionChatOptimistic();
+      clearChatCommandOutput("session");
       // Gate boxes belong to the closed tab: never leave them in the shared
       // containers for the next tab.
       const permEl = $("session-permissions");
@@ -5883,6 +6084,7 @@ async function submitCoordinatorChatForm() {
     }
     return;
   }
+  clearChatCommandOutput("coordinator");
   if (input) input.value = "";
   pendingChatAttachments = [];
   renderChatAttachmentChips();
@@ -13195,6 +13397,7 @@ async function sendSessionChat() {
     }
     return;
   }
+  clearChatCommandOutput("session");
   // Queue-while-busy: instead of refusing, queue visibly and deliver in
   // order after the current turn (see flushSessionChatQueue).
   if (sessionChatSendInFlight || sessionChatRunning) {
@@ -14794,7 +14997,7 @@ function wireEvents() {
   if (coordinatorChatInputEl) {
     bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); }, (e) => handleChatComposerMenuKeydown("coordinator", e));
     const coordinatorChatHint = $("coordinator-chat-hint");
-    if (coordinatorChatHint) coordinatorChatHint.textContent = "Enter to send · Shift+Enter for a new line";
+    if (coordinatorChatHint) coordinatorChatHint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
     coordinatorChatInputEl.addEventListener("input", saveCoordinatorDraft);
     coordinatorChatInputEl.addEventListener("input", () => { updateChatComposerMenu("coordinator"); });
     coordinatorChatInputEl.addEventListener("blur", () => hideChatComposerMenu("coordinator"));
@@ -15744,7 +15947,7 @@ function wireEvents() {
   if (sessionChatInput) {
     bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); }, (e) => handleChatComposerMenuKeydown("session", e));
     const sessionChatHint = $("session-chat-hint");
-    if (sessionChatHint) sessionChatHint.textContent = "Enter to send · Shift+Enter for a new line";
+    if (sessionChatHint) sessionChatHint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
     sessionChatInput.addEventListener("input", saveSessionDraft);
     sessionChatInput.addEventListener("input", () => { updateChatComposerMenu("session"); });
     sessionChatInput.addEventListener("blur", () => hideChatComposerMenu("session"));

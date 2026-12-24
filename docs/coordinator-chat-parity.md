@@ -41,6 +41,7 @@ Run the audit guards and related suites:
 ```sh
 cargo test --test chat_parity_audit
 cargo test --test js_syntax
+cargo test --test chat_terminal_ui_parity
 cargo test --test chat_parity --test chat_parity_shell --test chat_parity_coordinator_surface
 cargo test --test stream_logic --test stream_logic_v2 --test session_stream_v2
 cargo test --test chat_pagination_ui --test transcript_pagination --test chat_reload_race
@@ -70,6 +71,13 @@ cargo test --test message_actions --test message_actions_ui
 | Copy / actions | `tests/chat_management_ui.rs`, `tests/composer_webui_parity.rs`, `tests/open_in_opencode_ui.rs`, `tests/coordinator_system_context.rs`, `tests/message_actions.rs`, `tests/message_actions_ui.rs` | Message/code/Open-in-OpenCode/edit/retry and per-message fork/revert (confirmation-guarded, 501 when upstream lacks the capability) covered; duplicate per-code-block copy button gap (OPENCO-115). |
 | Scroll / open-state preservation | `tests/chat_streaming_ui.rs`, `tests/chat_collapsed_blocks.rs`, `tests/chat_pagination_ui.rs`, `tests/chat_transcript_perf.rs`, `tests/session_part_types.rs` | Covered for live patching, scroll anchor and `<details>` capture/restore. |
 | Accessibility | `tests/chat_transcript_perf.rs`, `tests/chat_parity.rs`, `tests/coordinator_chat_layout.rs`, `tests/chat_management_ui.rs` | Transcript log/jump/find/keyboard covered; duplicate ids, modal inert and live status roles gap (OPENCO-113). |
+
+Terminal parity follow-up: `tests/chat_terminal_ui_parity.rs` pins the deeper
+OpenCode terminal UI parity work on top of OPENCO-177's tabbed chat frame:
+live inline slash-command output elements in both composer forms, the shared
+slash palette and keyboard contract, per-tab command target routing and
+tab-isolation clearing, and the CSS hooks for role glyphs, tool status icons,
+code blocks, slash menus, command output and caret/working animations.
 
 ## Prioritized checklist
 

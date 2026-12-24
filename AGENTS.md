@@ -316,6 +316,22 @@ working. Agent/model/variant controls live in the compact shell header.
 `tests/chat_parity_shell.rs` pins this shared-shell contract and
 `tests/chat_tabs_layout.rs` the tab frame.
 
+Chat also mirrors the OpenCode terminal UI: `#chat-frame` carries
+`chat-terminal`, and `static/style.css` adds terminal role glyphs, tool
+status icons, code-block chrome, slash-menu styling, inline command output
+and caret/working animations. The composer shares one slash-command palette
+(`/`) across the coordinator and every session tab: pure `chatSlash*` helpers
+in `app.js` (filter/rank, token parsing, exact-Enter execution, canonical
+resolution, per-surface target routing) drive filtering, Tab completion,
+Arrow/Home/End/PageUp/PageDown navigation and Escape, while an exact command
+executes on Enter. Commands run against the active tab's card
+(`activeSessionChatCardId`) or the coordinator project, `/help` and errors
+render inline in the live `#coordinator-chat-command-output` /
+`#session-chat-command-output` elements instead of as a chat turn, unknown
+commands are explained without POSTing and keep the draft, and switching tabs
+clears the shared menu/output. `tests/chat_terminal_ui_parity.rs` pins these
+terminal-parity hooks and the pure slash contract.
+
 ## 4. Data model & migrations
 
 Tables: `users`, `sessions`, `projects`, `lists`, `cards`, `agents`,

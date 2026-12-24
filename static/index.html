@@ -321,6 +321,7 @@
           <form id="coordinator-chat-form" class="chat-composer">
             <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
             <div id="coordinator-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
+            <pre id="coordinator-chat-command-output" class="chat-command-output" role="status" aria-live="polite" hidden></pre>
             <div id="coordinator-chat-queue" class="chat-queued-list chat-shell-queue" aria-label="Queued coordinator messages"></div>
             <div id="chat-attach-chips" class="chat-attach-chips"></div>
             <div class="chat-composer-row">
@@ -385,6 +386,7 @@
             <label class="sr-only" for="session-chat-input">Message the session</label>
             <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
             <div id="session-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
+            <pre id="session-chat-command-output" class="chat-command-output" role="status" aria-live="polite" hidden></pre>
             <div id="session-chat-queue" class="chat-queued-list chat-shell-queue" aria-label="Queued session messages"></div>
             <div id="session-attach-chips"><div id="session-chat-attach-chips" class="chat-attach-chips"></div></div>
             <p id="session-chat-waiting-note" class="chat-waiting-note" hidden></p>
