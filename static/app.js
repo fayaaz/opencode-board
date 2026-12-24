@@ -12247,6 +12247,135 @@ function sessionFilesHtml(files) {
 }
 // chat-pure:files:end
 
+// chat-pure:toolgroup:start
+function chatToolCategory(name) {
+  if (typeof name !== "string") return "tools";
+  const value = name.trim().toLowerCase();
+  if (!value) return "tools";
+  const commands = ["bash", "shell", "exec", "command", "terminal", "cmd"];
+  const reads = ["read", "glob", "grep", "list", "search", "find"];
+  const edits = ["edit", "write", "patch", "replace", "insert", "delete", "remove", "update"];
+  for (const keyword of commands) {
+    if (value.indexOf(keyword) !== -1) return "commands";
+  }
+  for (const keyword of reads) {
+    if (value.indexOf(keyword) !== -1) return "reads";
+  }
+  for (const keyword of edits) {
+    if (value.indexOf(keyword) !== -1) return "edits";
+  }
+  return "tools";
+}
+
+function chatToolPartType(part) {
+  if (!part || typeof part !== "object") return "";
+  return String(part.type == null ? "" : part.type).trim().toLowerCase().replace(/_/g, "-");
+}
+
+function chatToolGroupItems(parts) {
+  if (!Array.isArray(parts)) return [];
+  const items = [];
+  let current = null;
+  const flush = () => {
+    if (current && current.length > 0) items.push({ kind: "group", parts: current });
+    current = null;
+  };
+  for (const part of parts) {
+    const type = chatToolPartType(part);
+    if (type === "tool") {
+      if (!current) current = [];
+      current.push(part);
+    } else if (type === "step-start" || type === "step-finish") {
+      if (current) current.push(part);
+      else items.push({ kind: "part", part: part });
+    } else {
+      flush();
+      items.push({ kind: "part", part: part });
+    }
+  }
+  flush();
+  return items;
+}
+
+function chatToolGroupParts(group) {
+  if (Array.isArray(group)) return group;
+  if (group && typeof group === "object" && Array.isArray(group.parts)) return group.parts;
+  return [];
+}
+
+function chatToolPartName(part) {
+  if (!part || typeof part !== "object") return "";
+  if (typeof part.tool === "string" && part.tool.length > 0) return part.tool;
+  if (typeof part.name === "string" && part.name.length > 0) return part.name;
+  if (part.tool != null) return part.tool;
+  if (part.name != null) return part.name;
+  return "";
+}
+
+function chatToolPartStatus(part) {
+  if (!part || typeof part !== "object") return "";
+  const state = part.state && typeof part.state === "object" ? part.state : null;
+  const raw = state && state.status != null ? state.status : part.status;
+  return String(raw == null ? "" : raw).trim().toLowerCase();
+}
+
+function chatToolGroupSummary(group) {
+  const parts = chatToolGroupParts(group);
+  const counts = { commands: 0, reads: 0, edits: 0, tools: 0 };
+  let total = 0;
+  let running = 0;
+  let errors = 0;
+  let completed = 0;
+  for (const part of parts) {
+    if (chatToolPartType(part) !== "tool") continue;
+    total += 1;
+    counts[chatToolCategory(chatToolPartName(part))] += 1;
+    const status = chatToolPartStatus(part);
+    if (status === "running" || status === "streaming" || status === "pending") running += 1;
+    else if (status === "error") errors += 1;
+    else if (status === "completed" || status === "done") completed += 1;
+  }
+  const segments = [];
+  const labels = [
+    ["commands", "command", "commands"],
+    ["reads", "read", "reads"],
+    ["edits", "edit", "edits"],
+    ["tools", "tool", "tools"],
+  ];
+  for (const [key, singular, plural] of labels) {
+    const count = counts[key];
+    if (count > 0) segments.push(count + " " + (count === 1 ? singular : plural));
+  }
+  return {
+    counts: counts,
+    total: total,
+    running: running,
+    errors: errors,
+    completed: completed,
+    text: segments.length > 0 ? "+ " + segments.join(", ") : "",
+  };
+}
+
+function chatToolGroupSignature(group) {
+  const parts = chatToolGroupParts(group);
+  const fields = [];
+  for (const part of parts) {
+    if (!part || typeof part !== "object") {
+      fields.push([typeof part, part == null ? "" : String(part)]);
+      continue;
+    }
+    fields.push([
+      chatToolPartType(part),
+      typeof part.id === "string" ? part.id : part.id == null ? "" : String(part.id),
+      String(chatToolPartName(part)),
+      String(part.name == null ? "" : part.name),
+      chatToolPartStatus(part),
+    ]);
+  }
+  return "chat-tool-group:v1:" + parts.length + ":" + JSON.stringify(fields);
+}
+// chat-pure:toolgroup:end
+
 function sessionToolIcon(status) {
   const icons = { completed: "✓", done: "✓", error: "✗", running: "▶", streaming: "…", pending: "…" };
   const key = String(status || "").toLowerCase();
@@ -12604,6 +12733,65 @@ function sessionStepFinishHtml(part, context) {
   html += sessionStepSnapshotHtml(p);
   html += "</div>";
   return html;
+}
+
+// Consecutive tool parts (including step boundaries absorbed between them)
+// render as one collapsed TUI-style group: the summary carries the category
+// counts plus live running/error indicators, and expanding reveals each
+// tool's existing rich disclosure body (diff/input/output/todo/child link/
+// error) in order. Collapsed by default; capture/restoreOpenDetails keeps
+// both the group and nested tool disclosures open across re-renders.
+function sessionToolGroupHtml(group, context) {
+  const parts = chatToolGroupParts(group);
+  const summary = chatToolGroupSummary(group);
+  const sig = chatToolGroupSignature(group);
+  const summaryText = summary.text ||
+    (summary.total + (summary.total === 1 ? " tool" : " tools"));
+  const runningLabel = summary.running > 0
+    ? summary.running + " running"
+    : "";
+  const errorLabel = summary.errors > 0
+    ? summary.errors + (summary.errors === 1 ? " error" : " errors")
+    : "";
+  const ariaBits = [summaryText];
+  if (runningLabel) ariaBits.push(runningLabel);
+  if (errorLabel) ariaBits.push(errorLabel);
+  const ariaLabel = "Tool run: " + ariaBits.join(" · ");
+  const indicators =
+    (runningLabel
+      ? '<span class="sv-tool-group-running">' + escapeHtml(runningLabel) + "</span>"
+      : "") +
+    (errorLabel
+      ? '<span class="sv-tool-group-error">' + escapeHtml(errorLabel) + "</span>"
+      : "");
+  const stepContext = context && typeof context === "object" ? context : {};
+  let lastStepStartMs = sessionNumericMs(stepContext.lastStepStartMs);
+  let bodyHtml = "";
+  for (const part of parts) {
+    const type = chatToolPartType(part);
+    if (type === "tool") {
+      bodyHtml += sessionToolHtml(part);
+    } else if (type === "step-start") {
+      bodyHtml += sessionStepStartHtml(part, stepContext);
+      const startMs = sessionPartStartMs(part);
+      if (startMs !== null) lastStepStartMs = startMs;
+    } else if (type === "step-finish") {
+      bodyHtml += sessionStepFinishHtml(part, {
+        agent: stepContext.agent,
+        modelRef: stepContext.modelRef,
+        sessionId: stepContext.sessionId,
+        durationMs: sessionStepDurationMs(part, lastStepStartMs),
+      });
+    }
+  }
+  return '<details class="sv-tool-group" data-group-sig="' + escapeHtml(sig) + '">' +
+    '<summary class="sv-tool-group-header" role="button" aria-label="' +
+      escapeHtml(ariaLabel) + '">' +
+      '<span class="sv-tool-group-summary">' + escapeHtml(summaryText) + "</span>" +
+      indicators +
+    "</summary>" +
+    '<div class="sv-tool-group-body">' + bodyHtml + "</div>" +
+    "</details>";
 }
 
 function sessionChildIdCandidate(value, owning) {
@@ -13089,7 +13277,26 @@ function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
     const contentParts = Array.isArray(msg.content) ? msg.content
       : Array.isArray(msg.parts) ? msg.parts : null;
     if (contentParts) {
-      for (const part of contentParts) {
+      for (const item of chatToolGroupItems(contentParts)) {
+        if (item.kind === "group") {
+          html += sessionToolGroupHtml(item, {
+            agent: stepContext.agent,
+            modelRef: stepContext.modelRef,
+            sessionId: stepContext.sessionId,
+            lastStepStartMs: lastStepStartMs,
+          });
+          for (const groupPart of item.parts) {
+            const groupType = chatToolPartType(groupPart);
+            if (groupType === "step-start") {
+              const groupStartMs = sessionPartStartMs(groupPart);
+              if (groupStartMs !== null) lastStepStartMs = groupStartMs;
+            } else if (groupType === "step-finish") {
+              hadStepFinishPart = true;
+            }
+          }
+          continue;
+        }
+        const part = item.part;
         if (typeof part === "string") {
           html += '<div class="sv-text">' + markdownLite(stripBoardActionsBlocks(part)) + "</div>";
           continue;
@@ -13227,7 +13434,7 @@ function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
   const el = holder.firstElementChild;
   if (!el) return null;
   el.dataset.chatKey = key;
-  el.dataset.chatSig = chatSigOf(msg);
+  el.dataset.chatSig = sessionMessageSignature(msg);
   if (kind === "assistant") {
     const footerParts = turnFooterParts(msg).parts;
     if (footerParts.length > 0) {
@@ -13285,7 +13492,17 @@ const sessionTranscriptState = { signatures: new Map(), keys: [] };
 const coordinatorChatState = { signatures: new Map(), keys: [] };
 
 function sessionMessageSignature(msg) {
-  return chatSigOf(msg);
+  const base = chatSigOf(msg);
+  if (!msg || typeof msg !== "object") return base;
+  const contentParts = Array.isArray(msg.content) ? msg.content
+    : Array.isArray(msg.parts) ? msg.parts : null;
+  if (!contentParts) return base;
+  const groupSigs = [];
+  for (const item of chatToolGroupItems(contentParts)) {
+    if (item.kind === "group") groupSigs.push(chatToolGroupSignature(item));
+  }
+  if (groupSigs.length === 0) return base;
+  return base + ":" + chatSigOf(groupSigs.join("\n"));
 }
 
 function sessionMessageHtml(msg, effectiveCard) {

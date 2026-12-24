@@ -560,6 +560,15 @@ input[type="checkbox"] { width: auto; }
 .sv-reasoning-status { color: var(--warn); text-transform: none; letter-spacing: normal; }
 .sv-tool pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 300px; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
 .sv-tool-error-text { color: var(--danger); }
+/* Consecutive tool runs collapse into one TUI-style group disclosure: the
+   summary line carries counts plus running/error indicators; expanding
+   reveals each tool's existing rich disclosure body. */
+.sv-tool-group { border-left: 1px solid var(--border-strong); padding: 2px 0 2px 10px; background: transparent; }
+.sv-tool-group-header { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; font-family: var(--font-mono); font-size: 11px; color: var(--muted); cursor: pointer; list-style-position: inside; }
+.sv-tool-group-summary { color: var(--text-body); }
+.sv-tool-group-running { color: var(--warn); }
+.sv-tool-group-error { color: var(--danger); }
+.sv-tool-group-body { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: 10px; border-left: 1px solid var(--border); }
 .sv-system { text-align: center; font-family: var(--font-mono); color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 4px 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .sv-notice { text-align: center; font-family: var(--font-mono); color: var(--faint); font-size: 11px; padding: 4px 8px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .sv-notice-label { text-transform: uppercase; letter-spacing: .06em; }

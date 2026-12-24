@@ -94,9 +94,7 @@ fn harness_program(section: &str) -> String {
     let region = toolgroup_region();
     let checks = repo_file("tests/fixtures/chat_tool_group_checks.js");
     let fixture = repo_file("tests/fixtures/opencode_v2_chat_transcript.json");
-    format!(
-        "var GLOBAL_SECTION = {section:?};\nconst FIXTURE = {fixture};\n{region}\n{checks}\n"
-    )
+    format!("var GLOBAL_SECTION = {section:?};\nconst FIXTURE = {fixture};\n{region}\n{checks}\n")
 }
 
 fn run_section(section: &str, test: &str) {

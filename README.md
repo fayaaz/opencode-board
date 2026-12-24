@@ -381,8 +381,13 @@ card to Ready.
 
 The session viewer and Coordinator Chat transcript render the OpenCode
 transcript rather than raw JSON: tool calls show their name, running/done/error
-status, structured inputs/outputs and file diffs (`+`/`-` lines); reasoning is
-collapsible; fenced code keeps its language with one copy button per block;
+status, structured inputs/outputs and file diffs (`+`/`-` lines); consecutive
+tool calls in a turn collapse into one collapsible group whose summary shows
+TUI-style counts (commands, reads/searches, edits, other tools) plus live
+running/error indicators, and expanding reveals each tool's full body (diff,
+input, output, todo, child-session link, error) while open groups and inner
+tools survive streaming updates; reasoning is collapsible; fenced code keeps
+its language with one copy button per block;
 Markdown links, bare URLs and images render safely: only http(s)/mailto and
 relative `#`/`/` URLs become anchors (bare autolinks are http(s)-only), images
 additionally reject `mailto:`, and every attribute is escaped; links open in a
