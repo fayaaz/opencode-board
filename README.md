@@ -531,9 +531,10 @@ output inline. Covered by `tests/chat_shell_mode.rs` and
 The embedded chat mirrors OpenCode tui terminal conventions wherever the web
 UI can support them, and states honestly when a tui shortcut is unavailable.
 `ctrl+p` opens the command palette for the active chat tab and `esc` closes
-it; shell mode is entered by typing a leading `!` (see "Chat shell mode" above);
-tui-only actions (such as tui theme switching) are listed in the command
-palette with an explicit "not supported" note instead of being faked.
+it; shell mode is entered by typing a leading `!` or choosing Shell mode from
+the command palette (see "Chat shell mode" above); tui-only actions (such as
+tui theme switching) are listed in the command palette with an explicit "not
+supported" note instead of being faked.
 In Coordinator Chat, `shift+tab` cycles the enabled primary agents (skipping the default placeholder and disabled agents) and persists
 the choice through the existing Coordinator Chat model/agent save flow without
 sending a message. On a card session tab, `shift+tab` is an honest no-op: it

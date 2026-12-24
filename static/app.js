@@ -2192,12 +2192,10 @@ function chatPaletteActionsForSurface(surface) {
     { id: "redo", label: "Redo last message", group: "Session", shortcut: "/redo", keywords: "restore" },
     {
       id: "shell-mode",
-      label: "Shell mode cue",
+      label: "Shell mode (!command)",
       group: "Session",
       shortcut: "",
       keywords: "shell command terminal",
-      unsupported: true,
-      reason: "Shell mode is an OpenCode TUI feature; board chat does not execute ! shell commands.",
     },
     { id: "copy-session-id", label: "Copy session ID", group: "Session", shortcut: "", keywords: "clipboard" },
     { id: "open-in-opencode", label: "Open in OpenCode", group: "Session", shortcut: "", keywords: "desktop cli" },
@@ -3309,9 +3307,22 @@ async function executeChatCommandPaletteAction(actionOrId, surfaceOverride) {
       return true;
     }
     case "shell-mode": {
-      return explain(
-        "Shell mode is an OpenCode TUI feature; board chat does not execute ! shell commands."
-      );
+      if (surface === "session" && chatShellModeReadOnly("session")) {
+        return explain("Go back to the card session before using shell mode.");
+      }
+      const input = chatComposerInputEl(surface);
+      if (!input) {
+        return explain("No chat composer is available for shell mode.");
+      }
+      if (!/^\s*!/.test(String(input.value || ""))) {
+        input.value = "!" + String(input.value || "");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      if (typeof input.focus === "function") {
+        try { input.focus(); } catch (e) { /* ignore */ }
+      }
+      setMessage("Shell mode enabled — type a command and press Enter.");
+      return true;
     }
     case "copy-session-id": {
       const sessionId = openInOpenCodeSessionId(surface);
