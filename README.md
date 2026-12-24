@@ -1636,6 +1636,13 @@ file-defined agents. Assigning a global agent to a card by slug
 materialises only the board's read-model row for it — no file is created
 in the project.
 
+The composer's @-mention picker reads project skills from
+`GET /api/projects/{id}/opencode/skills`, which proxies upstream
+`GET /api/skill` with the same `x-opencode-directory` header and answers
+an empty `{"data":[]}` when the upstream skill API is absent (404 or empty
+body). Suggestions are ordered skills → agents → files with a right-aligned
+`skill`/`agent`/`file` type tag, and agents are de-duplicated by name.
+
 ### Example: configuring TDD agents
 
 TDD agents are ordinary file-defined agents — the board has no special

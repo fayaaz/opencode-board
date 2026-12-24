@@ -1042,21 +1042,26 @@ impl AppState {
         self.oc_get_value_in_directory(path, None).await
     }
 
-    /// GET an OpenCode API path, optionally scoped to a project directory via
-    /// the host's `x-opencode-directory` header. The host API has no query
-    /// parameter for this: directory-scoped endpoints (notably `/api/agent`)
-    /// read the header, so without it a project's file-defined resources are
-    /// invisible.
+    /// Build a GET request for an OpenCode API path, optionally scoped to a
+    /// project directory via the host's `x-opencode-directory` header. The
+    /// host API has no query parameter for this: directory-scoped endpoints
+    /// (notably `/api/agent` and `/api/skill`) read the header, so without
+    /// it a project's file-defined resources are invisible.
+    fn oc_get_in_directory(&self, path: &str, directory: Option<&str>) -> reqwest::RequestBuilder {
+        let mut request = self.oc_client.get(format!("{}{}", self.opencode_url, path));
+        if let Some(directory) = directory {
+            request = request.header("x-opencode-directory", directory);
+        }
+        request
+    }
+
     async fn oc_get_value_in_directory(
         &self,
         path: &str,
         directory: Option<&str>,
     ) -> Result<Value, String> {
-        let mut request = self.oc_client.get(format!("{}{}", self.opencode_url, path));
-        if let Some(directory) = directory {
-            request = request.header("x-opencode-directory", directory);
-        }
-        self.oc_request(request).await
+        self.oc_request(self.oc_get_in_directory(path, directory))
+            .await
     }
 
     /// GET an OpenCode API path scoped to a project directory, returning the
@@ -1068,11 +1073,8 @@ impl AppState {
         path: &str,
         directory: Option<&str>,
     ) -> Result<(reqwest::StatusCode, String), String> {
-        let mut request = self.oc_client.get(format!("{}{}", self.opencode_url, path));
-        if let Some(directory) = directory {
-            request = request.header("x-opencode-directory", directory);
-        }
-        self.oc_send(request).await
+        self.oc_send(self.oc_get_in_directory(path, directory))
+            .await
     }
 
     async fn oc_post(&self, path: &str, body: &Value) -> Result<Value, String> {

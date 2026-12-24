@@ -144,10 +144,7 @@ async fn fake_skill(
         SkillMode::BareArray => Ok(Json(json!([
             { "name": "review", "description": "Review changes" }
         ]))),
-        SkillMode::NotFound => Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not found" })),
-        )),
+        SkillMode::NotFound => Err((StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })))),
     }
 }
 
@@ -513,9 +510,9 @@ async fn frontend_mention_menu_static_contract() {
         .find("async function chatMentionItems")
         .unwrap_or_else(|| panic!("app.js should define chatMentionItems"));
     let rest = &js[start..];
-    let end = rest.find("\nasync function").unwrap_or_else(|| {
-        panic!("chatMentionItems should be followed by another async function")
-    });
+    let end = rest
+        .find("\nasync function")
+        .unwrap_or_else(|| panic!("chatMentionItems should be followed by another async function"));
     let body = &rest[..end];
     for needle in [
         "activeSessionChatCardId",
