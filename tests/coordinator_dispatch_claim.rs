@@ -392,7 +392,9 @@ async fn request_json(
         builder = builder.header(header::COOKIE, cookie);
     }
     let body = match payload {
-        Some(payload) => Body::from(serde_json::to_string(payload).expect("payload should serialize")),
+        Some(payload) => {
+            Body::from(serde_json::to_string(payload).expect("payload should serialize"))
+        }
         None => Body::empty(),
     };
     let request = builder.body(body).expect("request should build");
@@ -519,8 +521,12 @@ async fn sync_project_with_opencode_id(s: &Setup, oc_id: &str) {
 // ---------------------------------------------------------------------------
 
 async fn get_board_ok(app: Router, cookie: &str, project_id: &str) -> Value {
-    let (status, _h, body) =
-        get_json(app, &format!("/api/projects/{project_id}/board"), Some(cookie)).await;
+    let (status, _h, body) = get_json(
+        app,
+        &format!("/api/projects/{project_id}/board"),
+        Some(cookie),
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -657,15 +663,21 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         .as_str()
         .expect("agent payload slug")
         .to_owned();
-    let mut md = String::from("---
-");
+    let mut md = String::from(
+        "---
+",
+    );
     if let Some(v) = payload.get("description").and_then(Value::as_str) {
-        md.push_str(&format!("description: {v}
-"));
+        md.push_str(&format!(
+            "description: {v}
+"
+        ));
     }
     if let Some(v) = payload.get("mode").and_then(Value::as_str) {
-        md.push_str(&format!("mode: {v}
-"));
+        md.push_str(&format!(
+            "mode: {v}
+"
+        ));
     }
     match (
         payload.get("provider_id").and_then(Value::as_str),
@@ -674,33 +686,46 @@ async fn create_agent_ok(app: Router, cookie: &str, project_id: &str, payload: &
         (Some(provider), Some(model)) => {
             let variant = payload.get("variant").and_then(Value::as_str).unwrap_or("");
             if variant.is_empty() {
-                md.push_str(&format!("model: {provider}/{model}
-"));
+                md.push_str(&format!(
+                    "model: {provider}/{model}
+"
+                ));
             } else {
-                md.push_str(&format!("model: {provider}/{model}#{variant}
-"));
+                md.push_str(&format!(
+                    "model: {provider}/{model}#{variant}
+"
+                ));
             }
         }
-        (None, Some(model)) => md.push_str(&format!("model: {model}
-")),
+        (None, Some(model)) => md.push_str(&format!(
+            "model: {model}
+"
+        )),
         _ => {}
     }
     if payload.get("enabled") == Some(&Value::Bool(false)) {
-        md.push_str("disable: true
-");
+        md.push_str(
+            "disable: true
+",
+        );
     }
     if let Some(v) = payload.get("max_concurrent").and_then(Value::as_i64) {
-        md.push_str(&format!("max_concurrent: {v}
-"));
+        md.push_str(&format!(
+            "max_concurrent: {v}
+"
+        ));
     }
-    md.push_str("---
+    md.push_str(
+        "---
 
-");
+",
+    );
     let agents_dir = std::path::Path::new(&directory)
         .join(".opencode")
         .join("agents");
     std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
-    std::fs::write(agents_dir.join(format!("{slug}.md")), md).expect("agent file should be writable");
+    std::fs::write(agents_dir.join(format!("{slug}.md")), md)
+        .expect("agent file should be writable");
     let (status, _h, body) = get_json(
         app,
         &format!("/api/projects/{project_id}/agents"),
@@ -749,7 +774,8 @@ async fn put_project_settings_ok(s: &Setup, payload: &Value) -> Value {
 }
 
 async fn tick_raw(app: Router, cookie: &str) -> (StatusCode, Value) {
-    let (status, _h, body) = post_json(app, "/api/coordinator/tick", &json!({}), Some(cookie)).await;
+    let (status, _h, body) =
+        post_json(app, "/api/coordinator/tick", &json!({}), Some(cookie)).await;
     (status, body)
 }
 
@@ -850,8 +876,18 @@ async fn overlapping_ticks_dispatch_same_ready_card_only_once() {
     let (res_a, res_b) = tokio::join!(tick_raw(app_a, &cookie_a), tick_raw(app_b, &cookie_b));
 
     // Both ticks should succeed (200).
-    assert_eq!(res_a.0, StatusCode::OK, "tick A should succeed: {:?}", res_a.1);
-    assert_eq!(res_b.0, StatusCode::OK, "tick B should succeed: {:?}", res_b.1);
+    assert_eq!(
+        res_a.0,
+        StatusCode::OK,
+        "tick A should succeed: {:?}",
+        res_a.1
+    );
+    assert_eq!(
+        res_b.0,
+        StatusCode::OK,
+        "tick B should succeed: {:?}",
+        res_b.1
+    );
 
     // THE CORE ASSERTION: exactly ONE session and ONE worktree must be created,
     // not two. On current code (no claim/singleflight), both ticks select the
@@ -914,8 +950,22 @@ async fn concurrent_ticks_respect_max_in_progress_cap() {
     put_project_settings_ok(&s, &json!({"ticket_start": {"max_in_progress": 1}})).await;
 
     // Two Ready cards.
-    let card1 = create_ready_card(s.app.clone(), &s.cookie, &s.project_id, "Card one", "First card").await;
-    let card2 = create_ready_card(s.app.clone(), &s.cookie, &s.project_id, "Card two", "Second card").await;
+    let card1 = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Card one",
+        "First card",
+    )
+    .await;
+    let card2 = create_ready_card(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "Card two",
+        "Second card",
+    )
+    .await;
 
     // Widen the race window.
     {
@@ -930,8 +980,18 @@ async fn concurrent_ticks_respect_max_in_progress_cap() {
     let cookie_b = s.cookie.clone();
     let (res_a, res_b) = tokio::join!(tick_raw(app_a, &cookie_a), tick_raw(app_b, &cookie_b));
 
-    assert_eq!(res_a.0, StatusCode::OK, "tick A should succeed: {:?}", res_a.1);
-    assert_eq!(res_b.0, StatusCode::OK, "tick B should succeed: {:?}", res_b.1);
+    assert_eq!(
+        res_a.0,
+        StatusCode::OK,
+        "tick A should succeed: {:?}",
+        res_a.1
+    );
+    assert_eq!(
+        res_b.0,
+        StatusCode::OK,
+        "tick B should succeed: {:?}",
+        res_b.1
+    );
 
     // With max_in_progress=1, AT MOST one card total may be dispatched across
     // both overlapping ticks. On current code, both ticks can observe 0 active
@@ -947,7 +1007,10 @@ async fn concurrent_ticks_respect_max_in_progress_cap() {
     // At most one of the two cards may have a session_id.
     let sid1 = card_session_id(&s, &card1).await;
     let sid2 = card_session_id(&s, &card2).await;
-    let cards_with_session = [sid1.is_some(), sid2.is_some()].iter().filter(|has| **has).count();
+    let cards_with_session = [sid1.is_some(), sid2.is_some()]
+        .iter()
+        .filter(|has| **has)
+        .count();
     assert!(
         cards_with_session <= 1,
         "max_in_progress=1 must leave at most 1 card with a session, got {cards_with_session}          (card1 session: {sid1:?}, card2 session: {sid2:?})"
@@ -1084,7 +1147,9 @@ async fn board_restart_leaves_no_stale_claim() {
     let mut config = Config::for_test(&s.db_url);
     config.opencode_url = s.fake_url.clone();
     config.opencode_password = Some("testpw".to_owned());
-    let app2 = build_app(config).await.expect("second build_app should succeed");
+    let app2 = build_app(config)
+        .await
+        .expect("second build_app should succeed");
 
     // Log in on the fresh app (the users table persists in the DB).
     let (status, headers, body) = post_json(
