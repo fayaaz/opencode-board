@@ -477,8 +477,11 @@ fn frontend_initial_provider_model_load_is_reused_at_runtime() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let _ = std::fs::remove_file(&harness_path);
+    // gjs writes console.log to stderr with a "Gjs-Console-Message: " prefix,
+    // while node writes it to stdout; accept the marker from either stream.
+    let combined = format!("{stdout}\n{stderr}");
     assert!(
-        output.status.success() && stdout.contains("STARTUP_RUNTIME_OK"),
+        output.status.success() && combined.contains("STARTUP_RUNTIME_OK"),
         "runtime provider/model regression failed (status: {}):\nstdout:\n{}\nstderr:\n{}",
         output.status,
         stdout,
