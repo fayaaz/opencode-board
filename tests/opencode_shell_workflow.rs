@@ -1162,6 +1162,28 @@ fn shell_calls(fake: &Arc<Mutex<FakeState>>) -> Vec<ShellCall> {
     fake.lock().expect("fake lock").shell_calls.clone()
 }
 
+/// Start timestamp of the first recorded fake shell whose command contains
+/// `needle`, in execution order.
+fn shell_started_ms(fake: &Arc<Mutex<FakeState>>, needle: &str) -> Option<i64> {
+    let st = fake.lock().expect("fake lock");
+    for shell_id in &st.shell_order {
+        if let Some(record) = st.shells.get(shell_id) {
+            if record.command.contains(needle) {
+                return Some(record.started_ms);
+            }
+        }
+    }
+    None
+}
+
+fn file_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Assert the board called the real OpenCode v2.4.5 session shell endpoint:
 /// POST body contains only optional `id` + required `command`
 /// (`additionalProperties: false`), never the invented `cwd`/`env`/
@@ -2561,5 +2583,372 @@ fn docs_document_real_v2_4_5_session_shell_contract() {
             lower.contains("timeout") || lower.contains("long-running"),
             "{doc} must document workflow command timeout behavior"
         );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_dispatch_pre_worktree_commands_are_serialized_per_project() {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    let worktree = root.join("wt");
+
+    let s = bootstrap(root.clone(), worktree.display().to_string(), |config| {
+        config.pre_worktree_command_timeout_secs = 5;
+    })
+    .await;
+    s.fake.lock().expect("fake lock").execute_shell_commands = true;
+    let project_id = create_synced_project(&s, &main).await;
+    let script = "\
+if ! mkdir .pre-worktree-serial-lock 2>/dev/null; then
+  echo overlap >> .pre-worktree-overlap
+  exit 9
+fi
+echo start $BOARD_CARD_ID >> .pre-worktree-events
+sleep 0.4
+echo end $BOARD_CARD_ID >> .pre-worktree-events
+rmdir .pre-worktree-serial-lock
+";
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "worktree": "none",
+                "pre_worktree_command": script
+            }
+        }),
+    )
+    .await;
+    let first = create_card(&s, &project_id, "Serial dispatch A").await;
+    let second = create_card(&s, &project_id, "Serial dispatch B").await;
+    move_card_ready(&s, &first).await;
+    move_card_ready(&s, &second).await;
+
+    let (t1, t2) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(tick(&s), tick(&s))
+    })
+    .await
+    .expect("concurrent ticks must complete without deadlock");
+
+    assert!(
+        !main.join(".pre-worktree-overlap").exists(),
+        "concurrent dispatch pre_worktree_command invocations overlapped in the main checkout: \
+         events={:?}, ticks=({t1}, {t2})",
+        file_lines(&main.join(".pre-worktree-events"))
+    );
+    let prewt_calls = shell_calls(&s.fake)
+        .iter()
+        .filter(|call| call.command.contains("mkdir .pre-worktree-serial-lock"))
+        .count();
+    assert!(
+        prewt_calls >= 2,
+        "expected at least 2 pre_worktree_command shell calls, got {prewt_calls}: ({t1}, {t2})"
+    );
+    let total_failed = t1["failed"].as_u64().unwrap_or(0) + t2["failed"].as_u64().unwrap_or(0);
+    let total_dispatched =
+        t1["dispatched"].as_u64().unwrap_or(0) + t2["dispatched"].as_u64().unwrap_or(0);
+    assert_eq!(total_failed, 0, "no dispatch should fail: ({t1}, {t2})");
+    assert!(
+        total_dispatched >= 2,
+        "both dispatches should succeed: ({t1}, {t2})"
+    );
+    let events = file_lines(&main.join(".pre-worktree-events"));
+    assert!(
+        events.len() >= 4,
+        "expected start/end events for both pre-worktree commands: {events:?}"
+    );
+    assert_eq!(
+        events.len() % 2,
+        0,
+        "every start must have a matching end: {events:?}"
+    );
+    for pair in events.chunks(2) {
+        assert!(
+            pair[0].starts_with("start ") && pair[1].starts_with("end "),
+            "pre-worktree commands must not interleave: {events:?}"
+        );
+        assert_eq!(
+            &pair[0]["start ".len()..],
+            &pair[1]["end ".len()..],
+            "each start must be followed by its own end before the next start: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn landing_pre_landing_and_dispatch_pre_worktree_main_operations_do_not_overlap() {
+    let landing_script = "\
+if ! mkdir .main-serial-lock 2>/dev/null; then
+  echo landing-overlap >> .main-overlap
+  exit 9
+fi
+echo pre-start >> .main-events
+sleep 0.5
+echo pre-end >> .main-events
+rmdir .main-serial-lock
+";
+    let dispatch_script = "\
+if ! mkdir .main-serial-lock 2>/dev/null; then
+  echo dispatch-overlap >> .main-overlap
+  exit 9
+fi
+echo prewt-start >> .main-events
+sleep 0.5
+echo prewt-end >> .main-events
+rmdir .main-serial-lock
+";
+    let (s, main, _worktree, project_id, landing_card_id, _db) = prepare_landing_card_with_db(
+        "main-lock-landing",
+        None,
+        json!({ "data": [] }),
+        json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["true"],
+                "pre_landing_command": landing_script
+            },
+            "ticket_start": {
+                "worktree": "none",
+                "pre_worktree_command": dispatch_script
+            }
+        }),
+        5,
+    )
+    .await;
+    s.fake.lock().expect("fake lock").execute_shell_commands = true;
+
+    approve_card(&s, &landing_card_id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if file_lines(&main.join(".main-events"))
+            .iter()
+            .any(|line| line == "pre-start")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pre_landing_command never started in the main checkout: {:?}",
+            file_lines(&main.join(".main-events"))
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let dispatched_card_id = create_card(&s, &project_id, "Serial dispatch during landing").await;
+    move_card_ready(&s, &dispatched_card_id).await;
+    let tick_body = tokio::time::timeout(Duration::from_secs(10), tick(&s))
+        .await
+        .expect("dispatch tick must not deadlock while landing holds the main checkout lock");
+
+    let landed_card = wait_landing_terminal(&s, &landing_card_id).await;
+    assert_eq!(
+        landed_card["landing_status"],
+        json!("landed"),
+        "landing should complete: {landed_card}\ncomments: {}",
+        comments_text(&s, &landing_card_id).await
+    );
+    assert_eq!(landed_card["list_kind"], json!("done"), "{landed_card}");
+    assert!(
+        !main.join(".main-overlap").exists(),
+        "landing pre_landing_command and dispatch pre_worktree_command overlapped in main: {:?}",
+        file_lines(&main.join(".main-overlap"))
+    );
+    let dispatched_card = fetch_card(&s, &dispatched_card_id).await;
+    assert!(
+        dispatched_card["session_id"].as_str().is_some(),
+        "dispatch should have succeeded while landing ran: tick={tick_body}, card={dispatched_card}"
+    );
+    assert_eq!(
+        file_lines(&main.join(".main-events")),
+        vec!["pre-start", "pre-end", "prewt-start", "prewt-end"],
+        "main-checkout commands must run strictly in order (landing pre-landing then dispatch \
+         pre-worktree, with no interleaving)"
+    );
+}
+
+#[tokio::test]
+async fn pre_worktree_error_releases_main_checkout_lock() {
+    let root = temp_root();
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).expect("repo dir");
+    git_ok(&main, &["init", "-b", "master"]);
+    git_ok(&main, &["config", "user.email", "test@example.com"]);
+    git_ok(&main, &["config", "user.name", "Test User"]);
+    write_commit(&main, "base.txt", "base\n", "base");
+    let main = std::fs::canonicalize(&main).expect("canonicalize");
+    let worktree = root.join("wt");
+
+    let s = bootstrap(root.clone(), worktree.display().to_string(), |config| {
+        config.pre_worktree_command_timeout_secs = 5;
+    })
+    .await;
+    s.fake.lock().expect("fake lock").execute_shell_commands = true;
+    let project_id = create_synced_project(&s, &main).await;
+    let script = "\
+if ! mkdir .pre-worktree-lock 2>/dev/null; then
+  echo overlap >> .pre-worktree-overlap
+  exit 9
+fi
+sleep 0.4
+rmdir .pre-worktree-lock
+if mkdir .pre-worktree-first 2>/dev/null; then
+  echo first-failure >> .pre-worktree-events
+  echo first-run-failure
+  exit 7
+fi
+echo second-success >> .pre-worktree-events
+echo second-run-ok
+";
+    put_project_settings(
+        &s,
+        &project_id,
+        &json!({
+            "ticket_start": {
+                "worktree": "none",
+                "pre_worktree_command": script
+            }
+        }),
+    )
+    .await;
+    let first = create_card(&s, &project_id, "Error release A").await;
+    let second = create_card(&s, &project_id, "Error release B").await;
+    move_card_ready(&s, &first).await;
+    move_card_ready(&s, &second).await;
+
+    let (t1, t2) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(tick(&s), tick(&s))
+    })
+    .await
+    .expect("a failing pre_worktree_command must not leave the main checkout lock held");
+
+    assert!(
+        !main.join(".pre-worktree-overlap").exists(),
+        "pre_worktree_command invocations overlapped in the main checkout: {:?}, ticks=({t1}, {t2})",
+        file_lines(&main.join(".pre-worktree-events"))
+    );
+    let total_failed = t1["failed"].as_u64().unwrap_or(0) + t2["failed"].as_u64().unwrap_or(0);
+    let total_dispatched =
+        t1["dispatched"].as_u64().unwrap_or(0) + t2["dispatched"].as_u64().unwrap_or(0);
+    assert_eq!(
+        total_failed, 1,
+        "exactly one pre_worktree_command should fail with exit 7: ({t1}, {t2})"
+    );
+    assert!(
+        total_dispatched >= 1,
+        "the serialized retry must dispatch after the error releases the lock: ({t1}, {t2})"
+    );
+    let events = file_lines(&main.join(".pre-worktree-events"));
+    assert_eq!(
+        events.first().map(String::as_str),
+        Some("first-failure"),
+        "first run should fail: {events:?}"
+    );
+    assert!(
+        events.iter().skip(1).any(|line| line == "second-success"),
+        "the lock must be released on error so the second run succeeds: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn landing_pre_landing_timeout_releases_main_checkout_lock() {
+    let (s, _main, _worktree, project_id, landing_card_id, _db) = prepare_landing_card_with_db(
+        "main-lock-timeout",
+        None,
+        json!({ "data": [] }),
+        json!({
+            "landing": {
+                "strategy": "merge",
+                "test_commands": ["true"],
+                "pre_landing_command": "echo PRELANDING_TIMEOUT_MARKER"
+            },
+            "ticket_start": {
+                "worktree": "none",
+                "pre_worktree_command": "echo PREWT_AFTER_LANDING_TIMEOUT"
+            }
+        }),
+        5,
+    )
+    .await;
+    {
+        let mut st = s.fake.lock().expect("fake lock");
+        st.execute_shell_commands = true;
+        st.long_running_command = Some((
+            "PRELANDING_TIMEOUT_MARKER".to_owned(),
+            Duration::from_secs(60),
+        ));
+    }
+
+    approve_card(&s, &landing_card_id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let pre_landing_started = loop {
+        if let Some(started) = shell_started_ms(&s.fake, "PRELANDING_TIMEOUT_MARKER") {
+            break started;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pre_landing_command shell never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let dispatched_card_id = create_card(&s, &project_id, "Dispatch after landing timeout").await;
+    move_card_ready(&s, &dispatched_card_id).await;
+    let tick_body = tokio::time::timeout(Duration::from_secs(10), tick(&s))
+        .await
+        .expect("dispatch tick must not deadlock while pre_landing_command is timing out");
+
+    let prewt_started = shell_started_ms(&s.fake, "PREWT_AFTER_LANDING_TIMEOUT")
+        .expect("pre_worktree_command shell should run");
+    assert!(
+        prewt_started - pre_landing_started >= 700,
+        "dispatch pre_worktree_command must wait for the ~1s pre_landing_command timeout \
+         to release the main-checkout lock (delta={}ms, tick={tick_body})",
+        prewt_started - pre_landing_started
+    );
+
+    let landing_card = wait_landing_terminal(&s, &landing_card_id).await;
+    assert_eq!(
+        landing_card["landing_status"],
+        json!("failed"),
+        "timed-out pre_landing_command must fail the landing: {landing_card}"
+    );
+    let comments = comments_text(&s, &landing_card_id).await;
+    assert!(
+        comments.contains("pre-landing-command"),
+        "failure must name the pre-landing-command step: {comments}"
+    );
+    assert!(
+        tick_body["dispatched"].as_u64().unwrap_or(0) >= 1,
+        "dispatch should succeed after the main-checkout lock is released: {tick_body}"
+    );
+    let dispatched_card = fetch_card(&s, &dispatched_card_id).await;
+    assert!(
+        dispatched_card["session_id"].as_str().is_some(),
+        "dispatched card should have a session: {dispatched_card}"
+    );
+}
+
+#[test]
+fn main_checkout_lock_serialization_is_documented() {
+    for doc in ["README.md", "AGENTS.md"] {
+        let lower = normalized_lower(&read_repo_file(doc));
+        for phrase in [
+            "per-project main-checkout lock",
+            "landing_lock",
+            "pre_worktree_command",
+            "pre_landing_command",
+            "lock order",
+        ] {
+            assert!(
+                lower.contains(phrase),
+                "{doc} must document `{phrase}` so the main-checkout lock ordering is clear"
+            );
+        }
     }
 }

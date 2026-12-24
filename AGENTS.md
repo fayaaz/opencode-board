@@ -585,6 +585,24 @@ landing settings while that run still executes the discovered local plan.
 - test-command: cargo test
 - conflict-policy: additive changes (for example CSS additions on both sides) resolve as a union, keeping both sides' additions when safe; anything else is resolved manually on the ticket branch, never by guessing
 
+Per-project main-checkout git mutations are serialized by a per-project
+main-checkout lock shared between dispatch and landing: dispatch runs
+`ticket_start.pre_worktree_command` under it, and landing runs
+`landing.pre_landing_command`, the custom/pr-only landing command,
+dirty-main handling, the final main HEAD re-check + fast-forward and
+`landing.post_landing_command` under it, so concurrent dispatches never
+race `git pull`/`FETCH_HEAD` or mutate main while a landing is operating on
+the same main checkout. Read-only probes stay unlocked, and card worktrees,
+merge/test-gate phases and agent sessions still run in parallel. Lock
+guards are RAII and release on success, error, timeout and cancellation.
+Lock order: the global `landing_lock` is always acquired before the
+per-project main-checkout lock (never the reverse), and dispatch
+(`pre_worktree_command`) acquires only the per-project main-checkout lock
+and never `landing_lock`, so the two cannot deadlock; the per-project lock
+is never acquired re-entrantly (the custom/pr-only command and the
+fast-forward critical section release it before the post-landing hook,
+which takes it itself).
+
 Per-project review workflow settings live in the same
 `projects.settings_json` `review` section (partial patch / null reset, API
 + project settings UI + coordinator `update_project_settings` or

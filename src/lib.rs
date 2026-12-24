@@ -254,6 +254,14 @@ struct AppState {
     /// In-process waiters for legacy workflow-command callbacks, keyed by run id.
     workflow_waiters: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>>,
     landing_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-project serialization for main-checkout git mutations shared
+    /// between dispatch (`pre_worktree_command`) and landing
+    /// (`pre_landing_command`, custom/pr-only command, dirty-main handling,
+    /// final HEAD re-check + fast-forward, `post_landing_command`).
+    /// Lock order: the global `landing_lock` is ALWAYS acquired before a
+    /// project's main-checkout lock, never the reverse; dispatch acquires
+    /// only the per-project lock and never `landing_lock`.
+    main_checkout_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     review_timeout_secs: u64,
     review_poll_interval_ms: u64,
     host_bridge: HostBridgeMode,
@@ -12259,7 +12267,7 @@ async fn workflow_command_callback(
 async fn run_pre_worktree_command(
     state: &AppState,
     card_id: &str,
-    _project_id: &str,
+    project_id: &str,
     project_directory: &str,
     ticket_start: &TicketStartSettings,
     session_id: &str,
@@ -12274,21 +12282,29 @@ async fn run_pre_worktree_command(
     };
     let timeout_secs = state.pre_worktree_command_timeout_secs;
     let envs = landing_command_env(card_id, "", project_directory, "", "", "");
-    let result = run_host_workflow_command(
-        state,
-        WorkflowCommandRequest {
-            purpose: "pre-worktree",
-            command: command.to_owned(),
-            cwd: project_directory.to_owned(),
-            env: envs,
-            timeout_secs,
-            session_directory: project_directory.to_owned(),
-            session_target: WorkflowSessionTarget::Existing(session_id.to_owned()),
-            retain_ephemeral_session: false,
-            host_operation: None,
-        },
-    )
-    .await;
+    // Serialize this main-checkout git mutation per project so concurrent
+    // dispatches never race `git pull`/FETCH_HEAD and cannot overlap a
+    // landing's main-checkout operations. Dispatch acquires only the
+    // per-project lock, never `landing_lock`; the guard drops before the
+    // worktree/session continuation so card work stays parallel.
+    let result = {
+        let _main_checkout_guard = lock_main_checkout(state, project_id).await;
+        run_host_workflow_command(
+            state,
+            WorkflowCommandRequest {
+                purpose: "pre-worktree",
+                command: command.to_owned(),
+                cwd: project_directory.to_owned(),
+                env: envs,
+                timeout_secs,
+                session_directory: project_directory.to_owned(),
+                session_target: WorkflowSessionTarget::Existing(session_id.to_owned()),
+                retain_ephemeral_session: false,
+                host_operation: None,
+            },
+        )
+        .await
+    };
 
     match result {
         Err(err) => Err(format!(
@@ -20657,7 +20673,7 @@ fn effective_custom_landing_command(instr: &LandingInstructions) -> Option<Strin
 async fn append_post_landing_command_step(
     state: &AppState,
     settings: &ProjectSettings,
-    _project_id: &str,
+    project_id: &str,
     main_dir: &str,
     worktree: &str,
     card_id: &str,
@@ -20680,21 +20696,30 @@ async fn append_post_landing_command_step(
         landing_commit,
         strategy,
     );
-    let result = run_host_workflow_command(
-        state,
-        WorkflowCommandRequest {
-            purpose: "post-landing",
-            command: command.to_owned(),
-            cwd: main_dir.to_owned(),
-            env: envs,
-            timeout_secs,
-            session_directory: main_dir.to_owned(),
-            session_target: WorkflowSessionTarget::ReuseOrNew(reuse_session_id.map(str::to_owned)),
-            retain_ephemeral_session: false,
-            host_operation: None,
-        },
-    )
-    .await;
+    // Main-checkout mutation: serialize against dispatch `pre_worktree_command`
+    // and other per-project main-checkout operations. Callers never hold the
+    // per-project lock here (the fast-forward critical section releases it
+    // before the post-landing steps), so this cannot re-enter.
+    let result = {
+        let _main_checkout_guard = lock_main_checkout(state, project_id).await;
+        run_host_workflow_command(
+            state,
+            WorkflowCommandRequest {
+                purpose: "post-landing",
+                command: command.to_owned(),
+                cwd: main_dir.to_owned(),
+                env: envs,
+                timeout_secs,
+                session_directory: main_dir.to_owned(),
+                session_target: WorkflowSessionTarget::ReuseOrNew(
+                    reuse_session_id.map(str::to_owned),
+                ),
+                retain_ephemeral_session: false,
+                host_operation: None,
+            },
+        )
+        .await
+    };
     match result {
         Ok(outcome) if outcome.success => {
             let tail = if outcome.output_tail.is_empty() {
@@ -22206,18 +22231,27 @@ async fn run_landing_with_host(
         .to_owned();
     if !pre_landing_command.is_empty() {
         let hook_timeout_secs = state.pre_landing_command_timeout_secs;
-        match run_pre_landing_command(
-            state,
-            card_id,
-            &project_id,
-            main_dir,
-            &worktree,
-            &pre_landing_command,
-            hook_timeout_secs,
-            card_session_id.as_deref(),
-        )
-        .await
-        {
+        // Main-checkout mutation: serialize this pre-landing hook through the
+        // per-project main-checkout lock shared with dispatch
+        // (`pre_worktree_command`) and the final landing fast-forward
+        // critical section. `landing_lock` is already held here, so lock
+        // order is `landing_lock` -> per-project main-checkout lock; the
+        // guard drops before the preflight/merge/test-gate phases.
+        let pre_landing_result = {
+            let _main_checkout_guard = lock_main_checkout(state, &project_id).await;
+            run_pre_landing_command(
+                state,
+                card_id,
+                &project_id,
+                main_dir,
+                &worktree,
+                &pre_landing_command,
+                hook_timeout_secs,
+                card_session_id.as_deref(),
+            )
+            .await
+        };
+        match pre_landing_result {
             Ok(outcome) if outcome.success => {
                 let tail = if outcome.output_tail.is_empty() {
                     String::new()
@@ -22937,22 +22971,29 @@ async fn run_landing_with_host(
             ticket_head.as_deref().unwrap_or(""),
             strategy.as_str(),
         );
-        match run_host_workflow_command(
-            state,
-            WorkflowCommandRequest {
-                purpose: "custom-landing",
-                command: command.clone(),
-                cwd: main_dir.to_owned(),
-                env: envs,
-                timeout_secs,
-                session_directory: main_dir.to_owned(),
-                session_target: WorkflowSessionTarget::ReuseOrNew(card_session_id.clone()),
-                retain_ephemeral_session: false,
-                host_operation: None,
-            },
-        )
-        .await
-        {
+        // Main-checkout mutation: hold the per-project main-checkout lock
+        // only for the custom/pr-only command itself. The guard drops before
+        // the post-landing steps below, which acquire the same lock
+        // themselves (no re-entrant acquisition).
+        let custom_result = {
+            let _main_checkout_guard = lock_main_checkout(state, &project_id).await;
+            run_host_workflow_command(
+                state,
+                WorkflowCommandRequest {
+                    purpose: "custom-landing",
+                    command: command.clone(),
+                    cwd: main_dir.to_owned(),
+                    env: envs,
+                    timeout_secs,
+                    session_directory: main_dir.to_owned(),
+                    session_target: WorkflowSessionTarget::ReuseOrNew(card_session_id.clone()),
+                    retain_ephemeral_session: false,
+                    host_operation: None,
+                },
+            )
+            .await
+        };
+        match custom_result {
             Ok(outcome) if outcome.success => {
                 let tail = if outcome.output_tail.is_empty() {
                     String::new()
@@ -23574,6 +23615,16 @@ async fn run_landing_with_host(
     // Fast-forward main, but only if it has not moved since landing
     // started. Git itself protects dirty overlapping files here;
     // unrelated dirty files in main are preserved untouched.
+    //
+    // Main-checkout mutation critical section: serialize the final main HEAD
+    // re-check, dirty-main handling, fast-forward and landing worktree
+    // cleanup under the per-project main-checkout lock shared with dispatch
+    // `pre_worktree_command` and the other landing main-checkout operations.
+    // The global `landing_lock` is already held (lock order: `landing_lock`
+    // before per-project main-checkout lock). Never hold this guard across
+    // the merge/test-gate phases; it is dropped right after cleanup (and
+    // RAII releases it on every early return/timeout/cancellation).
+    let main_checkout_guard = lock_main_checkout(state, &project_id).await;
     let main_head_result = match host.call("git_head", json!({ "dir": main_dir })).await {
         Ok(result) => result,
         Err(err) => json!({ "ok": false, "output": err }),
@@ -23587,6 +23638,7 @@ async fn run_landing_with_host(
     };
     if !main_head_ok || current_main_head != main_head0 {
         cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+        drop(main_checkout_guard);
         let detail = if current_main_head.is_empty() {
             main_head_out.trim()
         } else {
@@ -23629,6 +23681,7 @@ async fn run_landing_with_host(
     .await
     {
         cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+        drop(main_checkout_guard);
         fail_landing_step(
             state,
             card_id,
@@ -23667,6 +23720,7 @@ async fn run_landing_with_host(
     };
     if !host_ok(&ff_result) {
         cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+        drop(main_checkout_guard);
         let detail = host_failure_detail(&ff_result);
         fail_landing_step(
             state,
@@ -23696,6 +23750,9 @@ async fn run_landing_with_host(
 
     // Main now points at the merge commit; the landing worktree is done.
     cleanup_landing_worktree(host, main_dir, &landing_dir).await;
+    // Release the main-checkout lock before the DB/Done/post-landing work;
+    // the post-landing hook acquires the same lock itself.
+    drop(main_checkout_guard);
 
     let done_id = match list_id_for_kind(&state.pool, &project_id, "done").await {
         Ok(Some(id)) => id,
@@ -28405,6 +28462,25 @@ async fn coordinator_session_lock(
         .entry(session_id.to_owned())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+/// Acquire the per-project main-checkout lock that serializes git mutations
+/// on a project's single main checkout across dispatch and landing.
+///
+/// Lock order: callers may hold the global `landing_lock`, but must never
+/// acquire `landing_lock` while holding this guard. Dispatch acquires only
+/// this per-project lock and never `landing_lock`, so the two cannot
+/// deadlock. Hold the returned RAII guard only for the main-checkout
+/// mutation; it releases on success, error, timeout and cancellation.
+async fn lock_main_checkout(
+    state: &AppState,
+    project_id: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = state.main_checkout_locks.lock().await;
+        locks.entry(project_id.to_owned()).or_default().clone()
+    };
+    lock.lock_owned().await
 }
 
 /// Marks a human blocking coordinator-chat POST as in flight for its project
@@ -33362,6 +33438,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         landing_test_command_timeout_secs: config.landing_test_command_timeout_secs,
         workflow_waiters: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         landing_lock: Arc::new(tokio::sync::Mutex::new(())),
+        main_checkout_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         host_bridge: config.host_bridge,
     };
 

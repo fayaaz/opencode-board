@@ -788,6 +788,23 @@ branch, and copying the project's agent files into the worktree — plus
 `ticket_start.pre_worktree_command` when configured, before it creates the
 session and sends the prompt.
 
+**Main-checkout git serialization.** Dispatch and landing share a single
+main checkout per project, so every main-checkout git mutation runs under a
+per-project main-checkout lock: `ticket_start.pre_worktree_command` during
+dispatch, and `landing.pre_landing_command`, the custom/pr-only landing
+command, dirty-main handling, the final main HEAD re-check + fast-forward,
+and `landing.post_landing_command` during landing. Concurrent dispatches
+therefore never race `git pull`/`FETCH_HEAD` or mutate main at the same
+time, and dispatch preparation cannot overlap a landing's main-checkout
+mutation; card worktrees, merge/test-gate phases and agent sessions still
+run in parallel. Read-only probes (branch/head/merge-base/status reads)
+stay unlocked. Lock guards are RAII and release on success, error, timeout
+and cancellation. Lock order: the global `landing_lock` is always acquired
+before a project's per-project main-checkout lock (never the reverse, and
+never acquired while already holding it), while dispatch
+(`pre_worktree_command`) acquires only the per-project main-checkout lock
+and never `landing_lock`, so the two cannot deadlock.
+
 `review` settings hold the review-workflow policy: `mode` is `human`
 (default — a human reviews every finished ticket in Review), `ai`, or
 `hybrid`; `reviewer_agent_slug` / `reviewer_model` name the AI/hybrid
