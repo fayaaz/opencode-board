@@ -289,7 +289,15 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
    work can be rescued instead of silently orphaned. If a non-card
    worktree still holds the ticket branch, dispatch fails with an
    actionable error naming that worktree instead of guessing.
-2. **Dispatch Ready cards**, in creation order.
+2. **Dispatch Ready cards**, in creation order. The dispatch phase is
+   singleflighted in-process and each Ready card is durably claimed with an
+   atomic conditional UPDATE before any pre-worktree command, session or
+   worktree is created, so overlapping ticks (the background loop and
+   **Tick now**) cannot dispatch the same card twice or overshoot
+   `max_in_progress`. The claim is cleared on dispatch success/failure, when
+   a cancelled/errored tick drops its guard, after its lease expires, and for
+   all cards when the board restarts, so a card is never stuck claimed and
+   retries normally.
 
 **Default agent selection.** For each card the board picks the **Pinned agent**
 first (including the built-in `build` sentinel; set in the drawer or via

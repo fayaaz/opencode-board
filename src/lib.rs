@@ -262,6 +262,10 @@ struct AppState {
     /// project's main-checkout lock, never the reverse; dispatch acquires
     /// only the per-project lock and never `landing_lock`.
     main_checkout_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Serializes the coordinator Ready-card dispatch phase so overlapping
+    /// ticks (background loop + manual Tick now) cannot both select and
+    /// dispatch the same cards. Paired with the durable per-card claim below.
+    dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     review_timeout_secs: u64,
     review_poll_interval_ms: u64,
     host_bridge: HostBridgeMode,
@@ -15341,8 +15345,149 @@ async fn reset_card_review_generation(
 /// a dispatch slot: In Progress, or Ready with a session (dispatched but not
 /// yet accepted). Shared by the per-agent and project-wide dispatch caps so
 /// both count the same thing.
-const ACTIVE_TICKET_PREDICATE: &str =
-    "(l.kind = 'in_progress' OR (l.kind = 'ready' AND c.session_id IS NOT NULL))";
+const ACTIVE_TICKET_PREDICATE: &str = "(l.kind = 'in_progress' OR (l.kind = 'ready' AND (c.session_id IS NOT NULL OR c.dispatch_claim IS NOT NULL)))";
+
+/// Lease for a durable dispatch claim: refreshed implicitly for the whole
+/// synchronous dispatch attempt and generous enough to cover a configured
+/// pre-worktree command plus session/worktree API work. A stale claim from a
+/// dead/cancelled owner is reclaimable after this window.
+fn dispatch_claim_lease_expiry(state: &AppState) -> String {
+    let lease_secs = state
+        .pre_worktree_command_timeout_secs
+        .saturating_add(900)
+        .clamp(900, 6 * 60 * 60);
+    (Utc::now() + chrono::Duration::seconds(lease_secs as i64)).to_rfc3339()
+}
+
+/// Guard for one card's durable in-flight dispatch claim. On normal completion
+/// the caller clears the claim in the same card UPDATE (success/failure) and
+/// disarms the guard; on early error/cancellation `Drop` removes the claim in
+/// the background (the token check prevents touching a newer claim).
+struct DispatchClaimGuard {
+    pool: SqlitePool,
+    card_id: String,
+    token: String,
+    armed: bool,
+}
+
+impl DispatchClaimGuard {
+    fn new(pool: SqlitePool, card_id: &str, token: String) -> Self {
+        Self {
+            pool,
+            card_id: card_id.to_owned(),
+            token,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn release_now(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if sqlx::query(
+            "UPDATE cards SET dispatch_claim = NULL, dispatch_claim_owner = NULL, \
+             dispatch_lease_expires_at = NULL \
+             WHERE id = ? AND dispatch_claim = ?",
+        )
+        .bind(&self.card_id)
+        .bind(&self.token)
+        .execute(&self.pool)
+        .await
+        .is_ok()
+        {
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for DispatchClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let pool = self.pool.clone();
+        let card_id = self.card_id.clone();
+        let token = self.token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = sqlx::query(
+                    "UPDATE cards SET dispatch_claim = NULL, dispatch_claim_owner = NULL, \
+                     dispatch_lease_expires_at = NULL \
+                     WHERE id = ? AND dispatch_claim = ?",
+                )
+                .bind(&card_id)
+                .bind(&token)
+                .execute(&pool)
+                .await;
+            });
+        }
+    }
+}
+
+/// Atomically claim a Ready card before any pre-worktree/session/worktree
+/// work. The conditional UPDATE rejects a card that has left Ready, already
+/// has a session (pending acceptance), or carries a live claim; only an
+/// expired or missing claim can be taken over.
+async fn claim_dispatch_slot(
+    state: &AppState,
+    card_id: &str,
+) -> Result<Option<DispatchClaimGuard>, sqlx::Error> {
+    let now = Utc::now();
+    let now_text = now.to_rfc3339();
+    let lease_expiry = dispatch_claim_lease_expiry(state);
+    let token = format!("{}:{}", state.instance_id, uuid::Uuid::new_v4());
+    let claimed = sqlx::query(
+        "UPDATE cards SET dispatch_claim = ?, dispatch_claim_owner = ?, \
+         dispatch_lease_expires_at = ?, updated_at = ? \
+         WHERE id = ? \
+           AND EXISTS (SELECT 1 FROM lists l WHERE l.id = cards.list_id AND l.kind = 'ready') \
+           AND (session_id IS NULL OR TRIM(session_id) = '') \
+           AND (dispatch_claim IS NULL OR TRIM(dispatch_claim) = '' \
+                OR dispatch_lease_expires_at IS NULL \
+                OR dispatch_lease_expires_at < ?)",
+    )
+    .bind(&token)
+    .bind(&state.instance_id)
+    .bind(&lease_expiry)
+    .bind(&now_text)
+    .bind(card_id)
+    .bind(&now_text)
+    .execute(&state.pool)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(DispatchClaimGuard::new(
+        state.pool.clone(),
+        card_id,
+        token,
+    )))
+}
+
+/// Clear durable dispatch claims left by this process's cancelled tasks and
+/// claims past their lease expiry. Runs while holding `dispatch_lock`, so any
+/// claim owned by this instance is orphaned (no live dispatch can overlap).
+async fn clear_stale_dispatch_claims(state: &AppState) -> Result<(), sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE cards SET dispatch_claim = NULL, dispatch_claim_owner = NULL, \
+         dispatch_lease_expires_at = NULL \
+         WHERE dispatch_claim IS NOT NULL \
+           AND (dispatch_claim_owner = ? \
+                OR dispatch_lease_expires_at IS NULL \
+                OR dispatch_lease_expires_at < ?)",
+    )
+    .bind(&state.instance_id)
+    .bind(&now)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
 
 async fn coordinator_tick_inner(
     state: &AppState,
@@ -16195,7 +16340,14 @@ async fn coordinator_tick_inner(
         }
     }
 
-    // Dispatch ready cards in creation order.
+    // Dispatch ready cards in creation order. The dispatch phase is
+    // singleflighted in-process (background loop and manual Tick now cannot
+    // overlap) and each card is durably claimed via conditional UPDATE before
+    // any pre-worktree/session/worktree work.
+    let dispatch_guard = state.dispatch_lock.lock().await;
+    clear_stale_dispatch_claims(state)
+        .await
+        .map_err(internal_error)?;
     let ready_rows = sqlx::query(
         "SELECT c.id AS id FROM cards c JOIN lists l ON l.id = c.list_id \
          WHERE l.kind = 'ready' ORDER BY c.created_at ASC, c.rowid ASC",
@@ -16402,6 +16554,17 @@ async fn coordinator_tick_inner(
             candidate.model_id = ticket_model.model_id.clone();
             candidate.variant = ticket_model.variant.clone();
         }
+        // Durable per-card claim: set before any pre-worktree command,
+        // session or worktree is created so a concurrent tick can never
+        // dispatch the same card twice. Any early return/cancellation drops
+        // the guard and releases the claim.
+        let mut dispatch_claim = match claim_dispatch_slot(state, card_id)
+            .await
+            .map_err(internal_error)?
+        {
+            Some(guard) => guard,
+            None => continue,
+        };
         let mut prompt = format!("Please complete the following task.\n\nTitle: {title}\n");
         if !description.is_empty() {
             prompt.push_str(&format!("\nDescription:\n{description}\n"));
@@ -16476,6 +16639,8 @@ async fn coordinator_tick_inner(
                         "UPDATE cards SET list_id = ?, last_error = ?, \
                          permission_pending = 0, permission_request_id = NULL, \
                          dispatch_warning = NULL, live_child_sessions = '[]', \
+                         dispatch_claim = NULL, dispatch_claim_owner = NULL, \
+                         dispatch_lease_expires_at = NULL, \
                          updated_at = ? WHERE id = ?",
                     )
                     .bind(&blocked_id)
@@ -16485,8 +16650,11 @@ async fn coordinator_tick_inner(
                     .execute(&state.pool)
                     .await
                     .map_err(internal_error)?;
+                    dispatch_claim.disarm();
                     post_outcome_comment(&state.pool, card_id, &format!("Dispatch failed: {err}"))
                         .await;
+                } else {
+                    dispatch_claim.release_now().await;
                 }
                 affected_project_ids.insert(project_id.clone());
                 failed += 1;
@@ -16504,7 +16672,9 @@ async fn coordinator_tick_inner(
                      branch = COALESCE(?, branch), attempts = attempts + 1, \
                      dispatched_at = ?, dispatch_warning = ?, \
                      permission_pending = 0, permission_request_id = NULL, \
-                     session_seen_active = 0, last_error = NULL, updated_at = ? \
+                     session_seen_active = 0, last_error = NULL, \
+                     dispatch_claim = NULL, dispatch_claim_owner = NULL, \
+                     dispatch_lease_expires_at = NULL, updated_at = ? \
                      WHERE id = ?",
                 )
                 .bind(&session_id)
@@ -16519,6 +16689,7 @@ async fn coordinator_tick_inner(
                 .execute(&state.pool)
                 .await
                 .map_err(internal_error)?;
+                dispatch_claim.disarm();
                 if let Err(err) =
                     bind_api_token_session(&state.pool, &board_token, &session_id).await
                 {
@@ -16612,6 +16783,7 @@ async fn coordinator_tick_inner(
             }
         }
     }
+    drop(dispatch_guard);
 
     // Review workflows: claim cards in Review whose project configured an
     // AI/hybrid reviewer and start each reviewer in the background. The
@@ -33439,6 +33611,7 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         workflow_waiters: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         landing_lock: Arc::new(tokio::sync::Mutex::new(())),
         main_checkout_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
         host_bridge: config.host_bridge,
     };
 
@@ -33450,6 +33623,18 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
          WHERE status = 'pending' AND consumed_at IS NULL",
     )
     .bind(Utc::now().to_rfc3339())
+    .execute(&state.pool)
+    .await;
+
+    // A restarted board process has no in-flight dispatches: clear any
+    // durable dispatch claims left by the previous process so a Ready card
+    // can be dispatched again (no stale claim wedging it).
+    let _ = sqlx::query(
+        "UPDATE cards SET dispatch_claim = NULL, dispatch_claim_owner = NULL, \
+         dispatch_lease_expires_at = NULL \
+         WHERE dispatch_claim IS NOT NULL OR dispatch_claim_owner IS NOT NULL \
+         OR dispatch_lease_expires_at IS NOT NULL",
+    )
     .execute(&state.pool)
     .await;
 
