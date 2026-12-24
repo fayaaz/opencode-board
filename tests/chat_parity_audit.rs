@@ -262,6 +262,71 @@ fn parity_audit_doc_covers_areas_and_maps_every_gap() {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. OpenCode terminal UI (TUI) parity section coverage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn terminal_ui_parity_section_covers_tui_surfaces() {
+    let doc = repo_file("docs/coordinator-chat-parity.md");
+    let lower = doc.to_lowercase();
+    let section_start = lower
+        .find("opencode terminal ui parity")
+        .unwrap_or_else(|| {
+            panic!(
+                "docs/coordinator-chat-parity.md should gain a clearly marked \
+                 \"OpenCode terminal UI parity\" section (OpenCode v2.4.5 TUI audit)"
+            )
+        });
+    let section = &lower[section_start..];
+
+    let surface_groups: &[(&str, &[&str])] = &[
+        ("slash command catalog", &["slash command"]),
+        ("/help modal", &["/help"]),
+        ("Ctrl+P command palette", &["ctrl+p"]),
+        ("Shift+Tab agent switch", &["shift+tab"]),
+        ("prompt history", &["prompt history", "history"]),
+        (
+            "@-mention skills/agents/files",
+            &["@-mention", "@ mention", "mention"],
+        ),
+        ("type tags / groups", &["type tag", "group"]),
+        ("grouped tool runs", &["grouped"]),
+        ("session insights sidebar", &["insight", "sidebar"]),
+        ("context %", &["context"]),
+        ("token table", &["token"]),
+        ("TPS metric", &["tps"]),
+        ("TTFT metric", &["ttft"]),
+        ("runtime metric", &["runtime"]),
+        ("per-turn assistant footer", &["footer"]),
+        ("composer", &["composer"]),
+        ("composer model line", &["model"]),
+        ("shell mode !", &["shell mode", "!"]),
+        ("streaming", &["streaming"]),
+        ("tabs", &["tab"]),
+        ("persistence", &["persistence", "persist"]),
+    ];
+    for (label, variants) in surface_groups {
+        assert!(
+            variants.iter().any(|variant| section.contains(variant)),
+            "terminal UI parity section should cover {label} (any of {variants:?})"
+        );
+    }
+
+    assert!(
+        section.contains("unsupported"),
+        "terminal UI parity section should note intentionally unsupported TUI-only commands and why"
+    );
+    assert!(
+        section.contains("tests/"),
+        "terminal UI parity section should map surfaces to tests/ coverage"
+    );
+    assert!(
+        section.contains("openco-") || section.contains("opencode-parity"),
+        "terminal UI parity section should link follow-up tickets (OPENCO- or the opencode-parity label)"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 2. Shared fixture shape checks
 // ---------------------------------------------------------------------------
 
