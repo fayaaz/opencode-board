@@ -381,6 +381,32 @@ const HARNESS_JS: &str = r#"
   );
   assertNoBadNumbers(erroredTurn, "errored turn");
 
+  var finishErrorTurn = turnFooterParts({
+    role: "assistant",
+    agent: "build",
+    finish: "error",
+    tokens: { input: 1000, output: 0 },
+    time: { created: 1700000001000, completed: 1700000006000 }
+  });
+  assertTrue(
+    JSON.stringify(finishErrorTurn).toLowerCase().indexOf("error") !== -1,
+    "finish:error turn mentions error: " + JSON.stringify(finishErrorTurn)
+  );
+  assertNoBadNumbers(finishErrorTurn, "finish:error turn");
+
+  var finishInterruptedTurn = turnFooterParts({
+    role: "assistant",
+    agent: "build",
+    finish: "interrupted",
+    tokens: { input: 1000, output: 0 },
+    time: { created: 1700000001000, completed: 1700000006000 }
+  });
+  assertTrue(
+    JSON.stringify(finishInterruptedTurn).toLowerCase().indexOf("interrupt") !== -1,
+    "finish:interrupted turn mentions interrupt: " + JSON.stringify(finishInterruptedTurn)
+  );
+  assertNoBadNumbers(finishInterruptedTurn, "finish:interrupted turn");
+
   // --- (g) a turn with only some fields -> footer omits the rest ----------
   var sparseTurn = turnFooterParts({
     role: "assistant",

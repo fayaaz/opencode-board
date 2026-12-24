@@ -5115,6 +5115,8 @@ function restoreActiveChatTab() {
     renderSessionPermissions([], undefined);
     renderSessionQuestions([]);
     restoreSessionChatActivityForTab(null);
+    restoreActiveTabComposerState(active);
+    if (active) restoreActiveTabInsights(active);
     return;
   }
   const card = active.card || null;
@@ -5194,6 +5196,8 @@ function restoreActiveChatTab() {
       statusEl.textContent = active.sessionRunning ? "● running" : "idle";
     }
   }
+  restoreActiveTabComposerState(active);
+  restoreActiveTabInsights(active);
 }
 
 function openChatTab(tabSpec) {
@@ -5249,6 +5253,7 @@ function openChatTab(tabSpec) {
     sessionLoadGeneration > 0 &&
     sessionLoadPendingGeneration === sessionLoadGeneration;
   saveActiveSessionTabState();
+  saveActiveTabComposerState();
   const opened = chatTabsOpen(chatTabsState, spec);
   if (!opened) return null;
   opened.standalone = standaloneSpec;
@@ -5281,6 +5286,13 @@ function openChatTab(tabSpec) {
   opened.activityState = cloneSessionChatActivityState(null);
   opened.lastSessionCardId = opened.cardId || null;
   opened.label = chatTabsLabel(opened);
+  const openedCard = opened.card || null;
+  opened.composerControls = {
+    provider: (openedCard && (openedCard.agent_provider_id || openedCard.model_provider_id)) || "",
+    model: (openedCard && (openedCard.agent_model_id || openedCard.model_id)) || "",
+    agent: (openedCard && (openedCard.agent_slug || openedCard.agent_id)) || "",
+    variant: (openedCard && (openedCard.agent_variant || openedCard.model_variant)) || "",
+  };
   if (!previous || String(previous.id) !== String(opened.id)) {
     // Switching tabs: invalidate any in-flight transcript load and mark the
     // outgoing session tab stale if its load was interrupted.
@@ -5317,6 +5329,7 @@ function activateChatTab(id) {
     sessionLoadGeneration > 0 &&
     sessionLoadPendingGeneration === sessionLoadGeneration;
   saveActiveSessionTabState();
+  saveActiveTabComposerState();
   chatTabsActivate(chatTabsState, target.id);
   if (switching) {
     // Composer menus and inline slash-command output are per-tab state too.
@@ -6991,6 +7004,7 @@ async function loadCoordinatorChat(projectId) {
   if (!isCurrent()) return;
   if (!loadFailed) clearChatFailedSend("coordinator");
   restoreCoordinatorDraft();
+  refreshActiveTabInsightsIfSessionChanged(chatTabsActive(chatTabsState));
 }
 
 function appendCoordinatorActionChips(listEl, storedMessages) {
@@ -7139,11 +7153,18 @@ async function loadCoordinatorChatSettings(projectId, generation) {
       await loadProvidersAndModels(pid);
     }
     if (!coordinatorChatIsCurrent(pid, generation)) return;
-    populateChatProviderSelect(settings.provider_id || "");
-    populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
-    populateChatAgentSelect(settings.agent_slug || "");
-    const variantEl = $("chat-variant-input");
-    if (variantEl) variantEl.value = settings.variant || "";
+    // The full app routes saved settings through per-tab composer state so
+    // the composer status line stays in sync; isolated test harnesses may
+    // extract only this function and get the direct population fallback.
+    if (typeof applyCoordinatorChatComposerSettings === "function") {
+      applyCoordinatorChatComposerSettings(settings || {});
+    } else {
+      populateChatProviderSelect(settings.provider_id || "");
+      populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
+      populateChatAgentSelect(settings.agent_slug || "");
+      const variantEl = $("chat-variant-input");
+      if (variantEl) variantEl.value = settings.variant || "";
+    }
   } catch (e) {
     if (!coordinatorChatIsCurrent(pid, generation)) return;
     setMessage("Failed to load Coordinator Chat model settings: " + e.message);
@@ -11336,12 +11357,20 @@ function turnFooterParts(message) {
       parts.push(sessionInsightsRate(output / durationSec));
     }
   }
-  if (msg.interrupted === true) parts.push("interrupted");
-  if (msg.error) {
+  const finish = String(msg.finish || msg.rawFinish || "").trim().toLowerCase();
+  const interrupted =
+    msg.interrupted === true ||
+    finish === "interrupted" ||
+    finish === "aborted" ||
+    finish === "cancelled" ||
+    finish === "canceled";
+  if (interrupted) parts.push("interrupted");
+  const errored = !!msg.error || finish === "error" || finish === "failed";
+  if (errored) {
     let detail = "error";
     if (typeof msg.error === "string" && msg.error.trim()) {
       detail = "error: " + msg.error.trim();
-    } else if (typeof msg.error === "object") {
+    } else if (msg.error && typeof msg.error === "object") {
       const name = typeof msg.error.name === "string" && msg.error.name.trim() ? msg.error.name.trim() : "";
       const text = typeof msg.error.message === "string" && msg.error.message.trim() ? msg.error.message.trim() : "";
       const bits = [name, text].filter(Boolean).join(": ");
@@ -11352,6 +11381,480 @@ function turnFooterParts(message) {
   return { parts: parts };
 }
 // END session-insights-pure
+
+// ---------------------------------------------------------------------------
+// Session insights UI + composer status line (both chat surfaces).
+// Per-tab state lives on the chat tab objects (`insightsExpanded`,
+// `insightsData`, `insightsContext`, `composerControls`) so switching tabs
+// restores each tab's panel and status independently. The panel is collapsed
+// by default and refreshes when its tab becomes active again.
+
+let sessionInsightsRequestSeq = 0;
+
+function sessionInsightsTabIsCoordinator(tab) {
+  return !tab || tab.kind === "coordinator" || tab.id === "coordinator";
+}
+
+function sessionInsightsElements(tab) {
+  const prefix = sessionInsightsTabIsCoordinator(tab)
+    ? "coordinator-insights"
+    : "session-insights";
+  return {
+    toggle: $(prefix + "-toggle"),
+    panel: $(prefix + "-panel"),
+    status: $(prefix + "-status"),
+    title: $(prefix + "-title"),
+    context: $(prefix + "-context"),
+    rows: $(prefix + "-rows"),
+  };
+}
+
+function setSessionInsightsText(el, value) {
+  if (el) el.textContent = value == null ? "" : String(value);
+}
+
+function sessionInsightsSetStatus(elements, text, busy) {
+  if (!elements) return;
+  if (elements.status) elements.status.textContent = text || "";
+  if (elements.panel) {
+    elements.panel.setAttribute("aria-busy", busy ? "true" : "false");
+  }
+}
+
+function sessionInsightsClearContent(elements) {
+  if (!elements) return;
+  setSessionInsightsText(elements.title, "");
+  setSessionInsightsText(elements.context, "");
+  if (elements.rows) elements.rows.innerHTML = "";
+}
+
+function sessionInsightsContextText(context) {
+  if (!context || typeof context !== "object") return "";
+  const used = sessionInsightsNumber(context.used);
+  if (used == null) return "";
+  const usedText = sessionInsightsCount(used);
+  const limit = sessionInsightsNumber(context.limit);
+  const percent = sessionInsightsNumber(context.percent);
+  if (limit != null && limit > 0 && percent != null) {
+    return usedText + " / " + sessionInsightsCount(limit) +
+      " (" + sessionInsightsPercent(percent / 100) + ")";
+  }
+  return usedText;
+}
+
+function sessionInsightsRenderRows(rowsEl, rows) {
+  if (!rowsEl) return;
+  rowsEl.innerHTML = "";
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== "object") continue;
+    const rowEl = document.createElement("div");
+    rowEl.className = "session-insights-row";
+    const labelEl = document.createElement("span");
+    labelEl.className = "session-insights-row-label";
+    labelEl.textContent = row.label == null ? "" : String(row.label);
+    const valueEl = document.createElement("span");
+    valueEl.className = "session-insights-row-value";
+    valueEl.textContent = row.value == null ? "" : String(row.value);
+    rowEl.appendChild(labelEl);
+    rowEl.appendChild(valueEl);
+    rowsEl.appendChild(rowEl);
+  }
+}
+
+function sessionInsightsApplyModel(tab, model, info) {
+  if (!model || !tab) return;
+  const elements = sessionInsightsElements(tab);
+  setSessionInsightsText(elements.title, model.title || "");
+  setSessionInsightsText(elements.context, sessionInsightsContextText(model.context));
+  sessionInsightsRenderRows(elements.rows, model.rows);
+  sessionInsightsSetStatus(elements, "", false);
+  tab.insightsData = model;
+  tab.insightsContext = model.context || null;
+  tab.insightsInfo = info && typeof info === "object" ? info : null;
+  tab.insightsSessionId = sessionInsightsTargetSessionId(tab);
+  tab.insightsRendered = true;
+  if (chatTabsActive(chatTabsState) === tab) updateComposerStatus();
+}
+
+function sessionInsightsApplyToggle(tab) {
+  const elements = sessionInsightsElements(tab);
+  const expanded = !!(tab && tab.insightsExpanded === true);
+  if (elements.toggle) elements.toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+  if (elements.panel) elements.panel.hidden = !expanded;
+}
+
+function sessionInsightsModelId(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  return String(
+    entry.modelID || entry.modelId || entry.model_id || entry.id || ""
+  ).trim();
+}
+
+function sessionInsightsProviderOwner(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  return String(
+    entry.providerID || entry.provider_id || entry.providerId || ""
+  ).trim();
+}
+
+function sessionInsightsModelLimit(info) {
+  const infoObj = info && typeof info === "object" ? info : {};
+  const modelObj = infoObj.model && typeof infoObj.model === "object" ? infoObj.model : {};
+  const providerId = String(
+    infoObj.provider_id || infoObj.providerID ||
+    sessionInsightsProviderOwner(modelObj) || ""
+  ).trim();
+  const modelId = String(
+    infoObj.model_id || infoObj.modelID ||
+    sessionInsightsModelId(modelObj) || ""
+  ).trim();
+  const limitContext = (limit) => {
+    if (!limit || typeof limit !== "object") return null;
+    const value = sessionInsightsNumber(limit.context);
+    return value != null && value > 0 ? value : null;
+  };
+  const direct = limitContext(infoObj.limit);
+  if (direct != null) return direct;
+  if (!modelId) return null;
+  const matchesProvider = (entry) => {
+    if (!providerId) return true;
+    const owner = sessionInsightsProviderOwner(entry);
+    return !owner || owner === providerId;
+  };
+  for (const model of Array.isArray(allModels) ? allModels : []) {
+    if (sessionInsightsModelId(model) !== modelId || !matchesProvider(model)) continue;
+    const limit = limitContext(model.limit);
+    if (limit != null) return limit;
+    const legacy = sessionInsightsNumber(model.context);
+    if (legacy != null && legacy > 0) return legacy;
+  }
+  for (const provider of Array.isArray(allProviders) ? allProviders : []) {
+    if (!provider || typeof provider !== "object") continue;
+    const owner = String(
+      provider.id || provider.providerID || provider.providerId || provider.name || ""
+    ).trim();
+    if (providerId && owner && owner !== providerId) continue;
+    const models = Array.isArray(provider.models) ? provider.models : [];
+    for (const model of models) {
+      if (sessionInsightsModelId(model) !== modelId) continue;
+      const limit = limitContext(model.limit);
+      if (limit != null) return limit;
+    }
+  }
+  return null;
+}
+
+function sessionInsightsTargetSessionId(tab) {
+  if (sessionInsightsTabIsCoordinator(tab)) {
+    return String(coordinatorUpstreamSessionId || "").trim();
+  }
+  const card = tab && tab.card ? tab.card : null;
+  return String(
+    (tab && (tab.viewedSessionId || tab.sessionId)) ||
+    (card && card.session_id) || ""
+  ).trim();
+}
+
+function sessionInsightsCardId(tab) {
+  const card = tab && tab.card ? tab.card : null;
+  return String((tab && tab.cardId) || (card && card.id) || "").trim();
+}
+
+function sessionInfoUrl(cardId, sessionId) {
+  const card = String(cardId || "").trim();
+  const session = String(sessionId || "").trim();
+  if (card) {
+    return `/api/cards/${encodeURIComponent(card)}/session-info` +
+      (session ? `?session_id=${encodeURIComponent(session)}` : "");
+  }
+  return session ? `/api/sessions/${encodeURIComponent(session)}/info` : "";
+}
+
+function sessionInsightsActiveMessages(tab) {
+  if (sessionInsightsTabIsCoordinator(tab)) {
+    return Array.isArray(coordinatorTranscriptMessages) ? coordinatorTranscriptMessages : [];
+  }
+  if (tab && Array.isArray(tab.messages) && tab.messages.length) return tab.messages;
+  if (tab && !tab.viewedSessionId && Array.isArray(sessionTranscriptMessages) && sessionTranscriptMessages.length) {
+    return sessionTranscriptMessages;
+  }
+  return [];
+}
+
+async function fetchSessionInsightsInfo(tab) {
+  const sessionId = sessionInsightsTargetSessionId(tab);
+  if (sessionInsightsTabIsCoordinator(tab)) {
+    if (!sessionId) throw new Error("No coordinator session is active.");
+    return fetchJson(sessionInfoUrl("", sessionId));
+  }
+  const url = sessionInfoUrl(sessionInsightsCardId(tab), sessionId);
+  if (!url) throw new Error("No session is selected.");
+  return fetchJson(url);
+}
+
+function sessionInsightsMessagesUrl(tab) {
+  const cardId = sessionInsightsCardId(tab);
+  if (!cardId) return "";
+  const viewed = String((tab && tab.viewedSessionId) || "").trim();
+  const base = String(
+    (tab && tab.sessionId) || (tab && tab.card && tab.card.session_id) || ""
+  ).trim();
+  if (viewed && viewed !== base) {
+    return `/api/cards/${encodeURIComponent(cardId)}/sessions/${encodeURIComponent(viewed)}/messages`;
+  }
+  return `/api/cards/${encodeURIComponent(cardId)}/messages`;
+}
+
+async function fetchSessionInsightsMessages(tab) {
+  const existing = sessionInsightsActiveMessages(tab);
+  if (existing.length) return existing;
+  if (sessionInsightsTabIsCoordinator(tab)) return existing;
+  const url = sessionInsightsMessagesUrl(tab);
+  if (!url) return existing;
+  try {
+    const data = await fetchJson(url);
+    return Array.isArray(data) ? data : asArray(data, ["messages", "data"]);
+  } catch (e) {
+    return existing;
+  }
+}
+
+async function renderSessionInsights() {
+  const tab = chatTabsActive(chatTabsState);
+  if (!tab) return null;
+  const elements = sessionInsightsElements(tab);
+  const seq = ++sessionInsightsRequestSeq;
+  if (!tab.insightsData) sessionInsightsClearContent(elements);
+  sessionInsightsSetStatus(elements, "Loading insights…", true);
+  try {
+    const info = await fetchSessionInsightsInfo(tab);
+    if (seq !== sessionInsightsRequestSeq) return null;
+    if (chatTabsActive(chatTabsState) !== tab) return null;
+    const messages = await fetchSessionInsightsMessages(tab);
+    if (seq !== sessionInsightsRequestSeq) return null;
+    if (chatTabsActive(chatTabsState) !== tab) return null;
+    const model = sessionInsightsModel(info, messages, sessionInsightsModelLimit(info));
+    sessionInsightsApplyModel(tab, model, info);
+    return model;
+  } catch (e) {
+    if (seq !== sessionInsightsRequestSeq) return null;
+    if (chatTabsActive(chatTabsState) !== tab) return null;
+    tab.insightsData = null;
+    tab.insightsContext = null;
+    tab.insightsRendered = false;
+    tab.insightsSessionId = "";
+    sessionInsightsClearContent(elements);
+    const detail = e && e.message ? String(e.message) : String(e || "");
+    sessionInsightsSetStatus(
+      elements,
+      "Session insights error: unavailable" + (detail ? " (" + detail + ")" : ""),
+      false
+    );
+    updateComposerStatus();
+    return null;
+  }
+}
+
+function refreshActiveSessionInsightsIfNeeded(tab) {
+  if (!tab) return;
+  if (tab.insightsRendered === true || tab.insightsExpanded === true) {
+    renderSessionInsights().catch(() => {});
+  }
+}
+
+function refreshActiveTabInsightsIfSessionChanged(tab) {
+  if (!tab || chatTabsActive(chatTabsState) !== tab) return;
+  if (tab.insightsRendered !== true && tab.insightsExpanded !== true) return;
+  if (String(tab.insightsSessionId || "") === sessionInsightsTargetSessionId(tab)) return;
+  renderSessionInsights().catch(() => {});
+}
+
+function restoreActiveTabInsights(tab) {
+  if (!tab) return;
+  sessionInsightsApplyToggle(tab);
+  if (tab.insightsData) {
+    sessionInsightsApplyModel(tab, tab.insightsData, tab.insightsInfo);
+  } else {
+    const elements = sessionInsightsElements(tab);
+    sessionInsightsClearContent(elements);
+    sessionInsightsSetStatus(elements, "", false);
+  }
+  refreshActiveSessionInsightsIfNeeded(tab);
+}
+
+function toggleSessionInsights(activeTab, surface) {
+  let target = activeTab || chatTabsActive(chatTabsState);
+  if (surface === "coordinator" && !sessionInsightsTabIsCoordinator(target)) {
+    target = findChatTabById("coordinator") || target;
+  } else if (surface === "session" && sessionInsightsTabIsCoordinator(target)) {
+    target = activeSessionChatTab() || target;
+  }
+  if (!target) return null;
+  target.insightsExpanded = !(target.insightsExpanded === true);
+  sessionInsightsApplyToggle(target);
+  if (
+    target.insightsExpanded &&
+    chatTabsActive(chatTabsState) === target &&
+    (
+      !target.insightsRendered ||
+      String(target.insightsSessionId || "") !== sessionInsightsTargetSessionId(target)
+    )
+  ) {
+    renderSessionInsights().catch(() => {});
+  }
+  return target;
+}
+
+function initSessionInsightsUi() {
+  const surfaces = [
+    { surface: "session", prefix: "session-insights" },
+    { surface: "coordinator", prefix: "coordinator-insights" },
+  ];
+  for (const item of surfaces) {
+    const toggle = $(item.prefix + "-toggle");
+    if (toggle && toggle.dataset && toggle.dataset.sessionInsightsWired !== "1") {
+      toggle.dataset.sessionInsightsWired = "1";
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.addEventListener("click", () => {
+        toggleSessionInsights(chatTabsActive(chatTabsState), item.surface);
+      });
+    }
+    const panel = $(item.prefix + "-panel");
+    if (panel && panel.dataset && panel.dataset.sessionInsightsInitialized !== "1") {
+      panel.dataset.sessionInsightsInitialized = "1";
+      panel.hidden = true;
+      panel.setAttribute("aria-busy", "false");
+    }
+  }
+}
+
+function composerControlElements() {
+  return {
+    provider: $("chat-provider-select"),
+    model: $("chat-model-select"),
+    agent: $("chat-agent-select"),
+    variant: $("chat-variant-input"),
+  };
+}
+
+function composerControlsSnapshot() {
+  const els = composerControlElements();
+  return {
+    provider: els.provider ? String(els.provider.value || "").trim() : "",
+    model: els.model ? String(els.model.value || "").trim() : "",
+    agent: els.agent ? String(els.agent.value || "").trim() : "",
+    variant: els.variant ? String(els.variant.value || "").trim() : "",
+  };
+}
+
+function applyComposerControlsSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return;
+  const els = composerControlElements();
+  if (els.provider) els.provider.value = String(snapshot.provider || "");
+  if (els.model) els.model.value = String(snapshot.model || "");
+  if (els.agent) els.agent.value = String(snapshot.agent || "");
+  if (els.variant) els.variant.value = String(snapshot.variant || "");
+}
+
+function saveActiveTabComposerState() {
+  const active = chatTabsActive(chatTabsState);
+  if (!active) return;
+  active.composerControls = composerControlsSnapshot();
+}
+
+function composerStatusFallback(tab) {
+  const info = tab && tab.insightsInfo && typeof tab.insightsInfo === "object" ? tab.insightsInfo : null;
+  const card = tab && tab.card && typeof tab.card === "object" ? tab.card : null;
+  const modelObj = info && info.model && typeof info.model === "object" ? info.model : {};
+  let provider = "";
+  let model = "";
+  let agent = "";
+  let variant = "";
+  if (info) {
+    agent = info.agent || "";
+    provider = info.provider_id || info.providerID || modelObj.providerID || modelObj.provider_id || "";
+    model = info.model_id || info.modelID || modelObj.id || modelObj.modelID || modelObj.model_id || "";
+    variant = info.variant || modelObj.variant || "";
+  }
+  if (card) {
+    agent = agent || card.agent_slug || card.agent_id || "";
+    provider = provider || card.agent_provider_id || card.model_provider_id || "";
+    model = model || card.agent_model_id || card.model_id || "";
+    variant = variant || card.agent_variant || card.model_variant || "";
+  }
+  return {
+    provider: String(provider || "").trim(),
+    model: String(model || "").trim(),
+    agent: String(agent || "").trim(),
+    variant: String(variant || "").trim(),
+  };
+}
+
+function updateComposerStatus() {
+  const active = chatTabsActive(chatTabsState);
+  if (!active) return "";
+  const coordinator = sessionInsightsTabIsCoordinator(active);
+  const controls = composerControlsSnapshot();
+  active.composerControls = controls;
+  const fallback = composerStatusFallback(active);
+  const agent = controls.agent || fallback.agent;
+  const provider = controls.provider || fallback.provider;
+  const model = controls.model || fallback.model;
+  const variant = controls.variant || fallback.variant;
+  const parts = [];
+  if (agent) parts.push(agent);
+  if (model) parts.push(provider ? provider + "/" + model : model);
+  if (variant) parts.push(variant);
+  const contextText = sessionInsightsContextText(active.insightsContext);
+  if (contextText) parts.push(contextText);
+  const text = parts.join(" · ");
+  active.composerStatusText = text;
+  const statusEl = $(coordinator ? "coordinator-chat-composer-status" : "session-chat-composer-status");
+  if (statusEl) statusEl.textContent = text;
+  return text;
+}
+
+function restoreActiveTabComposerState(tab) {
+  if (!tab) {
+    updateComposerStatus();
+    return;
+  }
+  if (tab.composerControls) {
+    applyComposerControlsSnapshot(tab.composerControls);
+  } else {
+    applyComposerControlsSnapshot({ provider: "", model: "", agent: "", variant: "" });
+  }
+  updateComposerStatus();
+}
+
+function applyCoordinatorChatComposerSettings(settings) {
+  const s = settings && typeof settings === "object" ? settings : {};
+  const provider = String(s.provider_id || "").trim();
+  const model = String(s.model_id || "").trim();
+  const agent = String(s.agent_slug || "").trim();
+  const variant = String(s.variant || "").trim();
+  const coordinatorTab = findChatTabById("coordinator");
+  if (coordinatorTab) {
+    coordinatorTab.composerControls = { provider, model, agent, variant };
+  }
+  if (!sessionInsightsTabIsCoordinator(chatTabsActive(chatTabsState))) return;
+  populateChatProviderSelect(provider);
+  populateChatModelSelect(provider, model);
+  populateChatAgentSelect(agent);
+  const variantEl = $("chat-variant-input");
+  if (variantEl) variantEl.value = variant;
+  updateComposerStatus();
+}
+
+function wireComposerStatusControls() {
+  for (const id of ["chat-provider-select", "chat-model-select", "chat-agent-select", "chat-variant-input"]) {
+    const el = $(id);
+    if (!el || !el.dataset || el.dataset.composerStatusWired === "1") continue;
+    el.dataset.composerStatusWired = "1";
+    el.addEventListener("change", () => { updateComposerStatus(); });
+    el.addEventListener("input", () => { updateComposerStatus(); });
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Description editor: Write / Preview tabs + clickable checklist preview
@@ -12725,6 +13228,15 @@ function sessionMessageElement(msg, effectiveCard, alreadyVisibleUserTexts) {
   if (!el) return null;
   el.dataset.chatKey = key;
   el.dataset.chatSig = chatSigOf(msg);
+  if (kind === "assistant") {
+    const footerParts = turnFooterParts(msg).parts;
+    if (footerParts.length > 0) {
+      const footer = document.createElement("div");
+      footer.className = "sv-turn-footer";
+      footer.textContent = footerParts.join(" · ");
+      el.appendChild(footer);
+    }
+  }
   if (kind === "user") {
     // Edit/retry of own user messages (both surfaces render user
     // messages through here; the open surface decides the target).
@@ -14004,6 +14516,7 @@ async function loadSessionMessages(cardId, options) {
       activeTab.sessionId = String(targetSessionId);
     }
   }
+  refreshActiveTabInsightsIfSessionChanged(activeTab);
   if (sessionLoadPendingGeneration === loadGeneration) {
     sessionLoadPendingGeneration = 0;
   }
@@ -15084,6 +15597,8 @@ async function startCardApproval(cardId) {
 
 function wireEvents() {
   renderChatTabs();
+  initSessionInsightsUi();
+  wireComposerStatusControls();
   const notificationsBtn = $("notifications-btn");
   if (notificationsBtn) {
     notificationsBtn.addEventListener("click", () => toggleNotifications());
@@ -15509,6 +16024,7 @@ function wireEvents() {
   if (chatProviderSelect) {
     chatProviderSelect.addEventListener("change", (event) => {
       populateChatModelSelect(event.target.value, "");
+      updateComposerStatus();
     });
   }
 
@@ -15544,6 +16060,7 @@ function wireEvents() {
           populateChatModelSelect(settings.provider_id || "", settings.model_id || "");
           if (variantEl) variantEl.value = settings.variant || "";
           if ("agent_slug" in settings) populateChatAgentSelect(settings.agent_slug || "");
+          updateComposerStatus();
         }
         setMessage("Coordinator Chat model saved.");
       } catch (e) {

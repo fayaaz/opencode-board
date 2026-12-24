@@ -427,6 +427,20 @@ options plus a free-text answer. While one is pending, the session header and
 composer say so (e.g. “Waiting for permission”). The sidebar inboxes remain
 available for board-wide monitoring.
 
+Both chat surfaces (Coordinator Chat and card-session tabs) have a collapsible
+**Insights** toggle in the header that opens a per-tab Session insights panel:
+it shows the session title, context usage (`used / limit (%)` only when a
+model context limit is known from the loaded provider/model lists, otherwise
+just tokens used) and TUI-style rows (Steps, Input, Output, Reasoning, Cache
+Read, Cache Rate, Total, Est. Cost, TPS, TTFT, Run Time) computed from the
+existing session-info endpoint and transcript messages, with loading and error
+states and a bottom-drawer layout on narrow screens. Each assistant turn also
+shows a compact footer (`agent · model · duration · tok/s ·
+interrupted/error`) when that data is present, and the composer shows a status
+line with the active agent/model/variant plus known context usage. Both
+surfaces refresh the panel when the tab or session changes and keep each chat
+tab's panel and composer state isolated.
+
 The shared chat header (card session tab, Coordinator Chat and the subagent
 session tab) has an **Open in OpenCode** menu: **Open in Desktop** navigates
 to `opencode://session/<session-id>` (OpenCode Desktop 2.4.4+ registers the

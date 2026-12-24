@@ -304,9 +304,16 @@
             </div>
           </details>
           <button id="coordinator-chat-clear-btn" class="chat-shell-action" type="button" title="Start a new coordinator session — the current conversation is kept and can be reopened from the Session selector">New session</button>
+          <button id="coordinator-insights-toggle" class="chat-shell-action session-insights-toggle" type="button" aria-controls="coordinator-insights-panel" aria-expanded="false" aria-label="Toggle coordinator session insights">Insights</button>
           <button id="coordinator-chat-toggle-btn" class="chat-shell-action" type="button" aria-expanded="true" aria-controls="coordinator-chat-body-wrap">Hide chat</button>
         </div>
         <div id="coordinator-chat-body-wrap" class="chat-shell-body-wrap">
+          <div id="coordinator-insights-panel" class="session-insights-panel" hidden>
+            <p id="coordinator-insights-status" class="session-insights-status" role="status" aria-live="polite"></p>
+            <div id="coordinator-insights-title" class="session-insights-title"></div>
+            <div id="coordinator-insights-context" class="session-insights-context"></div>
+            <div id="coordinator-insights-rows" class="session-insights-rows"></div>
+          </div>
           <div class="chat-transcript-wrap">
             <div id="coordinator-chat-messages" class="coordinator-chat-messages chat-shell-transcript" role="log" aria-live="polite" aria-label="Coordinator transcript" tabindex="0"></div>
             <button id="coordinator-chat-jump-latest" class="chat-jump-latest" type="button" aria-label="Jump to latest message" aria-keyshortcuts="End" hidden>Jump to latest</button>
@@ -320,6 +327,7 @@
           </div>
           <form id="coordinator-chat-form" class="chat-composer">
             <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
+            <p id="coordinator-chat-composer-status" class="chat-composer-status" role="status" aria-live="polite"></p>
             <div id="coordinator-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
             <pre id="coordinator-chat-command-output" class="chat-command-output" role="status" aria-live="polite" hidden></pre>
             <div id="coordinator-chat-queue" class="chat-queued-list chat-shell-queue" aria-label="Queued coordinator messages"></div>
@@ -354,6 +362,7 @@
             </details>
             <button id="session-viewer-create-task-btn" class="chat-shell-action session-create-task-btn create-task-from-session-btn" type="button">Create task from this session</button>
             <button id="session-viewer-info-btn" class="chat-shell-action" type="button" title="Show session info">Info</button>
+            <button id="session-insights-toggle" class="chat-shell-action session-insights-toggle" type="button" aria-controls="session-insights-panel" aria-expanded="false" aria-label="Toggle card session insights">Insights</button>
             <button id="session-viewer-refresh-btn" class="chat-shell-action" type="button">Refresh</button>
             <button id="session-viewer-close-btn" class="chat-shell-action" type="button">Close</button>
           </div>
@@ -363,6 +372,12 @@
             <div class="sv-session-info-row"><span class="sv-session-info-label">Model</span><span id="session-info-model"></span></div>
             <div class="sv-session-info-row"><span class="sv-session-info-label">Created</span><span id="session-info-created"></span></div>
             <div class="sv-session-info-row"><span class="sv-session-info-label">Updated</span><span id="session-info-updated"></span></div>
+          </div>
+          <div id="session-insights-panel" class="session-insights-panel" hidden>
+            <p id="session-insights-status" class="session-insights-status" role="status" aria-live="polite"></p>
+            <div id="session-insights-title" class="session-insights-title"></div>
+            <div id="session-insights-context" class="session-insights-context"></div>
+            <div id="session-insights-rows" class="session-insights-rows"></div>
           </div>
           <div class="chat-transcript-wrap sv-transcript-wrap">
             <div id="session-viewer-body" class="session-viewer-body chat-shell-transcript" role="log" aria-live="polite" aria-label="Session conversation" tabindex="0">
@@ -385,6 +400,7 @@
           <form id="session-chat-form" class="session-chat-composer chat-composer">
             <label class="sr-only" for="session-chat-input">Message the session</label>
             <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
+            <p id="session-chat-composer-status" class="chat-composer-status" role="status" aria-live="polite"></p>
             <div id="session-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
             <pre id="session-chat-command-output" class="chat-command-output" role="status" aria-live="polite" hidden></pre>
             <div id="session-chat-queue" class="chat-queued-list chat-shell-queue" aria-label="Queued session messages"></div>
