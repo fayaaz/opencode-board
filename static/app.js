@@ -11133,6 +11133,226 @@ function cardDescriptionPreview(markdown) {
 }
 // END card-description-preview-pure
 
+// BEGIN session-insights-pure
+// Pure, DOM-free session-insights helpers. tests/session_insights_pure.rs
+// extracts this block and executes it with node/gjs, so keep it self-contained:
+// no DOM and no other app.js helpers.
+function sessionInsightsNumber(value) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function sessionInsightsCount(value) {
+  const n = sessionInsightsNumber(value);
+  if (n == null) return "";
+  const abs = Math.abs(n);
+  if (abs >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+  if (abs >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return String(Math.round(n));
+}
+
+function sessionInsightsCurrency(value) {
+  const n = sessionInsightsNumber(value);
+  if (n == null) return "";
+  if (n === 0) return "$0";
+  if (Math.abs(n) < 0.01) return "$" + n.toFixed(4);
+  return "$" + n.toFixed(2);
+}
+
+function sessionInsightsDuration(value) {
+  const n = sessionInsightsNumber(value);
+  if (n == null) return "";
+  const total = Math.max(0, Math.round(n));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return h + "h " + m + "m " + s + "s";
+  if (m > 0) return m + "m " + s + "s";
+  return s + "s";
+}
+
+function sessionInsightsRate(value) {
+  const n = sessionInsightsNumber(value);
+  if (n == null) return "";
+  return n.toFixed(1).replace(/\.0$/, "") + " tok/s";
+}
+
+function sessionInsightsPercent(value) {
+  const n = sessionInsightsNumber(value);
+  if (n == null) return "";
+  return (n * 100).toFixed(1).replace(/\.0$/, "") + "%";
+}
+
+// Build the TUI-style session insights model: { title, context, rows }.
+// context.limit/percent stay null unless modelLimit is a positive number;
+// rows only include metrics whose underlying data actually exists.
+function sessionInsightsModel(sessionInfo, messages, modelLimit) {
+  const info = sessionInfo && typeof sessionInfo === "object" ? sessionInfo : {};
+  const msgs = Array.isArray(messages) ? messages : [];
+  const title = typeof info.title === "string" && info.title.trim()
+    ? info.title.trim()
+    : (info.id != null ? String(info.id) : "Session");
+
+  const tokensRaw = info.tokens && typeof info.tokens === "object" ? info.tokens : null;
+  let input = null;
+  let output = null;
+  let reasoning = null;
+  let cacheRead = null;
+  let cacheWrite = null;
+  let total = null;
+
+  if (tokensRaw) {
+    input = sessionInsightsNumber(tokensRaw.input);
+    output = sessionInsightsNumber(tokensRaw.output);
+    reasoning = sessionInsightsNumber(tokensRaw.reasoning);
+    total = sessionInsightsNumber(tokensRaw.total);
+    const cacheRaw = tokensRaw.cache && typeof tokensRaw.cache === "object" ? tokensRaw.cache : null;
+    if (cacheRaw) {
+      cacheRead = sessionInsightsNumber(cacheRaw.read);
+      cacheWrite = sessionInsightsNumber(cacheRaw.write);
+    }
+  } else if (msgs.length > 0) {
+    // No session-info tokens: aggregate the per-message token stats instead.
+    let sawInput = false;
+    let sawOutput = false;
+    let sawReasoning = false;
+    let sawCacheRead = false;
+    let sawCacheWrite = false;
+    input = 0;
+    output = 0;
+    reasoning = 0;
+    cacheRead = 0;
+    cacheWrite = 0;
+    msgs.forEach((m) => {
+      if (!m || typeof m !== "object") return;
+      const t = m.tokens && typeof m.tokens === "object" ? m.tokens : null;
+      if (!t) return;
+      const i = sessionInsightsNumber(t.input);
+      const o = sessionInsightsNumber(t.output);
+      const r = sessionInsightsNumber(t.reasoning);
+      if (i != null) { input += i; sawInput = true; }
+      if (o != null) { output += o; sawOutput = true; }
+      if (r != null) { reasoning += r; sawReasoning = true; }
+      const c = t.cache && typeof t.cache === "object" ? t.cache : null;
+      if (c) {
+        const cr = sessionInsightsNumber(c.read);
+        const cw = sessionInsightsNumber(c.write);
+        if (cr != null) { cacheRead += cr; sawCacheRead = true; }
+        if (cw != null) { cacheWrite += cw; sawCacheWrite = true; }
+      }
+    });
+    if (!sawInput) input = null;
+    if (!sawOutput) output = null;
+    if (!sawReasoning) reasoning = null;
+    if (!sawCacheRead) cacheRead = null;
+    if (!sawCacheWrite) cacheWrite = null;
+  }
+
+  let used = total;
+  if (used == null) {
+    const parts = [input, output, reasoning, cacheRead, cacheWrite].filter((n) => n != null);
+    used = parts.length ? parts.reduce((a, b) => a + b, 0) : null;
+  }
+  const limitNum = sessionInsightsNumber(modelLimit);
+  const limit = limitNum != null && limitNum > 0 ? limitNum : null;
+  const percent = used != null && limit != null ? (used / limit) * 100 : null;
+  const context = { used: used, limit: limit, percent: percent };
+
+  const timeRaw = info.time && typeof info.time === "object" ? info.time : null;
+  const created = timeRaw ? sessionInsightsNumber(timeRaw.created) : null;
+  const completed = timeRaw ? sessionInsightsNumber(timeRaw.completed) : null;
+  const durationSec = created != null && completed != null && completed >= created
+    ? (completed - created) / 1000
+    : null;
+
+  const rows = [];
+  const assistantMsgs = msgs.filter((m) => m && typeof m === "object" && m.role === "assistant");
+  if (msgs.length > 0) {
+    const steps = assistantMsgs.length > 0 ? assistantMsgs.length : msgs.length;
+    rows.push({ label: "Steps", value: String(steps) });
+  }
+  if (input != null) rows.push({ label: "Input", value: sessionInsightsCount(input) });
+  if (output != null) rows.push({ label: "Output", value: sessionInsightsCount(output) });
+  if (reasoning != null && reasoning > 0) {
+    rows.push({ label: "Reasoning", value: sessionInsightsCount(reasoning) });
+  }
+  if (cacheRead != null && cacheRead > 0) {
+    rows.push({ label: "Cache Read", value: sessionInsightsCount(cacheRead) });
+    const denom = (input != null ? input : 0) + cacheRead;
+    if (denom > 0) rows.push({ label: "Cache Rate", value: sessionInsightsPercent(cacheRead / denom) });
+  }
+  if (total != null) rows.push({ label: "Total", value: sessionInsightsCount(total) });
+  const cost = sessionInsightsNumber(info.cost);
+  if (cost != null) rows.push({ label: "Est. Cost", value: sessionInsightsCurrency(cost) });
+  if (output != null && durationSec != null && durationSec > 0) {
+    rows.push({ label: "TPS", value: sessionInsightsRate(output / durationSec) });
+  }
+  if (assistantMsgs.length > 0 && created != null) {
+    const firstTime = assistantMsgs[0].time && typeof assistantMsgs[0].time === "object"
+      ? assistantMsgs[0].time
+      : null;
+    const firstCreated = firstTime ? sessionInsightsNumber(firstTime.created) : null;
+    if (firstCreated != null && firstCreated >= created) {
+      const ttft = firstCreated - created;
+      rows.push({
+        label: "TTFT",
+        value: ttft >= 1000 ? sessionInsightsDuration(ttft / 1000) : Math.round(ttft) + "ms",
+      });
+    }
+  }
+  if (durationSec != null) rows.push({ label: "Run Time", value: sessionInsightsDuration(durationSec) });
+
+  return { title: title, context: context, rows: rows };
+}
+
+// Compact transcript footer pieces for one turn: only present values, so
+// sparse/empty turns yield an empty parts array and interrupted/errored turns
+// surface that state explicitly.
+function turnFooterParts(message) {
+  const msg = message && typeof message === "object" ? message : {};
+  const parts = [];
+  const agent = typeof msg.agent === "string" && msg.agent.trim() ? msg.agent.trim() : "";
+  if (agent) parts.push(agent);
+  let model = "";
+  if (typeof msg.model === "string") {
+    model = msg.model.trim();
+  } else if (msg.model && typeof msg.model === "object") {
+    model = [msg.model.providerID, msg.model.id]
+      .filter((v) => typeof v === "string" && v.trim())
+      .map((v) => v.trim())
+      .join("/");
+  }
+  if (model) parts.push(model);
+  const time = msg.time && typeof msg.time === "object" ? msg.time : null;
+  const created = time ? sessionInsightsNumber(time.created) : null;
+  const completed = time ? sessionInsightsNumber(time.completed) : null;
+  if (created != null && completed != null && completed > created) {
+    const durationSec = (completed - created) / 1000;
+    parts.push(sessionInsightsDuration(durationSec));
+    const tokens = msg.tokens && typeof msg.tokens === "object" ? msg.tokens : null;
+    const output = tokens ? sessionInsightsNumber(tokens.output) : null;
+    if (output != null && output > 0 && durationSec > 0) {
+      parts.push(sessionInsightsRate(output / durationSec));
+    }
+  }
+  if (msg.interrupted === true) parts.push("interrupted");
+  if (msg.error) {
+    let detail = "error";
+    if (typeof msg.error === "string" && msg.error.trim()) {
+      detail = "error: " + msg.error.trim();
+    } else if (typeof msg.error === "object") {
+      const name = typeof msg.error.name === "string" && msg.error.name.trim() ? msg.error.name.trim() : "";
+      const text = typeof msg.error.message === "string" && msg.error.message.trim() ? msg.error.message.trim() : "";
+      const bits = [name, text].filter(Boolean).join(": ");
+      detail = bits ? "error: " + bits : "error";
+    }
+    parts.push(detail);
+  }
+  return { parts: parts };
+}
+// END session-insights-pure
+
 // ---------------------------------------------------------------------------
 // Description editor: Write / Preview tabs + clickable checklist preview
 
