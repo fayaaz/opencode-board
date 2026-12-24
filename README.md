@@ -502,6 +502,30 @@ replayed automatically by `tests/chat_parity_audit.rs` (see
 actions are covered by `tests/message_actions.rs` and
 `tests/message_actions_ui.rs`.
 
+### Chat shell mode (`!command`)
+
+Both the Coordinator Chat and card-session composers support a TUI-style
+shell mode. Type a leading `!` to switch the composer into shell mode: a
+visible **Shell** label, hint and styling appear, slash/`@` menus and prompt
+history are disabled, and Enter runs the command after the `!` (Shift+Enter
+still inserts a newline, if the browser supports it). Escape clears the shell
+draft and returns to chat; deleting the leading `!` returns to ordinary chat
+with the command text preserved. Shell mode is disabled while viewing a
+read-only child/reviewer session, and each chat tab keeps its own shell state.
+
+Shell commands run in the active card or coordinator session's working
+directory through the host OpenCode V2 session shell API
+(`POST /api/session/{id}/shell` with a `{command}` body only) — never in the
+board container with `sh -c`. The human-cookie-only routes
+`POST /api/cards/{id}/session-shell` and
+`POST /api/projects/{id}/coordinator-chat/shell` return the structured result
+(`{status, shell_id, shell_status, exit_code, output, command, session_id,
+error}`; bounded 120s timeout); card-scoped/API tokens cannot call them. A
+successful command refreshes the transcript so the shell message renders
+inline; failures, timeouts and kills also render the command, exit status and
+output inline. Covered by `tests/chat_shell_mode.rs` and
+`tests/chat_shell_mode_ui.rs`.
+
 ### Coordinator chat sessions
 
 Each board (project) can have several coordinator chat sessions. The

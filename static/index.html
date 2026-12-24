@@ -326,6 +326,7 @@
             </div>
           </div>
           <form id="coordinator-chat-form" class="chat-composer">
+            <span id="coordinator-chat-shell-mode" class="chat-shell-mode" hidden>Shell</span>
             <label>Message <textarea id="coordinator-chat-input" rows="3" placeholder="Ask the coordinator…"></textarea></label>
             <p id="coordinator-chat-composer-status" class="chat-composer-status" role="status" aria-live="polite"></p>
             <div id="coordinator-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
@@ -398,6 +399,7 @@
           </div>
           <div id="session-chat-activity" class="chat-activity-indicator session-chat-activity" role="status" aria-live="polite" hidden></div>
           <form id="session-chat-form" class="session-chat-composer chat-composer">
+            <span id="session-chat-shell-mode" class="chat-shell-mode" hidden>Shell</span>
             <label class="sr-only" for="session-chat-input">Message the session</label>
             <textarea id="session-chat-input" rows="2" placeholder="Message the session..."></textarea>
             <p id="session-chat-composer-status" class="chat-composer-status" role="status" aria-live="polite"></p>
@@ -514,6 +516,7 @@
             </div>
             <div id="session-permissions" class="chat-shell-permissions"></div>
             <form id="coordinator-chat-form" class="chat-shell-composer">
+              <span id="coordinator-chat-shell-mode" class="chat-shell-mode" hidden>Shell</span>
               <div id="coordinator-chat-composer-menu" class="chat-composer-menu chat-shell-composer-menu" hidden></div>
               <div id="coordinator-chat-queue" class="chat-queued-list chat-shell-queue"></div>
               <div id="chat-attach-chips" class="chat-shell-attachments chat-attach-chips"></div>

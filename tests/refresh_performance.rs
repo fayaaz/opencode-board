@@ -209,8 +209,7 @@ async fn project_list_and_board_avoid_host_file_discovery() {
     }
 
     file_reads.store(0, Ordering::SeqCst);
-    let (status, _headers, projects) =
-        get_json(app.clone(), "/api/projects", Some(&cookie)).await;
+    let (status, _headers, projects) = get_json(app.clone(), "/api/projects", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "project list: {projects}");
     assert_eq!(projects.as_array().map(Vec::len), Some(4));
     assert_eq!(
@@ -337,10 +336,7 @@ async fn fake_permission_list(
             })),
         );
     }
-    (
-        StatusCode::OK,
-        axum::Json(json!({ "data": [] })),
-    )
+    (StatusCode::OK, axum::Json(json!({ "data": [] })))
 }
 
 async fn fake_session_permission(
@@ -440,20 +436,18 @@ async fn inbox_refresh_skips_done_card_session_history() {
     let pool = sqlx::SqlitePool::connect(&db_url)
         .await
         .expect("test database should connect");
-    let done_list_id: String = sqlx::query_scalar(
-        "SELECT id FROM lists WHERE project_id = ? AND kind = 'done'",
-    )
-    .bind(&project_id)
-    .fetch_one(&pool)
-    .await
-    .expect("done list");
-    let in_progress_list_id: String = sqlx::query_scalar(
-        "SELECT id FROM lists WHERE project_id = ? AND kind = 'in_progress'",
-    )
-    .bind(&project_id)
-    .fetch_one(&pool)
-    .await
-    .expect("in_progress list");
+    let done_list_id: String =
+        sqlx::query_scalar("SELECT id FROM lists WHERE project_id = ? AND kind = 'done'")
+            .bind(&project_id)
+            .fetch_one(&pool)
+            .await
+            .expect("done list");
+    let in_progress_list_id: String =
+        sqlx::query_scalar("SELECT id FROM lists WHERE project_id = ? AND kind = 'in_progress'")
+            .bind(&project_id)
+            .fetch_one(&pool)
+            .await
+            .expect("in_progress list");
 
     // 20 finished cards retain their historical sessions; only the active
     // In-Progress card can still have a pending permission/question.
@@ -467,16 +461,14 @@ async fn inbox_refresh_skips_done_card_session_history() {
         .await;
         assert_eq!(status, StatusCode::CREATED, "create done card: {card}");
         let card_id = card["id"].as_str().expect("card id");
-        sqlx::query(
-            "UPDATE cards SET list_id = ?, session_id = ?, worktree_dir = ? WHERE id = ?",
-        )
-        .bind(&done_list_id)
-        .bind(format!("done_ses_{index}"))
-        .bind(format!("/tmp/opencode-board-refresh-done-wt-{index}"))
-        .bind(card_id)
-        .execute(&pool)
-        .await
-        .expect("mark done card with historical session");
+        sqlx::query("UPDATE cards SET list_id = ?, session_id = ?, worktree_dir = ? WHERE id = ?")
+            .bind(&done_list_id)
+            .bind(format!("done_ses_{index}"))
+            .bind(format!("/tmp/opencode-board-refresh-done-wt-{index}"))
+            .bind(card_id)
+            .execute(&pool)
+            .await
+            .expect("mark done card with historical session");
     }
     let (status, _headers, active_card) = post_json(
         app.clone(),
@@ -485,7 +477,11 @@ async fn inbox_refresh_skips_done_card_session_history() {
         Some(&cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create active card: {active_card}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create active card: {active_card}"
+    );
     let active_card_id = active_card["id"].as_str().expect("active card id");
     sqlx::query("UPDATE cards SET list_id = ?, session_id = ?, worktree_dir = ? WHERE id = ?")
         .bind(&in_progress_list_id)
@@ -758,8 +754,10 @@ fn run_startup_harness() -> Option<String> {
         .replace("\nwireEvents();\n", "\n")
         .replace("\nboot();\n", "\n");
     let script = format!("{HARNESS_STUB}\n{stripped}\n{HARNESS_DRIVER}\n");
-    let path: PathBuf =
-        std::env::temp_dir().join(format!("opencode-board-refresh-startup-{}.js", Uuid::new_v4()));
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "opencode-board-refresh-startup-{}.js",
+        Uuid::new_v4()
+    ));
     std::fs::write(&path, &script).expect("harness script should be writable");
 
     let run = |program: &str| -> Result<std::process::Output, std::io::Error> {

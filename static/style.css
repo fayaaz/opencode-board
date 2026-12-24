@@ -421,6 +421,11 @@ input[type="checkbox"] { width: auto; }
 .chat-terminal .chat-shell { background: var(--code-bg); border: none; border-radius: 0; }
 .chat-terminal .chat-shell-header { background: var(--bg); }
 .chat-terminal .chat-shell-transcript { background: var(--code-bg); padding: 12px 14px; gap: 12px; }
+.chat-shell-mode { display: inline-flex; align-items: center; align-self: flex-start; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; }
+.chat-shell-mode[hidden] { display: none; }
+.chat-composer.is-shell-mode, .chat-composer[data-shell-mode="true"] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.chat-composer.is-shell-mode textarea, .chat-composer[data-shell-mode="true"] textarea, .chat-composer .is-shell-mode { font-family: var(--font-mono); background: var(--code-bg); }
+.chat-composer.is-shell-mode .chat-composer-hint, .chat-composer[data-shell-mode="true"] .chat-composer-hint { color: var(--accent); }
 .chat-terminal .chat-shell-composer, .chat-terminal .chat-composer { font-family: var(--font-mono); }
 .chat-terminal .chat-shell-input, .chat-terminal textarea { font-family: var(--font-mono); }
 .chat-terminal .chat-message-role { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: var(--accent); margin-bottom: 2px; }

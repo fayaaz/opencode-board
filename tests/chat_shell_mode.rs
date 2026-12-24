@@ -19,7 +19,7 @@
 //!   until terminal within a bounded timeout.
 //! - Success (exit 0): HTTP 200 with
 //!   {status:"ok", shell_id, shell_status, exit_code, output, command,
-//!     session_id, error:null}.
+//!   session_id, error:null}.
 //! - Non-zero exit: HTTP 200 with status:"error", exit_code:N, and
 //!   error naming the exit code and including an output tail.
 //! - Timeout: HTTP 200 with status:"timeout" and an actionable error.
@@ -61,10 +61,8 @@ fn temp_database_url() -> String {
 }
 
 fn temp_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "opencode-board-chat-shell-root-{}",
-        Uuid::new_v4()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("opencode-board-chat-shell-root-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("temp root");
     std::fs::canonicalize(&root).expect("canonicalize root")
 }
@@ -94,7 +92,38 @@ struct FakeState {
     shell_route_missing: bool,
     shell_http_error: Option<(u16, String)>,
     status_overrides: Vec<(String, String, Option<i64>, String)>,
+    /// `(command substring, number of status polls to report "running")`.
+    /// Lets a test prove the board polls a still-running shell until it exits.
+    running_polls: Vec<(String, usize)>,
+    /// Number of status polls seen per shell id (shared by `/api/shell/{id}`
+    /// and `GET /api/session/{id}/message?type=shell`).
+    poll_counts: HashMap<String, usize>,
     project_list: Value,
+}
+
+/// Return the shell record as seen after `poll_counts[shell_id]` status polls,
+/// applying any `running_polls` override to the first N polls for this command.
+fn shell_record_for_polls(st: &FakeState, shell_id: &str) -> Option<FakeShellRecord> {
+    let mut record = st.shells.get(shell_id)?.clone();
+    let polls = st.poll_counts.get(shell_id).copied().unwrap_or(0);
+    if let Some((_, running_count)) = st
+        .running_polls
+        .iter()
+        .find(|(needle, _)| record.command.contains(needle))
+    {
+        if polls <= *running_count {
+            record.status = "running".to_owned();
+            record.exit = None;
+            record.output = "shell still running".to_owned();
+        }
+    }
+    Some(record)
+}
+
+/// Advance the status-poll counter and return the record for that poll.
+fn effective_shell_record(st: &mut FakeState, shell_id: &str) -> Option<FakeShellRecord> {
+    *st.poll_counts.entry(shell_id.to_owned()).or_insert(0) += 1;
+    shell_record_for_polls(st, shell_id)
 }
 
 fn require_auth(headers: &HeaderMap) -> Result<String, (StatusCode, Json<Value>)> {
@@ -165,7 +194,11 @@ async fn fake_session_shell(
             .iter()
             .find(|(needle, _, _, _)| command.contains(needle))
             .cloned();
-        (st.shell_route_missing, st.shell_http_error.clone(), override_)
+        (
+            st.shell_route_missing,
+            st.shell_http_error.clone(),
+            override_,
+        )
     };
 
     if route_missing {
@@ -181,7 +214,11 @@ async fn fake_session_shell(
 
     let (status, exit, output) = match override_ {
         Some((_, s, e, o)) => (s, e, o),
-        None => ("exited".to_owned(), Some(0), "shell command succeeded".to_owned()),
+        None => (
+            "exited".to_owned(),
+            Some(0),
+            "shell command succeeded".to_owned(),
+        ),
     };
 
     let mut st = state.lock().expect("fake lock");
@@ -207,8 +244,8 @@ async fn fake_shell_get(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let st = state.lock().expect("fake lock");
-    let Some(record) = st.shells.get(&shell_id) else {
+    let Some(record) = effective_shell_record(&mut state.lock().expect("fake lock"), &shell_id)
+    else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "_tag": "ShellNotFoundError", "message": "shell not found" })),
@@ -233,7 +270,7 @@ async fn fake_shell_output(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     let st = state.lock().expect("fake lock");
-    let Some(record) = st.shells.get(&shell_id) else {
+    let Some(record) = shell_record_for_polls(&st, &shell_id) else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "_tag": "ShellNotFoundError", "message": "shell not found" })),
@@ -257,17 +294,22 @@ async fn fake_session_messages(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
-    let st = state.lock().expect("fake lock");
+    let st = &mut *state.lock().expect("fake lock");
     if params.get("type").is_some_and(|t| t != "shell") {
         return Ok(Json(json!({ "data": [] })));
     }
-    let messages: Vec<Value> = st
+    let shell_ids: Vec<String> = st
         .shells
         .values()
         .filter(|r| r.session_id == id)
-        .map(|r| {
+        .map(|r| r.id.clone())
+        .collect();
+    let messages: Vec<Value> = shell_ids
+        .into_iter()
+        .filter_map(|shell_id| {
+            let r = effective_shell_record(st, &shell_id)?;
             let output_len = r.output.len();
-            json!({
+            Some(json!({
                 "id": format!("msg_{}", r.id),
                 "type": "shell",
                 "shellID": r.id,
@@ -280,7 +322,7 @@ async fn fake_session_messages(
                     "size": output_len,
                     "truncated": false,
                 }
-            })
+            }))
         })
         .collect();
     Ok(Json(json!({ "data": messages })))
@@ -295,9 +337,7 @@ async fn fake_project(
     Ok(Json(st.project_list.clone()))
 }
 
-async fn fake_empty_data(
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+async fn fake_empty_data(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_auth(&headers)?;
     Ok(Json(json!({ "data": {} })))
 }
@@ -651,7 +691,14 @@ async fn card_session_shell_upstream_request_shape_command_only_with_basic_auth(
         "shell request body must carry the command verbatim: {}",
         call.raw_body
     );
-    for forbidden in ["cwd", "env", "timeout", "timeout_seconds", "session_id", "sessionID"] {
+    for forbidden in [
+        "cwd",
+        "env",
+        "timeout",
+        "timeout_seconds",
+        "session_id",
+        "sessionID",
+    ] {
         assert!(
             !obj.contains_key(forbidden),
             "shell request must not send a forbidden field (additionalProperties:false): {}",
@@ -726,7 +773,11 @@ async fn card_session_shell_timeout_returns_actionable_error() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "timeout should return 200, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "timeout should return 200, got: {body}"
+    );
     assert_eq!(body["status"], json!("timeout"), "body: {body}");
     let error = body["error"].as_str().unwrap_or("");
     assert!(
@@ -759,7 +810,11 @@ async fn card_session_shell_killed_returns_actionable_error() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "killed should return 200, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "killed should return 200, got: {body}"
+    );
     assert_eq!(body["status"], json!("killed"), "body: {body}");
     let error = body["error"].as_str().unwrap_or("");
     assert!(
@@ -867,7 +922,11 @@ async fn card_session_shell_unknown_card_returns_404() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown card should be 404, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown card should be 404, got: {body}"
+    );
 }
 
 #[tokio::test]
@@ -1046,7 +1105,10 @@ async fn coordinator_chat_shell_nonzero_exit_returns_actionable_error() {
     assert_eq!(body["status"], json!("error"), "body: {body}");
     assert_eq!(body["exit_code"], json!(127), "body: {body}");
     let error = body["error"].as_str().unwrap_or("");
-    assert!(error.contains("127"), "error must name exit code 127, got: {error}");
+    assert!(
+        error.contains("127"),
+        "error must name exit code 127, got: {error}"
+    );
     assert!(
         error.contains("command not found"),
         "error must include output tail, got: {error}"
@@ -1088,7 +1150,11 @@ async fn coordinator_chat_shell_unknown_project_returns_404() {
         Some(&s.cookie),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown project should be 404, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown project should be 404, got: {body}"
+    );
 }
 
 #[tokio::test]
@@ -1104,7 +1170,11 @@ async fn coordinator_chat_shell_unauthenticated_returns_401() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated should be 401");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated should be 401"
+    );
 }
 
 #[tokio::test]
@@ -1157,5 +1227,93 @@ async fn coordinator_chat_shell_missing_shell_api_returns_502() {
         status,
         StatusCode::BAD_GATEWAY,
         "missing shell API should be 502, got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn card_session_shell_polls_while_running_until_shell_exits() {
+    let s = setup().await;
+    let project_id = create_project(&s, "proj").await;
+    let card_id = create_card(&s, &project_id, "Shell polling").await;
+    set_card_session(&s, &card_id, "card_ses_1").await;
+    {
+        let mut st = s.fake.lock().expect("fake lock");
+        st.status_overrides.push((
+            "poll-command".to_owned(),
+            "exited".to_owned(),
+            Some(0),
+            "poll completed output".to_owned(),
+        ));
+        // First three status polls report `running` with no exit, then `exited`.
+        st.running_polls.push(("poll-command".to_owned(), 3));
+    }
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-shell"),
+        &json!({ "command": "poll-command" }),
+        Some(&s.cookie),
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "running shell that exits should succeed after polling, got: {body}"
+    );
+    assert_eq!(body["status"], json!("ok"), "body: {body}");
+    assert_eq!(body["exit_code"], json!(0), "body: {body}");
+    assert_eq!(
+        body["output"],
+        json!("poll completed output"),
+        "body: {body}"
+    );
+    let shell_id = body["shell_id"].as_str().expect("shell_id");
+    let polls = s
+        .fake
+        .lock()
+        .expect("fake lock")
+        .poll_counts
+        .get(shell_id)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        polls >= 3,
+        "board must poll the running shell until it exits (polls={polls}), body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn card_session_shell_generic_upstream_http_500_returns_502_actionable_error() {
+    let s = setup().await;
+    let project_id = create_project(&s, "proj").await;
+    let card_id = create_card(&s, &project_id, "Shell http 500").await;
+    set_card_session(&s, &card_id, "card_ses_1").await;
+    {
+        let mut st = s.fake.lock().expect("fake lock");
+        st.shell_http_error = Some((500, "upstream internal error".to_owned()));
+    }
+
+    let (status, _h, body) = post_json(
+        s.app.clone(),
+        &format!("/api/cards/{card_id}/session-shell"),
+        &json!({ "command": "echo hi" }),
+        Some(&s.cookie),
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "generic upstream shell API 500 should be 502, got: {body}"
+    );
+    let text = body.to_string().to_lowercase();
+    assert!(
+        text.contains("shell"),
+        "error must name the session shell API requirement, got: {text}"
+    );
+    assert!(
+        text.contains("500"),
+        "error must include the upstream HTTP status, got: {text}"
     );
 }

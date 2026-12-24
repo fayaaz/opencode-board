@@ -214,9 +214,12 @@ async fn project_list_uses_stored_settings_without_host_file_reads() {
         file_reads.load(Ordering::SeqCst)
     );
     assert!(
-        projects.as_array().expect("projects array").iter().take(3).all(|project| {
-            project["landing_settings"]["strategy"] == json!("merge")
-        }),
+        projects
+            .as_array()
+            .expect("projects array")
+            .iter()
+            .take(3)
+            .all(|project| { project["landing_settings"]["strategy"] == json!("merge") }),
         "stored landing metadata must remain available: {projects}"
     );
 
@@ -230,7 +233,12 @@ async fn project_list_uses_stored_settings_without_host_file_reads() {
         .expect("unconfigured project should be listed");
     let stored_setup = &stored_project["workflow_setup"];
     assert_eq!(stored_setup["discovery_pending"], json!(true));
-    for field in ["configured", "landing_configured", "needs_setup", "prompt_required"] {
+    for field in [
+        "configured",
+        "landing_configured",
+        "needs_setup",
+        "prompt_required",
+    ] {
         assert!(
             stored_setup[field].is_boolean(),
             "existing boolean field {field} must retain its type: {stored_setup}"
@@ -254,7 +262,10 @@ async fn project_list_uses_stored_settings_without_host_file_reads() {
     assert!(settings.get("workflow_setup").is_some());
     assert!(settings.get("landing_setup").is_some());
     let lazy_reads = file_reads.load(Ordering::SeqCst);
-    assert!(lazy_reads > 0, "explicit settings discovery should still be able to read host guidance");
+    assert!(
+        lazy_reads > 0,
+        "explicit settings discovery should still be able to read host guidance"
+    );
     assert!(
         lazy_reads <= 7,
         "explicit settings should share one bounded discovery pass, not repeat it for each section; reads: {lazy_reads}"
@@ -446,6 +457,22 @@ fn frontend_all_projects_board_loads_are_generation_scoped() {
     );
 }
 
+fn strip_gjs_log_prefix(raw: &str) -> String {
+    const PREFIX: &str = "Gjs-Console-Message: ";
+    raw.lines()
+        .map(|line| {
+            let Some(rest) = line.strip_prefix(PREFIX) else {
+                return line.to_owned();
+            };
+            match rest.find(": ") {
+                Some(index) => rest[index + 2..].to_owned(),
+                None => line.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn frontend_initial_provider_model_load_is_reused_at_runtime() {
     let js = repo_file("static/app.js");
@@ -465,7 +492,9 @@ fn frontend_initial_provider_model_load_is_reused_at_runtime() {
             match Command::new("gjs").arg(&harness_path).output() {
                 Ok(output) => output,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    eprintln!("skipping runtime provider/model regression: neither node nor gjs found");
+                    eprintln!(
+                        "skipping runtime provider/model regression: neither node nor gjs found"
+                    );
                     let _ = std::fs::remove_file(&harness_path);
                     return;
                 }
@@ -474,8 +503,10 @@ fn frontend_initial_provider_model_load_is_reused_at_runtime() {
         }
         Err(e) => panic!("failed to spawn node runtime harness: {e}"),
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let raw_stdout = String::from_utf8_lossy(&output.stdout);
+    let raw_stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = strip_gjs_log_prefix(&raw_stdout);
+    let stderr = strip_gjs_log_prefix(&raw_stderr);
     let _ = std::fs::remove_file(&harness_path);
     // gjs writes console.log to stderr with a "Gjs-Console-Message: " prefix,
     // while node writes it to stdout; accept the marker from either stream.

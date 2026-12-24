@@ -1820,6 +1820,323 @@ function chatSlashCommandTarget(surface, projectId, cardId, viewedSessionId) {
 }
 // END chat-terminal-slash-pure
 
+// BEGIN chat-shell-mode-pure
+// DOM-free chat shell-mode (`!command`) parser/state helpers shared by the
+// coordinator and card-session composers; extracted and executed standalone
+// by tests/chat_shell_mode_ui.rs.
+function chatShellModeParse(text) {
+  var value = text == null ? "" : String(text);
+  var trimmed = value.replace(/^\s+/, "");
+  if (trimmed.charAt(0) === "!") {
+    return { shell: true, command: trimmed.slice(1).trim() };
+  }
+  return { shell: false, command: "" };
+}
+
+function chatShellModeEscape(text) {
+  var parsed = chatShellModeParse(text);
+  if (parsed.shell) return "";
+  return text == null ? "" : String(text);
+}
+
+function chatShellModeStripBang(text) {
+  var parsed = chatShellModeParse(text);
+  if (parsed.shell) return parsed.command;
+  return text == null ? "" : String(text);
+}
+
+function chatShellModeState(text, options) {
+  var opts = options || {};
+  var readOnly = !!opts.readOnly;
+  var parsed = chatShellModeParse(text);
+  if (readOnly) {
+    return {
+      shell: false,
+      command: "",
+      label: "Shell",
+      hint: "Read-only session — messaging and shell mode are disabled",
+      slashMenuEnabled: false,
+      mentionMenuEnabled: false,
+      historyEnabled: false,
+      canExecute: false,
+      readOnly: true,
+    };
+  }
+  if (parsed.shell) {
+    return {
+      shell: true,
+      command: parsed.command,
+      label: "Shell",
+      hint: "Shell mode · Enter to run · Shift+Enter for a new line",
+      slashMenuEnabled: false,
+      mentionMenuEnabled: false,
+      historyEnabled: false,
+      canExecute: parsed.command.length > 0,
+      readOnly: false,
+    };
+  }
+  return {
+    shell: false,
+    command: "",
+    label: "Shell",
+    hint: "Enter to send · Shift+Enter for a new line",
+    slashMenuEnabled: true,
+    mentionMenuEnabled: true,
+    historyEnabled: true,
+    canExecute: false,
+    readOnly: false,
+  };
+}
+
+function chatShellModeTabStateInit() {
+  return { entries: {} };
+}
+
+function chatShellModeTabStateSet(state, key, text) {
+  if (!state) return;
+  if (!state.entries) state.entries = {};
+  state.entries[String(key == null ? "" : key)] = text == null ? "" : String(text);
+}
+
+function chatShellModeTabStateGet(state, key) {
+  var entry = state && state.entries ? state.entries[String(key == null ? "" : key)] : "";
+  return chatShellModeState(typeof entry === "string" ? entry : "");
+}
+
+function chatShellModeTabStateClear(state, key) {
+  if (!state || !state.entries) return;
+  delete state.entries[String(key == null ? "" : key)];
+}
+// END chat-shell-mode-pure
+
+// Runtime chat shell-mode (`!command`) state/UI shared by both surfaces.
+const chatShellModeTabs = chatShellModeTabStateInit();
+
+function chatShellModeElements(surface) {
+  if (surface === "session") {
+    return {
+      input: $("session-chat-input"),
+      form: $("session-chat-form"),
+      label: $("session-chat-shell-mode"),
+      hint: $("session-chat-hint"),
+    };
+  }
+  return {
+    input: $("coordinator-chat-input"),
+    form: $("coordinator-chat-form"),
+    label: $("coordinator-chat-shell-mode"),
+    hint: $("coordinator-chat-hint"),
+  };
+}
+
+function chatShellModeTabKey(surface) {
+  if (surface === "coordinator") return "coordinator";
+  const tab = typeof activeSessionChatTab === "function" ? activeSessionChatTab() : null;
+  if (tab && tab.id) return String(tab.id);
+  const activeCard =
+    (typeof activeSessionChatCard === "function" ? activeSessionChatCard() : null) ||
+    currentCard;
+  if (activeCard && activeCard.id) return "card:" + String(activeCard.id);
+  if (viewedSessionId) return "session:" + String(viewedSessionId);
+  return "session";
+}
+
+// Child/reviewer session views are read-only: shell mode is disabled there.
+function chatShellModeReadOnly(surface) {
+  return surface === "session" && !!viewedSessionId;
+}
+
+function chatShellModeStateFor(surface, text) {
+  const input = chatComposerInputEl(surface);
+  const value =
+    text !== undefined
+      ? String(text == null ? "" : text)
+      : input
+        ? String(input.value || "")
+        : "";
+  return chatShellModeState(value, { readOnly: chatShellModeReadOnly(surface) });
+}
+
+function applyChatShellModeAttrs(el, active) {
+  if (!el) return;
+  const value = active ? "true" : "false";
+  if (typeof el.setAttribute === "function") el.setAttribute("data-shell-mode", value);
+  if (el.dataset) el.dataset.shellMode = value;
+  if (el.classList) el.classList.toggle("is-shell-mode", active);
+}
+
+function applyChatShellModeUi(surface, text) {
+  const els = chatShellModeElements(surface);
+  const value =
+    text !== undefined
+      ? String(text == null ? "" : text)
+      : els.input
+        ? String(els.input.value || "")
+        : "";
+  const state = chatShellModeStateFor(surface, value);
+  const active = !!state.shell;
+  applyChatShellModeAttrs(els.input, active);
+  applyChatShellModeAttrs(els.form, active);
+  if (els.label) {
+    els.label.hidden = !active;
+    els.label.textContent = "Shell";
+  }
+  // Close any open composer menu (which resets the hint) before applying the
+  // shell-mode hint so the hint is never clobbered back to the chat default.
+  if (active) hideChatComposerMenu(surface);
+  if (els.hint) els.hint.textContent = state.hint;
+  const key = chatShellModeTabKey(surface);
+  if (state.readOnly) chatShellModeTabStateClear(chatShellModeTabs, key);
+  else chatShellModeTabStateSet(chatShellModeTabs, key, value);
+  return state;
+}
+
+function handleChatShellModeEscape(surface, event) {
+  if (!event || event.key !== "Escape") return false;
+  const input = chatComposerInputEl(surface);
+  if (!input) return false;
+  if (!chatShellModeStateFor(surface, input.value).shell) return false;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  input.value = chatShellModeEscape(input.value);
+  if (surface === "session") saveSessionDraft();
+  else saveCoordinatorDraft();
+  hideChatComposerMenu(surface);
+  if (typeof input.focus === "function") input.focus();
+  return true;
+}
+
+// Keep a transcript container's cached innerHTML in sync with its patched
+// children for shell-result rendering (browsers already reflect children in
+// innerHTML, so this is a no-op there).
+function syncChatTranscriptInnerHtml(container) {
+  if (!container) return;
+  if (String(container.innerHTML || "")) return;
+  const children = container.children ? Array.from(container.children) : [];
+  if (children.length === 0) return;
+  const html = children
+    .map((child) => (child && child.outerHTML) || "")
+    .join("");
+  if (html) container.innerHTML = html;
+}
+
+function appendChatShellInlineResult(surface, command, result) {
+  const res = result || {};
+  const status = String(res.status || res.shell_status || "error");
+  const errorText = res.error
+    ? String(res.error)
+    : status === "timeout"
+      ? "Shell command timed out"
+      : status === "killed"
+        ? "Shell command was killed"
+        : status === "ok"
+          ? ""
+          : "Shell command failed";
+  const html = sessionShellMessageHtml(
+    {
+      type: "shell",
+      command: command,
+      output: res.output != null ? String(res.output) : "",
+      exit_code: res.exit_code !== undefined ? res.exit_code : res.exit,
+      status: status,
+      shell_status: res.shell_status || status,
+      error: errorText,
+    },
+    ""
+  );
+  const container = $(
+    surface === "session" ? "session-viewer-body" : "coordinator-chat-messages"
+  );
+  if (container) {
+    const holder = document.createElement("div");
+    holder.innerHTML = html;
+    const node = holder.firstElementChild || holder;
+    if (node) container.appendChild(node);
+    syncChatTranscriptInnerHtml(container);
+  }
+  if (errorText) setChatError(surface, errorText);
+  return html;
+}
+
+async function executeChatShellCommand(surface, command) {
+  const cmd = String(command == null ? "" : command).trim();
+  if (!cmd) return false;
+  let url = "";
+  let cardId = "";
+  let projectId = "";
+  if (surface === "session") {
+    const card = activeSessionChatCard() || currentCard;
+    if (!card || !card.id) {
+      setMessage("No card session to run shell commands in.");
+      return false;
+    }
+    if (chatShellModeReadOnly("session")) {
+      setMessage("Go back to the card session before running shell commands.");
+      return false;
+    }
+    cardId = String(card.id);
+    url = `/api/cards/${cardId}/session-shell`;
+  } else {
+    if (!currentProjectId || isAllProjectsView) {
+      setMessage(
+        "Select a project first (Coordinator Chat is per-project, not available in the All projects view)."
+      );
+      return false;
+    }
+    projectId = String(currentProjectId);
+    url = `/api/projects/${projectId}/coordinator-chat/shell`;
+  }
+  const els = chatShellModeElements(surface);
+  if (els.input) els.input.value = "";
+  hideChatComposerMenu(surface);
+  if (surface === "session") {
+    pendingSessionAttachments = [];
+    renderSessionAttachmentChips();
+    clearChatDraft(sessionDraftKey(cardId));
+    saveSessionDraft();
+  } else {
+    pendingChatAttachments = [];
+    renderChatAttachmentChips();
+    saveCoordinatorDraft();
+  }
+  applyChatShellModeUi(surface);
+  if (els.input && typeof els.input.focus === "function") els.input.focus();
+  try {
+    const result = await fetchJson(url, jsonOptions("POST", { command: cmd }));
+    const status = result && result.status ? String(result.status).toLowerCase() : "";
+    if (status !== "ok") {
+      appendChatShellInlineResult(
+        surface,
+        cmd,
+        result || { status: "error", error: "Shell command failed" }
+      );
+      return false;
+    }
+    if (surface === "session") {
+      const bodyEl = $("session-viewer-body");
+      await loadSessionMessages(cardId, {
+        onRendered: () => syncChatTranscriptInnerHtml(bodyEl || $("session-viewer-body")),
+      }).catch(() => {
+        syncChatTranscriptInnerHtml(bodyEl || $("session-viewer-body"));
+      });
+      const currentBody = $("session-viewer-body");
+      syncChatTranscriptInnerHtml(currentBody);
+      if (currentBody && chatShellNearBottom(currentBody)) chatShellScrollToBottom(currentBody);
+    } else {
+      await loadCoordinatorChat(projectId).catch(() => {});
+    }
+    return true;
+  } catch (e) {
+    const message = e && e.message ? e.message : String(e || "Shell command failed");
+    appendChatShellInlineResult(surface, cmd, {
+      status: "error",
+      exit_code: null,
+      output: "",
+      error: message,
+    });
+    return false;
+  }
+}
+
 const chatComposerMenus = {
   coordinator: { items: [], index: 0, kind: null },
   session: { items: [], index: 0, kind: null },
@@ -1885,7 +2202,13 @@ function hideChatComposerMenu(surface) {
   if (el) { el.hidden = true; el.innerHTML = ""; }
   const hint = chatComposerHintEl(surface);
   if (hint) {
-    hint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
+    // Shell/read-only composers own the hint text; otherwise restore the
+    // default chat hint.
+    const shellState = chatShellModeStateFor(surface);
+    hint.textContent =
+      shellState.shell || shellState.readOnly
+        ? shellState.hint
+        : CHAT_COMPOSER_HINT_DEFAULT;
     hint.classList.remove("is-menu-open");
   }
 }
@@ -1970,6 +2293,10 @@ function handleChatComposerMenuKeydown(surface, event) {
   const el = chatComposerMenuEl(surface);
   const menu = chatComposerMenus[surface];
   if (!el || el.hidden || !menu || menu.items.length === 0) return false;
+  if (chatShellModeStateFor(surface).shell) {
+    hideChatComposerMenu(surface);
+    return false;
+  }
   const count = menu.items.length;
   if (
     event.key === "ArrowDown" ||
@@ -2060,6 +2387,11 @@ async function chatMentionItems(surface, query) {
 async function updateChatComposerMenu(surface) {
   const input = chatComposerInputEl(surface);
   if (!input) return;
+  const shellState = chatShellModeStateFor(surface, input.value);
+  if (shellState.shell || shellState.readOnly) {
+    hideChatComposerMenu(surface);
+    return;
+  }
   const seq = ++chatMentionRequestSeq[surface];
   const value = input.value;
   const caret = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
@@ -3326,6 +3658,8 @@ const SESSION_CHAT_ID_MAP = {
   "coordinator-chat-find-count": "session-viewer-find-count",
   "coordinator-chat-form": "session-chat-form",
   "coordinator-chat-input": "session-chat-input",
+  "coordinator-chat-shell-mode": "session-chat-shell-mode",
+  "coordinator-chat-hint": "session-chat-hint",
   "chat-attach-chips": "session-chat-attach-chips",
   "chat-attach-input": "session-chat-attach-input",
   "coordinator-chat-send-btn": "session-chat-send-btn",
@@ -5171,6 +5505,7 @@ function restoreActiveChatTab() {
   renderSessionAttachmentChips();
   renderSessionChatQueue();
   if (typeof updateSessionViewNav === "function") updateSessionViewNav();
+  applyChatShellModeUi("session");
   if (typeof updateSessionComposerState === "function") updateSessionComposerState();
   // Always re-render both inline gate containers from this tab's own state:
   // an empty/absent list must clear gates inherited from another tab.
@@ -5353,6 +5688,7 @@ function activateChatTab(id) {
   if (active && active.kind === "session") {
     const inputEl = $("session-chat-input");
     if (inputEl) inputEl.value = active.draft || "";
+    applyChatShellModeUi("session");
   }
   if (
     active &&
@@ -6064,12 +6400,14 @@ function restoreCoordinatorDraft() {
     renderChatAttachmentChips();
   }
   updateCoordinatorComposerState();
+  applyChatShellModeUi("coordinator");
 }
 
 function saveCoordinatorDraft() {
   const input = $("coordinator-chat-input");
   saveChatDraft(coordinatorDraftKey(), input ? input.value : "", pendingChatAttachments);
   updateCoordinatorComposerState();
+  applyChatShellModeUi("coordinator");
 }
 
 async function submitCoordinatorChatForm() {
@@ -6083,6 +6421,12 @@ async function submitCoordinatorChatForm() {
   const input = $("coordinator-chat-input");
   const message = input ? input.value.trim() : "";
   if (!message) return;
+  const shellState = chatShellModeState(message, { readOnly: false });
+  if (shellState.shell) {
+    if (!shellState.canExecute) return;
+    await executeChatShellCommand("coordinator", shellState.command);
+    return;
+  }
   const files = pendingChatAttachments.slice();
   // Slash commands route to the command endpoint (known names only);
   // unknown ones are explained and the draft is kept.
@@ -6179,6 +6523,7 @@ function saveSessionDraft() {
   const input = $("session-chat-input");
   saveChatDraft(sessionDraftKey(), input ? input.value : "", pendingSessionAttachments);
   updateSessionComposerState();
+  applyChatShellModeUi("session");
 }
 
 function restoreSessionDraft() {
@@ -6190,6 +6535,7 @@ function restoreSessionDraft() {
   pendingSessionAttachments = draft.attachments;
   renderSessionAttachmentChips();
   updateSessionComposerState();
+  applyChatShellModeUi("session");
 }
 
 async function handleSessionAttachmentSelection(fileList) {
@@ -13175,13 +13521,25 @@ function sessionNoticeHtml(kind, label, text, key, extra) {
 function sessionShellMessageHtml(msg, key) {
   const command = msg.command || msg.cmd || "";
   const output = msg.output || msg.result || sessionTextOf(msg) || "";
+  const shellStatus = String(msg.shell_status || msg.status || "");
+  const exitCode = msg.exit_code !== undefined ? msg.exit_code : msg.exit;
+  const error = msg.error ? String(msg.error) : "";
   let html = '<div class="sv-shell' + msgEnter(key) + '" data-notice-kind="shell">' +
     '<span class="sv-notice-label">Shell</span>';
+  if (shellStatus) {
+    html += '<span class="sv-shell-status">' + escapeHtml(shellStatus) + "</span>";
+  }
+  if (exitCode !== undefined && exitCode !== null && exitCode !== "") {
+    html += '<span class="sv-shell-exit">exit ' + escapeHtml(String(exitCode)) + "</span>";
+  }
   if (command) {
     html += '<div class="sv-shell-command"><code>' + escapeHtml(command) + "</code></div>";
   }
   if (output) {
     html += '<pre class="sv-shell-output">' + escapeHtml(output) + "</pre>";
+  }
+  if (error) {
+    html += '<div class="sv-shell-error">' + escapeHtml(error) + "</div>";
   }
   html += "</div>";
   return html;
@@ -13571,6 +13929,7 @@ function updateSessionViewNav() {
         : "You are viewing a child session — go back to message the card session…"
       : "Message the session...";
   }
+  applyChatShellModeUi("session");
   if (typeof updateSessionComposerState === "function") {
     updateSessionComposerState();
   }
@@ -14329,6 +14688,16 @@ async function sendSessionChat() {
   }
   const inputEl = $("session-chat-input");
   const text = inputEl ? inputEl.value.trim() : "";
+  if (text) {
+    const shellState = chatShellModeState(text, {
+      readOnly: !!viewedSessionId || !!(inputEl && inputEl.disabled),
+    });
+    if (shellState.shell) {
+      if (!shellState.canExecute) return;
+      await executeChatShellCommand("session", shellState.command);
+      return;
+    }
+  }
   const files = pendingSessionAttachments.slice();
   if (!text && files.length === 0) return;
   const cardId = activeCard.id;
@@ -14683,6 +15052,13 @@ async function loadSessionMessages(cardId, options) {
       bodyEl,
       cardForHeader || activeSessionChatCard() || currentCard
     );
+    if (typeof opts.onRendered === "function") {
+      try {
+        opts.onRendered();
+      } catch (e) {
+        /* ignore render hook errors */
+      }
+    }
     // A full fetch reconciles the reducer only up to what the snapshot
     // reflects; see resyncChatStreamAfterLoad.
     sessionStreamState = resyncChatStreamAfterLoad(
@@ -15948,6 +16324,7 @@ function wireEvents() {
   const coordinatorChatInputEl = $("coordinator-chat-input");
   if (coordinatorChatInputEl) {
     bindChatComposerKeys(coordinatorChatInputEl, () => { submitCoordinatorChatForm(); }, (e) => handleChatComposerMenuKeydown("coordinator", e));
+    coordinatorChatInputEl.addEventListener("keydown", (e) => { handleChatShellModeEscape("coordinator", e); });
     const coordinatorChatHint = $("coordinator-chat-hint");
     if (coordinatorChatHint) coordinatorChatHint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
     coordinatorChatInputEl.addEventListener("input", saveCoordinatorDraft);
@@ -15966,6 +16343,7 @@ function wireEvents() {
     if (coordinatorChatForm) bindChatComposerDrop(coordinatorChatForm, handleChatAttachmentSelection);
     renderCoordinatorChatQueue();
     updateCoordinatorComposerState();
+    applyChatShellModeUi("coordinator");
   }
 
   const coordinatorChatToggleBtn = $("coordinator-chat-toggle-btn");
@@ -16900,6 +17278,7 @@ function wireEvents() {
   const sessionChatInput = $("session-chat-input");
   if (sessionChatInput) {
     bindChatComposerKeys(sessionChatInput, () => { sendSessionChat(); }, (e) => handleChatComposerMenuKeydown("session", e));
+    sessionChatInput.addEventListener("keydown", (e) => { handleChatShellModeEscape("session", e); });
     const sessionChatHint = $("session-chat-hint");
     if (sessionChatHint) sessionChatHint.textContent = CHAT_COMPOSER_HINT_DEFAULT;
     sessionChatInput.addEventListener("input", saveSessionDraft);
@@ -16918,6 +17297,7 @@ function wireEvents() {
     if (sessionChatForm) bindChatComposerDrop(sessionChatForm, handleSessionAttachmentSelection);
     renderSessionChatQueue();
     updateSessionComposerState();
+    applyChatShellModeUi("session");
   }
   const sessionChatAttachInput = $("session-chat-attach-input") || $("session-attach-input");
   if (sessionChatAttachInput) {

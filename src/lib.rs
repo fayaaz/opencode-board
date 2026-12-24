@@ -4297,7 +4297,12 @@ fn workflow_setup_info_json_stored(settings: &ProjectSettings) -> Value {
         // Preserve the established boolean fields for API compatibility.
         // The accompanying unknown flags identify values that still depend
         // on file-based landing discovery.
-        for field in ["configured", "landing_configured", "needs_setup", "prompt_required"] {
+        for field in [
+            "configured",
+            "landing_configured",
+            "needs_setup",
+            "prompt_required",
+        ] {
             obj.insert(format!("{field}_unknown"), Value::Bool(true));
         }
     }
@@ -11027,6 +11032,34 @@ impl WorkflowShellMessage {
             "" | "running" | "pending" | "started" | "queued"
         )
     }
+
+    fn is_timed_out(&self) -> bool {
+        self.timed_out_flag
+            || matches!(
+                self.status.trim().to_ascii_lowercase().as_str(),
+                "timed_out" | "timed-out" | "timeout" | "timedout"
+            )
+    }
+
+    fn is_killed(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("killed")
+    }
+
+    fn is_failed_status(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "failed"
+                | "error"
+                | "cancelled"
+                | "canceled"
+                | "aborted"
+                | "killed"
+                | "timed_out"
+                | "timed-out"
+                | "timeout"
+                | "timedout"
+        )
+    }
 }
 
 fn value_string_field(value: &Value, keys: &[&str]) -> Option<String> {
@@ -11170,30 +11203,13 @@ fn workflow_shell_outcome(
     session_ephemeral: bool,
 ) -> WorkflowCommandResult {
     let status_text = message.status.trim().to_owned();
-    let status_lower = status_text.to_ascii_lowercase();
-    let timed_out = message.timed_out_flag
-        || matches!(
-            status_lower.as_str(),
-            "timed_out" | "timed-out" | "timeout" | "timedout"
-        );
+    let timed_out = message.is_timed_out();
     let output_tail = sanitize_workflow_output(&message.output);
-    let failed_status = matches!(
-        status_lower.as_str(),
-        "failed"
-            | "error"
-            | "cancelled"
-            | "canceled"
-            | "aborted"
-            | "killed"
-            | "timed_out"
-            | "timed-out"
-            | "timeout"
-            | "timedout"
-    );
+    let failed_status = message.is_failed_status();
     let success = !timed_out && !failed_status && message.exit_code == Some(0);
     let status = if timed_out {
         format!("timed out after {timeout_secs} second(s)")
-    } else if status_lower == "killed" {
+    } else if message.is_killed() {
         match message.exit_code {
             Some(code) => format!("killed (exit status: {code})"),
             None => "killed".to_owned(),
@@ -11626,42 +11642,17 @@ async fn run_host_workflow_command(
         None => req.command.clone(),
     };
     let built_command = build_workflow_shell_command(&command_text, &req.env);
-    // The real session shell POST returns 204 with no body, so snapshot the
-    // existing shell messages first to identify the shell created below.
-    let snapshot: HashSet<String> = {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            HashSet::new()
-        } else {
-            match tokio::time::timeout(
-                remaining.min(std::time::Duration::from_secs(5)),
-                fetch_workflow_shell_messages(state, &session_id),
-            )
-            .await
-            {
-                Ok(Ok(messages)) => messages
-                    .into_iter()
-                    .filter_map(|message| message.identifier().map(str::to_owned))
-                    .collect(),
-                _ => HashSet::new(),
-            }
-        }
-    };
-    let path = format!("/api/session/{}/shell", encode_path_segment(&session_id));
-    let request = state
-        .oc_workflow_client
-        .post(format!("{}{}", state.opencode_url, path))
-        .json(&json!({ "command": built_command.clone() }));
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let post_result = if remaining.is_zero() {
-        None
-    } else {
-        tokio::time::timeout(remaining, state.oc_send(request))
-            .await
-            .ok()
-    };
-    let (status, body) = match post_result {
-        None => {
+    let snapshot = match start_session_shell_command(
+        state,
+        &session_id,
+        &req.command,
+        &built_command,
+        deadline,
+    )
+    .await
+    {
+        Ok(SessionShellStart::Started(snapshot)) => snapshot,
+        Ok(SessionShellStart::TimedOut) => {
             interrupt_or_cleanup_workflow_session(
                 state,
                 &session_id,
@@ -11678,57 +11669,16 @@ async fn run_host_workflow_command(
                 ephemeral_session,
             ));
         }
-        Some(Err(err)) => {
+        Err(err) => {
             if ephemeral_session {
                 cleanup_workflow_session(state, &session_id).await;
             }
-            return Err(format!(
-                "OpenCode session shell API request failed for command `{}` on session \
-                 {session_id} (POST /api/session/{session_id}/shell): {err}; the host OpenCode \
-                 version must support the V2 session shell API and be reachable (there is no \
-                 container shell fallback)",
-                req.command
-            ));
+            return Err(err);
         }
-        Some(Ok((status, body))) => (status.as_u16(), body),
     };
-    if status == 404 || status == 405 {
-        if ephemeral_session {
-            cleanup_workflow_session(state, &session_id).await;
-        }
-        return Err(shell_api_unavailable_error(
-            &req.command,
-            &session_id,
-            status,
-            &body,
-        ));
-    }
-    if !(200..300).contains(&status) {
-        if ephemeral_session {
-            cleanup_workflow_session(state, &session_id).await;
-        }
-        let detail = shell_json_error_text(&body);
-        return Err(format!(
-            "OpenCode session shell API request failed for command `{}` on session \
-             {session_id} (POST /api/session/{session_id}/shell returned HTTP {status}): \
-             {detail} (ensure the host OpenCode V2 session shell API is available; there is \
-             no container shell fallback)",
-            req.command
-        ));
-    }
     let mut last_shell_id: Option<String> = None;
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let messages = if remaining.is_zero() {
-            Vec::new()
-        } else {
-            match tokio::time::timeout(remaining, fetch_workflow_shell_messages(state, &session_id))
-                .await
-            {
-                Ok(Ok(messages)) => messages,
-                _ => Vec::new(),
-            }
-        };
+        let messages = fetch_workflow_shell_messages_bounded(state, &session_id, deadline).await;
         if let Some(message) = find_new_workflow_shell_message(&messages, &snapshot, &built_command)
         {
             if let Some(shell_id) = &message.shell_id {
@@ -11776,14 +11726,9 @@ async fn run_host_workflow_command(
                 return Ok(outcome);
             }
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
+        if !sleep_until_next_shell_poll(deadline).await {
             break;
         }
-        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(
-            WORKFLOW_SHELL_POLL_INTERVAL_MS,
-        )))
-        .await;
     }
     interrupt_or_cleanup_workflow_session(
         state,
@@ -11800,6 +11745,396 @@ async fn run_host_workflow_command(
         last_shell_id,
         ephemeral_session,
     ))
+}
+
+/// Fetch shell messages bounded by `deadline`, yielding an empty list on
+/// timeout or error so callers keep polling until their own deadline.
+async fn fetch_workflow_shell_messages_bounded(
+    state: &AppState,
+    session_id: &str,
+    deadline: std::time::Instant,
+) -> Vec<WorkflowShellMessage> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Vec::new();
+    }
+    match tokio::time::timeout(remaining, fetch_workflow_shell_messages(state, session_id)).await {
+        Ok(Ok(messages)) => messages,
+        _ => Vec::new(),
+    }
+}
+
+/// Snapshot the shell message identifiers already present in the session
+/// (bounded to 5 seconds and the caller's deadline) before posting a new shell
+/// command, so the poll loop can identify the shell it just created.
+async fn snapshot_workflow_shell_messages(
+    state: &AppState,
+    session_id: &str,
+    deadline: std::time::Instant,
+) -> HashSet<String> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return HashSet::new();
+    }
+    let snapshot_deadline =
+        std::time::Instant::now() + remaining.min(std::time::Duration::from_secs(5));
+    fetch_workflow_shell_messages_bounded(state, session_id, snapshot_deadline)
+        .await
+        .into_iter()
+        .filter_map(|message| message.identifier().map(str::to_owned))
+        .collect()
+}
+
+/// Sleep until the next shell poll or `deadline`, whichever comes first.
+/// Returns `false` when the deadline has already passed.
+async fn sleep_until_next_shell_poll(deadline: std::time::Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    tokio::time::sleep(remaining.min(std::time::Duration::from_millis(
+        WORKFLOW_SHELL_POLL_INTERVAL_MS,
+    )))
+    .await;
+    true
+}
+
+enum SessionShellStart {
+    Started(HashSet<String>),
+    TimedOut,
+}
+
+/// Snapshot existing shell messages, then post one session shell command to
+/// `POST /api/session/{id}/shell` with a body containing only `command`
+/// (`additionalProperties: false`). Transport and HTTP failures are mapped to
+/// actionable errors naming the command, session and OpenCode V2 session shell
+/// API requirement; the board never runs `sh -c` in its own container.
+async fn start_session_shell_command(
+    state: &AppState,
+    session_id: &str,
+    display_command: &str,
+    built_command: &str,
+    deadline: std::time::Instant,
+) -> Result<SessionShellStart, String> {
+    let snapshot = snapshot_workflow_shell_messages(state, session_id, deadline).await;
+    let path = format!("/api/session/{}/shell", encode_path_segment(session_id));
+    let request = state
+        .oc_workflow_client
+        .post(format!("{}{}", state.opencode_url, path))
+        .json(&json!({ "command": built_command }));
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(SessionShellStart::TimedOut);
+    }
+    let (status, body) = match tokio::time::timeout(remaining, state.oc_send(request)).await {
+        Err(_) => return Ok(SessionShellStart::TimedOut),
+        Ok(Err(err)) => {
+            return Err(format!(
+                "OpenCode session shell API request failed for command `{display_command}` on \
+                 session {session_id} (POST /api/session/{session_id}/shell): {err}; the host \
+                 OpenCode version must support the V2 session shell API and be reachable (there \
+                 is no container shell fallback)"
+            ));
+        }
+        Ok(Ok((status, body))) => (status.as_u16(), body),
+    };
+    if status == 404 || status == 405 {
+        return Err(shell_api_unavailable_error(
+            display_command,
+            session_id,
+            status,
+            &body,
+        ));
+    }
+    if !(200..300).contains(&status) {
+        let detail = shell_json_error_text(&body);
+        return Err(format!(
+            "OpenCode session shell API request failed for command `{display_command}` on \
+             session {session_id} (POST /api/session/{session_id}/shell returned HTTP {status}): \
+             {detail} (ensure the host OpenCode V2 session shell API is available; there is no \
+             container shell fallback)"
+        ));
+    }
+    Ok(SessionShellStart::Started(snapshot))
+}
+
+/// Bounded timeout for an interactive chat shell command (`!command`)
+/// executed through the host OpenCode V2 session shell API.
+const CHAT_SESSION_SHELL_TIMEOUT_SECS: u64 = 120;
+
+fn chat_session_shell_command(payload: &Value) -> Result<String, (StatusCode, Json<Value>)> {
+    let command = payload.get("command").and_then(Value::as_str).unwrap_or("");
+    if command.trim().is_empty() {
+        return Err(bad_request("command must not be empty"));
+    }
+    Ok(command.to_owned())
+}
+
+struct ChatSessionShellOutcome {
+    status: &'static str,
+    shell_id: Option<String>,
+    shell_status: String,
+    exit_code: Option<i64>,
+    output: String,
+    error: Option<String>,
+}
+
+fn chat_session_shell_json(
+    command: &str,
+    session_id: &str,
+    outcome: ChatSessionShellOutcome,
+) -> Value {
+    json!({
+        "status": outcome.status,
+        "shell_id": outcome.shell_id,
+        "shell_status": outcome.shell_status,
+        "exit_code": outcome.exit_code,
+        "output": outcome.output,
+        "command": command,
+        "session_id": session_id,
+        "error": outcome.error,
+    })
+}
+
+fn chat_session_shell_status(status_text: &str, fallback: &str) -> String {
+    if status_text.is_empty() {
+        fallback.to_owned()
+    } else {
+        status_text.to_owned()
+    }
+}
+
+fn chat_session_shell_terminal_response(
+    session_id: &str,
+    command: &str,
+    message: &WorkflowShellMessage,
+) -> Value {
+    let status_text = message.status.trim().to_owned();
+    let output = sanitize_workflow_output(&message.output);
+    let shell_id = message.identifier().map(str::to_owned);
+    let exit_code = message.exit_code;
+    if message.is_timed_out() {
+        let error = if output.is_empty() {
+            "shell command timed out before completing".to_owned()
+        } else {
+            format!("shell command timed out before completing: {output}")
+        };
+        return chat_session_shell_json(
+            command,
+            session_id,
+            ChatSessionShellOutcome {
+                status: "timeout",
+                shell_id,
+                shell_status: chat_session_shell_status(&status_text, "timeout"),
+                exit_code,
+                output,
+                error: Some(error),
+            },
+        );
+    }
+    if message.is_killed() {
+        let error = match exit_code {
+            Some(code) => format!("shell command was killed (exit code {code})"),
+            None => "shell command was killed".to_owned(),
+        };
+        return chat_session_shell_json(
+            command,
+            session_id,
+            ChatSessionShellOutcome {
+                status: "killed",
+                shell_id,
+                shell_status: chat_session_shell_status(&status_text, "killed"),
+                exit_code,
+                output,
+                error: Some(error),
+            },
+        );
+    }
+    let failed_status = message.is_failed_status();
+    if exit_code == Some(0) && !failed_status {
+        return chat_session_shell_json(
+            command,
+            session_id,
+            ChatSessionShellOutcome {
+                status: "ok",
+                shell_id,
+                shell_status: chat_session_shell_status(&status_text, "exited"),
+                exit_code,
+                output,
+                error: None,
+            },
+        );
+    }
+    let error = match (exit_code, failed_status) {
+        (Some(code), false) if output.is_empty() => {
+            format!("shell command exited with code {code}")
+        }
+        (Some(code), false) => format!("shell command exited with code {code}: {output}"),
+        (_, _) if output.is_empty() => {
+            format!("shell command failed (shell status: {status_text})")
+        }
+        (_, _) => format!("shell command failed (shell status: {status_text}): {output}"),
+    };
+    chat_session_shell_json(
+        command,
+        session_id,
+        ChatSessionShellOutcome {
+            status: "error",
+            shell_id,
+            shell_status: status_text,
+            exit_code,
+            output,
+            error: Some(error),
+        },
+    )
+}
+
+fn chat_session_shell_timeout_response(
+    session_id: &str,
+    command: &str,
+    timeout_secs: u64,
+    shell_id: Option<String>,
+    shell_status: Option<String>,
+    output: String,
+) -> Value {
+    let error = format!(
+        "shell command timed out after {timeout_secs} second(s); ensure the host OpenCode V2 \
+         session shell API is responsive and retry"
+    );
+    chat_session_shell_json(
+        command,
+        session_id,
+        ChatSessionShellOutcome {
+            status: "timeout",
+            shell_id,
+            shell_status: shell_status
+                .filter(|status| !status.is_empty())
+                .unwrap_or_else(|| "timeout".to_owned()),
+            exit_code: None,
+            output,
+            error: Some(error),
+        },
+    )
+}
+
+/// Execute one interactive chat shell command (`!command`) in the target
+/// session's own working directory through the host OpenCode V2 session shell
+/// API (`POST /api/session/{id}/shell` with `{ "command": ... }` only). The
+/// board never runs `sh -c` in its own container; the structured shell result
+/// is polled via the session shell messages until terminal or the bounded
+/// timeout expires.
+async fn run_chat_session_shell(
+    state: &AppState,
+    session_id: &str,
+    command: &str,
+) -> Result<Value, String> {
+    let timeout_secs = CHAT_SESSION_SHELL_TIMEOUT_SECS;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let snapshot =
+        match start_session_shell_command(state, session_id, command, command, deadline).await {
+            Ok(SessionShellStart::Started(snapshot)) => snapshot,
+            Ok(SessionShellStart::TimedOut) => {
+                return Ok(chat_session_shell_timeout_response(
+                    session_id,
+                    command,
+                    timeout_secs,
+                    None,
+                    None,
+                    String::new(),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+    let mut last_shell_id: Option<String> = None;
+    let mut last_shell_status: Option<String> = None;
+    let mut last_output = String::new();
+    loop {
+        let messages = fetch_workflow_shell_messages_bounded(state, session_id, deadline).await;
+        if let Some(message) = find_new_workflow_shell_message(&messages, &snapshot, command) {
+            if let Some(shell_id) = message.identifier() {
+                last_shell_id = Some(shell_id.to_owned());
+            }
+            last_shell_status = Some(message.status.trim().to_owned());
+            last_output = sanitize_workflow_output(&message.output);
+            if message.is_terminal() {
+                return Ok(chat_session_shell_terminal_response(
+                    session_id, command, message,
+                ));
+            }
+        }
+        if !sleep_until_next_shell_poll(deadline).await {
+            break;
+        }
+    }
+    Ok(chat_session_shell_timeout_response(
+        session_id,
+        command,
+        timeout_secs,
+        last_shell_id,
+        last_shell_status,
+        last_output,
+    ))
+}
+
+/// Human-cookie-only chat shell mode for a card session:
+/// `POST /api/cards/{id}/session-shell` runs `{"command": ...}` in the card's
+/// active upstream session working directory via the host OpenCode V2 session
+/// shell API. Not in `api_token_route_allowed`, so Bearer card/review tokens
+/// get 403 before this handler runs.
+async fn post_card_session_shell(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(card_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let row = fetch_card_row(&state.pool, &card_id)
+        .await
+        .map_err(internal_error)?;
+    let Some(row) = row else {
+        return Err(not_found());
+    };
+    let card_id: String = row.get("id");
+    let project_id: String = row.get("project_id");
+    let command = chat_session_shell_command(&payload)?;
+    let session_id = row
+        .get::<Option<String>, _>("session_id")
+        .map(|session| session.trim().to_owned())
+        .filter(|session| !session.is_empty())
+        .ok_or_else(|| bad_request("card has no active session to run shell commands in"))?;
+    let result = run_chat_session_shell(&state, &session_id, &command)
+        .await
+        .map_err(bad_gateway)?;
+    publish_board_changed(&state, &project_id, Some(&card_id));
+    Ok(Json(result))
+}
+
+/// Human-cookie-only chat shell mode for the project's active coordinator
+/// session: `POST /api/projects/{id}/coordinator-chat/shell` runs the command
+/// through the host OpenCode V2 session shell API. Not in
+/// `api_token_route_allowed` (human-only).
+async fn post_coordinator_chat_shell(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    AxumPath(project_id): AxumPath<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.project_exists(&project_id).await? {
+        return Err(not_found());
+    }
+    let command = chat_session_shell_command(&payload)?;
+    let session_id = active_coordinator_session(&state, &project_id)
+        .await?
+        .and_then(|session| session.session_id)
+        .map(|session| session.trim().to_owned())
+        .filter(|session| !session.is_empty())
+        .ok_or_else(|| {
+            bad_request("project has no active coordinator session to run shell commands in")
+        })?;
+    let result = run_chat_session_shell(&state, &session_id, &command)
+        .await
+        .map_err(bad_gateway)?;
+    publish_board_changed(&state, &project_id, None);
+    Ok(Json(result))
 }
 
 /// Host-operation bridge used by landing discovery, preview, execution,
@@ -33801,6 +34136,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
             post(post_coordinator_chat_session_fork),
         )
         .route(
+            "/api/projects/{id}/coordinator-chat/shell",
+            post(post_coordinator_chat_shell),
+        )
+        .route(
             "/api/projects/{id}/coordinator-chat/turns/{turnId}/retry",
             post(retry_coordinator_turn),
         )
@@ -33901,6 +34240,10 @@ pub async fn build_app(config: Config) -> anyhow::Result<Router> {
         .route(
             "/api/cards/{id}/session-command",
             post(post_card_session_command),
+        )
+        .route(
+            "/api/cards/{id}/session-shell",
+            post(post_card_session_shell),
         )
         .route(
             "/api/cards/{id}/session-revert",

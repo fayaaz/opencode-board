@@ -314,11 +314,18 @@ transcript, draft, attachments, scroll position and child-session navigation,
 so switching tabs preserves state. Both surfaces share the same
 transcript renderer (`renderChatMessages` / `renderChatMessageElement`) and
 composer behaviour (Enter/Shift+Enter, attachments, Stop, inline errors,
-near-bottom scrolling). The session mount rewrites the template ids via an id
-map; keep the legacy coordinator ids in the template so existing tests/CSS keep
-working. Agent/model/variant controls live in the compact shell header.
-`tests/chat_parity_shell.rs` pins this shared-shell contract and
-`tests/chat_tabs_layout.rs` the tab frame.
+near-bottom scrolling). Both composers also share a TUI-style shell mode: a
+leading `!` toggles shell mode (visible Shell label/hint/styling, slash/`@`
+menus and prompt history disabled, Escape/deleting `!` returns to chat,
+disabled in read-only child/reviewer views, per-tab isolation) and Enter calls
+the human-only `POST /api/cards/{id}/session-shell` or
+`POST /api/projects/{id}/coordinator-chat/shell` route (host OpenCode V2
+session shell API, `{command}` body only, never container `sh -c`); see
+`tests/chat_shell_mode.rs` and `tests/chat_shell_mode_ui.rs`. The session mount
+rewrites the template ids via an id map; keep the legacy coordinator ids in
+the template so existing tests/CSS keep working. Agent/model/variant controls
+live in the compact shell header. `tests/chat_parity_shell.rs` pins this
+shared-shell contract and `tests/chat_tabs_layout.rs` the tab frame.
 
 Chat also mirrors the OpenCode terminal UI: `#chat-frame` carries
 `chat-terminal`, and `static/style.css` adds terminal role glyphs, tool
