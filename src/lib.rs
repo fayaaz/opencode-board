@@ -4005,7 +4005,7 @@ async fn save_project_settings(
 /// DB cache stays authoritative when the project directory is unavailable.
 async fn sync_project_agent_files_best_effort(state: &AppState, project_id: &str) {
     if let Ok(Some(directory)) = state.project_directory(project_id).await {
-        let _ = sync_project_agent_files(state, project_id, &directory, true).await;
+        let _ = sync_project_agent_files(state, project_id, &directory, true, true).await;
     }
 }
 
@@ -6436,6 +6436,7 @@ async fn agent_label_for_card(
 }
 
 fn agent_json(row: &sqlx::sqlite::SqliteRow, orphaned: bool) -> Value {
+    let max_concurrent: i64 = row.get("max_concurrent");
     let tags_text: String = row.get::<String, _>("tags");
     let tags: Value = serde_json::from_str(&tags_text).unwrap_or_else(|_| json!([]));
     // A row whose defining .opencode/agents/<slug>.md file has been
@@ -6457,7 +6458,8 @@ fn agent_json(row: &sqlx::sqlite::SqliteRow, orphaned: bool) -> Value {
         "color": row.get::<Option<String>, _>("color"),
         "steps": row.get::<Option<i64>, _>("steps"),
         "tags": tags,
-        "max_concurrent": row.get::<i64, _>("max_concurrent"),
+        "max_concurrent": max_concurrent,
+        "max_concurrent_unlimited": max_concurrent <= AGENT_MAX_CONCURRENT_UNLIMITED,
         "enabled": row.get::<i64, _>("enabled") != 0,
         "orphaned": orphaned,
         "file_path": row.get::<Option<String>, _>("file_path"),
@@ -9018,6 +9020,80 @@ async fn delete_agent(
     Err(gone_agents_removed())
 }
 
+/// Default per-agent concurrency cap when `max_concurrent` is absent from an
+/// agent file.
+const AGENT_MAX_CONCURRENT_DEFAULT: i64 = 3;
+
+/// Sentinel stored in the `agents.max_concurrent` column and exposed by the
+/// API for an unlimited per-agent cap (`max_concurrent: unlimited` / `0` /
+/// `null` in an agent file). `0` means no per-agent cap; the project-wide
+/// `ticket_start.max_in_progress` cap still applies independently.
+const AGENT_MAX_CONCURRENT_UNLIMITED: i64 = 0;
+
+/// Parse an agent file's `max_concurrent` frontmatter value:
+/// - absent: handled by the caller, defaults to [`AGENT_MAX_CONCURRENT_DEFAULT`]
+/// - positive integer: finite per-agent cap
+/// - `0`, `null` (or an empty value) or `unlimited` (case-insensitive):
+///   unlimited, canonicalised to [`AGENT_MAX_CONCURRENT_UNLIMITED`]
+/// - negative or any other value: rejected with an actionable error
+fn parse_agent_max_concurrent(raw: &str) -> Result<i64, String> {
+    let value = strip_yaml_scalar(raw);
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(AGENT_MAX_CONCURRENT_UNLIMITED);
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered == "unlimited" || lowered == "null" {
+        return Ok(AGENT_MAX_CONCURRENT_UNLIMITED);
+    }
+    match trimmed.parse::<i64>() {
+        Ok(value) if value == AGENT_MAX_CONCURRENT_UNLIMITED => {
+            Ok(AGENT_MAX_CONCURRENT_UNLIMITED)
+        }
+        Ok(value) if value > 0 => Ok(value),
+        _ => Err(format!(
+            "invalid max_concurrent: {trimmed:?} (expected a positive integer, 0, null, or unlimited)"
+        )),
+    }
+}
+
+/// Extract the board-local `max_concurrent` value from an agent file for the
+/// catalog-first read-model sync: the OpenCode agent catalog carries identity
+/// fields but no `max_concurrent`, so this reads the matching file's
+/// frontmatter. A missing key (or non-frontmatter content) yields
+/// [`AGENT_MAX_CONCURRENT_DEFAULT`]; invalid/negative values are an error.
+fn parse_agent_file_max_concurrent(content: &str) -> Result<i64, String> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.first().map(|line| line.trim()) != Some("---") {
+        return Ok(AGENT_MAX_CONCURRENT_DEFAULT);
+    }
+    let Some(close) = lines[1..]
+        .iter()
+        .position(|line| line.trim() == "---")
+        .map(|index| index + 1)
+    else {
+        return Ok(AGENT_MAX_CONCURRENT_DEFAULT);
+    };
+    let mut max_concurrent: Option<i64> = None;
+    for line in &lines[1..close] {
+        // Only top-level frontmatter keys count; list items and indented
+        // entries belong to nested maps such as permissions.
+        if line.starts_with(|c: char| c.is_whitespace()) || line.trim_start().starts_with('-') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once(':') {
+            if key.trim() == "max_concurrent" {
+                max_concurrent = Some(parse_agent_max_concurrent(value)?);
+            }
+        }
+    }
+    Ok(max_concurrent.unwrap_or(AGENT_MAX_CONCURRENT_DEFAULT))
+}
+
 /// A parsed `.opencode/agents/<slug>.md` definition (PR: file-defined agents).
 struct ParsedAgentFile {
     description: String,
@@ -9133,7 +9209,9 @@ fn parse_agent_markdown(content: &str) -> Result<ParsedAgentFile, String> {
                         "false" | "no" | "0"
                     );
                 }
-                "max_concurrent" => max_concurrent = value.trim().parse::<i64>().ok(),
+                "max_concurrent" => {
+                    max_concurrent = Some(parse_agent_max_concurrent(value)?);
+                }
                 "permissions" => in_permissions = true,
                 _ => {}
             }
@@ -9165,7 +9243,7 @@ fn parse_agent_markdown(content: &str) -> Result<ParsedAgentFile, String> {
         color,
         steps,
         enabled: if disabled { 0 } else { 1 },
-        max_concurrent: max_concurrent.unwrap_or(3).max(1),
+        max_concurrent: max_concurrent.unwrap_or(AGENT_MAX_CONCURRENT_DEFAULT),
         system,
     })
 }
@@ -9192,13 +9270,16 @@ fn agent_file_entry(slug: &str, file_path: &str, error: Option<String>) -> Value
 /// Upsert one OpenCode catalog entry into the agent read-model, returning
 /// `true` when a new row was created. The catalog exposes no
 /// steps/max_concurrent/enabled or file path, so an existing row keeps its DB
-/// id and those local columns.
+/// id and those local columns; `max_concurrent` is supplied separately from
+/// the agent file when the caller was allowed to read it (`None` keeps the
+/// existing column / inserts the default 3).
 async fn upsert_catalog_agent(
     state: &AppState,
     project_id: &str,
     slug: &str,
     fields: &CatalogAgentFields,
     file_path: &str,
+    max_concurrent: Option<i64>,
 ) -> Result<bool, (StatusCode, Json<Value>)> {
     let now = Utc::now().to_rfc3339();
     let existing_id: Option<String> =
@@ -9209,12 +9290,13 @@ async fn upsert_catalog_agent(
             .await
             .map_err(internal_error)?;
     let Some(row_id) = existing_id else {
+        let insert_max_concurrent = max_concurrent.unwrap_or(AGENT_MAX_CONCURRENT_DEFAULT);
         sqlx::query(
             "INSERT INTO agents \
              (id, project_id, slug, name, description, mode, provider_id, model_id, \
               variant, system, color, steps, tags, max_concurrent, enabled, file_path, \
               created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', 3, 1, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', ?, 1, ?, ?, ?)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(project_id)
@@ -9227,6 +9309,7 @@ async fn upsert_catalog_agent(
         .bind(&fields.variant)
         .bind(&fields.system)
         .bind(&fields.color)
+        .bind(insert_max_concurrent)
         .bind(file_path)
         .bind(&now)
         .bind(&now)
@@ -9237,7 +9320,8 @@ async fn upsert_catalog_agent(
     };
     sqlx::query(
         "UPDATE agents SET name = ?, description = ?, mode = ?, provider_id = ?, \
-         model_id = ?, variant = ?, system = ?, color = ?, updated_at = ? \
+         model_id = ?, variant = ?, system = ?, color = ?, \
+         max_concurrent = COALESCE(?, max_concurrent), updated_at = ? \
          WHERE id = ?",
     )
     .bind(&fields.name)
@@ -9248,6 +9332,7 @@ async fn upsert_catalog_agent(
     .bind(&fields.variant)
     .bind(&fields.system)
     .bind(&fields.color)
+    .bind(max_concurrent)
     .bind(&now)
     .bind(&row_id)
     .execute(&state.pool)
@@ -9285,7 +9370,30 @@ async fn mirror_project_local_agents(
     directory: &str,
     agents: &[Value],
     report: &mut AgentSyncReport,
+    read_file_columns: bool,
 ) -> Result<(), (StatusCode, Json<Value>)> {
+    // The catalog entry carries identity fields only; board-local columns
+    // like max_concurrent live in the agent file. When the caller allows host
+    // access, read the files once so file edits propagate on sync.
+    let file_max_concurrent: HashMap<String, Result<i64, String>> = if read_file_columns {
+        let host_ctx = HostOperationContext::for_project(project_id, directory);
+        match host_bridge::agents_list(state, &host_ctx, directory).await {
+            Ok(files) => files
+                .into_iter()
+                .filter_map(|file| {
+                    let content = file.content?;
+                    Some((file.slug, parse_agent_file_max_concurrent(&content)))
+                })
+                .collect(),
+            Err(err) => {
+                tracing::debug!("agent file max_concurrent unavailable for {directory}: {err}");
+                HashMap::new()
+            }
+        }
+    } else {
+        HashMap::new()
+    };
+
     let mut present_slugs: HashSet<String> = HashSet::new();
     for entry in agents {
         let slug = entry
@@ -9308,8 +9416,27 @@ async fn mirror_project_local_agents(
             report.agent_files.push(entry);
             continue;
         }
+        let max_concurrent = match file_max_concurrent.get(&slug) {
+            Some(Ok(value)) => Some(*value),
+            Some(Err(message)) => {
+                let entry = agent_file_entry(&slug, &file_path, Some(message.clone()));
+                report.errors.push(entry.clone());
+                report.agent_files.push(entry);
+                continue;
+            }
+            None => None,
+        };
         let fields = CatalogAgentFields::from_entry(&slug, entry);
-        if upsert_catalog_agent(state, project_id, &slug, &fields, &file_path).await? {
+        if upsert_catalog_agent(
+            state,
+            project_id,
+            &slug,
+            &fields,
+            &file_path,
+            max_concurrent,
+        )
+        .await?
+        {
             report.created += 1;
         } else {
             report.updated += 1;
@@ -9328,6 +9455,9 @@ async fn mirror_project_local_agents(
 /// project-local agents, those entries are upserted and departed ones are
 /// reported orphaned. The `<project>/.opencode/agents/*.md` scan runs only as a
 /// fallback when the catalog is unavailable or lists no project-local agents.
+/// `read_catalog_file_columns` additionally reads board-local columns
+/// (`max_concurrent`) from the matching agent files on the catalog-first path;
+/// callers that must not touch the host filesystem on a hot path pass `false`.
 ///
 /// Every existing row for a slug keeps its DB id stable across edits; the
 /// board never writes agent files. Departed agents keep their row and surface
@@ -9338,13 +9468,21 @@ async fn sync_project_agent_files(
     project_id: &str,
     directory: &str,
     allow_host_fallback: bool,
+    read_catalog_file_columns: bool,
 ) -> Result<AgentSyncReport, (StatusCode, Json<Value>)> {
     let mut report = AgentSyncReport::default();
 
     let catalog = fetch_project_local_agents(state, directory).await;
     if catalog.available && !catalog.agents.is_empty() {
-        mirror_project_local_agents(state, project_id, directory, &catalog.agents, &mut report)
-            .await?;
+        mirror_project_local_agents(
+            state,
+            project_id,
+            directory,
+            &catalog.agents,
+            &mut report,
+            read_catalog_file_columns,
+        )
+        .await?;
         return Ok(report);
     }
     if !allow_host_fallback {
@@ -9507,7 +9645,7 @@ async fn sync_agent_files(
     let Some(directory) = state.project_directory(&project_id).await? else {
         return Err(not_found());
     };
-    let report = sync_project_agent_files(&state, &project_id, &directory, true).await?;
+    let report = sync_project_agent_files(&state, &project_id, &directory, true, true).await?;
     publish_board_changed(&state, &project_id, None);
     Ok(Json(json!({
         "created": report.created,
@@ -9530,13 +9668,9 @@ async fn list_agents(
     // File-defined agents appear instantly: sync .opencode/agents/*.md into
     // board rows before listing (best-effort per file; malformed files are
     // reported in agent_files rather than failing the list).
-    let sync_report = sync_project_agent_files(
-        &state,
-        &project_id,
-        &directory,
-        matches!(state.host_bridge, HostBridgeMode::Local),
-    )
-    .await?;
+    let local_host = matches!(state.host_bridge, HostBridgeMode::Local);
+    let sync_report =
+        sync_project_agent_files(&state, &project_id, &directory, local_host, local_host).await?;
     let rows =
         sqlx::query("SELECT * FROM agents WHERE project_id = ? ORDER BY created_at ASC, rowid ASC")
             .bind(&project_id)
@@ -9604,6 +9738,14 @@ impl DispatchCandidate {
     /// True when `name` (an agent slug or id) identifies this candidate.
     fn matches(&self, name: &str) -> bool {
         self.agent_id.as_deref() == Some(name) || self.slug == name
+    }
+
+    /// True when the agent can take another ticket. The unlimited sentinel
+    /// skips the per-agent cap; the project-wide `max_in_progress` cap is
+    /// checked separately before candidate selection.
+    fn has_capacity(&self) -> bool {
+        self.max_concurrent <= AGENT_MAX_CONCURRENT_UNLIMITED
+            || self.in_progress_count < self.max_concurrent
     }
 }
 
@@ -16809,7 +16951,7 @@ async fn coordinator_tick_inner(
         // Ingest .opencode/agents/*.md first: agent files are the single
         // source of truth, so dispatch must see files created/edited
         // since the agents list was last loaded. Read-only w.r.t. files.
-        let _ = sync_project_agent_files(state, &project_id, &project_directory, true).await;
+        let _ = sync_project_agent_files(state, &project_id, &project_directory, true, false).await;
 
         // Fetch project settings once so the configured default agent can
         // steer dispatch selection and ticket_start is reused for the prompt.
@@ -16922,11 +17064,7 @@ async fn coordinator_tick_inner(
                 let preferred = candidates.remove(pos);
                 candidates.insert(0, preferred);
             }
-            let Some(found) = candidates
-                .iter()
-                .find(|c| c.in_progress_count < c.max_concurrent)
-                .cloned()
-            else {
+            let Some(found) = candidates.iter().find(|c| c.has_capacity()).cloned() else {
                 continue;
             };
             found

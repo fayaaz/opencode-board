@@ -915,3 +915,316 @@ async fn board_agent_write_endpoints_are_gone_and_never_touch_files() {
         "board clone stub must not write a new agent file"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Per-agent max_concurrent: default 3, positive caps, unlimited sentinel,
+// invalid rejection, and API/UI serialization.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn max_concurrent_defaults_to_three_and_preserves_positive_values() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+
+    write_agent_file(
+        &dir,
+        "default-cap",
+        r#"---
+description: No max_concurrent key
+mode: primary
+---
+
+Default cap body.
+"#,
+    );
+    write_agent_file(
+        &dir,
+        "five-cap",
+        r#"---
+description: Five concurrent
+mode: primary
+max_concurrent: 5
+---
+
+Five cap body.
+"#,
+    );
+
+    let (status, _h, body) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
+    let agents = body["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agents should be an array, got: {body}"));
+
+    let default_cap = find_agent(agents, "default-cap")
+        .unwrap_or_else(|| panic!("default-cap should be listed, got: {body}"));
+    assert_eq!(
+        default_cap["max_concurrent"],
+        json!(3),
+        "absent max_concurrent must default to 3, got: {body}"
+    );
+    assert_eq!(
+        default_cap["max_concurrent_unlimited"],
+        json!(false),
+        "absent max_concurrent must not be reported as unlimited, got: {body}"
+    );
+
+    let five_cap = find_agent(agents, "five-cap")
+        .unwrap_or_else(|| panic!("five-cap should be listed, got: {body}"));
+    assert_eq!(
+        five_cap["max_concurrent"],
+        json!(5),
+        "positive max_concurrent must be preserved, got: {body}"
+    );
+    assert_eq!(
+        five_cap["max_concurrent_unlimited"],
+        json!(false),
+        "positive max_concurrent must not be reported as unlimited, got: {body}"
+    );
+
+    let agent_files = body["agent_files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agent_files should be an array, got: {body}"));
+    for slug in ["default-cap", "five-cap"] {
+        let entry = find_agent_file(agent_files, slug)
+            .unwrap_or_else(|| panic!("{slug} should be in agent_files, got: {body}"));
+        assert_eq!(
+            entry["status"], "synced",
+            "{slug} should sync cleanly, got: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn max_concurrent_unlimited_sentinels_serialize_as_unlimited() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+
+    let cases = [
+        ("unlimited-word", "max_concurrent: unlimited"),
+        ("unlimited-upper", "max_concurrent: UNLIMITED"),
+        ("zero", "max_concurrent: 0"),
+        ("null", "max_concurrent: null"),
+    ];
+    for (slug, line) in cases {
+        write_agent_file(
+            &dir,
+            slug,
+            &format!("---\ndescription: {slug}\nmode: primary\n{line}\n---\n\n{slug} body.\n"),
+        );
+    }
+
+    let (status, _h, body) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list agents should succeed, got: {body}"
+    );
+    let agents = body["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agents should be an array, got: {body}"));
+    for (slug, _) in cases {
+        let agent = find_agent(agents, slug)
+            .unwrap_or_else(|| panic!("{slug} should be listed, got: {body}"));
+        assert_eq!(
+            agent["max_concurrent"],
+            json!(0),
+            "{slug} unlimited sentinel must serialize as 0, got: {body}"
+        );
+        assert_eq!(
+            agent["max_concurrent_unlimited"],
+            json!(true),
+            "{slug} must serialize max_concurrent_unlimited=true, got: {body}"
+        );
+    }
+    let agent_files = body["agent_files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agent_files should be an array, got: {body}"));
+    for (slug, _) in cases {
+        let entry = find_agent_file(agent_files, slug)
+            .unwrap_or_else(|| panic!("{slug} should be in agent_files, got: {body}"));
+        assert_eq!(
+            entry["status"], "synced",
+            "{slug} should sync cleanly, got: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn max_concurrent_invalid_values_are_rejected_with_file_error() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+
+    write_agent_file(
+        &dir,
+        "good",
+        "---\ndescription: Good\nmode: primary\nmax_concurrent: 2\n---\n\nGood body.\n",
+    );
+    write_agent_file(
+        &dir,
+        "negative",
+        "---\ndescription: Negative\nmode: primary\nmax_concurrent: -1\n---\n\nNegative body.\n",
+    );
+    write_agent_file(
+        &dir,
+        "garbage",
+        "---\ndescription: Garbage\nmode: primary\nmax_concurrent: lots\n---\n\nGarbage body.\n",
+    );
+    write_agent_file(
+        &dir,
+        "fractional",
+        "---\ndescription: Fractional\nmode: primary\nmax_concurrent: 1.5\n---\n\nFractional body.\n",
+    );
+
+    let (status, _h, body) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list should succeed even with invalid max_concurrent files, got: {body}"
+    );
+    let agents = body["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agents should be an array, got: {body}"));
+    let agent_files = body["agent_files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agent_files should be an array, got: {body}"));
+
+    let good =
+        find_agent(agents, "good").unwrap_or_else(|| panic!("good should be listed, got: {body}"));
+    assert_eq!(good["max_concurrent"], json!(2), "good cap, got: {body}");
+
+    for slug in ["negative", "garbage", "fractional"] {
+        let entry = find_agent_file(agent_files, slug)
+            .unwrap_or_else(|| panic!("{slug} should be reported in agent_files, got: {body}"));
+        assert_eq!(
+            entry["status"], "error",
+            "{slug} should be rejected with status=error, got: {body}"
+        );
+        let err = entry["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("max_concurrent"),
+            "{slug} error should name max_concurrent, got: {body}"
+        );
+        assert!(
+            find_agent(agents, slug).is_none(),
+            "invalid max_concurrent must not create an agent row for {slug}, got: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn max_concurrent_file_edit_updates_existing_row_between_finite_and_unlimited() {
+    let (app, cookie, _root, dir, project_id) = setup().await;
+
+    write_agent_file(
+        &dir,
+        "mutable",
+        "---\ndescription: Mutable\nmode: primary\nmax_concurrent: 2\n---\n\nBody.\n",
+    );
+    let (status, _h, first) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "first list: {first}");
+    let first_agents = first["agents"].as_array().expect("agents array");
+    let first_agent = find_agent(first_agents, "mutable")
+        .unwrap_or_else(|| panic!("mutable should be listed, got: {first}"));
+    let first_id = first_agent["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        first_agent["max_concurrent"],
+        json!(2),
+        "initial finite cap, got: {first}"
+    );
+
+    write_agent_file(
+        &dir,
+        "mutable",
+        "---\ndescription: Mutable\nmode: primary\nmax_concurrent: unlimited\n---\n\nBody.\n",
+    );
+    let (status, _h, second) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second list: {second}");
+    let second_agents = second["agents"].as_array().expect("agents array");
+    let second_agent = find_agent(second_agents, "mutable")
+        .unwrap_or_else(|| panic!("mutable should be listed, got: {second}"));
+    assert_eq!(
+        second_agent["id"].as_str(),
+        Some(first_id.as_str()),
+        "agent id should stay stable across max_concurrent edits, got: {second}"
+    );
+    assert_eq!(
+        second_agent["max_concurrent"],
+        json!(0),
+        "edited unlimited cap should update the existing row, got: {second}"
+    );
+    assert_eq!(
+        second_agent["max_concurrent_unlimited"],
+        json!(true),
+        "edited unlimited cap should flip max_concurrent_unlimited, got: {second}"
+    );
+
+    write_agent_file(
+        &dir,
+        "mutable",
+        "---\ndescription: Mutable\nmode: primary\nmax_concurrent: 7\n---\n\nBody.\n",
+    );
+    let (status, _h, third) = get_json(
+        app.clone(),
+        &format!("/api/projects/{project_id}/agents"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "third list: {third}");
+    let third_agents = third["agents"].as_array().expect("agents array");
+    let third_agent = find_agent(third_agents, "mutable")
+        .unwrap_or_else(|| panic!("mutable should be listed, got: {third}"));
+    assert_eq!(
+        third_agent["max_concurrent"],
+        json!(7),
+        "edited finite cap should update the existing row, got: {third}"
+    );
+    assert_eq!(
+        third_agent["max_concurrent_unlimited"],
+        json!(false),
+        "edited finite cap should clear max_concurrent_unlimited, got: {third}"
+    );
+}
+
+#[tokio::test]
+async fn agents_ui_renders_max_concurrent_with_unlimited_label() {
+    let config = Config::for_test(&temp_database_url());
+    let app = build_app(config).await.expect("build_app should succeed");
+    let app_js = get_ok_text(app, "/app.js").await;
+    assert_contains_all(
+        &app_js,
+        "GET /app.js",
+        &[
+            "function agentMaxConcurrentLabel(agent)",
+            "agent.max_concurrent_unlimited === true",
+            r#"return "unlimited""#,
+            r#"bits.push("max concurrent: " + agentMaxConcurrentLabel(agent))"#,
+        ],
+    );
+}

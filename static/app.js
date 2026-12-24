@@ -16861,6 +16861,15 @@ function renderGlobalAgent(entry, projectId) {
   return box;
 }
 
+function agentMaxConcurrentLabel(agent) {
+  if (agent && agent.max_concurrent_unlimited === true) return "unlimited";
+  const value = agent ? Number(agent.max_concurrent) : NaN;
+  if (Number.isFinite(value)) {
+    return value <= 0 ? "unlimited" : String(value);
+  }
+  return "unlimited";
+}
+
 function renderAgent(agent, projectId) {
   const box = document.createElement("div");
   box.className = "agent-profile";
@@ -16887,6 +16896,7 @@ function renderAgent(agent, projectId) {
   const bits = [];
   if (agent.description) bits.push(agent.description);
   if (agent.mode) bits.push("mode: " + agent.mode);
+  bits.push("max concurrent: " + agentMaxConcurrentLabel(agent));
   if (agent.provider_id || agent.model_id) {
     bits.push([agent.provider_id, agent.model_id].filter(Boolean).join("/"));
   }

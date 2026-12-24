@@ -315,6 +315,46 @@ custom candidates, the built-in `build` agent is used. Newly created cards
 without an explicit pin adopt the project default as their pinned agent
 (built-in `build` when unset).
 
+**Per-agent concurrency (`max_concurrent`) and unlimited In Progress.**
+Each file-defined agent's `max_concurrent` frontmatter controls how many
+tickets that agent can run at once:
+
+- absent: defaults to `3`;
+- a positive integer (`1`, `2`, `5`, …): that agent's In Progress cap;
+- `unlimited`, `0`, `null` (or an empty value): no per-agent cap — the agent
+  can take any number of tickets;
+- negative, fractional or non-numeric values are rejected as an agent-file
+  error (the file is reported in `agent_files` with
+  `status: "error"` and no agent row is created).
+
+The parsed value is stored in the board's agent read-model, exposed on
+`GET /api/projects/{id}/agents` as the integer `max_concurrent` (`0` is the
+unlimited sentinel) plus the additive boolean `max_concurrent_unlimited`, and
+shown in the Agents panel (`max concurrent: unlimited` or the number). The
+built-in `build` agent has no per-agent cap.
+
+To enable **truly unlimited In Progress** for a project, combine both
+settings:
+
+1. Set the project's `ticket_start.max_in_progress` to `null` (the default;
+   no project-wide cap).
+2. Set `max_concurrent: unlimited` in the agent file(s) you want uncapped,
+   for example `.opencode/agents/tdd-mistral-orchestrator.md`:
+
+   ```markdown
+   ---
+   description: Strict TDD tech lead
+   mode: primary
+   model: vibe-agent/mistral-5-0-flash#high
+   max_concurrent: unlimited
+   ---
+   ```
+
+Then click **Sync agents** so the board re-reads the agent files. (Board-local
+agent columns such as `max_concurrent` are read from the file on sync; the
+OpenCode catalog does not carry them.) With both set, dispatch starts every
+Ready card pinned to that agent in the same tick.
+
 **Project-wide In Progress cap.** Independently of per-agent
 `max_concurrent`, `ticket_start.max_in_progress` caps how many tickets a
 project has active at once across **all** agents (including pinned agents
@@ -322,7 +362,8 @@ and the built-in `build`): cards in `in_progress` plus `ready` cards with a
 session (pending acceptance). When set to `N` (positive integer >= 1),
 dispatch leaves further Ready cards queued with no session while `N` tickets
 are active; set it to `1` for strictly serial work. Unset/`null` (the
-default) means unlimited and preserves existing behavior. The cap applies
+default) means unlimited and preserves existing behavior. This project cap
+still applies to agents whose `max_concurrent` is unlimited. The cap applies
 per project independently and is editable via `GET/PUT/PATCH
 /api/projects/{id}/settings` (nested under `ticket_start` or flat
 `max_in_progress`), the Project settings UI, and the coordinator
@@ -852,7 +893,10 @@ branch/commit workflow and no automatic git mutations. `ticket_start`:
   strictly serial work. Accepts nested `ticket_start.max_in_progress` or the
   flat top-level `max_in_progress` alias; `0`, negative, fractional or
   non-numeric values are rejected with `400`. The Project settings UI exposes
-  it as a number input in the Ticket start section (blank = unlimited).
+  it as a number input in the Ticket start section (blank = unlimited). To
+  remove per-agent caps as well, set the agent's own `max_concurrent` to
+  `unlimited` (see "Per-agent concurrency (`max_concurrent`) and unlimited In
+  Progress" above).
 
 **Pre-dispatch preparation.** At pre-dispatch the board performs the
 structured `ticket_start` preparation above — creating the OpenCode
@@ -2080,7 +2124,9 @@ typecheck` (see [OpenCode plugin](#opencode-plugin-optional)).
   container user only needs access to `/data`.
 - **Card stuck in Ready.** Coordinator disabled (`COORDINATOR_ENABLED`),
   OpenCode unreachable at dispatch time, or every dispatch candidate the
-  card could use is at its `max_concurrent` cap (a card whose explicit pin
+  card could use is at its `max_concurrent` cap (set the agent file to
+  `max_concurrent: unlimited` and the project's `ticket_start.max_in_progress`
+  to `null` for truly unlimited In Progress; a card whose explicit pin
   or configured default is busy still tries the other candidates, and only
   waits when all are at cap; with no default override unpinned cards go
   straight to built-in `build`, and a missing/disabled/subagent-only

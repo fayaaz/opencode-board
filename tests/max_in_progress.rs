@@ -625,6 +625,23 @@ async fn create_agent_ok(
     slug: &str,
     max_concurrent: i64,
 ) -> Value {
+    create_agent_with_max_concurrent_value_ok(
+        app,
+        cookie,
+        project_id,
+        slug,
+        &max_concurrent.to_string(),
+    )
+    .await
+}
+
+async fn create_agent_with_max_concurrent_value_ok(
+    app: Router,
+    cookie: &str,
+    project_id: &str,
+    slug: &str,
+    max_concurrent: &str,
+) -> Value {
     let (status, _h, projects) = get_json(app.clone(), "/api/projects", Some(cookie)).await;
     assert_eq!(
         status,
@@ -1418,4 +1435,227 @@ async fn dispatch_max_in_progress_is_per_project() {
         );
     }
     let _ = a1;
+}
+
+// ---------------------------------------------------------------------------
+// 9. Per-agent max_concurrent: unlimited sentinel skips the agent cap while
+//    finite caps keep capping and the project-wide cap still applies.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dispatch_unlimited_agent_max_concurrent_dispatches_all_ready_when_project_cap_null() {
+    let s = setup().await;
+    set_activate_on_create(&s, true).await;
+    // Project cap stays at its default null (unlimited).
+    let orchestrator = create_agent_with_max_concurrent_value_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "tdd-mistral-orchestrator",
+        "unlimited",
+    )
+    .await;
+    assert_eq!(
+        orchestrator["max_concurrent"],
+        json!(0),
+        "unlimited agent should serialize max_concurrent=0, got: {orchestrator}"
+    );
+    assert_eq!(
+        orchestrator["max_concurrent_unlimited"],
+        json!(true),
+        "unlimited agent should serialize max_concurrent_unlimited=true, got: {orchestrator}"
+    );
+    let agent_id = orchestrator["id"].as_str().expect("agent id").to_owned();
+
+    let mut cards = Vec::new();
+    for index in 1..=6 {
+        cards.push(
+            create_ready_card(
+                s.app.clone(),
+                &s.cookie,
+                &s.project_id,
+                &format!("Orchestrated card {index}"),
+                Some(&agent_id),
+            )
+            .await,
+        );
+    }
+
+    let tick1 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick1["dispatched"],
+        json!(6),
+        "an unlimited agent with project cap null must dispatch all 6 Ready cards, got: {tick1}"
+    );
+    assert_eq!(
+        prompt_count(&s.fake),
+        6,
+        "fake OpenCode should receive 6 prompts"
+    );
+    for (index, card) in cards.iter().enumerate() {
+        let fetched = fetch_card_ok(s.app.clone(), &s.cookie, card).await;
+        assert!(
+            fetched["session_id"].is_string(),
+            "card {} should be dispatched, got: {fetched}",
+            index + 1
+        );
+    }
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick2["accepted"],
+        json!(6),
+        "tick2 should accept all 6 active sessions, got: {tick2}"
+    );
+    assert_eq!(
+        tick2["dispatched"],
+        json!(0),
+        "tick2 should have nothing left to dispatch, got: {tick2}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_finite_agent_max_concurrent_still_caps_ready_cards() {
+    let s = setup().await;
+    set_activate_on_create(&s, true).await;
+    let agent = create_agent_ok(s.app.clone(), &s.cookie, &s.project_id, "capped", 2).await;
+    assert_eq!(
+        agent["max_concurrent"],
+        json!(2),
+        "finite agent cap should be preserved, got: {agent}"
+    );
+    assert_eq!(
+        agent["max_concurrent_unlimited"],
+        json!(false),
+        "finite agent must not be reported unlimited, got: {agent}"
+    );
+    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+
+    let mut cards = Vec::new();
+    for index in 1..=5 {
+        cards.push(
+            create_ready_card(
+                s.app.clone(),
+                &s.cookie,
+                &s.project_id,
+                &format!("Capped card {index}"),
+                Some(&agent_id),
+            )
+            .await,
+        );
+    }
+
+    let tick1 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick1["dispatched"],
+        json!(2),
+        "a finite agent cap of 2 must dispatch only 2 of 5 Ready cards, got: {tick1}"
+    );
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["accepted"], json!(2), "tick2: {tick2}");
+    assert_eq!(
+        tick2["dispatched"],
+        json!(0),
+        "the finite agent cap must keep the remaining cards queued, got: {tick2}"
+    );
+    for (index, card) in cards.iter().enumerate().skip(2) {
+        let fetched = fetch_card_ok(s.app.clone(), &s.cookie, card).await;
+        assert!(
+            fetched["session_id"].is_null(),
+            "card {} should stay undispatched at the agent cap, got: {fetched}",
+            index + 1
+        );
+    }
+
+    // Completing one active ticket frees exactly one slot.
+    move_card_to_kind(s.app.clone(), &s.cookie, &s.project_id, &cards[0], "review").await;
+    let tick3 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick3["dispatched"],
+        json!(1),
+        "one completed card should free exactly one slot, got: {tick3}"
+    );
+    let tick4 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick4["dispatched"],
+        json!(0),
+        "the agent cap of 2 must still hold after refilling one slot, got: {tick4}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_unlimited_agent_still_respects_project_max_in_progress() {
+    let s = setup().await;
+    set_activate_on_create(&s, true).await;
+    let agent = create_agent_with_max_concurrent_value_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        "unlimited-but-proj-capped",
+        "0",
+    )
+    .await;
+    assert_eq!(
+        agent["max_concurrent_unlimited"],
+        json!(true),
+        "0 sentinel should serialize as unlimited, got: {agent}"
+    );
+    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+    let _ = put_settings_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &json!({"ticket_start": {"max_in_progress": 2}}),
+    )
+    .await;
+
+    let mut cards = Vec::new();
+    for index in 1..=5 {
+        cards.push(
+            create_ready_card(
+                s.app.clone(),
+                &s.cookie,
+                &s.project_id,
+                &format!("Project capped card {index}"),
+                Some(&agent_id),
+            )
+            .await,
+        );
+    }
+
+    let tick1 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick1["dispatched"],
+        json!(2),
+        "project max_in_progress=2 must still cap an unlimited agent, got: {tick1}"
+    );
+    let tick2 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(tick2["accepted"], json!(2), "tick2: {tick2}");
+    assert_eq!(
+        tick2["dispatched"],
+        json!(0),
+        "project cap must keep the remaining cards queued, got: {tick2}"
+    );
+    for (index, card) in cards.iter().enumerate().skip(2) {
+        let fetched = fetch_card_ok(s.app.clone(), &s.cookie, card).await;
+        assert!(
+            fetched["session_id"].is_null(),
+            "card {} should stay undispatched under the project cap, got: {fetched}",
+            index + 1
+        );
+    }
+
+    // Clearing the project cap lets the remaining cards dispatch.
+    let _ = patch_settings_ok(
+        s.app.clone(),
+        &s.cookie,
+        &s.project_id,
+        &json!({"ticket_start": {"max_in_progress": null}}),
+    )
+    .await;
+    let tick3 = tick_ok(s.app.clone(), &s.cookie).await;
+    assert_eq!(
+        tick3["dispatched"],
+        json!(3),
+        "clearing the project cap must dispatch the remaining 3 cards on the unlimited agent, got: {tick3}"
+    );
 }

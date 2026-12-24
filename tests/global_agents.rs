@@ -2320,3 +2320,136 @@ async fn sync_does_not_orphan_file_agents_when_unscoped_catalog_unavailable() {
         "file-only should not be orphaned, got: {after}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 17. Catalog-first read-model sync still reads board-local max_concurrent
+//     from the agent file (the catalog exposes no max_concurrent field).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn catalog_mirror_reads_board_local_max_concurrent_from_agent_files() {
+    let s = setup().await;
+
+    let agents_dir = s.dir.join(".opencode").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("agents dir should be creatable");
+    std::fs::write(
+        agents_dir.join("project-unlimited.md"),
+        "---\ndescription: File description\nmode: primary\nmax_concurrent: unlimited\n---\n\nUnlimited body.\n",
+    )
+    .expect("unlimited agent file");
+    std::fs::write(
+        agents_dir.join("project-capped.md"),
+        "---\ndescription: Capped file description\nmode: primary\nmax_concurrent: 5\n---\n\nCapped body.\n",
+    )
+    .expect("capped agent file");
+
+    {
+        let mut st = s.fake.lock().expect("fake state lock");
+        st.project_agents.push((
+            s.dir.display().to_string(),
+            json!({
+                "id": "project-unlimited",
+                "name": "Project Unlimited",
+                "mode": "primary",
+                "description": "Catalog description",
+            }),
+        ));
+        st.project_agents.push((
+            s.dir.display().to_string(),
+            json!({
+                "id": "project-capped",
+                "name": "Project Capped",
+                "mode": "primary",
+                "description": "Catalog capped description",
+            }),
+        ));
+    }
+
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let unlimited = agent_by_slug(&body, "project-unlimited")
+        .unwrap_or_else(|| panic!("project-unlimited should be listed, got: {body}"));
+    assert_eq!(
+        unlimited["description"],
+        json!("Catalog description"),
+        "the catalog entry still wins for identity fields, got: {unlimited}"
+    );
+    assert_eq!(
+        unlimited["max_concurrent"],
+        json!(0),
+        "max_concurrent: unlimited in the file must canonicalise to 0 even on the catalog-first path, got: {unlimited}"
+    );
+    assert_eq!(
+        unlimited["max_concurrent_unlimited"],
+        json!(true),
+        "max_concurrent_unlimited should be true, got: {unlimited}"
+    );
+
+    let capped = agent_by_slug(&body, "project-capped")
+        .unwrap_or_else(|| panic!("project-capped should be listed, got: {body}"));
+    assert_eq!(
+        capped["description"],
+        json!("Catalog capped description"),
+        "catalog description wins, got: {capped}"
+    );
+    assert_eq!(
+        capped["max_concurrent"],
+        json!(5),
+        "a positive file cap must propagate on the catalog-first path, got: {capped}"
+    );
+    assert_eq!(
+        capped["max_concurrent_unlimited"],
+        json!(false),
+        "a positive file cap is not unlimited, got: {capped}"
+    );
+
+    // project-reviewer has a catalog entry but no file on disk: it keeps the
+    // default cap of 3 rather than being dropped.
+    let catalog_only = agent_by_slug(&body, "project-reviewer")
+        .unwrap_or_else(|| panic!("project-reviewer should be listed, got: {body}"));
+    assert_eq!(
+        catalog_only["max_concurrent"],
+        json!(3),
+        "a catalog-only agent with no file keeps the default cap 3, got: {catalog_only}"
+    );
+
+    // Editing the file to a finite value updates the mirrored row, and an
+    // invalid value is rejected instead of silently applied.
+    std::fs::write(
+        agents_dir.join("project-unlimited.md"),
+        "---\ndescription: File description\nmode: primary\nmax_concurrent: 2\n---\n\nUnlimited body.\n",
+    )
+    .expect("finite agent file");
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let updated = agent_by_slug(&body, "project-unlimited")
+        .unwrap_or_else(|| panic!("project-unlimited should still be listed, got: {body}"));
+    assert_eq!(
+        updated["max_concurrent"],
+        json!(2),
+        "file edit from unlimited to finite must update the catalog-mirrored row, got: {updated}"
+    );
+
+    std::fs::write(
+        agents_dir.join("project-unlimited.md"),
+        "---\ndescription: File description\nmode: primary\nmax_concurrent: -2\n---\n\nUnlimited body.\n",
+    )
+    .expect("invalid agent file");
+    let body = get_agents_ok(s.app.clone(), &s.cookie, &s.project_id).await;
+    let agent_files = body["agent_files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agent_files should be an array, got: {body}"));
+    let entry = agent_files
+        .iter()
+        .find(|e| e["slug"] == json!("project-unlimited"))
+        .unwrap_or_else(|| panic!("project-unlimited should be reported, got: {body}"));
+    assert_eq!(
+        entry["status"], "error",
+        "invalid max_concurrent in a catalog-mirrored file must be reported as an error, got: {body}"
+    );
+    assert!(
+        entry["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("max_concurrent"),
+        "error should name max_concurrent, got: {body}"
+    );
+}

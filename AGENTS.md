@@ -129,6 +129,18 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
    Ready cards queued without a session; N=1 is strictly serial. The cap is
    checked per Ready card before agent selection, applies per project
    independently, and leaves per-agent `max_concurrent` behavior intact.
+   Per-agent `max_concurrent` comes from each `.opencode/agents/<slug>.md`
+   frontmatter: absent defaults to 3, a positive integer is that agent's
+   cap, and `unlimited` / `0` / `null` means no per-agent cap (stored as 0
+   in `agents.max_concurrent`, exposed by the API as integer `max_concurrent`
+   plus additive `max_concurrent_unlimited: true`); negative/fractional/
+   non-numeric values are rejected as an agent-file error. The catalog-first
+   agent sync (`mirror_project_local_agents`) also reads `max_concurrent` from
+   the matching agent file when host access is allowed (explicit sync/startup
+   and Local mode), because the OpenCode catalog does not expose it. Truly
+   unlimited In Progress therefore needs both
+   `ticket_start.max_in_progress: null` and `max_concurrent: unlimited` in
+   the agent file (e.g. `.opencode/agents/tdd-mistral-orchestrator.md`).
 3. **Reconcile** (each tick): a session seen active in this In Progress
    residency and now gone finishes the card → **Review** — but only after
    stage-0 liveness, corroborated against live session state: no
@@ -736,7 +748,12 @@ configuration still asks (`needs-input`) rather than guessing. Separate per-proj
 project has active at once across all agents (in_progress plus ready with a
 session / pending acceptance), checked per Ready card before agent selection
 so N=1 is strictly serial; invalid values (0, negative, fractional,
-non-numeric) are rejected with 400; `pre_worktree_command` is an
+non-numeric) are rejected with 400. Independent per-agent
+`max_concurrent` (agent-file frontmatter: absent = 3, positive integer =
+cap, `unlimited`/`0`/`null` = uncapped, invalid/negative = file error)
+still applies on top of it — a truly unlimited In Progress setup sets both
+`ticket_start.max_in_progress: null` and the agent file's
+`max_concurrent: unlimited`; `pre_worktree_command` is an
 optional freeform multiline string (default unset/`null`, no commands run)
 stored in `projects.settings_json` and editable via the project settings
 API/UI and the coordinator `update_project_settings` action; at card start
