@@ -536,7 +536,8 @@ const ASSERTIONS: &str = r#"
   if (providerRequests !== 2 || modelRequests !== 2) {
     throw new Error("a later independent load must fetch fresh data; requests=" + providerRequests + "/" + modelRequests);
   }
-  console.log("STARTUP_RUNTIME_OK");
+  if (typeof print === "function") print("STARTUP_RUNTIME_OK");
+  else console.log("STARTUP_RUNTIME_OK");
 })().catch(function (error) {
   console.error(error && error.stack ? error.stack : error);
   if (typeof process !== "undefined") process.exitCode = 1;
