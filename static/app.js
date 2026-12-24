@@ -2151,7 +2151,7 @@ function chatPaletteActionsForSurface(surface) {
       id: "switch-chat-tab",
       label: "Switch chat tab",
       group: "Navigation",
-      shortcut: "Ctrl+Tab",
+      shortcut: "",
       keywords: "tab next previous",
     },
   ];
@@ -2160,33 +2160,33 @@ function chatPaletteActionsForSurface(surface) {
       id: "switch-coordinator-session",
       label: "Switch coordinator session",
       group: "Navigation",
-      shortcut: "Ctrl+Shift+S",
+      shortcut: "",
       keywords: "conversation archive",
     });
   }
   navigation.push(
-    { id: "refresh", label: "Refresh", group: "Navigation", shortcut: "F5", keywords: "reload" },
+    { id: "refresh", label: "Refresh", group: "Navigation", shortcut: "", keywords: "reload" },
     { id: "jump-latest", label: "Jump to latest", group: "Navigation", shortcut: "End", keywords: "bottom scroll" },
     { id: "help", label: "Help", group: "Navigation", shortcut: "/help", keywords: "commands manual" }
   );
   const model = [
-    { id: "switch-agent", label: "Switch agent", group: "Model & agent", shortcut: "Ctrl+Shift+A", keywords: "agent" },
-    { id: "switch-model", label: "Switch model", group: "Model & agent", shortcut: "Ctrl+M", keywords: "provider variant" },
+    { id: "switch-agent", label: "Switch agent", group: "Model & agent", shortcut: "", keywords: "agent" },
+    { id: "switch-model", label: "Switch model", group: "Model & agent", shortcut: "", keywords: "provider variant" },
   ];
   const board = [
-    { id: "project-settings", label: "Project settings", group: "Board", shortcut: "Ctrl+,", keywords: "config landing ticket start review" },
+    { id: "project-settings", label: "Project settings", group: "Board", shortcut: "", keywords: "config landing ticket start review" },
   ];
   if (isSession) {
     board.push({
       id: "card-diff",
       label: "Open card diff",
       group: "Board",
-      shortcut: "Ctrl+Shift+D",
+      shortcut: "",
       keywords: "changes patch",
     });
   }
   const session = [
-    { id: "new-session", label: "New session", group: "Session", shortcut: "Ctrl+Shift+N", keywords: "clear start fresh" },
+    { id: "new-session", label: "New session", group: "Session", shortcut: "", keywords: "clear start fresh" },
     { id: "compact", label: "Compact conversation", group: "Session", shortcut: "/compact", keywords: "summarize context" },
     { id: "undo", label: "Undo last message", group: "Session", shortcut: "/undo", keywords: "revert" },
     { id: "redo", label: "Redo last message", group: "Session", shortcut: "/redo", keywords: "restore" },
@@ -2194,7 +2194,7 @@ function chatPaletteActionsForSurface(surface) {
       id: "shell-mode",
       label: "Shell mode cue",
       group: "Session",
-      shortcut: "!",
+      shortcut: "",
       keywords: "shell command terminal",
       unsupported: true,
       reason: "Shell mode is an OpenCode TUI feature; board chat does not execute ! shell commands.",
@@ -2383,20 +2383,19 @@ function chatPromptHistoryStep(state, key, entries, action, currentValue) {
     }
     const browsingSame = base.browsing && base.activeKey === scope;
     if (!browsingSame) {
-      if (value !== "" && base.activeKey !== scope) {
-        const blocked = copyState();
-        blocked.draft = value;
-        return { state: blocked, value, handled: false };
+      // Never hijack a non-empty composer: only an empty composer starts
+      // history browsing, regardless of any previously recorded activeKey.
+      if (value !== "") {
+        return { state: copyState(), value, handled: false };
       }
       const next = {
         activeKey: scope,
         browsing: true,
         index: list.length - 1,
-        // Capture the composer's current text as the draft to restore. Preserve
-        // a previously stashed draft only when no scope has been recorded yet
-        // (the composer was cleared after a non-hijacked ArrowUp); never carry
-        // a draft over from a different scope.
-        draft: !base.activeKey && value === "" ? base.draft : value,
+        // Preserve a previously stashed draft only when no scope has been
+        // recorded yet (the composer was cleared after a non-hijacked
+        // ArrowUp); never carry a draft over from a different scope.
+        draft: !base.activeKey ? base.draft : "",
       };
       return { state: next, value: String(list[next.index]), handled: true };
     }
@@ -2460,6 +2459,15 @@ function chatAgentCycleOptions(options, currentValue, direction) {
   source.forEach((option) => {
     if (!option) return;
     if (option.disabled) return;
+    if (
+      option.enabled === false ||
+      (typeof option.enabled === "string" &&
+        option.enabled.trim().toLowerCase() === "false")
+    ) {
+      return;
+    }
+    const mode = String(option.mode || "").trim().toLowerCase();
+    if (mode === "subagent") return;
     const value = String(option.value || "");
     if (!value) return;
     values.push(value);
@@ -2537,18 +2545,13 @@ function recordChatPromptHistory(key, text) {
 }
 
 function resetChatPromptHistoryState(surface) {
-  const blank = (scopeKey) => ({
-    activeKey: scopeKey || "",
-    browsing: false,
-    index: 0,
-    draft: "",
-  });
+  const blank = () => ({ activeKey: "", browsing: false, index: 0, draft: "" });
   if (surface && chatPromptHistoryState[surface]) {
-    chatPromptHistoryState[surface] = blank(chatComposerHistoryScope(surface));
+    chatPromptHistoryState[surface] = blank();
     return;
   }
-  chatPromptHistoryState.coordinator = blank("");
-  chatPromptHistoryState.session = blank("");
+  chatPromptHistoryState.coordinator = blank();
+  chatPromptHistoryState.session = blank();
 }
 
 function handleChatComposerHistoryKeydown(surface, event) {
@@ -2566,6 +2569,12 @@ function handleChatComposerHistoryKeydown(surface, event) {
   if (menuOpen) return false;
   const key = event.key;
   if (key !== "ArrowUp" && key !== "ArrowDown" && key !== "Escape") return false;
+  if (
+    (key === "ArrowUp" || key === "ArrowDown") &&
+    (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)
+  ) {
+    return false;
+  }
   const input = chatComposerInputEl(surface);
   if (!input) return false;
   const scopeKey = chatComposerHistoryScope(surface);
@@ -2577,6 +2586,18 @@ function handleChatComposerHistoryKeydown(surface, event) {
     chatPromptHistoryState[surface] ||
     { activeKey: "", browsing: false, index: 0, draft: "" };
   const result = chatPromptHistoryStep(state, scopeKey, entries, key, input.value);
+  if (
+    surface === "coordinator" &&
+    key === "ArrowUp" &&
+    !result.handled &&
+    !state.browsing &&
+    input.value !== ""
+  ) {
+    // A non-empty coordinator composer is never hijacked, but remember its
+    // unsent draft so a later history walk after manually clearing the
+    // composer can still restore it.
+    result.state.draft = input.value;
+  }
   chatPromptHistoryState[surface] = result.state;
   if (!result.handled) return false;
   event.preventDefault();
@@ -2598,10 +2619,23 @@ function handleChatComposerAgentCycle(surface, event) {
       setMessage("No Coordinator Chat agent selector is available.");
       return true;
     }
-    const options = Array.from(select.options || []).map((option) => ({
-      value: String(option.value || ""),
-      disabled: !!option.disabled,
-    }));
+    const options = Array.from(select.options || []).map((option) => {
+      const data = option.dataset || {};
+      let mode = data.mode;
+      if (mode == null && typeof option.getAttribute === "function") {
+        mode = option.getAttribute("data-mode");
+      }
+      let enabled = data.enabled;
+      if (enabled == null && typeof option.getAttribute === "function") {
+        enabled = option.getAttribute("data-enabled");
+      }
+      return {
+        value: String(option.value || ""),
+        disabled: !!option.disabled,
+        mode: mode == null ? "" : String(mode),
+        enabled: enabled == null ? undefined : enabled,
+      };
+    });
     const next = chatAgentCycleOptions(options, String(select.value || ""), 1);
     if (!next) {
       setMessage("No enabled Coordinator Chat agent is available to cycle to.");
@@ -2865,6 +2899,21 @@ function openChatCommandPalette(surface) {
     surface === "session" || surface === "coordinator"
       ? surface
       : activeChatPaletteSurface();
+  const frame = $("chat-frame");
+  if (frame && frame.classList && frame.classList.contains("chat-collapsed")) {
+    frame.classList.remove("chat-collapsed");
+    const section = $("coordinator-chat-section");
+    if (section && section.classList) {
+      section.classList.remove("chat-collapsed");
+    }
+    const bodyWrap = $("coordinator-chat-body-wrap");
+    if (bodyWrap) bodyWrap.hidden = false;
+    const toggleBtn = $("coordinator-chat-toggle-btn");
+    if (toggleBtn) {
+      toggleBtn.textContent = "Hide chat";
+      toggleBtn.setAttribute("aria-expanded", "true");
+    }
+  }
   chatCommandPaletteState.open = true;
   chatCommandPaletteState.surface = chosen;
   chatCommandPaletteState.query = "";
@@ -3251,7 +3300,12 @@ async function executeChatCommandPaletteAction(actionOrId, surfaceOverride) {
           "Select a project first to run /" + action.id + " in Coordinator Chat."
         );
       }
-      await submitChatSlashCommand(surface, { name: action.id, text: "" }, []);
+      await submitChatSlashCommand(
+        surface,
+        { name: action.id, text: "" },
+        [],
+        { preserveComposer: true }
+      );
       return true;
     }
     case "shell-mode": {
@@ -3390,7 +3444,8 @@ async function updateChatMentionMenu(surface, query, seq) {
 // Route a parsed slash command to its board endpoint. Unknown names are
 // explained locally and the composer text is kept; `/help` renders the
 // server's explanation. Returns true when the command was dispatched.
-async function submitChatSlashCommand(surface, slash, files) {
+async function submitChatSlashCommand(surface, slash, files, options) {
+  const preserveComposer = !!(options && options.preserveComposer);
   const commands = await loadChatSlashCommands();
   const resolved = chatSlashResolveCommand(commands, slash && slash.name);
   const input = chatComposerInputEl(surface);
@@ -3417,7 +3472,7 @@ async function submitChatSlashCommand(surface, slash, files) {
   const payload = { name: resolved.name, text: (slash && slash.text) || "" };
   if (files && files.length) payload.files = files;
   if (busy) payload.delivery = "queue";
-  if (input) input.value = "";
+  if (input && !preserveComposer) input.value = "";
   hideChatComposerMenu(surface);
   clearChatCommandOutput(surface);
   try {
@@ -3447,7 +3502,7 @@ async function submitChatSlashCommand(surface, slash, files) {
     const message = `Slash command /${resolved.name} failed: ${e.message}`;
     renderChatCommandOutput(surface, message, true);
     setMessage(message);
-    if (input && !input.value) {
+    if (input && !preserveComposer && !input.value) {
       input.value = "/" + resolved.name + (slash && slash.text ? " " + slash.text : "");
       input.focus();
     }
@@ -6335,9 +6390,21 @@ function saveActiveSessionTabState() {
   active.viewedSessionDescriptor = viewedSessionDescriptor;
   active.viewStack = sessionViewStack.slice();
   const inputEl = $("session-chat-input");
-  active.draft = inputEl
+  let draftValue = inputEl
     ? String(inputEl.value || "")
     : (typeof active.draft === "string" ? active.draft : "");
+  // History browsing is transient: switching tabs resets it, so save the
+  // draft captured before browsing rather than the browsed history entry.
+  const historyState = chatPromptHistoryState.session;
+  if (
+    inputEl &&
+    historyState &&
+    historyState.browsing &&
+    historyState.activeKey === chatComposerHistoryScope("session")
+  ) {
+    draftValue = historyState.draft;
+  }
+  active.draft = draftValue;
   active.attachments = Array.isArray(pendingSessionAttachments)
     ? pendingSessionAttachments.slice()
     : [];
@@ -8441,13 +8508,37 @@ function populateChatAgentSelect(selected) {
   const previous = selected !== undefined ? (selected || "") : (select.value || "");
   select.innerHTML = "";
   const seen = new Set();
-  const addOption = (value, label) => {
+  const addOption = (value, label, meta) => {
     const v = String(value || "").trim();
     if (!v || seen.has(v)) return;
     seen.add(v);
     const opt = document.createElement("option");
     opt.value = v;
     opt.textContent = label || v;
+    const info = meta && typeof meta === "object" ? meta : {};
+    const rawMode = info.mode == null ? "" : String(info.mode).trim();
+    if (rawMode) {
+      opt.dataset.mode = rawMode;
+      try { opt.setAttribute("data-mode", rawMode); } catch (e) { /* ignore */ }
+    }
+    const rawEnabled = info.enabled;
+    const disabledByMeta =
+      rawEnabled === false ||
+      (typeof rawEnabled === "string" &&
+        rawEnabled.trim().toLowerCase() === "false");
+    const isSubagent = rawMode.toLowerCase() === "subagent";
+    if (disabledByMeta || isSubagent) {
+      opt.disabled = true;
+      opt.dataset.enabled = "false";
+      try { opt.setAttribute("data-enabled", "false"); } catch (e) { /* ignore */ }
+    } else if (
+      rawEnabled === true ||
+      (typeof rawEnabled === "string" &&
+        rawEnabled.trim().toLowerCase() === "true")
+    ) {
+      opt.dataset.enabled = "true";
+      try { opt.setAttribute("data-enabled", "true"); } catch (e) { /* ignore */ }
+    }
     select.appendChild(opt);
   };
   const defaultOpt = document.createElement("option");
@@ -8455,15 +8546,25 @@ function populateChatAgentSelect(selected) {
   defaultOpt.textContent = "(default: build)";
   seen.add("");
   select.appendChild(defaultOpt);
-  const profiles = (currentProjectId && agentsByProjectId[String(currentProjectId)]) || [];
-  for (const agent of profiles) addOption(agent.slug || agent.id, agent.slug || agent.id);
   for (const builtin of coordinatorChatBuiltins || []) {
-    addOption(builtin.slug || builtin.id || builtin.name, builtin.name || builtin.slug || builtin.id);
+    addOption(
+      builtin.slug || builtin.id || builtin.name,
+      builtin.name || builtin.slug || builtin.id,
+      builtin
+    );
+  }
+  const profiles = (currentProjectId && agentsByProjectId[String(currentProjectId)]) || [];
+  for (const agent of profiles) {
+    addOption(agent.slug || agent.id, agent.slug || agent.id, agent);
   }
   for (const entry of coordinatorChatOpencodeAgents || []) {
-    addOption(entry.slug || entry.id, entry.name || entry.slug || entry.id);
+    addOption(
+      entry.slug || entry.id,
+      entry.name || entry.slug || entry.id,
+      entry
+    );
   }
-  if (previous && !seen.has(previous)) addOption(previous, previous);
+  if (previous && !seen.has(previous)) addOption(previous, previous, {});
   select.value = previous;
 }
 

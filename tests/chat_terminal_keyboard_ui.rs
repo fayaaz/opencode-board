@@ -905,17 +905,27 @@ const DOM_DRIVER_TEMPLATE: &str = r###"
   __check(ev.defaultPrevented, "coordinator ArrowDown past newest calls preventDefault()");
   __eq(coordInput.value, "draft A", "coordinator ArrowDown past newest restores original draft");
   __check(!__browsing("coordinator"), "coordinator browsing ends after draft restore");
-  coordInput.value = "draft A2";
+  coordInput.value = "";
   __key(coordInput, "ArrowUp", false);
-  __eq(coordInput.value, "A newer", "coordinator ArrowUp starts browsing again");
+  __eq(coordInput.value, "A newer", "coordinator ArrowUp starts browsing again from an empty composer");
   ev = __key(coordInput, "Escape", false);
   __check(ev.defaultPrevented, "coordinator Escape calls preventDefault()");
-  __eq(coordInput.value, "draft A2", "coordinator Escape restores original draft");
+  __eq(coordInput.value, "", "coordinator Escape restores original draft");
   __check(!__browsing("coordinator"), "coordinator browsing ends on Escape");
+  coordInput.value = "draft A2";
+  ev = __key(coordInput, "ArrowUp", false);
+  __check(!ev.defaultPrevented, "ArrowUp on non-empty coordinator composer after Escape is not hijacked");
+  __eq(coordInput.value, "draft A2", "non-empty coordinator composer keeps its text after Escape");
   __eq(__coordSends + __sessSends, 0, "history navigation never sends a message");
 
-  // 2. Card session Up/Down/Escape and draft restore; no send.
+  // 2. Card session Up/Down/Escape and draft restore; no send. A non-empty
+  //    composer is never hijacked (even right after opening the tab).
   sessionInput.value = "card draft";
+  ev = __key(sessionInput, "ArrowUp", false);
+  __check(!ev.defaultPrevented, "ArrowUp on non-empty session composer (not browsing) is not hijacked");
+  __eq(sessionInput.value, "card draft", "non-empty session composer keeps its draft");
+  __check(!__browsing("session"), "ArrowUp on non-empty session composer does not start browsing");
+  sessionInput.value = "";
   __key(sessionInput, "ArrowUp", false);
   __eq(sessionInput.value, "CARD_A_2", "session ArrowUp selects newest-last entry");
   __key(sessionInput, "ArrowUp", false);
@@ -923,7 +933,7 @@ const DOM_DRIVER_TEMPLATE: &str = r###"
   __key(sessionInput, "ArrowDown", false);
   __eq(sessionInput.value, "CARD_A_2", "session ArrowDown goes newer");
   __key(sessionInput, "ArrowDown", false);
-  __eq(sessionInput.value, "card draft", "session ArrowDown past newest restores draft");
+  __eq(sessionInput.value, "", "session ArrowDown past newest restores the cleared draft");
   sessionInput.value = "card draft 2";
   __key(sessionInput, "ArrowUp", false);
   __key(sessionInput, "Escape", false);
