@@ -276,10 +276,19 @@ Every `COORDINATOR_INTERVAL_SECS` (and on demand via **Tick now** /
    Ending a card's work (Interrupt, session Stop, manual move to
    Blocked/Done, session abandonment on retry/redispatch, delete)
    interrupts the whole session tree, descendants first, so no orphaned
-   subagent keeps writing into an abandoned worktree; and before a
-   re-dispatch creates the next attempt's worktree, a dirty prior
-   attempt worktree is named in a card comment (files + path) so its
-   uncommitted work can be rescued instead of silently orphaned.
+   subagent keeps writing into an abandoned worktree. Before a
+   retry/redispatch or Blocked → Ready recovery creates the next
+   attempt's worktree, the board inspects the repository's worktrees
+   (`git worktree list --porcelain`) and deterministically handles every
+   existing card worktree (`task-<card_id8>-a<N>`, including OpenCode's
+   historical auto-suffixed `task-<card_id8>-a<N>-2` duplicates):
+   clean stale card worktrees are removed; dirty prior-attempt worktrees
+   are preserved in place, detached from the ticket branch when necessary
+   so `board/<card_id8>` is checked out in at most one worktree, and
+   named in a card comment (files + path + branch) so their uncommitted
+   work can be rescued instead of silently orphaned. If a non-card
+   worktree still holds the ticket branch, dispatch fails with an
+   actionable error naming that worktree instead of guessing.
 2. **Dispatch Ready cards**, in creation order.
 
 **Default agent selection.** For each card the board picks the **Pinned agent**
@@ -313,9 +322,13 @@ per project independently and is editable via `GET/PUT/PATCH
 
 Dispatch (`dispatch_to_opencode`) then:
 
-- `POST /api/worktree` — creates a worktree named `task-<card-id-prefix>`
-  (skipped, falling back to the project directory, if the project has no
-  OpenCode project id or its `ticket_start.worktree` setting is `none`).
+- `POST /api/worktree` — creates a deterministic attempt worktree named
+  `task-<card_id8>-a<N>` (the attempt/claim-derived `N` also advances past
+  any existing card worktree so OpenCode cannot create colliding `-2`
+  suffixes; skipped, falling back to the project directory, if the project
+  has no OpenCode project id or its `ticket_start.worktree` setting is
+  `none`). Existing card worktrees/branches are cleaned or preserved as
+  described above before this call.
   Per-project `ticket_start` settings can also have the board check out a
   configured branch template at dispatch (recording the branch on the
   card) and include commit/branch instructions in the prompt. Defaults are
@@ -329,7 +342,8 @@ Dispatch (`dispatch_to_opencode`) then:
 
 The card moves to **In Progress** with its session id, agent, worktree and
 branch recorded. A dispatch error moves it to **Blocked** with `last_error`
-set (Retry sends it back to Ready).
+set (Retry sends it back to Ready); the failed attempt's session is
+interrupted/deleted and its card-scoped token revoked instead of lingering.
 
 **Agent questions.** When an agent uses the `question` tool, its session
 pauses waiting for a human answer (in the v2 API this is a pending form,

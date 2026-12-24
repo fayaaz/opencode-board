@@ -94,7 +94,11 @@ List kinds, in display order (`CANONICAL_LIST_KINDS` in `src/lib.rs`):
    agent; enabled custom candidates exclude `mode: subagent` agents, and a
    missing/disabled/subagent-only configured default falls back to built-in
    `build`), then
-   `POST /api/worktree` (`task-<cardid8>`), `POST /api/session`,
+   `POST /api/worktree` (deterministic attempt name `task-<cardid8>-a<N>`,
+   after deterministically detaching/removing stale card worktrees — including
+   auto-suffixed `-aN-2` dirs — and preserving/describing dirty prior-attempt
+   work so `board/<cardid8>` is checked out in at most one worktree),
+   `POST /api/session`,
    `POST /api/session/{id}/agent` (+ `/model` for custom agents), and
    `POST /api/session/{id}/prompt` with the card text, board-CLI instructions
    and a fresh API token, plus checklist/landing/comment prompt sections when

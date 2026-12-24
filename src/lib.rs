@@ -10333,6 +10333,380 @@ async fn cancel_pending_forms_best_effort(state: &AppState, session_id: &str) {
     }
 }
 
+/// One entry from `git worktree list --porcelain`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitWorktreeEntry {
+    path: String,
+    head: Option<String>,
+    branch: Option<String>,
+    detached: bool,
+}
+
+fn parse_git_worktree_list(output: &str) -> Vec<GitWorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<GitWorktreeEntry> = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(GitWorktreeEntry {
+                path: path.trim().to_owned(),
+                head: None,
+                branch: None,
+                detached: false,
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                entry.head = Some(head.trim().to_owned());
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                let branch = branch.trim();
+                let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+                entry.branch = Some(branch.to_owned());
+            } else if line.trim() == "detached" {
+                entry.detached = true;
+            }
+        }
+    }
+    if let Some(entry) = current.take() {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn trim_path_str(path: &str) -> &str {
+    path.trim().trim_end_matches('/')
+}
+
+fn path_strings_equal(a: &str, b: &str) -> bool {
+    let a = trim_path_str(a);
+    let b = trim_path_str(b);
+    !a.is_empty() && a == b
+}
+
+fn path_basename(path: &str) -> &str {
+    Path::new(trim_path_str(path))
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+}
+
+/// Deterministic OpenCode worktree name prefix for a card:
+/// `task-<card_id8>`. Attempt worktrees are `task-<card_id8>-a<N>`, and
+/// OpenCode's historical auto-suffixed duplicates (`task-<card_id8>-a0-2`,
+/// `...-a0-3`, ...) share the same prefix.
+fn card_worktree_prefix(card_id: &str) -> String {
+    format!("task-{}", card_id.chars().take(8).collect::<String>())
+}
+
+fn is_card_worktree_path(path: &str, prefix: &str) -> bool {
+    let base = path_basename(path);
+    base == prefix
+        || base
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Parse the attempt index `N` from `task-<card_id8>-a<N>` and auto-suffixed
+/// forms such as `task-<card_id8>-a<N>-2`.
+fn card_worktree_attempt_index(path: &str, prefix: &str) -> Option<i64> {
+    let base = path_basename(path);
+    let rest = base.strip_prefix(prefix)?.strip_prefix("-a")?;
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn parse_status_porcelain_paths(porcelain: &str) -> Vec<String> {
+    porcelain
+        .lines()
+        .filter_map(|line| {
+            if line.trim().is_empty() {
+                return None;
+            }
+            let path = line.get(3..).unwrap_or(line).trim();
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
+            (!path.is_empty()).then(|| path.to_owned())
+        })
+        .collect()
+}
+
+/// A prior-attempt worktree with uncommitted work that was preserved (and
+/// detached from its branch) so the next attempt can own the ticket branch.
+#[derive(Clone, Debug)]
+struct PriorAttemptWorktree {
+    path: String,
+    branch: Option<String>,
+    files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DispatchWorktreePlan {
+    next_attempt: i64,
+    rescued: Vec<PriorAttemptWorktree>,
+    removed_paths: Vec<String>,
+}
+
+/// Inspect the repository's worktrees before creating the next attempt:
+/// pick a deterministic, non-colliding `task-<card_id8>-a<N>` name and
+/// detach/remove stale card worktrees so the ticket branch is checked out in
+/// at most one worktree. Dirty prior worktrees are never removed: their
+/// uncommitted files are preserved and reported through `rescued`.
+async fn plan_and_cleanup_dispatch_worktrees(
+    state: &AppState,
+    host_ctx: &HostOperationContext,
+    project_directory: &str,
+    card_id: &str,
+    attempts_before_increment: i64,
+    prior_worktree_dir: Option<&str>,
+    target_branch: Option<&str>,
+) -> Result<DispatchWorktreePlan, String> {
+    let prefix = card_worktree_prefix(card_id);
+    let (listed, list_output) = host_bridge::run_git(
+        state,
+        host_ctx,
+        project_directory,
+        &["worktree", "list", "--porcelain"],
+    )
+    .await;
+    if !listed {
+        tracing::debug!(
+            "could not list worktrees in {project_directory} before dispatch: {list_output}"
+        );
+        return Ok(DispatchWorktreePlan {
+            next_attempt: attempts_before_increment.max(0),
+            ..DispatchWorktreePlan::default()
+        });
+    }
+    let entries = parse_git_worktree_list(&list_output);
+    let card_path_matches = |entry: &GitWorktreeEntry| -> bool {
+        if is_card_worktree_path(&entry.path, &prefix) {
+            return true;
+        }
+        if prior_worktree_dir.is_some_and(|prior| path_strings_equal(&entry.path, prior)) {
+            return true;
+        }
+        target_branch.is_some_and(|branch| entry.branch.as_deref() == Some(branch))
+    };
+
+    let mut existing_max: Option<i64> = None;
+    let mut worktree_parents: HashSet<String> = HashSet::new();
+    let mut card_entries: Vec<GitWorktreeEntry> = Vec::new();
+    for entry in &entries {
+        if path_strings_equal(&entry.path, project_directory) {
+            continue;
+        }
+        if card_path_matches(entry) {
+            card_entries.push(entry.clone());
+            if let Some(index) = card_worktree_attempt_index(&entry.path, &prefix) {
+                existing_max = Some(existing_max.map_or(index, |max| max.max(index)));
+            }
+            if let Some(parent) = Path::new(trim_path_str(&entry.path))
+                .parent()
+                .and_then(|parent| parent.to_str())
+            {
+                if !parent.is_empty() {
+                    worktree_parents.insert(parent.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(prior) = prior_worktree_dir {
+        if let Some(parent) = Path::new(trim_path_str(prior))
+            .parent()
+            .and_then(|parent| parent.to_str())
+        {
+            if !parent.is_empty() {
+                worktree_parents.insert(parent.to_owned());
+            }
+        }
+    }
+
+    let mut next_attempt = attempts_before_increment.max(0);
+    if let Some(max) = existing_max {
+        next_attempt = next_attempt.max(max.saturating_add(1));
+    }
+    // Even if a directory is not registered as a git worktree, avoid
+    // handing OpenCode an existing directory name: its worktree endpoint
+    // would auto-suffix the name with `-2`.
+    loop {
+        let candidate_name = format!("{prefix}-a{next_attempt}");
+        let mut exists = entries
+            .iter()
+            .any(|entry| path_basename(&entry.path) == candidate_name);
+        if !exists {
+            for parent in &worktree_parents {
+                let candidate_path = Path::new(parent).join(&candidate_name);
+                if host_bridge::fs_exists(
+                    state,
+                    host_ctx,
+                    candidate_path.to_string_lossy().as_ref(),
+                )
+                .await
+                {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        if !exists {
+            break;
+        }
+        next_attempt = next_attempt.saturating_add(1);
+    }
+
+    let mut plan = DispatchWorktreePlan {
+        next_attempt,
+        rescued: Vec::new(),
+        removed_paths: Vec::new(),
+    };
+    for entry in &card_entries {
+        let standard_card_path = is_card_worktree_path(&entry.path, &prefix);
+        let (status_ok, porcelain) =
+            host_bridge::run_git(state, host_ctx, &entry.path, &["status", "--porcelain"]).await;
+        let files = if status_ok {
+            parse_status_porcelain_paths(&porcelain)
+        } else {
+            Vec::new()
+        };
+        if !files.is_empty() {
+            // Preserve dirty work: detach so the ticket branch is free, but
+            // keep the worktree and every uncommitted file intact.
+            let prior_branch = entry.branch.clone();
+            if entry.branch.is_some() || !entry.detached {
+                let (ok, out) =
+                    host_bridge::run_git(state, host_ctx, &entry.path, &["checkout", "--detach"])
+                        .await;
+                if !ok {
+                    tracing::warn!(
+                        "could not detach dirty prior worktree {} from its branch: {out}",
+                        entry.path
+                    );
+                }
+            }
+            plan.rescued.push(PriorAttemptWorktree {
+                path: entry.path.clone(),
+                branch: prior_branch,
+                files,
+            });
+            continue;
+        }
+        if !status_ok {
+            if !host_bridge::fs_exists(state, host_ctx, &entry.path).await {
+                // Missing/unprunable worktree metadata; prune below.
+                plan.removed_paths.push(entry.path.clone());
+                continue;
+            }
+            tracing::warn!(
+                "could not inspect prior worktree {} before dispatch: {porcelain}",
+                entry.path
+            );
+            continue;
+        }
+        if standard_card_path {
+            // Never orphan unique commits from a detached HEAD: removing a
+            // worktree on a branch keeps the branch (and its commits), but a
+            // detached HEAD would only stay reachable from the reflog.
+            let mut keep_for_unique_commits = false;
+            if entry.detached && entry.branch.is_none() {
+                if let Some(head) = entry.head.as_deref() {
+                    let reference = target_branch.unwrap_or("HEAD");
+                    let (reachable, _) = host_bridge::run_git(
+                        state,
+                        host_ctx,
+                        project_directory,
+                        &["merge-base", "--is-ancestor", head, reference],
+                    )
+                    .await;
+                    if !reachable {
+                        keep_for_unique_commits = true;
+                    }
+                } else {
+                    keep_for_unique_commits = true;
+                }
+            }
+            if keep_for_unique_commits {
+                tracing::info!(
+                    "preserving clean detached prior worktree {} because its HEAD has commits not reachable from {}",
+                    entry.path,
+                    target_branch.unwrap_or("main HEAD")
+                );
+                continue;
+            }
+            // Clean card worktree: remove it (the branch and any commits stay).
+            let (ok, out) = host_bridge::run_git(
+                state,
+                host_ctx,
+                project_directory,
+                &["worktree", "remove", "--force", &entry.path],
+            )
+            .await;
+            if ok {
+                plan.removed_paths.push(entry.path.clone());
+            } else {
+                tracing::warn!(
+                    "could not remove clean prior worktree {}: {out}; detaching it from its branch instead",
+                    entry.path
+                );
+                if entry.branch.is_some() || !entry.detached {
+                    let _ = host_bridge::run_git(
+                        state,
+                        host_ctx,
+                        &entry.path,
+                        &["checkout", "--detach"],
+                    )
+                    .await;
+                }
+            }
+        } else if entry.branch.is_some() || !entry.detached {
+            // Recorded worktree outside the managed task-<id8> naming scheme:
+            // never remove an unknown directory, just free its branch.
+            let (ok, out) =
+                host_bridge::run_git(state, host_ctx, &entry.path, &["checkout", "--detach"]).await;
+            if !ok {
+                tracing::warn!(
+                    "could not detach prior worktree {} from its branch: {out}",
+                    entry.path
+                );
+            }
+        }
+    }
+    if !plan.removed_paths.is_empty() {
+        let _ =
+            host_bridge::run_git(state, host_ctx, project_directory, &["worktree", "prune"]).await;
+    }
+
+    if let Some(branch) = target_branch {
+        let (relisted, relist_output) = host_bridge::run_git(
+            state,
+            host_ctx,
+            project_directory,
+            &["worktree", "list", "--porcelain"],
+        )
+        .await;
+        if relisted {
+            for entry in parse_git_worktree_list(&relist_output) {
+                if entry.branch.as_deref() == Some(branch) {
+                    return Err(format!(
+                        "ticket branch {branch} is already checked out in worktree {} which is not a stale card worktree; remedy: switch that worktree to another branch or remove it before retrying dispatch",
+                        entry.path
+                    ));
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
 /// Check out the ticket branch in a fresh worktree for opted-in
 /// projects. Idempotent when already on the branch; creates it when
 /// absent, otherwise checks out the existing branch. Runs through the
@@ -12069,8 +12443,27 @@ async fn move_workflow_session_to_directory(
     }
 }
 
+/// Result of preparing the on-disk dispatch directory/worktree for one
+/// attempt.
+struct PreparedDispatch {
+    directory: String,
+    worktree_dir: Option<String>,
+    branch: Option<String>,
+    warning: Option<String>,
+    prior_worktrees: Vec<PriorAttemptWorktree>,
+}
+
+/// Result of a successful dispatch to OpenCode.
+struct DispatchOutcome {
+    session_id: String,
+    worktree_dir: Option<String>,
+    branch: Option<String>,
+    warning: Option<String>,
+    prior_worktrees: Vec<PriorAttemptWorktree>,
+}
+
 /// Prepare the dispatch directory/worktree, ticket branch and copied agent
-/// files, returning `(directory, worktree_dir, branch, warning)`.
+/// files.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_dispatch_directory(
     state: &AppState,
@@ -12081,14 +12474,16 @@ async fn prepare_dispatch_directory(
     project_directory: &str,
     initial_session: Option<&str>,
     attempts_before_increment: i64,
+    prior_worktree_dir: Option<&str>,
     ticket_start: &TicketStartSettings,
-) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+) -> Result<PreparedDispatch, String> {
     let host_ctx = HostOperationContext::for_card(project_id, card_id, None, project_directory);
     if !directory_is_visible(state, &host_ctx, project_directory).await {
         return Err(project_directory_unavailable_message(project_directory));
     }
     let mut worktree_dir: Option<String> = None;
     let mut branch: Option<String> = None;
+    let mut prior_worktrees: Vec<PriorAttemptWorktree> = Vec::new();
     let project_is_git = host_bridge::project_probe(state, &host_ctx, project_directory)
         .await
         .map(|probe| probe.is_git)
@@ -12102,8 +12497,22 @@ async fn prepare_dispatch_directory(
         .filter(|_| project_is_git && worktree_preparation_enabled)
     {
         Some(pid) => {
-            let short: String = card_id.chars().take(8).collect();
-            let name = format!("task-{short}-a{attempts_before_increment}");
+            let prefix = card_worktree_prefix(card_id);
+            let expected_branch = ticket_start
+                .branch_enabled()
+                .then(|| ticket_start.resolve_branch(card_id));
+            let plan = plan_and_cleanup_dispatch_worktrees(
+                state,
+                &host_ctx,
+                project_directory,
+                card_id,
+                attempts_before_increment,
+                prior_worktree_dir,
+                expected_branch.as_deref(),
+            )
+            .await?;
+            prior_worktrees = plan.rescued;
+            let name = format!("{prefix}-a{}", plan.next_attempt);
             let resp = state
                 .oc_post("/api/worktree", &json!({ "projectID": pid, "name": name }))
                 .await?;
@@ -12179,7 +12588,13 @@ async fn prepare_dispatch_directory(
         )
         .await?;
     }
-    Ok((directory, worktree_dir, branch, warning))
+    Ok(PreparedDispatch {
+        directory,
+        worktree_dir,
+        branch,
+        warning,
+        prior_worktrees,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12192,8 +12607,9 @@ async fn dispatch_to_opencode(
     project_directory: &str,
     prompt: &str,
     attempts_before_increment: i64,
+    prior_worktree_dir: Option<&str>,
     ticket_start: &TicketStartSettings,
-) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+) -> Result<DispatchOutcome, String> {
     let start_host_ctx =
         HostOperationContext::for_card(project_id, card_id, None, project_directory);
     if !directory_is_visible(state, &start_host_ctx, project_directory).await {
@@ -12234,7 +12650,7 @@ async fn dispatch_to_opencode(
         card_start_session_id = Some(session_id);
     }
 
-    let (directory, worktree_dir, branch, warning) = match prepare_dispatch_directory(
+    let prepared = match prepare_dispatch_directory(
         state,
         card_id,
         project_id,
@@ -12243,6 +12659,7 @@ async fn dispatch_to_opencode(
         project_directory,
         card_start_session_id.as_deref(),
         attempts_before_increment,
+        prior_worktree_dir,
         ticket_start,
     )
     .await
@@ -12255,6 +12672,7 @@ async fn dispatch_to_opencode(
             return Err(err);
         }
     };
+    let directory = prepared.directory;
 
     let session_id = match card_start_session_id {
         Some(session_id) => {
@@ -12282,7 +12700,13 @@ async fn dispatch_to_opencode(
         return Err(err);
     }
 
-    Ok((session_id, worktree_dir, branch, warning))
+    Ok(DispatchOutcome {
+        session_id,
+        worktree_dir: prepared.worktree_dir,
+        branch: prepared.branch,
+        warning: prepared.warning,
+        prior_worktrees: prepared.prior_worktrees,
+    })
 }
 
 /// Stage-0 liveness (transcript part): collect every tool part in the
@@ -16018,6 +16442,7 @@ async fn coordinator_tick_inner(
             &project_directory,
             &prompt,
             attempts_before_increment,
+            prior_worktree_dir.as_deref(),
             &ticket_start,
         )
         .await;
@@ -16025,6 +16450,9 @@ async fn coordinator_tick_inner(
         let now = Utc::now().to_rfc3339();
         match attempt {
             Err(err) => {
+                // Clean up any token minted for the failed attempt even if the
+                // blocked list is unexpectedly missing.
+                revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
                 if let Some(blocked_id) =
                     list_id_for_kind(&state.pool, &project_id, "blocked").await?
                 {
@@ -16041,14 +16469,17 @@ async fn coordinator_tick_inner(
                     .execute(&state.pool)
                     .await
                     .map_err(internal_error)?;
-                    revoke_api_tokens_for_card_best_effort(&state.pool, card_id).await;
                     post_outcome_comment(&state.pool, card_id, &format!("Dispatch failed: {err}"))
                         .await;
                 }
                 affected_project_ids.insert(project_id.clone());
                 failed += 1;
             }
-            Ok((session_id, worktree_dir, branch, warning)) => {
+            Ok(outcome) => {
+                let session_id = outcome.session_id;
+                let worktree_dir = outcome.worktree_dir;
+                let branch = outcome.branch;
+                let warning = outcome.warning;
                 // Stay in Ready pending acceptance; reconcile moves the card
                 // to in_progress once its session is seen active.
                 sqlx::query(
@@ -16081,16 +16512,46 @@ async fn coordinator_tick_inner(
                 }
                 mark_comments_sent(&state.pool, &unsent_ids).await?;
                 mark_attachments_sent(&state.pool, &unsent_attachment_ids).await?;
-                // Re-dispatch safety: if the previous attempt left a
-                // dirty worktree behind, surface it on the card before
-                // it is silently orphaned by this fresh attempt (the
-                // OPENCO-66 rescue pattern). The prior worktree and its
-                // branch are left untouched on disk.
+                // Re-dispatch safety: prior-attempt worktrees with
+                // uncommitted work are preserved (detached from the ticket
+                // branch so the fresh attempt can own it) and described on
+                // the card before they could be silently orphaned (the
+                // OPENCO-66 rescue pattern).
+                let mut rescued_paths: HashSet<String> = HashSet::new();
+                for rescue in &outcome.prior_worktrees {
+                    rescued_paths.insert(rescue.path.trim_end_matches('/').to_owned());
+                    let branch_note = rescue
+                        .branch
+                        .as_deref()
+                        .map_or_else(String::new, |branch| format!(" on branch {branch}"));
+                    let detach_note = match rescue.branch.as_deref() {
+                        Some(branch) => format!(
+                            " It was detached from {branch} so the new attempt can use the branch."
+                        ),
+                        None => String::new(),
+                    };
+                    post_outcome_comment(
+                        &state.pool,
+                        card_id,
+                        &format!(
+                            "Warning: previous attempt left uncommitted work in its ticket worktree {}{branch_note} ({}).{detach_note} The new attempt uses a fresh worktree ({}); rescue the prior work from {} (commit it there or copy the files) — it will not be committed or landed automatically.",
+                            rescue.path,
+                            rescue.files.join(", "),
+                            worktree_dir.as_deref().unwrap_or(&project_directory),
+                            rescue.path,
+                        ),
+                    )
+                    .await;
+                }
+                // Fallback for repositories where worktree discovery was not
+                // available: still warn about a dirty recorded prior worktree.
                 if attempts_before_increment > 0 {
                     if let (Some(prior_dir), Some(new_dir)) =
                         (prior_worktree_dir.as_deref(), worktree_dir.as_deref())
                     {
-                        if prior_dir != new_dir {
+                        if prior_dir != new_dir
+                            && !rescued_paths.contains(prior_dir.trim_end_matches('/'))
+                        {
                             let host_ctx = HostOperationContext::for_card(
                                 &project_id,
                                 card_id,
@@ -16105,18 +16566,7 @@ async fn coordinator_tick_inner(
                             )
                             .await;
                             if ok {
-                                let files: Vec<String> = porcelain
-                                    .lines()
-                                    .filter_map(|line| {
-                                        let path = line.get(3..).unwrap_or(line).trim();
-                                        let path = path
-                                            .rsplit(" -> ")
-                                            .next()
-                                            .unwrap_or(path)
-                                            .trim_matches('"');
-                                        (!path.is_empty()).then(|| path.to_owned())
-                                    })
-                                    .collect();
+                                let files = parse_status_porcelain_paths(&porcelain);
                                 if !files.is_empty() {
                                     let branch_note = prior_branch
                                         .as_deref()
